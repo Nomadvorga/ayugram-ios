@@ -324,7 +324,8 @@ class HookTests(TelegramCase):
         scope = self.load()
         with bridge.runtime.context(scope):
             params = messenger.SendMessageParams._ayu_from_wire({"peer": 5, "message": "x", "path": "/a"}, 0)
-            self.assertEqual((params.entities, params.notify, params.path, params.scheduleDate), (None, True, "/a", 0))
+            # A text has an entity list, empty when it has none (``test_send_hook_text_entities``).
+            self.assertEqual((list(params.entities), params.notify, params.path, params.scheduleDate), ([], True, "/a", 0))
             # Android has these fields, the hook contract does not: no default is invented for them.
             for read in (lambda: params.replyMarkup, lambda: getattr(params, "poll", None), lambda: hasattr(params, "ttl")):
                 with self.assertRaises(bridge.UnsupportedAPI) as caught:

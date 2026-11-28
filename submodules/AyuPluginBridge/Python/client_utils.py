@@ -280,6 +280,8 @@ def _send_wire(params, parse_mode, attach=None):
             value = {str(name): str(item) for name, item in value.items()}
         elif key in ("entities", "richMessageInputUsers"):
             value = list(value)
+            if key == "entities" and not value:
+                continue
         wire[key] = value
     _int64(wire.get("peer", 0), "peer")
     if attach is not None:

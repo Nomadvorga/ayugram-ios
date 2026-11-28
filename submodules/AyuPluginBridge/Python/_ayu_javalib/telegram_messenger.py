@@ -2182,6 +2182,10 @@ class SendMessageParams(_Java):
                 # After the loop: the quote is a range of the replied message.
                 continue
             object.__setattr__(params, name, value)
+        if "entities" not in wire and (wire.get("message") is not None or wire.get("caption")):
+            # Android's ``MediaDataController.getEntities`` answers an empty list, never null, for a text: hooks
+            # call ``params.entities.add`` and ``.clear`` on it without a null check.
+            object.__setattr__(params, "entities", tl._array_list([]))
         if wire.get("replyQuote") is not None:
             from . import telegram_quote
             object.__setattr__(params, "replyQuote", telegram_quote.ReplyQuote._ayu_from_wire(params.replyToMsg, wire["replyQuote"]))
@@ -2289,7 +2293,7 @@ class SendMessageParams(_Java):
                 raise UnsupportedAPI(f"A send-message hook cannot change SendMessageParams.{name}")
         _int(self.peer, 64, "peer")
         wire = {"peer": self.peer, "message": self.message, "caption": self.caption,
-                "entities": None if self.entities is None else list(self.entities)}
+                "entities": None if self.entities is None else list(self.entities) or None}
         for name in ("notify", "scheduleDate", "scheduleRepeatPeriod", "searchLinks", "invert_media", "effect_id",
                      "hasMediaSpoilers"):
             wire[name] = getattr(self, name)
