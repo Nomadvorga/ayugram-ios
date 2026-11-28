@@ -20,7 +20,8 @@ class VideoConstants(unittest.TestCase):
                          (0, 1, 2, 3))
 
     def test_frame_extraction_stays_undefined_until_the_host_serves_it(self):
-        for name in ("getFrameAtTime", "getScaledFrameAtTime", "getFrameAtIndex", "METADATA_KEY_HAS_VIDEO"):
+        for name in ("getFrameAtTime", "getScaledFrameAtTime", "getFrameAtIndex", "METADATA_KEY_VIDEO_FRAME_COUNT",
+                     "METADATA_KEY_CAPTURE_FRAMERATE"):
             self.assertFalse(hasattr(MMR, name), name)
 
     @unittest.skipIf(wave6.mutagen is None, "mutagen is not importable on this interpreter")

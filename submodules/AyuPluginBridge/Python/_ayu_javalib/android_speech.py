@@ -112,6 +112,7 @@ class TextToSpeech(Object):
         return result
 
     def _factor(self, value, what):
+        value = _l.unbox(value)
         if type(value) not in (int, float) or value != value:
             raise TypeError(what + " must be a float")
         if not self._usable():
@@ -137,6 +138,7 @@ class TextToSpeech(Object):
         """``(text, queueMode, Bundle params, utteranceId)`` and the older ``(text, queueMode, HashMap params)``."""
         if len(utterance) > 1 or utterance and utterance[0] is not None and not isinstance(utterance[0], str):
             raise TypeError("speak(text, queueMode, params, utteranceId)")
+        queueMode = _l.unbox(queueMode)
         if type(queueMode) is not int:
             raise TypeError("queueMode must be an int")
         if text is not None and not isinstance(text, str):

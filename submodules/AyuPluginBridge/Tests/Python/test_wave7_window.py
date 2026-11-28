@@ -48,11 +48,20 @@ class WindowManagerTests(unittest.TestCase):
         self.assertEqual(scan("w = act.getWindowManager()"), ["getWindowManager()"])
         self.assertEqual(scan(CONSTANTS_ONLY), [])
         self.assertEqual(scan("a.getSystemService(Context.CLIPBOARD_SERVICE)"), [])
+        # Every other service nothing provides is found the same way; the two provided ones are not.
+        self.assertEqual(scan("a.getSystemService(Context.AUDIO_SERVICE)\nb.getSystemService('vibrator')\nc.getSystemService(X.DOWNLOAD_SERVICE)"),
+                         ["getSystemService(audio)", "getSystemService(download)", "getSystemService(vibrator)"])
+        self.assertEqual(scan("a.getSystemService(Context.INPUT_METHOD_SERVICE)\nb.getSystemService('input_method')\nc.getSystemService('clipboard')"), [])
+        # A name known only at run time, or a class, is not seen.
+        self.assertEqual(scan("a.getSystemService(name)\nb.getSystemService(Manager)"), [])
 
-    def test_window_service_is_a_requirement_no_host_meets(self):
-        required = operations.requirements((), (), window_services=["getSystemService(window)"])
-        self.assertEqual(required, {"getSystemService(window)": [["sdk.unprovided_member"]]})
-        self.assertEqual(operations.missing(required, {"ui.alert"}), ["sdk.unprovided_member (getSystemService(window))"])
+    def test_window_service_is_a_requirement_of_the_overlay_operations(self):
+        required = operations.requirements((), (), window_services=["getSystemService(window)", "getSystemService(download)"])
+        overlays = ["window.metrics", "window.overlay.add", "window.overlay.update", "window.overlay.remove"]
+        self.assertEqual(required, {"getSystemService(window)": [overlays], "getSystemService(download)": [["sdk.unprovided_member"]]})
+        self.assertEqual(operations.missing(required, {"ui.alert"}),
+                         ["sdk.unprovided_member (getSystemService(download))", "window.metrics (getSystemService(window))"])
+        self.assertEqual(operations.missing(required, set(overlays)), ["sdk.unprovided_member (getSystemService(download))"])
         self.assertEqual(operations.requirements((), ()), {})
 
     def test_inspection_inventory_carries_the_scan(self):
@@ -61,10 +70,10 @@ class WindowManagerTests(unittest.TestCase):
         bridge = (Path(inspection.__file__).parent / "ayu_bridge.py").read_text(encoding="utf-8")
         self.assertIn('inventory.get("window_services", ())', bridge)
 
-    def test_reaching_the_activity_window_is_still_refused(self):
-        self.assertIn("getWindow", operations.UNPROVIDED_MEMBERS)
-        self.assertIn("getDecorView", operations.UNPROVIDED_MEMBERS)
-        self.assertNotIn("android.view.Window", javalib.local_classes())
+    def test_the_views_of_the_application_stay_out_of_reach(self):
+        scan = lambda source: view.static_window_services(ast.parse(source))
+        self.assertEqual(scan("root = act.getWindow().getDecorView()\nroot.getChildAt(0)\nroot.addView(mine)"),
+                         ["getDecorView()", "getDecorView().getChildAt", "getWindow()"])
 
 
 if __name__ == "__main__":

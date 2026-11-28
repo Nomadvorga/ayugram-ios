@@ -13,6 +13,7 @@ from pathlib import Path
 
 import _ayu_intents
 import _ayu_operations
+import _ayu_hook_map
 import _ayu_xposed
 
 
@@ -612,7 +613,9 @@ def import_inventory(tree, sdk_modules):
         elif isinstance(node, ast.Call) and qualified(node.func) & {"java.jclass", "hook_utils.find_class"}:
             argument = node.args[0] if node.args else next((item.value for item in node.keywords if item.arg == "name"), None)
             if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
-                classes.add(argument.value)
+                # ``find_class`` answers None for a class Android lacks too; ``jclass`` raises there.
+                if argument.value not in _ayu_hook_map.ABSENT_CLASSES or "java.jclass" in qualified(node.func):
+                    classes.add(argument.value)
             else:
                 dynamic.add(node.lineno)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):

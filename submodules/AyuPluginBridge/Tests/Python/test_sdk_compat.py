@@ -90,11 +90,14 @@ class SDKCompatTests(unittest.TestCase):
             self.assertEqual(bridge.runtime.encode(row), {
                 "type": "Input", "key": "key", "text": "Hint", "hint": "Hint", "default": "",
                 "multiline": False, "max_length": 256})
-            # The native input row applies neither, so they are refused instead of dropped.
-            for row in (EditText("key", "Hint", mask="[0-9]+"), EditText("key", "Hint", max_length=32),
-                        EditText("key", "Hint", "", False, 256.0), EditText("key", "Hint", mask="")):
-                with self.subTest(row=row), self.assertRaises(bridge.UnsupportedAPI):
-                    bridge.runtime.encode(row)
+            # The native input row applies no mask, so one is refused instead of dropped.
+            with self.assertRaises(bridge.UnsupportedAPI):
+                bridge.runtime.encode(EditText("key", "Hint", mask="[0-9]+"))
+            # The length limit is the row's; Android reads what is not an int as 256 and ignores an empty mask.
+            for row, limit in ((EditText("key", "Hint", max_length=32), 32), (EditText("key", "Hint", "", False, 256.0), 256),
+                               (EditText("key", "Hint", mask=""), 256)):
+                with self.subTest(row=row):
+                    self.assertEqual(bridge.runtime.encode(row)["max_length"], limit)
             with self.assertRaises(ValueError):
                 Custom()
             for make in (lambda: Custom(view=object()),

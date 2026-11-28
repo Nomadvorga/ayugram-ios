@@ -91,21 +91,21 @@ class MemberPreflightTests(unittest.TestCase):
         self.assertEqual(report["member_accesses"]["guarded"], 2)
 
     def test_curated_list_applies_to_unresolved_receivers_only(self):
-        unresolved = "    def run(self, view):\n        view.getWindow()\n"
-        resolved = "    def run(self, view):\n        Native().getWindow()\n"
-        curated = "sdk.unprovided_member (getWindow())"
+        unresolved = "    def run(self, view):\n        view.getCurrentFocus()\n"
+        resolved = "    def run(self, view):\n        Native().getCurrentFocus()\n"
+        curated = "sdk.unprovided_member (getCurrentFocus())"
         imports = 'from java import jclass\nNative = jclass("example.Native")\n'
         self.publish()
         report = self.preflight(imports, unresolved)
         self.assertEqual((self.blockers(report, "OPERATION"), self.blockers(report, "MEMBER")), ([curated], []))
         report = self.preflight(imports, resolved)
         self.assertEqual((self.blockers(report, "OPERATION"), self.blockers(report, "MEMBER")),
-                         ([], ["example.Native.getWindow"]))
-        report = self.preflight(imports, resolved + "        view.getWindow()\n")
+                         ([], ["example.Native.getCurrentFocus"]))
+        report = self.preflight(imports, resolved + "        view.getCurrentFocus()\n")
         self.assertEqual((self.blockers(report, "OPERATION"), self.blockers(report, "MEMBER")),
-                         ([curated], ["example.Native.getWindow"]))
+                         ([curated], ["example.Native.getCurrentFocus"]))
         # A member the table provides is no longer blocked by its name alone.
-        self.publish({"example.Native": dict(NATIVE, methods=["echo", "getWindow"])})
+        self.publish({"example.Native": dict(NATIVE, methods=["echo", "getCurrentFocus"])})
         self.assertEqual(self.preflight(imports, resolved)["blockers"], [])
         # Without a table the receiver's members are unknown and the list still applies.
         del self.host.capabilities["members"]

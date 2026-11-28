@@ -5626,6 +5626,10 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
             }
             self.presentInGlobalOverlay(contextController)
         }, openGroupBoostInfo: { [weak self] userId, count in
+            // AyuGram plugins: a hook that switches off Android's `ChatMessageCell.checkAdminMotionEvent` leaves the boost badge under a name without its tap.
+            if userId != nil, AyuPluginTelegramAdapter.shared.disablesBoostCounterTap {
+                return
+            }
             guard let self, let peerId = self.chatLocation.peerId else {
                 return
             }
@@ -6080,6 +6084,10 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         }, openStarsPurchase: { [weak self] amount in
             self?.interfaceInteraction?.openStarsPurchase(amount)
         }, openRankInfo: { [weak self] peer, role, rank in
+            // AyuGram plugins: a hook that switches off Android's `ChatMessageCell.checkAdminTouchEvent` leaves a member's rank badge without its tap.
+            if AyuPluginTelegramAdapter.shared.disablesAdminRankTap {
+                return
+            }
             guard let self, let chatPeer = self.presentationInterfaceState.renderedPeer?.peer else {
                 return
             }
@@ -11136,6 +11144,51 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
             } else {
                 completion(messages, true)
             }
+        }
+    }
+
+    /// `enqueueMessages` for the composer's own path (`chatDisplayNode.sendMessages`), which queues typed
+    /// text itself and does not go through `sendMessages(_:)`: the messages are shown to the plugins' send
+    /// hooks first and queued as the hooks left them. A hook that cancels queues nothing and the signal
+    /// completes without a value.
+    ///
+    /// The composer keeps its text until the sent message appears in the history
+    /// (`setupSendActionOnViewUpdate`). A plugin that fetches something holds the message for seconds, and
+    /// one that cancels makes it never appear, so the pending clean-up runs from here in those two cases:
+    /// after a quarter of a second of waiting, and when the send is cancelled. A hook that answers at once
+    /// leaves the stock flow as it is.
+    func ayuEnqueueMessagesThroughPluginSendHooks(peerId: EnginePeer.Id, messages: [EnqueueMessage]) -> Signal<[EngineMessage.Id?], NoError> {
+        let account = self.context.account
+        guard AyuPluginTelegramAdapter.shared.hasSendMessageHooks else {
+            return enqueueMessages(account: account, peerId: peerId, messages: messages)
+        }
+        return Signal { [weak self] subscriber in
+            let disposable = MetaDisposable()
+            // Main queue only: the hooks complete there and this signal is started there.
+            var answered = false
+            let clearComposer: () -> Void = { [weak self] in
+                guard let self, let action = self.layoutActionOnViewTransitionAction else { return }
+                self.layoutActionOnViewTransitionAction = nil
+                self.chatDisplayNode.historyNode.layoutActionOnViewTransition = nil
+                action()
+            }
+            Queue.mainQueue().after(0.25, {
+                if !answered { clearComposer() }
+            })
+            AyuPluginTelegramAdapter.shared.applySendHooks(account: account, peerId: peerId, messages: messages) { resolved in
+                answered = true
+                guard let resolved else {
+                    clearComposer()
+                    subscriber.putCompletion()
+                    return
+                }
+                disposable.set(enqueueMessages(account: account, peerId: peerId, messages: resolved).start(next: { ids in
+                    subscriber.putNext(ids)
+                }, completed: {
+                    subscriber.putCompletion()
+                }))
+            }
+            return disposable
         }
     }
 

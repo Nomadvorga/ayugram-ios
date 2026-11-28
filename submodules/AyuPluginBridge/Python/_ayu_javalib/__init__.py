@@ -24,8 +24,11 @@ from pathlib import Path
 PROVIDER_MODULES = (
     "java_lang", "java_reflect", "java_util", "java_io", "java_nio", "java_net", "java_text", "java_time", "org_json",
     "android_os", "android_text", "android_util", "android_content", "android_graphics", "android_bitmap", "android_compose",
-    "android_intents", "android_media", "android_speech", "android_exif", "android_view",
-    "concurrency", "telegram_tl", "telegram_messenger", "telegram_images", "telegram_events", "telegram_ui", "exteragram",
+    "android_intents", "android_media", "android_speech", "android_exif", "android_view", "android_window", "android_webkit",
+    "android_provider", "android_tone", "android_decoder",
+    "concurrency", "telegram_tl", "telegram_messenger", "telegram_images", "telegram_events", "telegram_ui", "telegram_sheets",
+    "telegram_quote",
+    "exteragram",
 )
 # Same grammar and length bound as the native class registry.
 _CLASS_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.$]*\Z")
@@ -66,12 +69,42 @@ def overrides_host(cls):
     return flag
 
 
+_PRIMITIVES = (int, float, bool, str)
+_boxes = {}
+
+
+def register_boxes(boxes):
+    """``java_lang`` names its box classes with the function that returns the plain Python value of one."""
+    _boxes.update(boxes)
+
+
+def unbox(value):
+    """``value`` as a Java parameter receives it: a ``java.lang`` box becomes the plain Python primitive.
+
+    ``Integer``/``Long``/``Short``/``Byte`` subclass ``int``, ``Float``/``Double`` ``float`` and
+    ``String``/``Character`` ``str``; ``Boolean`` wraps a ``bool``. The SDK checks arguments by exact type
+    (``type(x) is int``, because ``True`` is an ``int`` too), which would refuse the box that Java unboxes for the
+    same parameter. Callers unbox first and keep the exact check, so a ``bool`` is still not an integer. Every
+    other value, a subclass of a box included, is returned unchanged.
+    """
+    kind = type(value)
+    if kind in _PRIMITIVES or not _boxes:
+        return value
+    plain = _boxes.get(kind)
+    return value if plain is None else plain(value)
+
+
 class HostField:
     """A read-only field of a host class in ``HOST_MEMBERS`` whose value ``getter(receiver)`` computes on each read."""
     __slots__ = ("getter",)
 
     def __init__(self, getter):
         self.getter = getter
+
+    @property
+    def __ayu_requires__(self):
+        """The host operations the getter declares with ``requires``; a host without them does not get the field."""
+        return getattr(self.getter, "__ayu_requires__", ())
 
 
 def with_receiver(function):
@@ -323,7 +356,7 @@ def serve(runtime, target, name):
     if kind == "member" and (isinstance(value, HostField) or getattr(value, "__ayu_receiver__", False)):
         import ayu_bridge
         receiver = (ayu_bridge.JavaClass(runtime, scope, class_name) if static
-                    else ayu_bridge.RemoteObject(runtime, scope, target["$handle"], class_name))
+                    else runtime.facade(scope, target["$handle"], class_name))
         return (value.getter(receiver),) if isinstance(value, HostField) else (functools.partial(value, receiver),)
     return (value,)
 

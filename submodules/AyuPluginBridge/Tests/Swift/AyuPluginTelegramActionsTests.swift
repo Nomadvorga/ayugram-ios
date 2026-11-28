@@ -164,7 +164,8 @@ final class AyuPluginTelegramActionsTests: XCTestCase {
         XCTAssertEqual(backend.performed.value.map(\.1), [.deleteMessages(dialogID: -1_000_000_000_123, ids: [7, 9], revoke: true)])
         backend.performed.value = []
         let invalid: [(inout [String: AyuBridgeValue]) -> Void] = [
-            { $0["revoke"] = nil }, { $0["revoke"] = .integer(1) }, { $0["topic"] = .integer(1) }, { $0["dialog_id"] = .integer(0) },
+            { $0["revoke"] = nil }, { $0["revoke"] = .integer(1) }, { $0["topic"] = .integer(1) }, { $0["dialog_id"] = .integer(Int64.min) },
+            { $0["dialog_id"] = .string("0") }, { $0["dialog_id"] = nil },
             { $0["ids"] = self.ids([]) }, { $0["ids"] = self.ids(Array(1...101)) }, { $0["ids"] = self.ids([0]) }, { $0["ids"] = self.ids([-4]) },
             { $0["ids"] = self.ids([4, 4]) }, { $0["ids"] = .array([.string("4")]) }, { $0["ids"] = self.ids([Int64(Int32.max) + 1]) },
         ]
@@ -173,6 +174,10 @@ final class AyuPluginTelegramActionsTests: XCTestCase {
         XCTAssertTrue(backend.performed.value.isEmpty, "A refused call never reaches the backend")
         XCTAssertEqual(try self.call(bridge, operation, arguments { $0["ids"] = self.ids(Array(1...100)); $0["revoke"] = .bool(false) }), .null)
         XCTAssertEqual(backend.performed.value.map(\.1), [.deleteMessages(dialogID: -1_000_000_000_123, ids: Array(1...100), revoke: false)])
+        // Android's `dialogId == 0`: the ids are account-wide ids of messages outside channels.
+        backend.performed.value = []
+        XCTAssertEqual(try self.call(bridge, operation, arguments { $0["dialog_id"] = .integer(0); $0["revoke"] = .bool(false) }), .null)
+        XCTAssertEqual(backend.performed.value.map(\.1), [.deleteMessages(dialogID: 0, ids: [7, 9], revoke: false)])
     }
 
     func testReadProcessStoreAndLoadArguments() throws {
@@ -246,6 +251,48 @@ final class AyuPluginTelegramActionsTests: XCTestCase {
         XCTAssertEqual(self.code(try self.call(bridge, operation, ["account": .integer(1), "dialog_ids": self.ids([42]), "folder_id": .integer(1)])), "ACCOUNT_UNAVAILABLE")
         XCTAssertTrue(backend.performed.value.isEmpty, "A refused call never reaches the backend")
         XCTAssertEqual(try self.call(bridge, operation, arguments(Array(1...100), 0)), .integer(2))
+    }
+
+    func testLoadStickersAndSetPlaylistArguments() throws {
+        let backend = ActionBackend()
+        let bridge = self.makeBridge(backend)
+        let stickers = "telegram.action.load_stickers", playlist = "telegram.action.set_playlist"
+        for kind in [Int64(0), 1, 5] {
+            XCTAssertEqual(try self.call(bridge, stickers, ["account": .integer(3), "type": .integer(kind)]), .null)
+        }
+        // A music message is opaque here: the bridge bounds and counts the objects, the backend reads them.
+        let first = boxed(0x3ae56482, words: 4), second = boxed(0x3ae56482, words: 5)
+        backend.result.value = 1
+        XCTAssertEqual(try self.call(bridge, playlist, ["account": .integer(0), "messages": .array([wire(first), wire(second)]), "index": .integer(1)]), .null,
+                       "The playlist answers null whatever the backend said")
+        backend.result.value = nil
+        XCTAssertEqual(backend.performed.value.map(\.0), [3, 3, 3, 0])
+        XCTAssertEqual(backend.performed.value.map(\.1), [.loadStickers(kind: .stickers), .loadStickers(kind: .masks), .loadStickers(kind: .emoji),
+                                                          .setPlaylist(messages: [first, second], index: 1)])
+        backend.performed.value = []
+        let many = (0..<101).map { wire(boxed(0x3ae56482, words: 4 + $0)) }
+        let refused: [(String, [String: AyuBridgeValue])] = [
+            (stickers, ["account": .integer(0)]), (stickers, ["account": .integer(0), "type": .integer(2)]),
+            (stickers, ["account": .integer(0), "type": .integer(4)]), (stickers, ["account": .integer(0), "type": .string("0")]),
+            (stickers, ["account": .integer(0), "type": .integer(0), "cache": .bool(true)]),
+            (playlist, ["account": .integer(0), "messages": .array([]), "index": .integer(0)]),
+            (playlist, ["account": .integer(0), "messages": .array(many), "index": .integer(0)]),
+            (playlist, ["account": .integer(0), "messages": .array([wire(first), wire(first)]), "index": .integer(0)]),
+            (playlist, ["account": .integer(0), "messages": .array([wire(first)]), "index": .integer(1)]),
+            (playlist, ["account": .integer(0), "messages": .array([wire(first)]), "index": .integer(-1)]),
+            (playlist, ["account": .integer(0), "messages": .array([wire(first)])]),
+            (playlist, ["account": .integer(0), "messages": .array([.string("AAAA")]), "index": .integer(0)]),
+            (playlist, ["account": .integer(0), "messages": wire(first), "index": .integer(0)]),
+            (playlist, ["account": .integer(0), "messages": .array([wire(first)]), "index": .integer(0), "merge_dialog_id": .integer(0)]),
+        ]
+        for (operation, arguments) in refused { XCTAssertEqual(self.code(try self.call(bridge, operation, arguments)), "INVALID_ARGUMENTS", operation) }
+        XCTAssertEqual(self.code(try self.call(bridge, stickers, ["account": .integer(1), "type": .integer(0)])), "ACCOUNT_UNAVAILABLE")
+        XCTAssertTrue(backend.performed.value.isEmpty, "A refused call never reaches the backend")
+        XCTAssertEqual(try self.call(bridge, playlist, ["account": .integer(0), "messages": .array(Array(many.prefix(100))), "index": .integer(99)]), .null)
+        // A backend without the app's player does not list the playlist, and then it is not served.
+        backend.listed.value.remove(playlist)
+        XCTAssertFalse(bridge.capabilities.contains(playlist))
+        XCTAssertEqual(self.code(try self.call(bridge, playlist, ["account": .integer(0), "messages": .array([wire(first)]), "index": .integer(0)])), "UNSUPPORTED_API")
     }
 
     func testBackendFailuresAndSilenceAreReported() throws {

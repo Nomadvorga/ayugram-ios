@@ -23,7 +23,7 @@ real ~/Library/Preferences; the ones that appear during the run are deleted afte
 
     python3 -B submodules/AyuPluginBridge/Build/run_swift_tests.py
         [--only Class[/testName] ...] [--scratch DIR] [--verbose] [--timeout SECONDS]
-        [--python-traceback] [--capabilities FILE]
+        [--python-traceback] [--capabilities FILE] [--optimize]
 
 `--capabilities FILE` writes the `runtime.capabilities` result of the host composed like
 `AyuPluginService.shared` (application bridge, menu provider, application class registry,
@@ -102,6 +102,9 @@ def main() -> int:
     parser.add_argument("--scratch", type=Path, help="keep build products and the log in this directory")
     parser.add_argument("--verbose", action="store_true", help="print the complete xctest output")
     parser.add_argument("--timeout", type=int, default=900, help="seconds allowed for the test run")
+    parser.add_argument("--optimize", action="store_true",
+                        help="build the bridge and its dependencies with -O, as the app is built: for timing "
+                             "(pixel loops are many times slower at -Onone); the tests themselves stay -Onone")
     parser.add_argument("--python-traceback", action="store_true",
                         help="diagnosis only: run a scratch copy of the runtime that prints Python tracebacks")
     parser.add_argument("--capabilities", type=Path, metavar="FILE",
@@ -132,7 +135,8 @@ def suite_preference_files() -> set[Path]:
 
 def build_and_run(scratch: Path, options: argparse.Namespace) -> int:
     try:
-        bundle, environment = build(scratch, options.python_traceback, set(options.without), set(options.files))
+        bundle, environment = build(scratch, options.python_traceback, set(options.without), set(options.files),
+                                    optimize=options.optimize)
     except BuildFailure as failure:
         print(failure)
         print("build: FAILED")
@@ -140,6 +144,9 @@ def build_and_run(scratch: Path, options: argparse.Namespace) -> int:
     if options.capabilities:
         options.capabilities.unlink(missing_ok=True)
         environment["AYU_PLUGIN_TEST_CAPABILITIES_OUT"] = str(options.capabilities)
+    if options.optimize:
+        # Tests that bound a time measure it only against the optimized bridge.
+        environment["AYU_PLUGIN_TEST_OPTIMIZED"] = "1"
     existing = suite_preference_files()
     try:
         status = run_tests(scratch, bundle, environment, options)
@@ -166,7 +173,7 @@ def report_capabilities(path: Path) -> int:
 
 
 def build(scratch: Path, python_traceback: bool, without: set[str] = frozenset(),
-          files: set[str] = frozenset()) -> tuple[Path, dict[str, str]]:
+          files: set[str] = frozenset(), optimize: bool = False) -> tuple[Path, dict[str, str]]:
     developer = harness.developer_dir()
     frameworks, library, home = host_python()
 
@@ -193,14 +200,15 @@ def build(scratch: Path, python_traceback: bool, without: set[str] = frozenset()
         f'module AyuPluginPython {{\n    header "{header}"\n    export *\n}}\n', encoding="utf-8")
     search = ["-I", str(modules), "-I", str(clang)]
 
+    level = "-O" if optimize else "-Onone"
     for name in harness.DEPENDENCIES:
         tool(name, [
-            "swiftc", "-emit-module", "-emit-object", "-wmo", "-Onone", "-module-name", name, *common,
+            "swiftc", "-emit-module", "-emit-object", "-wmo", level, "-module-name", name, *common,
             "-emit-module-path", str(modules / f"{name}.swiftmodule"), "-o", str(objects / f"{name}.o"),
             *harness.swift_sources(SUBMODULES / name / "Sources"),
         ])
     tool("AyuPluginBridge", [
-        "swiftc", "-emit-module", "-emit-object", "-wmo", "-Onone", "-enable-testing",
+        "swiftc", "-emit-module", "-emit-object", "-wmo", level, "-enable-testing",
         "-module-name", "AyuPluginBridge", *common, "-warnings-as-errors", *search,
         "-emit-module-path", str(modules / "AyuPluginBridge.swiftmodule"),
         "-o", str(objects / "AyuPluginBridge.o"),

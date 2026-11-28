@@ -74,8 +74,9 @@ final class AyuWave5ViewsTests: XCTestCase {
             ayuExpect(try await session.call("java.get_item", ["target": location, "index": .integer(0)]), .integer(Int64(expected.x.rounded())), method)
             ayuExpect(try await session.call("java.get_item", ["target": location, "index": .integer(1)]), .integer(Int64(expected.y.rounded())), method)
         }
-        // A Python list is passed by value, as with Chaquopy: accepted, nothing to fill.
-        ayuExpect(try await session.invoke(child, "getLocationInWindow", [.array([.integer(0), .integer(0)])]), .null)
+        // A Python list becomes a new int[]; Chaquopy copies the filled array back into the list, so it is the answer.
+        ayuExpect(try await session.invoke(child, "getLocationInWindow", [.array([.integer(0), .integer(0), .integer(7)])]),
+                  .array([.integer(Int64(expected.x.rounded())), .integer(Int64(expected.y.rounded())), .integer(7)]))
         var code = await session.failure { try await session.invoke(child, "getLocationInWindow", [.array([.integer(0)])]) }
         XCTAssertEqual(code, "INVALID_ARGUMENTS")
         let floats = try await session.array("float", [.number(0), .number(0)])

@@ -33,8 +33,12 @@ import UIKit
 
     required init?(coder: NSCoder) { nil }
 
+    /// The editor that shows this field's text once the `EditText` is multi-line; it takes the caret.
+    weak var multilineEditor: UIView? { didSet { self.updateTint() } }
+
     private func updateTint() {
         self.tintColor = self.cursorVisible ? self.cursorColor : .clear
+        self.multilineEditor?.tintColor = self.tintColor
     }
 
     private func caretChanged() {
@@ -61,7 +65,7 @@ import UIKit
         self.line.isHidden = !self.lineVisible
         self.activeLine.isHidden = !self.lineVisible
         CATransaction.commit()
-        self.lineActive = self.isFirstResponder
+        self.lineActive = self.isFirstResponder || self.multilineEditor?.isFirstResponder == true
         self.superview?.setNeedsLayout()
     }
 

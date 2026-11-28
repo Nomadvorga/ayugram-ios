@@ -175,8 +175,10 @@ def _unparse(text, entities, mode):
         tags = _entity_tags(entity, mode)
         if tags is None:
             continue
-        start, end = entity.offset, entity.offset + entity.length
-        if type(start) is not int or type(entity.length) is not int or start < 0 or end > len(text) or end < start:
+        from _ayu_javalib import unbox  # a field a plugin set from a java.lang box
+        start, length = unbox(entity.offset), unbox(entity.length)
+        end = start + length if type(start) is int and type(length) is int else None
+        if end is None or start < 0 or end > len(text) or end < start:
             raise ValueError("Entity range is outside the UTF-16 text")
         # A range splitting a surrogate pair cannot represent a Telegram entity.
         for boundary in (start, end):

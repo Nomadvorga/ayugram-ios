@@ -491,7 +491,11 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
         XCTAssertEqual(state, copiedState)
         _ = try paint.methods["reset"]?(&state, [], adapterContext)
         XCTAssertEqual(state, try constructor([], context()))
-        XCTAssertNil(paint.methods["setShader"], "Shader methods must remain explicitly unsupported")
+        // A LinearGradient shader is drawn by image.draw (the gradient cases of AyuPluginEndToEndImageTests); null clears it.
+        XCTAssertNotNil(paint.methods["setShader"])
+        _ = try paint.methods["setShader"]?(&state, [.null], adapterContext)
+        XCTAssertNil(state["shader"])
+        XCTAssertNil(paint.methods["setColorFilter"], "Color filter methods must remain explicitly unsupported")
 
         let style = try XCTUnwrap(self.registry.adapters["android.graphics.Paint$Style"])
         XCTAssertEqual(Set(style.staticFields.keys), Set(["FILL", "STROKE", "FILL_AND_STROKE"]))

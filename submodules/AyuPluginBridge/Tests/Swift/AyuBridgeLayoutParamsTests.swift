@@ -9,8 +9,8 @@ import UIKit
 final class AyuBridgeLayoutParamsTests: XCTestCase {
     private static let frame = "android.widget.FrameLayout$LayoutParams"
     private static let linear = "android.widget.LinearLayout$LayoutParams"
-    nonisolated private static let leftToRight = AyuBridgeLayoutParams.Environment(isRightToLeft: false, screenScale: 3)
-    nonisolated private static let rightToLeft = AyuBridgeLayoutParams.Environment(isRightToLeft: true, screenScale: 2)
+    nonisolated private static let leftToRight = AyuBridgeLayoutParams.Environment(isRightToLeft: false)
+    nonisolated private static let rightToLeft = AyuBridgeLayoutParams.Environment(isRightToLeft: true)
 
     private func request(_ arguments: [String: AyuBridgeValue], _ environment: AyuBridgeLayoutParams.Environment? = nil) throws -> AyuBridgeLayoutParams.Request {
         try AyuBridgeLayoutParams.request(arguments) { environment ?? Self.leftToRight }
@@ -33,12 +33,16 @@ final class AyuBridgeLayoutParamsTests: XCTestCase {
         XCTAssertEqual(try self.request(["kind": .string("linear"), "width": .integer(1), "height": .integer(1)]).fields["weight"], .number(0))
     }
 
-    func testEnvironmentIsReadOnlyForRelativeOrPixelMargins() throws {
+    func testEnvironmentIsReadOnlyForRelativeParameters() throws {
         var reads = 0
         _ = try AyuBridgeLayoutParams.request(["kind": .string("frame"), "width": .integer(1), "height": .integer(1), "gravity": .integer(0x0080_0003),
                                                "margins": .array([.integer(1), .integer(2), .integer(3), .integer(4)])]) { reads += 1; return Self.rightToLeft }
         XCTAssertEqual(reads, 0)
         _ = try AyuBridgeLayoutParams.request(["kind": .string("frame"), "width": .integer(1), "height": .integer(1), "relative": .bool(true)]) { reads += 1; return Self.rightToLeft }
+        XCTAssertEqual(reads, 1)
+        // Pixel margins need nothing of the screen: a pixel is a point.
+        _ = try AyuBridgeLayoutParams.request(["kind": .string("frame"), "width": .integer(1), "height": .integer(1), "margins_in_pixels": .bool(true),
+                                               "margins": .array([.integer(1), .integer(2), .integer(3), .integer(4)])]) { reads += 1; return Self.rightToLeft }
         XCTAssertEqual(reads, 1)
     }
 
@@ -63,18 +67,18 @@ final class AyuBridgeLayoutParamsTests: XCTestCase {
         XCTAssertEqual(kept.fields["margins"], .array([.number(1), .number(2), .number(3), .number(4)]))
     }
 
-    func testPixelMarginsAreDividedByTheScreenScale() throws {
+    /// `createFrameMarginPx`: a pixel of the Android API is a point (`AyuBridgeDisplayUnits`), on a 1x, 2x
+    /// or 3x screen alike. The margins were divided by the screen scale once (3, 6, -9, 1 became 1, 2, -3, 1/3
+    /// on a 3x phone), which no other length of the bridge is.
+    func testPixelMarginsAreTakenAsTheyAre() throws {
         let arguments: [String: AyuBridgeValue] = ["kind": .string("frame"), "width": .integer(-1), "height": .integer(-2), "margins_in_pixels": .bool(true),
-            "margins": .array([.integer(3), .integer(6), .integer(-9), .integer(1)])]
-        XCTAssertEqual(try self.request(arguments).fields["margins"], .array([.number(1), .number(2), .number(-3), .number(1.0 / 3.0)]))
+            "margins": .array([.integer(3), .integer(6), .integer(-9), .number(1.5)])]
+        // Unlike dp margins, pixel margins are not rounded up.
+        XCTAssertEqual(try self.request(arguments).fields["margins"], .array([.number(3), .number(6), .number(-9), .number(1.5)]))
         var relative = arguments
         relative["relative"] = .bool(true)
-        XCTAssertEqual(try self.request(relative, Self.rightToLeft).fields["margins"], .array([.number(-4.5), .number(3), .number(1.5), .number(0.5)]))
+        XCTAssertEqual(try self.request(relative, Self.rightToLeft).fields["margins"], .array([.number(-9), .number(6), .number(3), .number(1.5)]))
         XCTAssertEqual(self.code(arguments.merging(["margins": .array([.integer(1)])]) { $1 }), "INVALID_ARGUMENTS")
-        do {
-            _ = try self.request(arguments, AyuBridgeLayoutParams.Environment(isRightToLeft: false, screenScale: 0))
-            XCTFail("A missing screen scale must not produce margins")
-        } catch { XCTAssertEqual((error as? AyuBridgeFailure)?.code, "SCREEN_UNAVAILABLE") }
     }
 
     func testMalformedArgumentsAreRejected() {

@@ -117,7 +117,7 @@ final class AyuPyMembersEndToEndTests: XCTestCase {
         // The host's dp is density 1: dpf2(v) == v and dp(v) == ceil(v).
         XCTAssertEqual(first["density"], .array([.number(1), .number(7.5), .integer(10)]))
         // The test process has no window; the composition reaches the host, which refuses.
-        XCTAssertEqual(first["display"], .string("!BridgeError: SCREEN_UNAVAILABLE: No visible display context"))
+        XCTAssertEqual(first["display"], .string("!BridgeError: SCREEN_UNAVAILABLE: No visible application window"))
         XCTAssertEqual(first["typeface_names"], .array([.string("fonts/rmedium.ttf"), .string("fonts/rmono.ttf")]))
         XCTAssertEqual(first["user"], .array([.integer(16), .bool(true), .integer(9_007_199_254_740_993)]))
         XCTAssertEqual(first["controller"], .array([.integer(1535), .integer(16), .string("JavaClass")]))

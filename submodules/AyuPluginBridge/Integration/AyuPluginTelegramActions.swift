@@ -6,7 +6,8 @@ import Foundation
 public enum AyuPluginTelegramAction: Sendable, Equatable {
     public enum FullPeerKind: String, Sendable, CaseIterable { case user, chat }
 
-    /// `revoke` is Android's `forAll`.
+    /// `revoke` is Android's `forAll`. `dialogID` 0 is Android's `dialogId == 0`: `ids` are the account-wide
+    /// ids of messages outside channels (private chats, basic groups, Saved Messages), whatever chat each is in.
     case deleteMessages(dialogID: Int64, ids: [Int32], revoke: Bool)
     /// Marks the dialog's incoming messages up to the stored message `maxID` as read.
     case readDialog(dialogID: Int64, maxID: Int32)
@@ -23,6 +24,14 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
     /// unpins them. The one action with a result: Android's 0 (no dialog moved), 1, or 2 when
     /// the move made the archive appear.
     case addDialogsToFolder(dialogIDs: [Int64], folderID: Int32)
+    /// Brings the installed sticker sets of one kind up to date with the server.
+    case loadStickers(kind: StickerKind)
+    /// Boxed music `Message` objects in the player's order (the next track follows) and the
+    /// position of the one to start.
+    case setPlaylist(messages: [Data], index: Int)
+
+    /// Android's `MediaDataController.TYPE_*` of the installed sets.
+    public enum StickerKind: Int32, Sendable, CaseIterable { case stickers = 0, masks = 1, emoji = 5 }
 
     public static let deleteMessagesOperation = "telegram.action.delete_messages"
     public static let readDialogOperation = "telegram.action.read_dialog"
@@ -31,10 +40,12 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
     public static let storePeersOperation = "telegram.action.store_peers"
     public static let loadFullPeerOperation = "telegram.action.load_full_peer"
     public static let addDialogsToFolderOperation = "telegram.action.add_dialogs_to_folder"
+    public static let loadStickersOperation = "telegram.action.load_stickers"
+    public static let setPlaylistOperation = "telegram.action.set_playlist"
 
     public static let operations: Set<String> = [deleteMessagesOperation, readDialogOperation, readAllDialogsOperation,
                                                  processUpdatesOperation, storePeersOperation, loadFullPeerOperation,
-                                                 addDialogsToFolderOperation]
+                                                 addDialogsToFolderOperation, loadStickersOperation, setPlaylistOperation]
 
     public var operation: String {
         switch self {
@@ -45,6 +56,8 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
         case .storePeers: return Self.storePeersOperation
         case .loadFullPeer: return Self.loadFullPeerOperation
         case .addDialogsToFolder: return Self.addDialogsToFolderOperation
+        case .loadStickers: return Self.loadStickersOperation
+        case .setPlaylist: return Self.setPlaylistOperation
         }
     }
 }
@@ -60,13 +73,15 @@ extension AyuPluginTelegramBridge {
     static let actionMessageLimit = 100
     static let actionPeerLimit = 200
     static let actionDialogLimit = 100
+    static let actionPlaylistLimit = 100
 
     /// The arguments of one `telegram.action.*` call; closed and typed like every other operation.
     func action(_ operation: String, _ arguments: [String: AyuBridgeValue]) throws -> AyuPluginTelegramAction {
         switch operation {
         case AyuPluginTelegramAction.deleteMessagesOperation:
             try Self.closed(arguments, required: ["account", "dialog_id", "ids", "revoke"])
-            let dialogID = try Self.dialogID(arguments["dialog_id"], "dialog_id")
+            // 0 names no dialog: Android then deletes by account-wide id (`messages.deleteMessages`).
+            let dialogID = arguments["dialog_id"] == .integer(0) ? 0 : try Self.dialogID(arguments["dialog_id"], "dialog_id")
             guard let values = arguments["ids"]?.array, (1...Self.actionMessageLimit).contains(values.count) else {
                 throw Self.invalid("ids must hold 1 to \(Self.actionMessageLimit) message ids")
             }
@@ -108,6 +123,20 @@ extension AyuPluginTelegramBridge {
             let dialogIDs = try values.map { try Self.dialogID($0, "dialog_ids") }
             guard Set(dialogIDs).count == dialogIDs.count else { throw Self.invalid("dialog_ids must not repeat a dialog id") }
             return .addDialogsToFolder(dialogIDs: dialogIDs, folderID: Int32(try Self.integer(arguments["folder_id"], 0...1, "folder_id")))
+        case AyuPluginTelegramAction.loadStickersOperation:
+            try Self.closed(arguments, required: ["account", "type"])
+            guard let kind = AyuPluginTelegramAction.StickerKind(rawValue: Int32(try Self.integer(arguments["type"], Self.int32Range, "type"))) else {
+                throw Self.invalid("type must be 0 (stickers), 1 (masks) or 5 (emoji packs)")
+            }
+            return .loadStickers(kind: kind)
+        case AyuPluginTelegramAction.setPlaylistOperation:
+            try Self.closed(arguments, required: ["account", "messages", "index"])
+            guard let values = arguments["messages"]?.array, (1...Self.actionPlaylistLimit).contains(values.count) else {
+                throw Self.invalid("messages must hold 1 to \(Self.actionPlaylistLimit) TL values")
+            }
+            let messages = try values.map { try self.inbound($0, "messages") }
+            guard Set(messages).count == messages.count else { throw Self.invalid("messages must not repeat a message") }
+            return .setPlaylist(messages: messages, index: Int(try Self.integer(arguments["index"], 0...Int64(messages.count - 1), "index")))
         default:
             throw AyuBridgeFailure.unsupported(operation)
         }

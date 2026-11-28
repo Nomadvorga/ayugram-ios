@@ -59,7 +59,7 @@ final class AyuPluginRegistryEndToEndTests: XCTestCase {
                 relative = LayoutHelper.createFrameRelatively(40, 40, Gravity.START | Gravity.TOP, 1, 2, 3, 4)
                 self.set_setting("relative", [relative.gravity, relative.leftMargin, relative.rightMargin])
                 pixels = LayoutHelper.createFrameMarginPx(-1, -2, Gravity.END, 6, 0, 0, 0)
-                self.set_setting("pixels", [pixels.gravity, pixels.leftMargin > 0, pixels.leftMargin <= 6])
+                self.set_setting("pixels", [pixels.gravity, pixels.leftMargin])
 
             def create_settings(self):
                 return [Header(text="Registry")]
@@ -83,7 +83,7 @@ final class AyuPluginRegistryEndToEndTests: XCTestCase {
         // Resolved when created, for the interface direction and the screen of the process.
         let rightToLeft = UIView.userInterfaceLayoutDirection(for: .unspecified) == .rightToLeft
         XCTAssertEqual(stack.stored(id, "relative"), .array([.integer(rightToLeft ? 0x35 : 0x33), .integer(rightToLeft ? 3 : 1), .integer(rightToLeft ? 1 : 3)]))
-        XCTAssertEqual(stack.stored(id, "pixels"), .array([.integer(0x0080_0005), .bool(true), .bool(true)]))
+        XCTAssertEqual(stack.stored(id, "pixels"), .array([.integer(0x0080_0005), .integer(6)]))
 
         // Once loaded, a reload reaches the settings screens as the notification `reload_settings` posts.
         let generation = AyuTestBox<String?>(nil)

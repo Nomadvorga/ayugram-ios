@@ -24,7 +24,7 @@ import time
 import unicodedata
 import zlib
 
-from . import HostField, returns
+from . import HostField, returns, unbox
 from . import java_lang as _l
 from . import telegram_tl as tl
 from .android_graphics import Point
@@ -96,12 +96,16 @@ def _dialog_entries(account):
 
 
 def _int(value, bits, what):
+    # A Java ``int``/``long`` parameter also takes ``Integer``/``Long`` (``ArrayList<Integer>`` of message ids);
+    # the result is the plain number. ``bool`` is not an integer here.
+    value = unbox(value)
     if type(value) is not int or not -(1 << (bits - 1)) <= value < 1 << (bits - 1):
         raise TypeError(f"{what} must be a {bits}-bit integer")
     return value
 
 
 def _account(value):
+    value = unbox(value)
     if type(value) is not int or not 0 <= value < 2 ** 31:
         raise ValueError("Account must be a nonnegative integer")
     return value
@@ -359,6 +363,7 @@ class UserObject(_Java):
 
     @staticmethod
     def isReplyUser(user):
+        user = unbox(user)
         value = user if type(user) is int else None if user is None else user.id
         return value in (708513, UserObject.REPLY_BOT)
 
@@ -510,6 +515,7 @@ class ChatObject(_Java):
     @staticmethod
     def isDiscussionGroup(chat, chatFull):
         # Java: isDiscussionGroup(Chat, ChatFull) and isDiscussionGroup(int currentAccount, long chatId).
+        chat = unbox(chat)
         if type(chat) is int:
             controller = MessagesController._ayu_usable().getInstance(chat)
             chat, chatFull = controller.getChat(chatFull), controller.getChatFull(chatFull)
@@ -864,7 +870,7 @@ class FileLoader(_Java):
         if not args:
             raise TypeError("loadFile needs a file object")
         target = self._target(args[0])
-        numbers = [item for item in args[1:] if type(item) is int]
+        numbers = [item for item in map(unbox, args[1:]) if type(item) is int]
         parent = next((item for item in args[1:] if isinstance(item, (MessageObject, tl.TLObject))), None)
         arguments = {"account": self.currentAccount, "target": target,
                      "priority": numbers[0] if numbers else FileLoader.PRIORITY_NORMAL,
@@ -1078,6 +1084,7 @@ class MessageObject(_Java):
             raise TypeError("MessageObject.getTopicId takes () or (currentAccount, message[, sureIsForum])")
         else:
             account, message, flags = _account(self), arguments[0], arguments[1] if len(arguments) == 2 else False
+        flags = unbox(flags)
         if type(flags) is bool:
             return MessageObject._topic(account, message, flags, False)
         topic = MessageObject._topic(account, message, bool(flags & MessagesStorage.FORUM_TYPE_CHAT),
@@ -1749,10 +1756,13 @@ class MessagesController(_Java):
 
         Deletes cloud messages of a chat for this account, or for everyone with ``forAll``. Secret
         chats, scheduled and quick-reply messages (``mode`` other than 0) and a cache-only
-        deletion have no host operation and raise.
+        deletion have no host operation and raise. ``dialogId`` 0 is Android's "no dialog": the
+        ids are account-wide ids of messages outside channels, deleted wherever they are. An id
+        given twice is sent once.
         """
         if encryptedChat is not None or randoms:
             raise _unsupported("MessagesController.deleteMessages in a secret chat is not implemented")
+        rest = tuple(map(unbox, rest))
         if rest and type(rest[0]) is int and len(rest) in (3, 4):   # (topicId, forAll, mode[, cacheOnly])
             rest = rest[1:]
         if len(rest) < 2 or type(rest[0]) is not bool or type(rest[1]) not in (int, bool):
@@ -1761,7 +1771,7 @@ class MessagesController(_Java):
             raise _unsupported("MessagesController.deleteMessages of scheduled or quick-reply messages is not implemented")
         if len(rest) > 2 and rest[2]:
             raise _unsupported("MessagesController.deleteMessages with cacheOnly is not implemented")
-        ids = [_int(item, 32, "message id") for item in (messages or ())]
+        ids = list(dict.fromkeys(_int(item, 32, "message id") for item in (messages or ())))
         if not ids:
             return
         dialog = _int(dialogId, 64, "dialogId")
@@ -1783,6 +1793,7 @@ class MessagesController(_Java):
         the move, otherwise 1. Pinning the moved dialog (``pinnedNum`` above zero), a secret chat
         and resuming a pending task (``taskId``) have no host operation and raise.
         """
+        dialogIds = unbox(dialogIds)
         single = type(dialogIds) is int
         if len(rest) != (1 if single else 2):
             raise TypeError("addDialogToFolder(dialogId, folderId, pinnedNum, taskId) or "
@@ -2013,6 +2024,7 @@ class ConnectionsManager(_Java):
         forwarded: passing a non-null/non-default one is refused.
         """
         flags = 0
+        rest = tuple(map(unbox, rest))
         integers = [item for item in rest if type(item) is int]
         others = [item for item in rest if type(item) not in (int, bool) and item is not None]
         if integers:
@@ -2075,7 +2087,13 @@ class SendMessageParams(_Java):
     # Fields a host may supply to the send-message hook, and the ones it applies when a hook changes them.
     _WIRE = _operations().SEND_HOOK_FIELDS
     _MODIFIABLE = ("peer", "message", "caption", "entities", "replyToMsg", "replyToTopMsg", "notify", "scheduleDate",
-                   "scheduleRepeatPeriod", "searchLinks", "invert_media", "effect_id", "hasMediaSpoilers")
+                   "scheduleRepeatPeriod", "searchLinks", "invert_media", "effect_id", "hasMediaSpoilers", "mediaWebPage",
+                   "replyQuote", "path")
+    # What a message sends besides its text. After a hook replaced one of these the message goes out with the
+    # replacement or not at all (``_ayu_hooks.add_send_hook``): the original file is never sent in its place.
+    _MEDIA = ("path", "document", "photo", "videoEditedInfo", "cover")
+    # The flags of ``mediaWebPage`` a hook may set: the size of the preview.
+    _PREVIEW_SIZE = ("force_large_media", "force_small_media")
 
     def __init__(self):
         self.__dict__.update(SendMessageParams._defaults())
@@ -2158,10 +2176,107 @@ class SendMessageParams(_Java):
                 value = None if message is None else MessageObject(account, message)
             elif name in ("document", "photo"):
                 value = tl.from_bridge(value, TLRPC.TL_document if name == "document" else TLRPC.TL_photo)
+            elif name in ("webPage", "mediaWebPage"):
+                value = tl.from_bridge(value, TLRPC.WebPage if name == "webPage" else TLRPC.TL_messageMediaWebPage)
+            elif name == "replyQuote":
+                # After the loop: the quote is a range of the replied message.
+                continue
             object.__setattr__(params, name, value)
+        if wire.get("replyQuote") is not None:
+            from . import telegram_quote
+            object.__setattr__(params, "replyQuote", telegram_quote.ReplyQuote._ayu_from_wire(params.replyToMsg, wire["replyQuote"]))
         params.__dict__["_ayu_delivered"] = dict(params.__dict__)
         params.__dict__["_ayu_complete"] = complete
+        # The link preview as delivered, in bytes: a hook changes these objects in place.
+        params.__dict__["_ayu_preview"] = tuple(None if value is None else tl.encode(value)
+                                                for value in (params.webPage, params.mediaWebPage))
+        # The quote as delivered: a hook may change the object in place or put another one there.
+        params.__dict__["_ayu_quote"] = SendMessageParams._ayu_quote_wire(params.replyQuote)
         return params
+
+    @staticmethod
+    def _ayu_quote_wire(quote):
+        """What a reply sends of ``replyQuote`` (``{text, offset, entities}``), entities as bytes; None without a quoted text."""
+        if quote is None:
+            return None
+        from . import telegram_quote
+        if not isinstance(quote, telegram_quote.ReplyQuote):
+            raise TypeError("SendMessageParams.replyQuote is a ChatActivity.ReplyQuote")
+        wire = quote._ayu_wire()
+        return None if wire is None else {**wire, "entities": [tl.encode(entity) for entity in wire["entities"]]}
+
+    def _ayu_quote_change(self):
+        """Whether a hook changed ``replyQuote``, after checking that the host can send the new quote.
+
+        A quote is a part of the message the reply goes to: the hook's quote must name that
+        message (Android would move the reply to the quote's own message, another chat's too).
+        """
+        from ayu_bridge import UnsupportedAPI
+        current = SendMessageParams._ayu_quote_wire(self.replyQuote)
+        if current == self.__dict__.get("_ayu_quote"):
+            return False
+        if current is not None:
+            quoted, replied = self.replyQuote.message, self.replyToMsg
+            if replied is None:
+                raise UnsupportedAPI("A send-message hook cannot quote without SendMessageParams.replyToMsg")
+            if quoted is None or (quoted.getId(), quoted.getDialogId()) != (replied.getId(), replied.getDialogId()):
+                raise UnsupportedAPI("A send-message hook cannot quote a message other than SendMessageParams.replyToMsg")
+        return True
+
+    def _ayu_preview_change(self):
+        """Whether a hook changed ``mediaWebPage``, after checking that the change is one the host can make.
+
+        The link preview belongs to the message being sent: a hook may choose its size
+        (``force_large_media``/``force_small_media``, as the composer's own option does) or drop that
+        choice (``None``). A different page, or a preview where the message has none, is refused.
+        """
+        from ayu_bridge import UnsupportedAPI
+        page, media = self.__dict__.get("_ayu_preview", (None, None))
+        current, wrapped = self.webPage, self.mediaWebPage
+        if (None if current is None else tl.encode(current)) != page:
+            raise UnsupportedAPI("A send-message hook cannot change SendMessageParams.webPage")
+        if wrapped is None:
+            return media is not None
+        if not isinstance(wrapped, TLRPC.TL_messageMediaWebPage):
+            raise TypeError("SendMessageParams.mediaWebPage is a TL_messageMediaWebPage")
+        if tl.encode(wrapped) == media:
+            return False
+        if page is None or wrapped.webpage is None or tl.encode(wrapped.webpage) != page:
+            raise UnsupportedAPI("A send-message hook cannot attach a link preview the message does not have")
+        if wrapped.force_large_media and wrapped.force_small_media:
+            raise UnsupportedAPI("A link preview cannot be forced both large and small")
+        before = None if media is None else tl.decode(media, TLRPC.TL_messageMediaWebPage)
+        for flag in ("manual", "safe"):
+            if bool(getattr(wrapped, flag)) != (before is not None and bool(getattr(before, flag))):
+                raise UnsupportedAPI(f"A send-message hook cannot change mediaWebPage.{flag}")
+        return True
+
+    def _ayu_media_replaced(self):
+        """The media fields (``_MEDIA``) a hook left different from what it was given."""
+        delivered = self.__dict__.get("_ayu_delivered")
+        if delivered is None:
+            return ()
+        values = self.__dict__
+        return tuple(name for name in SendMessageParams._MEDIA if name in values and (
+            name not in delivered or delivered[name] is not values[name] and delivered[name] != values[name]))
+
+    def _ayu_path_change(self):
+        """Whether a hook replaced ``path``, after checking that the new file can be sent.
+
+        Android uploads the file ``path`` names when the message is a document sent from a local file, so
+        a hook swaps it for a processed copy (stripped metadata). The host swaps the file of such a message
+        only: a message whose media is not a local file has no ``path``, and giving it one is refused.
+        """
+        from ayu_bridge import UnsupportedAPI
+        before, current = self.__dict__.get("_ayu_delivered", {}).get("path"), unbox(self.__dict__.get("path"))
+        if current == before:
+            return False
+        if before is None:
+            raise UnsupportedAPI("A send-message hook cannot attach a file to a message that is not sent from a local file")
+        if (not isinstance(current, str) or not os.path.isabs(current) or not os.path.isfile(current)
+                or not os.access(current, os.R_OK) or os.path.getsize(current) == 0):
+            raise UnsupportedAPI("SendMessageParams.path must name a readable, nonempty local file")
+        return True
 
     def _ayu_to_wire(self):
         """The modifiable fields a hook may change; the host validates and applies them."""
@@ -2181,6 +2296,13 @@ class SendMessageParams(_Java):
         for name in ("replyToMsg", "replyToTopMsg"):
             value = getattr(self, name)
             wire[name] = None if value is None else value.getId()
+        if "_ayu_preview" in self.__dict__ and self._ayu_preview_change():
+            wire["mediaWebPage"] = self.mediaWebPage
+        if "_ayu_quote" in self.__dict__ and self._ayu_quote_change():
+            quote = self.replyQuote
+            wire["replyQuote"] = None if quote is None else quote._ayu_wire()
+        if self._ayu_path_change():
+            wire["path"] = str.__str__(self.path)
         return wire
 
 
@@ -2217,12 +2339,71 @@ class SendMessagesHelper(_Java):
             # Sent again it would lose what the host could not describe (an attachment, a quote, preview options).
             raise _unsupported("A SendMessageParams delivered to the send-message hook cannot be sent again: "
                                "the host did not describe every field of this message")
+        if "_ayu_preview" in vars(args[0]) and not args[0]._ayu_preview_change():
+            # The default preview of a described message: the server builds it again for the new message.
+            values.pop("webPage", None)
+            values.pop("mediaWebPage", None)
         if args[0].sendMessageChatArguments is not None:
             raise _unsupported("SendMessageChatArguments are not forwarded")
         client = _client()
         # ``notify`` is a Java boolean without a default; the wire omits fields equal to the SDK defaults.
         _call("telegram.send_message", {"account": self.currentAccount,
                                          "params": client._send_wire(values, None)})
+
+    def sendReaction(self, messageObject, visibleReactions, addedReaction, big, addToRecent, parentFragment, callback):
+        """``sendReaction`` called by a plugin: Android's ``messages.sendReaction`` request, then its updates.
+
+        The plugin's own ``sendReaction`` hooks run first, as they would on the patched method; the
+        hooks of other plugins see only the reactions the user sets (``_ayu_xposed``). Android also
+        puts ``addedReaction`` first in its local list of recent reactions, which is not modelled.
+        """
+        import _ayu_xposed
+        param = _ayu_xposed.fire(_ayu_xposed.REACTION_SEND, self, [messageObject, visibleReactions, addedReaction, big,
+                                                                    addToRecent, parentFragment, callback])
+        if param._call_skipped or len(param._call_args) != 7:
+            return
+        messageObject, visibleReactions, addedReaction, big, addToRecent, parentFragment, callback = param._call_args
+        if messageObject is None or parentFragment is None:
+            return
+        big, addToRecent = unbox(big), unbox(addToRecent)
+        if not isinstance(messageObject, MessageObject) or type(big) is not bool or type(addToRecent) is not bool:
+            raise TypeError("sendReaction takes (MessageObject, ArrayList, VisibleReaction, boolean, boolean, BaseFragment, Runnable)")
+        owner, controller = messageObject.messageOwner, MessagesController.getInstance(self.currentAccount)
+        request = TLRPC.TL_messages_sendReaction()
+        if owner.isThreadMessage and owner.fwd_from is not None:
+            request.peer = controller.getInputPeer(messageObject.getFromChatId())
+            request.msg_id = owner.fwd_from.saved_from_msg_id
+        else:
+            request.peer = controller.getInputPeer(messageObject.getDialogId())
+            request.msg_id = messageObject.getId()
+        request.add_to_recent = addToRecent
+        for reaction in visibleReactions or ():
+            if reaction.documentId != 0:
+                item = TLRPC.TL_reactionCustomEmoji()
+                item.document_id = reaction.documentId
+            elif reaction.emojicon is not None:
+                item = TLRPC.TL_reactionEmoji()
+                item.emoticon = reaction.emojicon
+            else:
+                continue
+            request.reaction.add(item)
+            request.flags |= 1
+        if big:
+            request.flags |= 2
+            request.big = True
+
+        def done(response, error):
+            if response is not None:
+                controller.processUpdates(response, False)
+                if callback is not None:
+                    (callback if callable(callback) else callback.run)()
+
+        _client().send_request(request, done, account=self.currentAccount)
+
+    sendReaction.__ayu_java_signature__ = (
+        ("org.telegram.messenger.MessageObject", "java.util.ArrayList",
+         "org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble$VisibleReaction", "boolean", "boolean",
+         "org.telegram.ui.ActionBar.BaseFragment", "java.lang.Runnable"), "void")
 
 
 class MessagesStorage(_Java):
@@ -2325,12 +2506,126 @@ class MediaController(_Java):
         self._player("stop")
 
     def seekToProgress(self, messageObject, progress):
+        progress = unbox(progress)
         if type(progress) not in (int, float) or not 0 <= progress <= 1:
             raise ValueError("progress must be between 0 and 1")
         if not self._same(messageObject, self._player("state")):
             return False
         self._player("seek", progress=float(progress))
         return True
+
+    def setPlaylist(self, messageObjects, current, mergeDialogId, *rest):
+        """Starts ``current`` with the music of ``messageObjects`` as the player's playlist; Android's result.
+
+        The playlist is Android's: the music messages, ordered by id, or ``current`` alone when it is not
+        among them. Nothing else is added to it (Android appends the dialog's other stored music).
+        """
+        operation = "telegram.action.set_playlist"
+        if operation not in _runtime().capabilities["operations"]:
+            raise _unsupported("MediaController.setPlaylist needs host operation " + operation)
+        _int(mergeDialogId, 64, "mergeDialogId")
+        if len(rest) > 3:
+            raise TypeError("MediaController.setPlaylist takes at most six arguments")
+        loadMusic, params = (True, rest[0]) if len(rest) == 1 else (rest[0], rest[1]) if rest else (True, None)
+        loadMusic = unbox(loadMusic)
+        if type(loadMusic) is not bool:
+            raise TypeError("loadMusic must be a boolean")
+        if len(rest) == 3:
+            _int(rest[2], 64, "topicId")
+        entries = list(messageObjects)
+        if any(not isinstance(item, MessageObject) for item in entries) or not isinstance(current, (MessageObject, type(None))):
+            raise TypeError("MediaController.setPlaylist needs MessageObject values")
+        if params is not None:
+            raise _unsupported("MediaController.setPlaylist with global search parameters is not implemented")
+        if not loadMusic:
+            raise _unsupported("MediaController.setPlaylist of a playlist that always loops (loadMusic false) is not implemented")
+        if current is None:
+            return False
+        # Android adds from the end and sorts by id, which keeps that order among equal ids.
+        playlist = sorted((item for item in reversed(entries) if item.isMusic()), key=MessageObject.getId)
+        if not any(item is current for item in playlist):
+            playlist = [current]
+        if not current.isMusic():
+            raise _unsupported("MediaController.setPlaylist of a message that is not music is not implemented")
+        unique = {}
+        for item in playlist:
+            key = (item.getDialogId(), item.getId())
+            if key not in unique or item is current:
+                unique[key] = item
+        # The host's order is the player's: the next track follows, and Android moves towards lower ids.
+        ordered = list(unique.values())[::-1]
+        if any(item.getId() <= 0 or item.currentAccount != current.currentAccount for item in ordered):
+            raise _unsupported("MediaController.setPlaylist of unsent messages or of several accounts is not implemented")
+        if len(ordered) > _PLAYLIST_LIMIT:
+            raise _unsupported(f"MediaController.setPlaylist of more than {_PLAYLIST_LIMIT} tracks is not implemented")
+        _call(operation, {"account": current.currentAccount, "messages": [item.messageOwner.to_bridge() for item in ordered],
+                          "index": next(index for index, item in enumerate(ordered) if item is current)})
+        return True
+
+
+_PLAYLIST_LIMIT = 100
+# ``putStickerSet`` values by account and lowercased short name, oldest first. Android's cache also
+# holds the installed sets; this one holds what plugins stored, for every plugin, until the process ends.
+_STICKER_SET_LIMIT = 64
+_sticker_sets = {}
+
+
+class MediaDataController(_Java):
+    """``MediaDataController``: the refresh of the installed sticker sets and the sticker sets plugins cache by name."""
+    TYPE_IMAGE, TYPE_MASK, TYPE_FAVE, TYPE_FEATURED, TYPE_EMOJI = 0, 1, 2, 3, 4
+    TYPE_EMOJIPACKS, TYPE_FEATURED_EMOJIPACKS, TYPE_PREMIUM_STICKERS, TYPE_GREETINGS = 5, 6, 7, 3
+
+    def __init__(self, account):
+        self.__dict__["currentAccount"] = _account(account)
+
+    @staticmethod
+    def getInstance(num):
+        return MediaDataController(num)
+
+    def loadStickers(self, type, cache, force, scheduleIfLoading=False, onFinish=None):
+        """Brings the installed sets of ``type`` up to date with the server.
+
+        Android reads its cache and asks the server when that is over an hour old (``cache``), or asks at
+        once; the app keeps no separate cache to reload, so every call synchronizes, which changes nothing
+        when the sets are current.
+        """
+        operation = "telegram.action.load_stickers"
+        if operation not in _runtime().capabilities["operations"]:
+            raise _unsupported("MediaDataController.loadStickers needs host operation " + operation)
+        _int(type, 32, "type")
+        if any(value.__class__ is not bool for value in (cache, force, scheduleIfLoading)):
+            raise TypeError("cache, force and scheduleIfLoading must be booleans")
+        if onFinish is not None:
+            raise _unsupported("MediaDataController.loadStickers with a completion callback is not implemented")
+        if type not in (self.TYPE_IMAGE, self.TYPE_MASK, self.TYPE_EMOJIPACKS):
+            raise _unsupported("MediaDataController.loadStickers serves TYPE_IMAGE, TYPE_MASK and TYPE_EMOJIPACKS")
+        _call(operation, {"account": self.currentAccount, "type": type})
+
+    def putStickerSet(self, set, notify=True):
+        """Caches a ``TL_messages_stickerSet`` for ``getStickerSetByName``.
+
+        Android also replaces the set in its installed lists, writes it to its database and, with
+        ``notify``, tells its screens to reload; the app reads none of that from here.
+        """
+        if set is not None and not isinstance(set, TLRPC.TL_messages_stickerSet):
+            raise TypeError("MediaDataController.putStickerSet needs a TL_messages_stickerSet")
+        if notify.__class__ is not bool:
+            raise TypeError("notify must be a boolean")
+        if set is None or set.set is None or not set.set.short_name:
+            return
+        key = (self.currentAccount, set.set.short_name.lower())
+        _sticker_sets.pop(key, None)
+        while len(_sticker_sets) >= _STICKER_SET_LIMIT:
+            del _sticker_sets[next(iter(_sticker_sets))]
+        _sticker_sets[key] = set
+
+    def getStickerSetByName(self, name):
+        """The set stored under ``name`` by ``putStickerSet``, else null: as on Android, a miss means "ask the server"."""
+        if name is None:
+            return None
+        if not isinstance(name, str):
+            raise TypeError("name must be a string")
+        return _sticker_sets.get((self.currentAccount, name.lower()))
 
 
 # --- Utilities and build constants ----------------------------------------------
@@ -2341,6 +2636,7 @@ class _SecureRandom:
     def nextInt(self, bound=None):
         if bound is None:
             return tl._signed(secrets.randbits(32), 32)
+        bound = unbox(bound)
         if type(bound) is not int or bound <= 0:
             raise ValueError("bound must be positive")
         return secrets.randbelow(bound)
@@ -2443,7 +2739,7 @@ class Utilities(_Java, metaclass=_UtilitiesMeta):
 
     @staticmethod
     def computeSHA256(*parts):
-        if len(parts) == 3 and type(parts[1]) is int and type(parts[2]) is int:
+        if len(parts) == 3 and type(unbox(parts[1])) is int and type(unbox(parts[2])) is int:
             data = tl.as_bytes(parts[0])
             return hashlib.sha256(data[parts[1]:parts[1] + parts[2]]).digest()
         digest = hashlib.sha256()
@@ -2453,6 +2749,7 @@ class Utilities(_Java, metaclass=_UtilitiesMeta):
 
     @staticmethod
     def generateRandomString(length=16):
+        length = unbox(length)
         if type(length) is not int or not 0 <= length <= 65536:
             raise ValueError("Invalid random string length")
         alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -2533,22 +2830,6 @@ def _density(utilities):
     return float(value)
 
 
-def _display_size(utilities):
-    """``AndroidUtilities.displaySize``: the screen in the unit of ``dp``.
-
-    Android keeps ``ceil(screenWidthDp * density)``; the host's display metrics are physical
-    pixels at the screen scale, so the size in dp is ``pixels / metrics.density``.
-    """
-    metrics = _runtime().jclass(PACKAGE + "ApplicationLoader").applicationContext.getResources().getDisplayMetrics()
-    scale, size = metrics.density, (metrics.widthPixels, metrics.heightPixels)
-    if (isinstance(scale, bool) or not isinstance(scale, (int, float)) or not 0 < scale < math.inf
-            or not all(type(item) is int and item > 0 for item in size)):
-        from ayu_bridge import ProtocolError
-        raise ProtocolError("The host returned invalid display metrics")
-    density = _density(utilities)
-    return Point(*(math.ceil(round(item / scale * density, 3)) for item in size))
-
-
 @returns(File)
 def _utilities_cache_dir(*args):
     """``AndroidUtilities.getCacheDir()``: Android prefers the external cache directory."""
@@ -2600,7 +2881,7 @@ _CONTROLLER_CONSTANTS = {name: value for name, value in vars(MessagesController)
 HOST_MEMBERS = {
     PACKAGE + "ApplicationLoader": {"getFilesDirFixed": _files_dir_fixed, "getApplicationId": _application_id},
     PACKAGE + "AndroidUtilities": {
-        "density": HostField(_density), "displaySize": HostField(_display_size), "getCacheDir": _utilities_cache_dir,
+        "density": HostField(_density), "getCacheDir": _utilities_cache_dir,
         "findActivity": _find_activity,
         "TYPEFACE_ROBOTO_CONDENSED_BOLD": "fonts/rcondensedbold.ttf", "TYPEFACE_ROBOTO_REGULAR": "fonts/rregular.ttf",
         "TYPEFACE_ROBOTO_ITALIC": "fonts/ritalic.ttf", "TYPEFACE_ROBOTO_MEDIUM": "fonts/rmedium.ttf",
@@ -2627,6 +2908,7 @@ CLASSES = {
     PACKAGE + "SendMessagesHelper$SendMessageParams": SendMessageParams,
     PACKAGE + "MessagesStorage": MessagesStorage,
     PACKAGE + "MediaController": MediaController,
+    PACKAGE + "MediaDataController": MediaDataController,
     PACKAGE + "Utilities": Utilities,
     PACKAGE + "BuildVars": BuildVars,
     "org.telegram.tgnet.ConnectionsManager": ConnectionsManager,

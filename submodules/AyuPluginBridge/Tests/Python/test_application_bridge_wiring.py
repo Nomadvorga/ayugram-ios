@@ -71,7 +71,10 @@ class ApplicationBridgeWiringTests(unittest.TestCase):
     def test_application_scope_is_partial_and_has_real_cleanup(self):
         app = (BRIDGE / "Integration/AyuPluginApplicationBridge.swift").read_text()
         for text in ["Requested account is not active", "Account identity expired", "Screen context expired", "context.snapshot(of: reference)",
-                     "self.reservations.count < 16", ".count < 4", "rollback: { self.cancelReservation(token) }",
+                     "static let maximumDialogsPerPlugin = 8", "static let maximumDialogs = 32",
+                     "static let maximumBulletinsPerPlugin = 16", "static let maximumBulletins = 64",
+                     "same.count < total, same.filter({ $0.owner == owner }).count < perPlugin",
+                     "rollback: { self.cancelReservation(token) }",
                      "self.ownerGenerations.removeValue(forKey: pluginID)", "public func invalidatePresentations()",
                      'throw AyuBridgeFailure.unsupported("client_utils." + name)',
                      "NotificationCenter$NotificationCenterDelegate", "commitObservation", "accountChanged(selectedIndex)"]:

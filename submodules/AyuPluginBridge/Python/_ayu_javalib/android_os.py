@@ -10,6 +10,13 @@
   hardware identifier the operating system reports (for example ``iPhone15,2``).
 - ``SUPPORTED_ABIS`` and its 32/64-bit variants are empty: no Android ABI can be loaded.
 - Every other field is ``Build.UNKNOWN``, Android's own value for an unavailable property.
+
+``Vibrator`` and ``VibrationEffect`` play through the host's haptics (``haptics.*``, "Haptics" in
+``protocol.md``). The effects and their checks are Android's and live here; the host only plays
+timed steps of a strength. ``hasVibrator`` answers what the device can do. Deviations: a waveform
+repeats only from its beginning (``repeat`` 0) or not at all, ``DEFAULT_AMPLITUDE`` is full strength,
+audio and vibration attributes are accepted and route nothing, and compositions, primitives,
+``VibratorManager`` and ``CombinedVibration`` are not defined, so their use stays a blocker.
 """
 from __future__ import annotations
 
@@ -19,7 +26,7 @@ import threading
 import time
 
 from . import java_lang as _l
-from .java_lang import NullPointerException, Object
+from .java_lang import IllegalArgumentException, NullPointerException, Object
 
 EMULATED_SDK_INT = 36
 EMULATED_RELEASE = "16"
@@ -359,6 +366,12 @@ def _shared_storage(*parts, create=True):
     return place("Library", "Application Support", file_utils._STORAGE_NAME, _SHARED_STORAGE, *parts)
 
 
+def ensure_standard_directories():
+    """The shared storage with the public directories a device ships; ``ayu_bridge`` exports its root as ``EXTERNAL_STORAGE``."""
+    for name in _STANDARD_DIRECTORIES:
+        _shared_storage(name)
+
+
 def _on_external_storage(path):
     """Whether ``path`` lies in the shared storage or in the application's external files/cache directory."""
     import file_utils
@@ -551,7 +564,174 @@ class StrictMode(Object):
         return StrictMode.getThreadPolicy()
 
 
+HAPTIC_OPERATIONS = ("haptics.capabilities", "haptics.vibrate", "haptics.effect", "haptics.cancel")
+_MAX_HAPTIC_STEPS, _MAX_HAPTIC_STEP_MS = 128, 30000
+
+
+def _haptic_values(values, what):
+    """A Java ``long[]`` or ``int[]`` argument as a list of Python ints."""
+    if values is None:
+        raise NullPointerException(what + " is null")
+    if type(values).__name__ in ("RemoteObject", "JavaClass"):
+        raise _l.unsupported("A host array cannot be read by a Python-local class")
+    if isinstance(values, (str, bytes, bytearray)) or not hasattr(values, "__iter__"):
+        raise TypeError(what + " must be an array of numbers")
+    items = list(values)
+    if not all(_l.is_int(item) for item in items):
+        raise TypeError(what + " must be an array of numbers")
+    return [int(item) for item in items]
+
+
+def _haptic_int(value, what):
+    if not _l.is_int(value):
+        raise TypeError(what + " must be a number")
+    return int(value)
+
+
+class VibrationEffect(Object):
+    """A vibration: timed steps of a strength, or one of Android's predefined effects."""
+    __ayu_requires__ = HAPTIC_OPERATIONS
+
+    DEFAULT_AMPLITUDE, MAX_AMPLITUDE = -1, 255
+    EFFECT_CLICK, EFFECT_DOUBLE_CLICK, EFFECT_TICK, EFFECT_HEAVY_CLICK = 0, 1, 2, 5
+
+    def __init__(self):
+        raise _l.unsupported("VibrationEffect is abstract; use its create methods")
+
+    @staticmethod
+    def _made(timings, amplitudes, repeat, effect=None):
+        made = Object.__new__(VibrationEffect)
+        made._timings, made._amplitudes, made._repeat, made._effect = timings, amplitudes, repeat, effect
+        return made
+
+    @staticmethod
+    def createOneShot(milliseconds, amplitude):
+        milliseconds, amplitude = _haptic_int(milliseconds, "milliseconds"), _haptic_int(amplitude, "amplitude")
+        if amplitude < -1 or amplitude == 0 or amplitude > 255:
+            raise IllegalArgumentException(
+                f"amplitude must either be DEFAULT_AMPLITUDE, or between 1 and 255 inclusive (amplitude={amplitude})")
+        if milliseconds <= 0:
+            raise IllegalArgumentException(f"timing must be positive (timing={milliseconds})")
+        return VibrationEffect._made([milliseconds], [amplitude], -1)
+
+    @staticmethod
+    def createWaveform(timings, *more):
+        """``createWaveform(long[] timings, int repeat)`` (off, on, off, ...) and ``(long[] timings, int[] amplitudes, int repeat)``."""
+        if len(more) not in (1, 2):
+            raise TypeError("createWaveform(timings[, amplitudes], repeat)")
+        timings, repeat = _haptic_values(timings, "timings"), _haptic_int(more[-1], "repeat")
+        if len(more) == 2:
+            amplitudes = _haptic_values(more[0], "amplitudes")
+        else:
+            amplitudes = [0 if index % 2 == 0 else VibrationEffect.DEFAULT_AMPLITUDE for index in range(len(timings))]
+        if len(timings) != len(amplitudes):
+            raise IllegalArgumentException(
+                f"timing and amplitude arrays must be of equal length (timings.length={len(timings)}, amplitudes.length={len(amplitudes)})")
+        if not any(timings):
+            raise IllegalArgumentException("at least one timing must be non-zero")
+        if any(timing < 0 for timing in timings):
+            raise IllegalArgumentException("timings must all be >= 0")
+        if any(amplitude < -1 or amplitude > 255 for amplitude in amplitudes):
+            raise IllegalArgumentException("amplitudes must all be DEFAULT_AMPLITUDE or between 0 and 255")
+        if repeat < -1 or repeat >= len(timings):
+            raise IllegalArgumentException(
+                f"repeat index must be within the bounds of the timings array (timings.length={len(timings)}, index={repeat})")
+        return VibrationEffect._made(timings, amplitudes, repeat)
+
+    @staticmethod
+    def createPredefined(effectId):
+        effectId = _haptic_int(effectId, "effectId")
+        if effectId not in (VibrationEffect.EFFECT_CLICK, VibrationEffect.EFFECT_DOUBLE_CLICK, VibrationEffect.EFFECT_TICK,
+                            VibrationEffect.EFFECT_HEAVY_CLICK):
+            raise IllegalArgumentException(f"Unknown prebaked effect type (value={effectId})")
+        return VibrationEffect._made(None, None, -1, effectId)
+
+    def _play(self):
+        from ayu_bridge import runtime
+        if self._effect is not None:
+            runtime.call("haptics.effect", {"effect": self._effect})
+            return
+        if self._repeat > 0:
+            raise _l.unsupported("A vibration repeats only from its beginning on iOS")
+        timings, amplitudes = [], []
+        for timing, amplitude in zip(self._timings, self._amplitudes):
+            # The host plays steps of at most half a minute; a longer one is the same strength in pieces.
+            while timing > _MAX_HAPTIC_STEP_MS:
+                timings.append(_MAX_HAPTIC_STEP_MS)
+                amplitudes.append(amplitude)
+                timing -= _MAX_HAPTIC_STEP_MS
+            timings.append(timing)
+            amplitudes.append(amplitude)
+        if len(timings) > _MAX_HAPTIC_STEPS:
+            raise _l.unsupported(f"A vibration has at most {_MAX_HAPTIC_STEPS} steps of half a minute on iOS")
+        # Android leaves the default strength to the device; AOSP's own default is the full one.
+        runtime.call("haptics.vibrate", {"timings": timings, "repeat": self._repeat,
+                                         "amplitudes": [255 if amplitude < 0 else amplitude for amplitude in amplitudes]})
+
+
+class Vibrator(Object):
+    """The vibrator ``Context.getSystemService("vibrator")`` answers."""
+    __ayu_requires__ = HAPTIC_OPERATIONS
+
+    def __init__(self):
+        raise _l.unsupported("Vibrator is abstract; ask Context.getSystemService for it")
+
+    @staticmethod
+    def _ayu_service():
+        """The one vibrator of the current plugin generation."""
+        import _ayu_operations
+        if not _ayu_operations.declared(*HAPTIC_OPERATIONS):
+            raise _l.unsupported("The host plays no haptics")
+        store = _l.scoped_store("vibrator")
+        if "service" not in store:
+            store["service"] = Object.__new__(Vibrator)
+        return store["service"]
+
+    def _capability(self, name):
+        from ayu_bridge import ProtocolError, runtime
+        result = runtime.call("haptics.capabilities", {})
+        if not isinstance(result, dict) or set(result) != {"vibrator", "amplitude"} or any(type(value) is not bool for value in result.values()):
+            raise ProtocolError("Host returned invalid haptic capabilities")
+        return result[name]
+
+    def hasVibrator(self):
+        return self._capability("vibrator")
+
+    def hasAmplitudeControl(self):
+        return self._capability("amplitude")
+
+    def vibrate(self, *arguments):
+        """``vibrate(long)``, ``vibrate(long[], int)`` and ``vibrate(VibrationEffect)``, each also with attributes, which route nothing."""
+        if len(arguments) > 1 and type(arguments[-1]).__name__ in ("AudioAttributes", "VibrationAttributes"):
+            arguments = arguments[:-1]
+        if len(arguments) == 1 and isinstance(arguments[0], VibrationEffect):
+            arguments[0]._play()
+            return
+        if len(arguments) == 1 and arguments[0] is None:
+            raise NullPointerException("effect is null")
+        try:
+            if len(arguments) == 1 and _l.is_int(arguments[0]):
+                effect = VibrationEffect.createOneShot(arguments[0], VibrationEffect.DEFAULT_AMPLITUDE)
+            elif len(arguments) == 2:
+                pattern, repeat = _haptic_values(arguments[0], "pattern"), _haptic_int(arguments[1], "repeat")
+                if repeat < -1 or repeat >= len(pattern):
+                    raise _l.ArrayIndexOutOfBoundsException()
+                effect = VibrationEffect.createWaveform(pattern, repeat)
+            else:
+                raise TypeError("vibrate(milliseconds), vibrate(pattern, repeat) or vibrate(effect)")
+        except IllegalArgumentException:
+            # Android logs an effect it cannot build from these two forms and vibrates nothing.
+            return
+        effect._play()
+
+    def cancel(self):
+        from ayu_bridge import runtime
+        runtime.call("haptics.cancel", {})
+
+
 CLASSES = _l.register({
+    "android.os.Vibrator": Vibrator,
+    "android.os.VibrationEffect": VibrationEffect,
     "android.os.Build": Build,
     "android.os.Build$VERSION": _Version,
     "android.os.Build$VERSION_CODES": _VersionCodes,

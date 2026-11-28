@@ -123,7 +123,7 @@ class CommonBridgeCatalogTests(unittest.TestCase):
                        "validateAdapterState(fields, className: remote.className, owner: owner, replacing: target)",
                        "validateAdapterState(fields, className: remote.className, owner: owner, replacing: handle)",
                        "validateAdapterState(fields, className: className, owner: owner)",
-                       "try adapter.validateState(fields)", "catch { self.objects = snapshot; throw error }",
+                       "try adapter.validateState(fields)", "catch { self.objects.rollback(to: snapshot); throw error }",
                        "Adapter cannot create callback tokens", "validateAdapterResponse(value)"]:
             self.assertIn(anchor, text)
         registry = (BRIDGE / "Sources/AyuBridgeClassRegistry.swift").read_text()

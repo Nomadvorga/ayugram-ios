@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, List
 
+import _ayu_javalib
 from ayu_bridge import RemoteObject, UnsupportedAPI, WireTarget, runtime
 
 TYPE_SWITCH = "switch"
@@ -25,7 +26,7 @@ MAX_KEY_BYTES = 256
 MAX_ROWS = 256
 # Sub-fragment pages whose row callbacks stay registered; older pages expire.
 MAX_OPEN_PAGES = 8
-# Android's default EditText length limit, the only one the native input row is sent.
+# Android's default EditText length limit: what the Kotlin host falls back to for a ``max_length`` it cannot read as an int.
 _EDIT_TEXT_MAX_LENGTH = 256
 _CALLBACKS = ("on_click", "on_change", "on_long_click", "create_sub_fragment")
 
@@ -166,6 +167,18 @@ def _flag(value):
         return False
 
 
+def _max_length(value):
+    """``max_length`` as the Kotlin host reads it (``PyObjectUtils.getInt(..., 256)``).
+
+    A Java int, in UTF-16 units; zero or less means no limit (Android installs the
+    ``InputFilter.LengthFilter`` only above zero). A value that is not an int falls back to 256.
+    """
+    value = _ayu_javalib.unbox(value)
+    if type(value) is not int or not -2 ** 31 <= value < 2 ** 31:
+        return _EDIT_TEXT_MAX_LENGTH
+    return value
+
+
 def _key(value):
     key = _text(value)
     if key is not None and (not key or len(key.encode("utf-8")) > MAX_KEY_BYTES):
@@ -229,15 +242,16 @@ def _descriptor(row):
     elif kind == TYPE_EDIT_TEXT:
         hint = _text(get("hint"))
         if key is not None and hint is not None:
-            # Rendered by the native text-input row; it reports a multiline editor as unsupported.
-            # That row applies no input mask and no length limit of the plugin's choosing, and
-            # accepting them would store text Android refuses.
-            max_length = get("max_length", _EDIT_TEXT_MAX_LENGTH)
-            if get("mask") is not None or type(max_length) is not int or max_length != _EDIT_TEXT_MAX_LENGTH:
-                raise UnsupportedAPI("EditText mask and max_length require a native text-field adapter")
+            # Rendered by the native text-input row: one line in an alert field, several in an editor
+            # page. ``max_length`` is enforced there while typing and when the value is saved, as
+            # Android's cell does. The row applies no input mask (a regular expression every typed
+            # character must match), and accepting one would store text Android refuses; Android
+            # ignores an empty mask.
+            if _text(get("mask")):
+                raise UnsupportedAPI("EditText mask requires a native text-field adapter")
             result = {"type": "Input", "key": key, "text": hint, "hint": hint,
                       "default": "" if default is None else str(default),
-                      "multiline": _flag(get("multiline", False)), "max_length": max_length,
+                      "multiline": _flag(get("multiline", False)), "max_length": _max_length(get("max_length", _EDIT_TEXT_MAX_LENGTH)),
                       "on_change": get("on_change")}
     elif kind == TYPE_TEXT:
         if text is not None:

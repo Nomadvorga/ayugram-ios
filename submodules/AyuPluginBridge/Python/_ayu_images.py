@@ -16,6 +16,7 @@ OPERATIONS = (
     "image.merge", "image.putalpha", "image.pixels.get", "image.pixels.put", "image.point", "image.stats",
     "image.crop", "image.resize", "image.transpose", "image.transform", "image.paste", "image.alpha_composite",
     "image.blend", "image.chop", "image.filter", "image.draw", "image.font.load", "image.font.measure",
+    "image.font.vary",
 )
 MODES = {"L": 1, "LA": 2, "RGB": 3, "RGBA": 4}
 # Raw bytes of one pixel transfer; as base64 inside its envelope this stays under the 262,144-byte request bound.

@@ -466,8 +466,9 @@ class Canvas(Object):
     Provided: ``save``/``restore``, ``translate``, ``scale``, ``rotate``, ``skew``, ``concat``,
     ``setMatrix``, rectangle clips, ``drawColor`` (``SRC_OVER``, ``SRC``, ``CLEAR``),
     ``drawARGB``/``drawRGB``/``drawPaint``, rectangles, rounded rectangles, ovals, circles,
-    arcs, lines, points, paths, one-line text and bitmaps. Shaders, color filters, transfer
-    modes, path clips and layers are not.
+    arcs, lines, points, paths, one-line text and bitmaps. A paint's ``LinearGradient`` shader
+    (``CLAMP`` only, a host class) colors shapes, lines and text; ``drawBitmap`` ignores it.
+    Other shaders, color filters, transfer modes, path clips and layers are not.
     """
     __ayu_requires__ = _REQUIRES
     EdgeType = _g.CLASSES["android.graphics.Canvas$EdgeType"]

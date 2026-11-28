@@ -416,9 +416,12 @@ class ActivityResultTests(IntentCase):
 
             plugin.hook_all_methods(activity, "onActivityResult", Filtered(), 80)
             plugin.hook_all_methods(activity, "onActivityResult", Replace(), 20)
+            # Android's MVEL filter: ``object`` is the filter's own value and ``this`` the hooked object.
+            plugin.hook_all_methods(activity, "onActivityResult", before=plugin.note("condition"), before_filters=[
+                module.HookFilter.Condition("param.args[0] == object && param.args[2] == null && this == param.thisObject", 8)])
             with self.assertRaises(bridge.UnsupportedAPI):
                 plugin.hook_all_methods(activity, "onActivityResult", before=plugin.note("x"),
-                                        before_filters=[module.HookFilter.Condition("param != null")])
+                                        before_filters=[module.HookFilter.Condition("param.args[0] + 1 > 8")])
             with self.assertRaises(TypeError):
                 plugin.hook_all_methods(activity, "onActivityResult")
             # Android logs an object that is no hook and returns None.
@@ -426,7 +429,8 @@ class ActivityResultTests(IntentCase):
             self.start(scope, code=8)
             self.start(scope, code=9)
         self.answer(scope, {"token": "token-1", "result_code": 0, "documents": []}, launch=0)
-        self.assertEqual(plugin.seen, [("filtered", [8, 0], None), ("replace", [8, 0], "onActivityResult"), ("result", [8, 0], "replaced")])
+        self.assertEqual(plugin.seen, [("filtered", [8, 0], None), ("condition", [8, 0], None), ("replace", [8, 0], "onActivityResult"),
+                                       ("result", [8, 0], "replaced")])
         plugin.seen.clear()
         self.answer(scope, {"token": "token-2", "result_code": 0, "documents": []}, launch=1)
         self.assertEqual([label for label, _, _ in plugin.seen], ["replace", "result"])

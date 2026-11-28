@@ -14,7 +14,7 @@ import traceback
 import urllib.parse
 import weakref
 
-from . import returns, with_receiver
+from . import requires, returns, with_receiver
 from . import java_lang as _l
 from .java_io import File
 from .java_lang import ClassCastException, IllegalArgumentException, NullPointerException, Object
@@ -92,10 +92,13 @@ for _name, _priority in (("v", 2), ("d", 3), ("i", 4), ("w", 5), ("e", 6), ("wtf
 
 
 class ClipboardManager(Object):
-    """Plain-text clipboard writes through the host's ``copy_to_clipboard`` client call.
+    """The plain-text clipboard through the host's ``copy_to_clipboard`` and ``read_clipboard`` client calls.
 
-    The host offers no way to read the clipboard or to observe it, so reads and
-    listeners are unsupported. The instance comes from ``Context.getSystemService``, which this
+    The clip is the text on the system pasteboard: a pasteboard without text reads as no clip.
+    Only ``getPrimaryClip`` and ``getText`` read the text itself, which is when iOS asks the user or
+    shows its paste notice; ``hasPrimaryClip``/``hasText``/``getPrimaryClipDescription`` only ask
+    whether there is text. The host offers no way to observe or clear the clipboard, so listeners
+    and ``clearPrimaryClip`` are unsupported. The instance comes from ``Context.getSystemService``, which this
     module serves on the host's ``Context`` (``HOST_MEMBERS``) through ``ClipboardManager._instance()``.
     """
     __ayu_requires__ = ("client.call",)
@@ -123,11 +126,90 @@ class ClipboardManager(Object):
         from android_utils import copy_to_clipboard
         copy_to_clipboard(_l._text(text, "text"))
 
-    def _unreadable(self, *args):
-        raise _l.unsupported("The host does not let plugins read or observe the clipboard")
+    @staticmethod
+    def _read(peek, args):
+        from ayu_bridge import ProtocolError, runtime
+        if args:
+            raise TypeError("ClipboardManager reads take no arguments")
+        found = runtime.call("client.call", {"name": "read_clipboard", "args": [], "kwargs": {"peek": peek}})
+        if not isinstance(found, dict) or set(found) != {"text"} or not (
+                type(found["text"]) is bool if peek else found["text"] is None or isinstance(found["text"], str)):
+            raise ProtocolError("read_clipboard must answer {text}")
+        return found["text"]
 
-    getPrimaryClip = getPrimaryClipDescription = hasPrimaryClip = getText = hasText = _unreadable
-    addPrimaryClipChangedListener = removePrimaryClipChangedListener = clearPrimaryClip = _unreadable
+    def getPrimaryClip(self, *args):
+        from .android_content import ClipData
+        text = self._read(False, args)
+        return None if text is None else ClipData.newPlainText(None, text)
+
+    def getText(self, *args):
+        return self._read(False, args)
+
+    def hasPrimaryClip(self, *args):
+        return self._read(True, args)
+
+    def hasText(self, *args):
+        return self._read(True, args)
+
+    def getPrimaryClipDescription(self, *args):
+        from .android_content import ClipDescription
+        return ClipDescription(None, [ClipDescription.MIMETYPE_TEXT_PLAIN]) if self._read(True, args) else None
+
+    def _unobservable(self, *args):
+        raise _l.unsupported("The host does not let plugins observe or clear the clipboard")
+
+    addPrimaryClipChangedListener = removePrimaryClipChangedListener = clearPrimaryClip = _unobservable
+
+
+class InputMethodManager(Object):
+    """The keyboard of a field. On iOS the keyboard belongs to the focused field: it is up exactly
+    while a field has the focus, so ``showSoftInput`` answers whether the view has it and there is
+    nothing more to do. Hiding, restarting and toggling are not defined and stay blockers.
+    """
+    SHOW_IMPLICIT, SHOW_FORCED = 1, 2
+    HIDE_IMPLICIT_ONLY, HIDE_NOT_ALWAYS = 1, 2
+    RESULT_UNCHANGED_SHOWN, RESULT_UNCHANGED_HIDDEN, RESULT_SHOWN, RESULT_HIDDEN = 0, 1, 2, 3
+
+    def __init__(self):
+        raise _l.unsupported("Use Context.getSystemService(Context.INPUT_METHOD_SERVICE)")
+
+    def showSoftInput(self, view, flags, resultReceiver=None):
+        """Android shows the keyboard only for the focused view and answers false for any other."""
+        flags = _l.unbox(flags)
+        if type(flags) is not int:
+            raise TypeError("showSoftInput(View, int)")
+        if resultReceiver is not None:
+            raise _l.unsupported("InputMethodManager.showSoftInput reports to no ResultReceiver")
+        from ayu_bridge import UnsupportedAPI
+        focused = getattr(view, "hasFocus", None)
+        if not callable(focused):
+            return False
+        try:
+            return focused() is True
+        except UnsupportedAPI:
+            # A view that takes no text never has the keyboard.
+            return False
+
+
+def _show_keyboard(*args):
+    """``AndroidUtilities.showKeyboard(view)``: Android asks the input method to show for the view
+    (``showSoftInput(view, SHOW_IMPLICIT)``): false for null and for a view without the focus, and it
+    does not move the focus. Here the keyboard is up exactly while a field has the focus.
+    """
+    from ayu_bridge import runtime
+    if len(args) != 1:
+        raise TypeError("AndroidUtilities.showKeyboard takes one View")
+    runtime.require()
+    if args[0] is None:
+        return False
+    return object.__new__(InputMethodManager).showSoftInput(args[0], InputMethodManager.SHOW_IMPLICIT)
+
+
+# The services ``Context.getSystemService`` answers; ``android_view.static_window_services`` reports any other.
+PROVIDED_SERVICES = frozenset(("clipboard", "input_method"))
+# Services answered only on a host with the operations behind them: reported like any other, and
+# ``_ayu_operations.SERVICES`` turns the report into those operations.
+GATED_SERVICES = frozenset(("vibrator", "window", "audio"))
 
 
 def _system_service(*args):
@@ -135,6 +217,15 @@ def _system_service(*args):
     from ayu_bridge import runtime
     if len(args) != 1 or not isinstance(args[0], str):
         raise _l.unsupported("Context.getSystemService takes one service name")
+    if args[0] == "input_method":
+        runtime.require()
+        return object.__new__(InputMethodManager)
+    if args[0] == "vibrator":
+        from .android_os import Vibrator
+        return Vibrator._ayu_service()
+    if args[0] in ("window", "audio"):
+        from .android_window import system_service
+        return system_service(args[0])
     if args[0] != "clipboard":
         raise _l.unsupported("Android system service has no counterpart in this bridge: " + args[0][:64])
     # Raises when the host lacks the clipboard route; a host-declared manager is not this class.
@@ -244,9 +335,72 @@ def _dir(*args):
     return File(_data("app_" + name))
 
 
+def _database_file(name, what):
+    """Android's ``getDatabasePath``: a name in the application's ``databases`` directory, an absolute path as it is."""
+    if not isinstance(name, str):
+        raise TypeError(f"Context.{what} takes a database name")
+    if not name or "\0" in name or len(name.encode("utf-8", "replace")) > 1024:
+        raise _l.unsupported(f"Context.{what} takes a database name of 1 to 1024 bytes")
+    if name.startswith("/"):
+        return name
+    if "/" in name:
+        raise IllegalArgumentException(f"File {name} contains a path separator")
+    return os.path.join(_data("databases"), name)
+
+
+def _database_path(*args):
+    _arity(args, 1, "getDatabasePath")
+    return File(_database_file(args[0], "getDatabasePath"))
+
+
+def _database_list(*args):
+    _arity(args, 0, "databaseList")
+    return sorted(os.listdir(_data("databases")))
+
+
+def _delete_database(*args):
+    """``deleteDatabase(name)``: removes the database file with SQLite's companions; true when a file was deleted.
+
+    The databases here are the files a plugin made under ``getDatabasePath`` (with ``sqlite3``). The files of
+    Android's old WebView (``webview.db``, ``webviewCache.db``) do not exist, as on a current Android, where a
+    web view keeps its data elsewhere: deleting them answers false and removes nothing of a web view's storage.
+    """
+    _arity(args, 1, "deleteDatabase")
+    path = _database_file(args[0], "deleteDatabase")
+    directory, base = os.path.split(path)
+    try:
+        journals = [item for item in os.listdir(directory) if item.startswith(base + "-mj")]
+    except OSError:
+        journals = []
+    deleted = False
+    for candidate in [path, path + "-journal", path + "-shm", path + "-wal"] + [os.path.join(directory, item) for item in journals]:
+        try:
+            os.remove(candidate)
+            deleted = True
+        except OSError:
+            pass
+    return deleted
+
+
 def _package_name(*args):
     _arity(args, 0, "getPackageName")
     return PACKAGE_NAME
+
+
+def _is_finishing(*args):
+    """``Activity.isFinishing()``: the application's one activity does not finish while its process runs plugins."""
+    _arity(args, 0, "isFinishing")
+    from ayu_bridge import runtime
+    runtime.require()
+    return False
+
+
+def _is_destroyed(*args):
+    """``Activity.isDestroyed()``: as ``isFinishing``; iOS keeps the application's UI for the life of the process."""
+    _arity(args, 0, "isDestroyed")
+    from ayu_bridge import runtime
+    runtime.require()
+    return False
 
 
 @returns(_l.ClassLoader)
@@ -522,13 +676,52 @@ def _uri_from_file(uri, *args):
     return uri.parse("file://" + urllib.parse.quote(args[0].getAbsolutePath(), safe="/_-!.~'()*"))
 
 
-# Service names are plain Android constants; only ``clipboard`` resolves to a service.
-HOST_MEMBERS = {"android.net.Uri": {"fromFile": _uri_from_file}, "android.content.Context": {
+@requires("resources.resolve")
+def _get_identifier(*args):
+    """``Resources.getIdentifier(name, defType, defPackage)``: the resource id, or 0 when there is none.
+
+    The id is the symbolic ``R.<type>.<name>`` the host resolves where it is used, and it exists only
+    for a name the host's own resource table maps (``resources.resolve``); every other name, type and
+    package has no resource here and answers 0, as Android answers for a name the application lacks.
+    """
+    from ayu_bridge import runtime
+    from .telegram_messenger import ResourceId
+    _arity(args, 3, "getIdentifier")
+    name, kind, package = args
+    if name is None:
+        raise NullPointerException("name is null")
+    if not isinstance(name, str) or not all(item is None or isinstance(item, str) for item in (kind, package)):
+        raise TypeError("Resources.getIdentifier takes (name, defType, defPackage)")
+    try:  # Android answers a name that is a number with that number.
+        return _l.Integer.parseInt(name)
+    except _l.NumberFormatException:
+        pass
+    # ``package:type/name``; the parts the name carries win over the defaults.
+    if ":" in name:
+        package, _, name = name.partition(":")
+    if "/" in name:
+        kind, _, name = name.partition("/")
+    simple = lambda text: bool(text) and text.isascii() and text.replace("_", "a").isalnum() and len(text) <= 128
+    if package != PACKAGE_NAME or not simple(kind) or not simple(name):
+        return 0
+    found = runtime.call("resources.resolve", {"resource": kind, "name": name})
+    if type(found) is not bool:
+        from ayu_bridge import ProtocolError
+        raise ProtocolError("resources.resolve must answer a boolean")
+    return ResourceId(kind, name) if found else 0
+
+
+# Service names are plain Android constants; only ``PROVIDED_SERVICES`` resolve to a service.
+HOST_MEMBERS = {"android.net.Uri": {"fromFile": _uri_from_file}, "org.telegram.messenger.AndroidUtilities": {"showKeyboard": _show_keyboard},
+                "android.content.res.Resources": {"getIdentifier": _get_identifier},
+                "android.content.Context": {
     "getFilesDir": _files_dir, "getCacheDir": _cache_dir, "getCodeCacheDir": _code_cache_dir,
     "getExternalFilesDir": _external_files_dir, "getExternalFilesDirs": _external_files_dirs,
     "getExternalCacheDir": _external_cache_dir, "getDir": _dir,
+    "getDatabasePath": _database_path, "databaseList": _database_list, "deleteDatabase": _delete_database,
     "getPackageName": _package_name, "getClassLoader": _class_loader,
     "getApplicationContext": _application_context, "getSharedPreferences": _shared_preferences,
+    "isFinishing": _is_finishing, "isDestroyed": _is_destroyed,
     "MODE_PRIVATE": 0, "MODE_MULTI_PROCESS": 4, "MODE_APPEND": 32768,
     "getSystemService": _system_service,
     "CLIPBOARD_SERVICE": "clipboard", "WINDOW_SERVICE": "window", "ACTIVITY_SERVICE": "activity",
@@ -542,7 +735,11 @@ HOST_MEMBERS = {"android.net.Uri": {"fromFile": _uri_from_file}, "android.conten
 CLASSES = _l.register({
     "android.util.Log": Log,
     "android.content.ClipboardManager": ClipboardManager,
+    "android.view.inputmethod.InputMethodManager": InputMethodManager,
     "android.content.SharedPreferences": SharedPreferences,
     "android.content.SharedPreferences$Editor": _Editor,
     "android.content.SharedPreferences$OnSharedPreferenceChangeListener": _Listener,
 })
+
+# Android's ``Context.*_SERVICE`` constants by name, for the static scan of service requests.
+SERVICE_NAMES = {name: value for name, value in HOST_MEMBERS["android.content.Context"].items() if name.endswith("_SERVICE")}

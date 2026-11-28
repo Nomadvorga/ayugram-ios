@@ -124,7 +124,7 @@ class ResendOfHookParametersTests(HostCase):
                 with self.assertRaises(bridge.UnsupportedAPI):
                     helper.getInstance(0).sendMessage(delivered)
                 with self.assertRaises(bridge.UnsupportedAPI):
-                    delivered.webPage
+                    delivered.replyMarkup
             with self.assertRaises(RuntimeError):
                 helper.SendMessageParams._ayu_from_wire({"peer": 7, "message": "text", "complete": 1}, 0)
         self.assertEqual(calls, [])

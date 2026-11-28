@@ -14,6 +14,7 @@ from _ayu_javalib import concurrency
 OVERRIDDEN = {
     "android.graphics.Color", "android.graphics.Matrix", "android.graphics.Rect", "android.graphics.RectF",
     "android.os.Bundle", "android.os.Handler", "android.os.SystemClock", "android.text.InputType",
+    "android.view.MotionEvent",
     "java.lang.Boolean", "java.lang.Byte", "java.lang.Float", "java.lang.Integer", "java.lang.Long",
     "java.lang.Short", "java.lang.System", "java.lang.ref.WeakReference", "java.net.URL", "java.net.URLEncoder",
     "java.util.ArrayList", "java.util.Collections", "java.util.HashMap",
@@ -247,6 +248,59 @@ class HostMemberTests(BridgeCase):
             # Every other member is still the host's.
             self.assertEqual(context.answer, 42)
             self.assertEqual(self.members(), ["answer"])
+
+    def test_show_keyboard_answers_like_show_soft_input_and_moves_no_focus(self):
+        self.host.capabilities["classes"].append("org.telegram.messenger.AndroidUtilities")
+        scope = self.load(imports="from org.telegram.messenger import AndroidUtilities\n")
+        utilities = scope.module.AndroidUtilities
+
+        class Field:
+            def __init__(self, focused):
+                self.focused, self.asked = focused, 0
+
+            def hasFocus(self):
+                self.asked += 1
+                return self.focused
+
+        with bridge.runtime.context(scope):
+            focused, other = Field(True), Field(False)
+            self.assertIs(utilities.showKeyboard(focused), True)
+            self.assertIs(utilities.showKeyboard(other), False)
+            self.assertIs(utilities.showKeyboard(None), False)
+            self.assertEqual((focused.asked, other.asked), (1, 1))
+            with self.assertRaises(TypeError):
+                utilities.showKeyboard()
+
+    def test_the_input_method_service_answers_for_the_focused_field(self):
+        scope = self.load(imports="from android.content import Context\nfrom android.view.inputmethod import InputMethodManager\n")
+        module = scope.module
+
+        class Field:
+            def __init__(self, focused):
+                self.focused = focused
+
+            def hasFocus(self):
+                if self.focused is None:
+                    raise bridge.UnsupportedAPI("hasFocus")
+                return self.focused
+
+        with bridge.runtime.context(scope):
+            manager = self.context().getSystemService(module.Context.INPUT_METHOD_SERVICE)
+            self.assertIsInstance(manager, module.InputMethodManager)
+            self.assertIs(module.InputMethodManager, javalib.local_class("android.view.inputmethod.InputMethodManager"))
+            # iOS shows the keyboard for the focused field and for nothing else, as Android answers.
+            self.assertIs(manager.showSoftInput(Field(True), 0), True)
+            self.assertIs(manager.showSoftInput(Field(False), module.InputMethodManager.SHOW_IMPLICIT), False)
+            self.assertIs(manager.showSoftInput(Field(None), 0), False)       # a view that takes no text
+            self.assertIs(manager.showSoftInput(None, 0), False)
+            with self.assertRaises(TypeError):
+                manager.showSoftInput(Field(True), "0")
+            with self.assertRaises(bridge.UnsupportedAPI):
+                manager.showSoftInput(Field(True), 0, object())
+            with self.assertRaises(bridge.UnsupportedAPI):
+                module.InputMethodManager()
+            for name in ("hideSoftInputFromWindow", "restartInput", "toggleSoftInput"):
+                self.assertFalse(hasattr(manager, name), name)
 
     def test_clipboard_service_needs_the_host_clipboard_route(self):
         self.host.capabilities["operations"].remove("client.call")

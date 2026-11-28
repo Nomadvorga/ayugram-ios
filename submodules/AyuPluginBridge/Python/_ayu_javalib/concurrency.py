@@ -16,11 +16,14 @@ import _thread
 import collections
 import heapq
 import itertools
+import math
 import os
 import sys
 import threading
 import time
 import weakref
+
+from . import unbox
 
 SCHEDULER = ("scheduler.schedule", "scheduler.cancel")
 QUEUE_NAMES = ("stageQueue", "globalQueue", "cacheClearQueue", "searchQueue", "phoneBookQueue",
@@ -105,6 +108,7 @@ def _disown(closer):
 
 
 def _integer(value, name):
+    value = unbox(value)
     if type(value) is float and value == int(value):
         value = int(value)
     if type(value) is not int:
@@ -831,6 +835,7 @@ class _Atomic(_Java):
     def _coerce(self, value):
         if self._BITS is None:
             return value
+        value = unbox(value)
         if type(value) is not int:
             raise TypeError("Expected an integer")
         half = 1 << (self._BITS - 1)
@@ -940,6 +945,7 @@ class AtomicBoolean(_Atomic):
     _ZERO = False
 
     def _coerce(self, value):
+        value = unbox(value)
         if type(value) is not bool:
             raise TypeError("Expected a boolean")
         return value
@@ -1238,6 +1244,7 @@ class ConcurrentLinkedQueue(_Java):
     def __init__(self, values=()):
         self._condition = threading.Condition()
         self._items = collections.deque()
+        values = unbox(values)
         if type(values) is int:
             if values <= 0:
                 raise _illegal_argument("capacity must be positive")
@@ -1357,6 +1364,7 @@ class LinkedBlockingQueue(ConcurrentLinkedQueue):
 
 class ArrayBlockingQueue(LinkedBlockingQueue):
     def __init__(self, capacity, fair=False, values=()):
+        capacity = unbox(capacity)
         if type(capacity) is not int:
             raise TypeError("capacity must be an integer")
         super().__init__(capacity)
@@ -1804,6 +1812,7 @@ class Timer(_Java):
     __ayu_requires__ = SCHEDULER
 
     def __init__(self, *arguments):
+        arguments = tuple(map(unbox, arguments))
         names = [value for value in arguments if isinstance(value, str)]
         if len(arguments) > 2 or len(names) > 1 or any(type(value) not in (str, bool) for value in arguments):
             raise TypeError("Timer takes (), (name), (isDaemon) or (name, isDaemon)")
@@ -1931,7 +1940,7 @@ class Message(_Java):
         if first is not None and not isinstance(first, Handler):
             raise TypeError("Message.obtain expects a Handler")
         message._target = first
-        if len(rest) == 1 and type(rest[0]) is not int:
+        if len(rest) == 1 and type(unbox(rest[0])) is not int:
             message._callback = rest[0]
             _task(rest[0])
         elif rest:
@@ -2162,6 +2171,7 @@ class Handler(_Java):
         self.handleMessage(message)
 
     def _send(self, message, delay, front=False):
+        delay = unbox(delay)
         if type(delay) not in (int, float):
             raise TypeError("delayMillis must be a number")
         message._target = self
@@ -2332,6 +2342,7 @@ class _HostQueue(DispatchQueue):
         self.index = QUEUE_NAMES.index(name)
 
     def postRunnable(self, runnable, delay=0):
+        delay = unbox(delay)
         if type(delay) not in (int, float):
             raise TypeError("delay must be a number")
         return self._posts.post(runnable, _task(runnable), delay)
@@ -2425,6 +2436,237 @@ class CountDownTimer(_Java):
                 delay += self._interval
         if not self._cancelled:
             self._handler.postDelayed(self._step, delay)
+
+
+def _accelerate_decelerate(fraction):
+    """``AccelerateDecelerateInterpolator.getInterpolation``: the interpolator an animator starts with."""
+    return math.cos((fraction + 1) * math.pi) / 2.0 + 0.5
+
+
+class AnimatorUpdateListener(_Java):
+    """``ValueAnimator.AnimatorUpdateListener``: consumed only by the Python-local float animator."""
+
+    def onAnimationUpdate(self, animation):
+        raise NotImplementedError("ValueAnimator.AnimatorUpdateListener.onAnimationUpdate is abstract")
+
+
+class _FloatAnimator(_Java):
+    """What ``ValueAnimator.ofFloat`` returns: float keyframes played by a ``Handler`` of the starting thread.
+
+    Served: duration, start delay, repeat count and mode, interpolator (``None`` is linear, as on
+    Android), update listeners, ``start``, ``cancel``, ``end`` and the animated value (an ``int`` for
+    ``ofInt``). A frame is a 16 ms handler callback, not a display frame. ``reverse``, pause and
+    ``AnimatorListener`` are not defined, so they refuse.
+    """
+
+    __ayu_requires__ = SCHEDULER
+    _FRAME = 16
+
+    def __init__(self, values, integer=False):
+        self._values = values
+        self._integer = integer
+        self._delay = 0
+        self._repeat = 0
+        self._mode = 1
+        self._duration = 300
+        self._interpolate = _accelerate_decelerate
+        self._listeners = []
+        self._handler = None
+        self._running = False
+        self._run = 0
+        self._began = None
+        self._fraction = 0.0
+        self._value = None
+
+    def setStartDelay(self, delay):
+        # Android clamps a negative delay to 0 (with a warning).
+        self._delay = max(0, _integer(delay, "startDelay"))
+
+    def getStartDelay(self):
+        return self._delay
+
+    def setRepeatCount(self, count):
+        self._repeat = _integer(count, "repeatCount")
+
+    def getRepeatCount(self):
+        return self._repeat
+
+    def setRepeatMode(self, mode):
+        self._mode = _integer(mode, "repeatMode")
+
+    def getRepeatMode(self):
+        return self._mode
+
+    def setDuration(self, duration):
+        duration = _integer(duration, "duration")
+        if duration < 0:
+            raise ValueError(f"Animators cannot have negative duration: {duration}")
+        self._duration = duration
+        return self
+
+    def getDuration(self):
+        return self._duration
+
+    def setInterpolator(self, value):
+        # The lookup fails here, not on a later frame, when the object has no getInterpolation.
+        self._interpolate = (lambda fraction: fraction) if value is None else value.getInterpolation
+
+    def addUpdateListener(self, listener):
+        self._listeners.append((listener, _function(listener, "onAnimationUpdate")))
+
+    def removeUpdateListener(self, listener):
+        self._listeners = [entry for entry in self._listeners if entry[0] is not listener]
+
+    def removeAllUpdateListeners(self):
+        self._listeners = []
+
+    def getAnimatedValue(self):
+        return self._value
+
+    def getAnimatedFraction(self):
+        return self._fraction
+
+    def isRunning(self):
+        return self._running
+
+    isStarted = isRunning
+
+    def start(self):
+        self._stop()
+        self._handler = Handler()
+        self._running = True
+        self._began = None
+        if self._delay:
+            # As on Android, nothing is set before the delay has passed.
+            self._handler.postDelayed(self._step, self._delay)
+            return
+        self._begin()
+        if self._running:
+            self._handler.postDelayed(self._step, self._FRAME)
+
+    def cancel(self):
+        self._stop()
+
+    def end(self):
+        self._stop()
+        if self._began is None:
+            self._prepare()
+            self._began = time.monotonic()
+        # An odd number of reversing repeats ends where the animation began.
+        self._apply(0.0 if self._mode == 2 and self._repeat > 0 and self._repeat % 2 else 1.0)
+
+    def _begin(self):
+        self._prepare()
+        self._began = time.monotonic()
+        self._apply(0.0)
+
+    def _prepare(self):
+        """Before the first value of a run (an ObjectAnimator reads its start value here)."""
+
+    def _set(self, value):
+        """After the update listeners of a frame (an ObjectAnimator sets the property here)."""
+
+    def _stop(self):
+        self._run += 1
+        self._running = False
+        if self._handler is not None:
+            self._handler.removeCallbacks(self._step)
+
+    def _step(self):
+        if not self._running:
+            return
+        run = self._run
+        if self._began is None:
+            self._begin()
+        else:
+            elapsed = (time.monotonic() - self._began) * 1000
+            position = elapsed / self._duration if self._duration else float(max(self._repeat, 0) + 1)
+            iteration = int(position)
+            fraction = position - iteration
+            if 0 <= self._repeat and position >= self._repeat + 1 or not self._duration:
+                # The last iteration is over (a duration of 0 ends on its first frame, repeats or not).
+                self._running = False
+                iteration, fraction = max(self._repeat, 0), 1.0
+            if self._mode == 2 and iteration % 2:
+                fraction = 1.0 - fraction
+            self._apply(fraction)
+        if self._running and run == self._run:
+            self._handler.postDelayed(self._step, self._FRAME)
+
+    def _apply(self, fraction):
+        fraction = self._fraction = float(self._interpolate(fraction))
+        values = self._values
+        last = len(values) - 1
+        # An interpolator may leave [0, 1]: the first and the last segment extrapolate, as on Android.
+        index = min(max(int(math.floor(fraction * last)), 0), last - 1)
+        value = values[index] + (values[index + 1] - values[index]) * (fraction * last - index)
+        self._value = int(value) if self._integer else value  # IntEvaluator casts, so it truncates
+        for _, function in tuple(self._listeners):
+            function(self)
+        self._set(self._value)
+
+
+def _keyframes(values, what, kinds=(int, float)):
+    """The numbers of a ``float...``/``int...`` parameter; an array is read once."""
+    if len(values) == 1 and type(unbox(values[0])) not in (int, float):
+        values = tuple(values[0])
+    values = [unbox(value) for value in values]
+    if not values or any(type(value) not in kinds for value in values):
+        raise TypeError(f"{what} takes one or more {'int' if kinds == (int,) else 'float'} values")
+    return values if kinds == (int,) else [float(value) for value in values]
+
+
+def _animator_of_float(*values):
+    """``ValueAnimator.ofFloat(float...)``."""
+    values = _keyframes(values, "ValueAnimator.ofFloat")
+    # One value animates to it from 0: a ValueAnimator has no target to read a start value from.
+    return _FloatAnimator([0.0] + values if len(values) == 1 else values)
+
+
+def _animator_of_int(*values):
+    """``ValueAnimator.ofInt(int...)``: the animated value is an ``int``."""
+    values = _keyframes(values, "ValueAnimator.ofInt", (int,))
+    return _FloatAnimator([0] + values if len(values) == 1 else values, integer=True)
+
+
+_animator_of_float.__ayu_requires__ = _animator_of_int.__ayu_requires__ = SCHEDULER
+
+# Property name -> the view's setter and getter. A setter the host does not serve refuses at ofFloat.
+_ANIMATED = {"alpha": ("setAlpha", "getAlpha"), "translationX": ("setTranslationX", "getTranslationX"),
+             "translationY": ("setTranslationY", "getTranslationY"), "scaleX": ("setScaleX", "getScaleX"),
+             "scaleY": ("setScaleY", "getScaleY"), "rotation": ("setRotation", "getRotation")}
+
+
+class ObjectAnimator(_FloatAnimator):
+    """``ObjectAnimator.ofFloat(view, name, float...)`` over the view's own setter, one call per frame.
+
+    Android only logs an unknown property and animates nothing; here every name outside ``_ANIMATED``
+    refuses. ``ofInt``, ``ofArgb``, ``ofPropertyValuesHolder`` and ``Property`` objects are not defined.
+    """
+
+    def __init__(self, target, name, values):
+        setter, getter = _ANIMATED[name]
+        super().__init__(values if len(values) > 1 else [0.0, values[0]])
+        # Looked up now, so a member the host does not serve refuses here and not on a frame.
+        self._setter = getattr(target, setter)
+        # One value animates from the property's current value, read when the animation begins.
+        self._getter = getattr(target, getter) if len(values) == 1 else None
+
+    @staticmethod
+    def ofFloat(target, propertyName, *values):
+        name = unbox(propertyName)
+        if type(name) is not str or name not in _ANIMATED:
+            raise _unsupported(f"ObjectAnimator.ofFloat does not animate {name!r}; served: {', '.join(_ANIMATED)}")
+        if target is None:
+            raise TypeError("ObjectAnimator.ofFloat needs a target")
+        return ObjectAnimator(target, name, _keyframes(values, "ObjectAnimator.ofFloat"))
+
+    def _prepare(self):
+        if self._getter is not None:
+            self._values = [float(self._getter()), self._values[-1]]
+
+    def _set(self, value):
+        self._setter(value)
 
 
 class _ScopedExecutor(Executor):
@@ -2614,6 +2856,9 @@ class Process(_Java):
     killProcess = sendSignal = killProcessQuiet = killProcessGroup = _fatal
 
 
+# The host adapts android.animation.ValueAnimator (areAnimatorsEnabled); its float animator is Python-local.
+HOST_MEMBERS = {"android.animation.ValueAnimator": {"ofFloat": _animator_of_float, "ofInt": _animator_of_int}}
+
 CLASSES = {
     "java.lang.Runnable": Runnable,
     "java.lang.InterruptedException": InterruptedException,
@@ -2659,6 +2904,8 @@ CLASSES = {
     "android.os.Message": Message,
     "android.os.Process": Process,
     "android.os.CountDownTimer": CountDownTimer,
+    "android.animation.ValueAnimator$AnimatorUpdateListener": AnimatorUpdateListener,
+    "android.animation.ObjectAnimator": ObjectAnimator,
     "android.os.AsyncTask": AsyncTask,
     "android.os.AsyncTask$Status": AsyncTask.Status,
     "org.telegram.messenger.DispatchQueue": DispatchQueue,

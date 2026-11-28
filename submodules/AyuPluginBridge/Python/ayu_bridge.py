@@ -27,11 +27,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import _ayu_javalib
+import _ayu_lifetimes
 import _ayu_members
 import _ayu_operations
 import _ayu_policy
 import _ayu_threads
+import _ayu_tls
 from _ayu_inspection import NATIVE_PREFIXES, NATIVE_ROOTS, import_inventory, member_inventory
+
+# Before any plugin code: plain ``ssl``/``urllib`` verify against the bundled roots on iOS.
+_ayu_tls.install()
 
 VERSION = 1
 # Transport bounds shared with the native side (protocol.md, "Limits and validation").
@@ -134,7 +139,8 @@ class Scope:
     metadata: dict = field(default_factory=dict)
     settings_callbacks: set = field(default_factory=set)
     instance: Any = None
-    remotes: Any = field(default_factory=weakref.WeakValueDictionary, repr=False, compare=False)
+    # The facades of this generation's host objects and what the host has to be told about them.
+    lifetimes: Any = field(default_factory=_ayu_lifetimes.Lifetimes, repr=False, compare=False)
 
 
 class RemoteObject:
@@ -176,7 +182,11 @@ class RemoteObject:
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
-        return self._runtime.member(self._target(), name)
+        member = self._runtime.member(self._target(), name)
+        if type(member) is NativeMethod:
+            # A bound method keeps its object, as a Java method reference does: the host frees what Python dropped.
+            member.owner = self
+        return member
 
     def __setattr__(self, name, value):
         if name.startswith("_"):
@@ -190,6 +200,7 @@ class RemoteObject:
         return value
 
     def __getitem__(self, index):
+        index = _ayu_javalib.unbox(index)
         if type(index) is not int:
             raise TypeError("Native collection requires an integer index")
         if index < 0:
@@ -199,6 +210,7 @@ class RemoteObject:
         return self._runtime.call("java.get_item", {"target": self, "index": index})
 
     def __setitem__(self, index, value):
+        index = _ayu_javalib.unbox(index)
         if type(index) is not int or index < 0 or index >= len(self):
             raise IndexError(index)
         self._runtime.call("java.set_item", {"target": self, "index": index, "value": value})
@@ -208,14 +220,25 @@ class RemoteObject:
             yield self[index]
 
 
+# Void host methods that write into an array argument (``int[] outLocation``).
+OUT_ARRAY_METHODS = frozenset({"getLocationOnScreen", "getLocationInWindow"})
+
+
 class NativeMethod:
     def __init__(self, runtime, scope, target, name):
         self.runtime, self.scope, self.target, self.name = runtime, scope, target, name
 
     def __call__(self, *args, **kwargs):
         self.runtime.require(self.scope)
-        return self.runtime.call("java.invoke", {"target": self.target, "name": self.name,
-                                                  "args": list(args), "kwargs": kwargs})
+        result = self.runtime.call("java.invoke", {"target": self.target, "name": self.name,
+                                                    "args": list(args), "kwargs": kwargs})
+        if self.name in OUT_ARRAY_METHODS and len(args) == 1 and isinstance(args[0], (list, tuple)):
+            # Chaquopy turns a Python sequence into a new Java array and copies that array back into the
+            # sequence after the call when it is mutable; the host answers with the array it filled.
+            if isinstance(args[0], list) and isinstance(result, list):
+                args[0][:] = result
+            return None
+        return result
 
 
 class JavaClass:
@@ -246,6 +269,14 @@ class JavaClass:
     def __repr__(self):
         return f"<declared Java class {self._name}>"
 
+    def __instancecheck__(self, instance):
+        """``isinstance(x, HostClass)``: a host object of exactly this class, or a Python-local object that
+        declares the class among its Java types (``__ayu_java_types__``). The host's class hierarchy is not
+        published, so a host object of a subclass is not recognised."""
+        if isinstance(instance, RemoteObject):
+            return instance._class_name == self._name
+        return self._name in getattr(type(instance), "__ayu_java_types__", ())
+
 
 class DynamicProxy:
     """Base for explicitly declared native listener adapters."""
@@ -265,7 +296,7 @@ class DynamicProxy:
                 method = getattr(self, name, None)
                 if not callable(method):
                     raise UnsupportedAPI(f"Proxy listener has no implementation: {name}")
-                callbacks[name] = runtime.callback(method)
+                callbacks[name] = runtime.callback(method, auto=True)
             self._ayu_native = runtime.call("java.proxy", {"interfaces": list(self._ayu_interfaces),
                                                             "callbacks": callbacks})
             if not isinstance(self._ayu_native, RemoteObject):
@@ -308,6 +339,8 @@ class Runtime:
         self.capabilities = None
         self.execution_limits = {"load": 2.0, "callback": 0.25, "event": 0.25,
                                  "settings": 0.5, "unload": 0.5}
+        # Interpreter-thread CPU seconds spent collecting host objects (``_ayu_lifetimes``); not the plugin's.
+        self.collection_time = 0.0
 
     @contextlib.contextmanager
     def budget(self, scope, phase):
@@ -318,7 +351,8 @@ class Runtime:
         do not consume it. Blocking native calls cannot be interrupted and a
         plugin can catch the timeout exception. No native watchdog is implied.
         """
-        deadline = time.thread_time() + self.execution_limits[phase]
+        # A collection the SDK runs inside this phase is its own work and is not charged to the plugin.
+        deadline = time.thread_time() + self.execution_limits[phase] - self.collection_time
         previous = sys.gettrace()
         count = 0
         # A package's modules live below one directory; a .plugin has no source root.
@@ -331,14 +365,14 @@ class Runtime:
                 return None
             if event == "line":
                 count += 1
-                if count % 64 == 0 and time.thread_time() >= deadline:
+                if count % 64 == 0 and time.thread_time() - self.collection_time >= deadline:
                     raise BridgeError("EXECUTION_TIMEOUT", f"Plugin {phase} exceeded cooperative time budget")
             return trace
 
         sys.settrace(trace)
         try:
             yield
-            if time.thread_time() >= deadline:
+            if time.thread_time() - self.collection_time >= deadline:
                 raise BridgeError("EXECUTION_TIMEOUT", f"Plugin {phase} exceeded cooperative time budget")
         finally:
             sys.settrace(previous)
@@ -390,6 +424,8 @@ class Runtime:
         if isinstance(value, WireTarget):
             self.require(value.scope)
             return value.value
+        # A java.lang box (Integer, Long, Double, Boolean, String...) crosses as the plain JSON value it holds.
+        value = _ayu_javalib.unbox(value)
         if value is None or type(value) in (bool, str, int):
             if type(value) is int and not -(2**63) <= value < 2**63:
                 raise ProtocolError("Integer exceeds signed 64-bit range")
@@ -402,6 +438,9 @@ class Runtime:
             return self.encode(value.value, depth + 1)
         if isinstance(value, RemoteObject):
             self.require(value._scope)
+            if scope.lifetimes.depth:
+                # The request under construction names the object: it is not reported as dropped before it is sent.
+                scope.lifetimes.keep.append(value)
             return value._target()
         if isinstance(value, JavaClass):
             self.require(value._scope)
@@ -417,7 +456,7 @@ class Runtime:
             raise UnsupportedAPI("Python-local Java class cannot be passed to the host: "
                                  + _ayu_javalib.local_name(value))
         if callable(value):
-            return self.encode(self.callback(value), depth + 1)
+            return self.encode(self.callback(value, auto=True), depth + 1)
         if hasattr(type(value), "to_bridge"):
             return self.encode(value.to_bridge(), depth + 1)
         if isinstance(value, (tuple, list)):
@@ -433,31 +472,48 @@ class Runtime:
             raise UnsupportedAPI(f"Python-local Java object cannot be passed to the host: {local}")
         raise ProtocolError(f"Unsupported bridge value type: {type(value).__name__}")
 
-    def decode(self, value, depth=0):
+    def facade(self, scope, handle, class_name, retain=False):
+        """The one wrapper of a host object, so `is` and identity-keyed containers hold as on Android. A wrapper
+        made again after the plugin dropped the last one has the same handle: it is equal to the dropped one and
+        hashes like it. ``retain``: the host named the object in a callback and does not count Python's reference."""
+        state = scope.lifetimes
+        reference = state.facades.get(handle)
+        remote = None if reference is None else reference()
+        if remote is None:
+            remote = RemoteObject(self, scope, handle, class_name)
+            state.adopt(remote, handle, retain)
+        elif remote._class_name != class_name:
+            # The object under another class name: a second view of it, which keeps the first.
+            view = RemoteObject(self, scope, handle, class_name)
+            object.__setattr__(view, "_ayu_peer", remote)
+            return view
+        return remote
+
+    def decode(self, value, depth=0, retain=False):
         scope = self.require()
         if depth > 64:
             raise ProtocolError("Value nesting exceeds protocol limit")
         if isinstance(value, list):
-            return [self.decode(item, depth + 1) for item in value]
+            return [self.decode(item, depth + 1, retain) for item in value]
         if isinstance(value, dict):
             if "$handle" in value or "$class" in value:
                 if set(value) != {"$handle", "$class"} or not all(isinstance(value[k], str) and value[k] for k in value):
                     raise ProtocolError("Malformed native reference")
                 if value["$class"] not in self.capabilities["classes"]:
                     raise ProtocolError("Host returned an undeclared native class")
-                # One wrapper per host reference, so `is` and identity-keyed containers hold as on Android.
-                key = (value["$handle"], value["$class"])
-                remote = scope.remotes.get(key)
-                if remote is None:
-                    remote = scope.remotes[key] = RemoteObject(self, scope, value["$handle"], value["$class"])
-                return remote
+                return self.facade(scope, value["$handle"], value["$class"], retain)
             if "$java_class" in value:
                 if set(value) != {"$java_class"}:
                     raise ProtocolError("Malformed Java class reference")
                 return self.jclass(value["$java_class"])
+            if "$motion_event" in value:
+                # A touch of a view with an OnTouchListener: a local value, read without the host.
+                if set(value) != {"$motion_event"}:
+                    raise ProtocolError("Malformed touch event")
+                return _ayu_javalib.local_class("android.view.MotionEvent")._from_wire(value["$motion_event"])
             if any(key.startswith("$") for key in value):
                 raise ProtocolError("Unknown reserved response value")
-            return {key: self.decode(item, depth + 1) for key, item in value.items()}
+            return {key: self.decode(item, depth + 1, retain) for key, item in value.items()}
         if value is None or type(value) in (bool, str, int):
             if type(value) is int and not -(2**63) <= value < 2**63:
                 raise ProtocolError("Response integer exceeds signed 64-bit range")
@@ -499,34 +555,69 @@ class Runtime:
         scope = self.require()
         if operation not in self.capabilities["operations"]:
             raise UnsupportedAPI(f"Host does not declare operation {operation}")
-        before = set(scope.callbacks)
+        state = scope.lifetimes
+        if not state.depth:
+            # Between requests: what the plugin dropped since the last one is reported in batches.
+            _ayu_lifetimes.before_call(self, scope)
+        made = len(state.made)
+        state.depth += 1
         try:
             encoded = self.encode(arguments or {})
             # Wire tags created by the encoder must not be encoded a second time.
-            return self.decode(self._dispatch(scope.plugin_id, operation, encoded))
+            try:
+                answer = self._dispatch(scope.plugin_id, operation, encoded)
+            except BridgeError as error:
+                # The object or callback table is full of what nothing uses any more: collect, then once more.
+                if not _ayu_lifetimes.reclaimable(error) or not _ayu_lifetimes.collect(self, scope):
+                    raise
+                answer = self._dispatch(scope.plugin_id, operation, encoded)
+            return self.decode(answer)
         except Exception:
-            for callback_id in set(scope.callbacks) - before:
+            # The callbacks this request registered are not known to the host.
+            for callback_id in state.made[made:]:
                 scope.callbacks.pop(callback_id, None)
+                state.auto.discard(callback_id)
             raise
+        finally:
+            state.depth -= 1
+            del state.made[made:]
+            if not state.depth and state.keep:
+                state.keep.clear()
 
-    def callback(self, function, once=False):
+    def callback(self, function, once=False, auto=False):
+        """Registers ``function`` for the host to call. ``auto``: the SDK made the reference for a function that
+        was passed where Java takes a listener; nobody can send it again, so it is forgotten with its owner."""
         if _ayu_threads.off_queue(self):
-            return _ayu_threads.marshal(self, self.callback, function, once)
+            return _ayu_threads.marshal(self, self.callback, function, once, auto)
         scope = self.require()
         if not callable(function):
             raise TypeError("Expected a callable")
-        if len(scope.callbacks) >= 4096:
+        if len(scope.callbacks) >= 4096 and not (_ayu_lifetimes.collect(self, scope) and len(scope.callbacks) < 4096):
             raise BridgeError("RESOURCE_LIMIT", "Plugin callback limit reached")
         callback_id = scope.generation + ":" + uuid.uuid4().hex
         scope.callbacks[callback_id] = (function, bool(once))
+        state = scope.lifetimes
+        if state.depth:
+            state.made.append(callback_id)
+        if auto:
+            state.auto.add(callback_id)
+            state.created += 1
         return CallbackReference(callback_id)
 
     def member(self, target, name):
         if not isinstance(name, str) or not name or name.startswith("_"):
             raise UnsupportedAPI("Invalid native member name")
+        # A member the SDK answers for one host object, whatever its class answers (``Scope.instance_members``:
+        # the ``WindowManager.LayoutParams`` of an overlay view are its ``getLayoutParams()``).
+        overrides = getattr(self.require(), "instance_members", None)
+        if overrides and (target.get("$handle"), name) in overrides:
+            return overrides[(target["$handle"], name)]
         served = _ayu_javalib.serve(self, target, name)
         if served is not None:
             return served[0]
+        if self._declared_method(target, name):
+            # The host's member table already says this is a method: asking again would double every call.
+            return NativeMethod(self, self.require(), WireTarget(target), name)
         try:
             result = self.call("java.member", {"target": WireTarget(target), "name": name})
         except BridgeError as error:
@@ -543,6 +634,15 @@ class Runtime:
         if result["kind"] == "class" and set(result) == {"kind", "class_name"}:
             return self.jclass(result["class_name"])
         raise ProtocolError("Invalid native member descriptor fields")
+
+    def _declared_method(self, target, name):
+        """Whether the host's published member table lists ``name`` as a method, and only as a method, of the target."""
+        static = "class_name" in target
+        entry = (self.capabilities.get("members") or {}).get(target.get("class_name") if static else target.get("$class"))
+        if entry is None:
+            return False
+        methods, fields = ("static_methods", "static_fields") if static else ("methods", "fields")
+        return name in entry[methods] and name not in entry[fields]
 
     def jclass(self, name):
         """The Python-local class when it is usable, else the host facade for a declared class."""
@@ -613,6 +713,7 @@ class Runtime:
             raise BridgeError("PLUGIN_UNLOADING", "Cannot schedule during unload")
         if len(scope.registrations) >= 1024:
             raise BridgeError("RESOURCE_LIMIT", "Plugin registration limit reached")
+        delay = _ayu_javalib.unbox(delay)
         if not isinstance(queue, str) or type(delay) not in (int, float) or delay < 0 or not math.isfinite(delay):
             raise ValueError("Invalid queue or delay")
         reference = self.callback(function, once=True)
@@ -799,6 +900,14 @@ class Runtime:
                 block(code, detail)
         if dynamic:
             report["warnings"].append("DYNAMIC_MENU_CONDITIONS: computed menu conditions are checked only at runtime")
+        # So are ``HookFilter.Condition`` expressions; a hook with one outside the subset cannot be installed.
+        conditions, dynamic = _ayu_mvel.static_filter_conditions(ast.parse(source, filename=filename))
+        report["hook_filter_conditions"] = conditions
+        for code, detail in _ayu_mvel.preflight_filters(conditions, capabilities):
+            if {"code": code, "detail": detail} not in blockers:
+                block(code, detail)
+        if dynamic:
+            report["warnings"].append("DYNAMIC_HOOK_CONDITIONS: computed hook filter conditions are checked only at runtime")
         if report["dynamic_class_lookup_lines"]:
             report["warnings"].append("DYNAMIC_CLASSES: computed native classes are checked only at runtime")
         report["blockers"] = blockers
@@ -919,6 +1028,7 @@ class Runtime:
             with self.context(scope), self.budget(scope, "load"):
                 self.call("plugin.activate", {"metadata": metadata, "generation": scope.generation})
                 install_native_importer()
+                _android_environment(source)
                 # The SDK's own __future__ imports must not change how plugin code compiles.
                 exec(compile(tree, filename, "exec", dont_inherit=True), module.__dict__)
                 from base_plugin import BasePlugin
@@ -940,6 +1050,8 @@ class Runtime:
         # Deactivate is an atomic host cleanup barrier: revoke handles, cancel all
         # scheduled work, remove hooks/menus/listeners for this generation.
         scope.callbacks.clear()
+        # Nothing of this generation is reported to the host from here on.
+        scope.lifetimes.close()
         for registration in list(scope.registrations.values()):
             registration._forget()
         try:
@@ -966,7 +1078,9 @@ class Runtime:
             scope.callbacks.clear()
             try:
                 with self.budget(scope, "unload"):
-                    scope.instance.on_plugin_unload()
+                    # Android's engine calls ``_invoke_plugin_unload`` (scope stop, then the plugin's method).
+                    unload = getattr(scope.instance, "_invoke_plugin_unload", None)
+                    (unload if callable(unload) else scope.instance.on_plugin_unload)()
             finally:
                 self._cleanup(scope)
         return True
@@ -992,12 +1106,26 @@ class Runtime:
             for registration in list(scope.registrations.values()):
                 if event["callback_id"] in registration.callback_ids:
                     registration._forget()
-        with self.context(scope), self.budget(scope, "callback"):
-            result = function(*self.decode(event["arguments"]))
-            text = json.dumps(self.encode(result), allow_nan=False, separators=(",", ":"))
-            if len(text) > MAX_RESULT_BYTES:
-                raise BridgeError("RESOURCE_LIMIT", "Callback result is too large")
-            return text
+        with self.context(scope):
+            try:
+                with self.budget(scope, "callback"):
+                    # The host does not count Python's reference to an object it names here: the delivery may
+                    # never have arrived. A facade made for one is reported before this entry returns.
+                    result = function(*self.decode(event["arguments"], 0, True))
+                    text = json.dumps(self.encode(result), allow_nan=False, separators=(",", ":"))
+                    if len(text) > MAX_RESULT_BYTES:
+                        raise BridgeError("RESOURCE_LIMIT", "Callback result is too large")
+                    return text
+            except Exception as error:
+                # A callback may name the answer its failure stands for (the send hook: cancel rather than
+                # send the original after the plugin replaced the file). None keeps the failure.
+                fallback = getattr(function, "__ayu_fallback__", None)
+                result = fallback(error) if fallback is not None else None
+                if result is None:
+                    raise
+                return json.dumps(self.encode(result), allow_nan=False, separators=(",", ":"))
+            finally:
+                _ayu_lifetimes.after_entry(self, scope)
 
     def service_workers(self, plugin_id):
         """Native wake (``_ayu_host.wake``): serve the calls this plugin's worker threads have queued."""
@@ -1021,8 +1149,14 @@ class Runtime:
         if scope is None or scope.state != "active" or event["generation"] != scope.generation:
             raise DeliveryExpired("NOT_LOADED", "Plugin event generation is not active")
         from base_plugin import AppEvent
-        with self.context(scope), self.budget(scope, "event"):
-            scope.instance.on_app_event(AppEvent(event["arguments"][0]))
+        with self.context(scope):
+            try:
+                with self.budget(scope, "event"):
+                    scope.instance.on_app_event(AppEvent(event["arguments"][0]))
+            finally:
+                # The application left the foreground: what the plugin no longer uses is freed now, on nobody's time.
+                if event["arguments"][0] in ("PAUSE", "STOP"):
+                    _ayu_lifetimes.collect(self, scope)
         return True
 
     def serialize_settings(self, plugin_id):
@@ -1103,6 +1237,24 @@ class NativeImporter(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 
 
 _importer = NativeImporter()
+
+
+def _android_environment(source):
+    """Android's process environment names the shared storage root: ``EXTERNAL_STORAGE`` (``/sdcard`` there).
+
+    Here it is the directory ``Environment.getExternalStorageDirectory()`` returns, inside the application
+    container (``_ayu_javalib.android_os``). A plugin whose source reads the variable also gets the public
+    directories a device ships below it (``Download``, ``Music``, ...); loading any other plugin creates nothing.
+    """
+    try:
+        import file_utils
+        root = file_utils._location("Library", "Application Support", file_utils._STORAGE_NAME, "external_storage")
+    except UnsupportedAPI:
+        return
+    os.environ["EXTERNAL_STORAGE"] = root
+    if isinstance(source, str) and "EXTERNAL_STORAGE" in source:
+        from _ayu_javalib import android_os
+        android_os.ensure_standard_directories()
 
 
 def install_native_importer():

@@ -9,6 +9,8 @@ final class AyuBridgeUI: @unchecked Sendable {
         let owner: String
         let generation: UUID
         let className: String
+        /// Of an `EditText`, as the commands queued so far leave it.
+        var lineMode = AyuBridgeInputLineMode.unspecified
     }
 
     struct Command: Sendable {
@@ -38,6 +40,10 @@ final class AyuBridgeUI: @unchecked Sendable {
         }
     }
     typealias Callback = @Sendable (String, UUID, String, [AyuBridgeValue]) -> Void
+    /// A callback whose last argument runs once the plugin has finished it, or once it is known never to run.
+    typealias TrackedCallback = @Sendable (String, UUID, String, [AyuBridgeValue], @escaping @Sendable () -> Void) -> Void
+    /// Nil delivers touch MOVE events without the bound of `AyuBridgeTouch`.
+    private let trackedCallback: TrackedCallback?
     private let lock = NSLock()
     private var pending: [Command] = []
     private var scheduled = false
@@ -52,13 +58,14 @@ final class AyuBridgeUI: @unchecked Sendable {
     private var containers: [String: UIView] = [:]
     private var mountedRoots: [String: Set<String>] = [:]
     private var generations: [String: UUID] = [:]
-    private var customDialogs: [String: AyuBridgeDialogViewController] = [:]
+    private var customDialogs: [String: any AyuBridgeModal] = [:]
     private var propertyAnimators: [String: UIViewPropertyAnimator] = [:]
 
-    init(limit: Int, byteLimit: Int, callback: @escaping Callback) {
+    init(limit: Int, byteLimit: Int, callback: @escaping Callback, tracked: TrackedCallback? = nil) {
         self.limit = limit
         self.byteLimit = byteLimit
         self.callback = callback
+        self.trackedCallback = tracked
     }
 
     @MainActor func install(owner: String, generation: UUID, container: UIView?) {
@@ -94,10 +101,12 @@ final class AyuBridgeUI: @unchecked Sendable {
         for handle in handles {
             if let view = self.views.removeValue(forKey: handle) {
                 self.stopAnimator(for: handle, view: view, preservingCurrent: false)
-                view.layer.removeAllAnimations(); view.callback = nil; view.textWatcherCallback = nil
+                view.layer.removeAllAnimations(); view.callback = nil; view.trackedCallback = nil; view.textWatcherCallback = nil
                 view.clearTextWatchers(); view.removeFromSuperview()
             }
         }
+        AyuBridgeWebView.tearDown(owner: owner)
+        if let generation = self.generations[owner] { AyuBridgeWindows.tearDown(generation: generation) }
         self.containers.removeValue(forKey: owner)
         self.mountedRoots.removeValue(forKey: owner)
         self.generations.removeValue(forKey: owner)
@@ -124,6 +133,11 @@ final class AyuBridgeUI: @unchecked Sendable {
         view.textWatcherCallback = { [callback = self.callback] callbackID, arguments in
             // TextWatcher methods do not receive the EditText as an argument.
             callback(owner, generation, callbackID, arguments)
+        }
+        if let tracked = self.trackedCallback {
+            view.trackedCallback = { callbackID, arguments, completed in
+                tracked(owner, generation, callbackID, [.object(["$handle": .string(handle), "$class": .string(className)])] + arguments, completed)
+            }
         }
         self.views[handle] = view
         self.lock.lock()
@@ -222,11 +236,16 @@ final class AyuBridgeUI: @unchecked Sendable {
         case "isSelected": return .bool(view.bridgeSelected)
         case "isChecked": return .bool(view.bridgeChecked)
         case "isShown": return .bool(Self.isShown(view))
-        case "hasFocus": return .bool(view.textField?.isFirstResponder ?? false)
-        case "getSelectionStart": return .integer(Int64(self.selectionOffset(view.textField, isEnd: false)))
-        case "getSelectionEnd": return .integer(Int64(self.selectionOffset(view.textField, isEnd: true)))
+        case "hasFocus": return .bool(view.textInput?.isFirstResponder ?? false)
+        case "getSelectionStart": return .integer(Int64(self.selectionOffset(view.textInput, isEnd: false)))
+        case "getSelectionEnd": return .integer(Int64(self.selectionOffset(view.textInput, isEnd: true)))
         case "isAttachedToWindow": return .bool(view.window != nil)
         case "getText": return .string(view.label == nil ? "" : view.bridgeText)
+        case "getTextSize":
+            // Android answers pixels: points here (`AyuBridgeDisplayUnits`), with the font scale of an sp size applied.
+            let font = view.checkBoxButton?.titleLabel?.font ?? view.label?.font ?? view.textView?.font ?? view.textField?.font
+            guard let font else { throw AyuBridgeFailure.unsupported(method) }
+            return .number(Double(font.pointSize))
         case "getContentDescription": return view.contentDescription.map(AyuBridgeValue.string) ?? .null
         case "getPaddingLeft": return .integer(Int64(view.padding.left.rounded()))
         case "getPaddingTop": return .integer(Int64(view.padding.top.rounded()))
@@ -237,7 +256,7 @@ final class AyuBridgeUI: @unchecked Sendable {
         }
     }
 
-    @MainActor private func selectionOffset(_ field: UITextField?, isEnd: Bool) -> Int {
+    @MainActor private func selectionOffset(_ field: (UIView & UITextInput)?, isEnd: Bool) -> Int {
         guard let field, let selectedRange = field.selectedTextRange else { return -1 }
         let position = isEnd ? selectedRange.end : selectedRange.start
         return field.offset(from: field.beginningOfDocument, to: position)
@@ -246,10 +265,10 @@ final class AyuBridgeUI: @unchecked Sendable {
     @MainActor func setSelection(owner: String, handle: String, offset: Int) throws {
         dispatchPrecondition(condition: .onQueue(.main))
         self.flush()
-        guard let view = self.views[handle], view.owner == owner, let field = view.textField else {
+        guard let view = self.views[handle], view.owner == owner, let field = view.textInput else {
             throw AyuBridgeFailure.unsupported("EditText.setSelection")
         }
-        guard offset >= 0, offset <= (field.text ?? "").utf16.count,
+        guard offset >= 0, offset <= view.inputText.utf16.count,
               let position = field.position(from: field.beginningOfDocument, offset: offset),
               let range = field.textRange(from: position, to: position) else {
             throw AyuBridgeFailure("invalid_arguments", "EditText selection is out of range")
@@ -257,21 +276,38 @@ final class AyuBridgeUI: @unchecked Sendable {
         field.selectedTextRange = range
     }
 
-    /// The command router accepts these operations for both text classes, but a
-    /// UITextField cannot represent multiline or minimum-line TextView behavior.
+    /// The command router accepts these operations for both text classes, but an
+    /// `EditText` takes line counts only once it is multi-line, and a multi-line one
+    /// does not go back to a single-line field.
     /// Validate before queueing so unsupported cases fail synchronously.
     private func validateTextCommand(_ command: Command) throws {
-        guard command.method == "setSingleLine" || command.method == "setMinLines" || command.method == "setMaxLines" else { return }
-        guard let metadata = self.viewMetadata[command.handle], metadata.owner == command.owner,
+        guard ["setSingleLine", "setMinLines", "setMaxLines", "setInputType"].contains(command.method) else { return }
+        guard var metadata = self.viewMetadata[command.handle], metadata.owner == command.owner,
               metadata.generation == command.generation else {
             throw AyuBridgeFailure("invalid_handle", "View is unavailable")
         }
-        let supportsMultiline = metadata.className == "android.widget.TextView" || metadata.className == AyuBridgeButtonDefaults.className
+        var supportsMultiline = metadata.className == "android.widget.TextView" || metadata.className == AyuBridgeButtonDefaults.className
+        if AyuBridgeView.isEditTextClass(metadata.className) {
+            if let mode = AyuBridgeInputLineMode.after(command.method, command.arguments, current: metadata.lineMode) {
+                guard metadata.lineMode != .multiple || mode == .multiple else {
+                    throw AyuBridgeFailure.unsupported("A multi-line EditText made single-line")
+                }
+                metadata.lineMode = mode
+                self.viewMetadata[command.handle] = metadata
+            }
+            supportsMultiline = metadata.lineMode == .multiple
+        }
+        guard command.method != "setInputType" else { return }
         guard supportsMultiline || AyuBridgeView.isEditTextClass(metadata.className) else {
             throw AyuBridgeFailure.unsupported(command.method)
         }
         guard let value = command.arguments.first else {
             throw AyuBridgeFailure("invalid_arguments", "Missing text layout value")
+        }
+        if !supportsMultiline, let lines = value.integer {
+            // A single-line field shows one line whatever its maximum is, and has one line at least.
+            if command.method == "setMaxLines", (1...64).contains(lines) { return }
+            if command.method == "setMinLines", (0...1).contains(lines) { return }
         }
         var options = AyuBridgeTextLayoutOptions()
         if command.method == "setSingleLine" {
@@ -300,12 +336,14 @@ final class AyuBridgeUI: @unchecked Sendable {
         return AyuBridgeDialogViewController(title: title, message: message, content: view, actions: actions, cancelable: cancelable, fullscreen: fullscreen)
     }
 
-    @MainActor func trackCustomDialog(owner: String, controller: AyuBridgeDialogViewController) {
+    @MainActor func trackCustomDialog(owner: String, controller: any AyuBridgeModal) {
         self.customDialogs[owner] = controller
     }
 
     @MainActor func hasVisibleCustomDialog(owner: String) -> Bool {
-        self.customDialogs[owner]?.presentingViewController != nil
+        // A sheet that is sliding away no longer takes bulletins: they belong to the screen below.
+        guard let dialog = self.customDialogs[owner], !dialog.isLeaving else { return false }
+        return dialog.presentingViewController != nil
     }
 
     @MainActor func showDialogBulletin(owner: String, text: String, style: String) {
@@ -313,21 +351,49 @@ final class AyuBridgeUI: @unchecked Sendable {
         controller.showBulletin(text: text, style: style)
     }
 
+    /// The view of a handle after every queued command was applied, for members that answer from main.
+    @MainActor func currentView(owner: String, handle: String, generation: UUID? = nil) throws -> AyuBridgeView {
+        dispatchPrecondition(condition: .onQueue(.main))
+        self.flush()
+        guard generation == nil || self.generations[owner] == generation, let view = self.views[handle], view.owner == owner else {
+            throw AyuBridgeFailure("invalid_handle", "View is unavailable")
+        }
+        return view
+    }
+
     @MainActor func readText(owner: String, handle: String) throws -> String {
         dispatchPrecondition(condition: .onQueue(.main))
         self.flush()
-        guard let view = self.views[handle], view.owner == owner, let field = view.textField else {
+        guard let view = self.views[handle], view.owner == owner, view.textInput != nil else {
             throw AyuBridgeFailure("invalid_handle", "Text field is unavailable")
         }
-        return field.text ?? ""
+        return view.inputText
     }
 
     @MainActor func requestFocus(owner: String, handle: String) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
         self.flush()
         guard let view = self.views[handle], view.owner == owner, view.bridgeEnabled,
-              !view.isHidden, let field = view.textField, field.isEnabled, field.window != nil else { return false }
+              !view.isHidden, let field = view.textInput, view.inputEnabled, field.window != nil else { return false }
         return field.becomeFirstResponder()
+    }
+
+    /// `ViewGroup.requestFocus()` in touch mode: a container cannot take the focus itself, so Android offers it to
+    /// the descendants in order (`FOCUS_BEFORE_DESCENDANTS`) and answers false when none takes it. The only views
+    /// focusable in touch mode here are text fields.
+    @MainActor func requestFocusInDescendants(owner: String, handle: String) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        self.flush()
+        guard let root = self.views[handle], root.owner == owner, root.bridgeEnabled, !root.isHidden else { return false }
+        func offer(_ parent: UIView) -> Bool {
+            for child in parent.subviews where !child.isHidden {
+                if let view = child as? AyuBridgeView, let field = view.textInput {
+                    if view.owner == owner, view.bridgeEnabled, view.inputEnabled, field.window != nil, field.becomeFirstResponder() { return true }
+                } else if offer(child) { return true }
+            }
+            return false
+        }
+        return offer(root)
     }
 
     @MainActor func mount(owner: String, handle: String) throws {
@@ -356,11 +422,39 @@ final class AyuBridgeUI: @unchecked Sendable {
         }
         self.mountedRoots[owner]?.remove(handle)
         if let view = self.views.removeValue(forKey: handle) {
-            view.callback = nil; view.textWatcherCallback = nil; view.clearTextWatchers(); view.removeFromSuperview()
+            view.callback = nil; view.trackedCallback = nil; view.textWatcherCallback = nil; view.clearTextWatchers(); view.removeFromSuperview()
+            view.web?.destroy()
         }
         self.lock.lock()
         if self.viewMetadata[handle]?.owner == owner { self.viewMetadata.removeValue(forKey: handle) }
         self.lock.unlock()
+    }
+
+    /// The views of objects nothing holds any more (`objects.sync`), in one hop to main: none of them is
+    /// under a view that stays, so the trees they form leave together and are deallocated here.
+    @MainActor func release(owner: String, handles: [String]) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        self.flush()
+        var removed: [AyuBridgeView] = []
+        for handle in handles {
+            guard let view = self.views[handle], view.owner == owner else { continue }
+            self.stopAnimator(for: handle, view: view, preservingCurrent: false)
+            self.mountedRoots[owner]?.remove(handle)
+            self.views.removeValue(forKey: handle)
+            view.callback = nil; view.trackedCallback = nil; view.textWatcherCallback = nil; view.clearTextWatchers()
+            view.web?.destroy()
+            removed.append(view)
+        }
+        // Detached from the outside in, a tree is taken apart without relayout of views that leave too.
+        for view in removed where view.superview != nil { view.removeFromSuperview() }
+        self.lock.lock()
+        for handle in handles where self.viewMetadata[handle]?.owner == owner { self.viewMetadata.removeValue(forKey: handle) }
+        self.lock.unlock()
+    }
+
+    /// How many views of `owner` exist on main; tests compare it with the host's object table.
+    @MainActor func viewCount(owner: String) -> Int {
+        self.views.values.reduce(0) { $0 + ($1.owner == owner ? 1 : 0) }
     }
 
     /// Stop a native animator without allowing a stale completion to reach the
@@ -459,7 +553,7 @@ final class AyuBridgeUI: @unchecked Sendable {
         case "requestLayout": view.invalidateBridgeLayout()
         case "shakeView": view.shake()
         case "invalidate": view.setNeedsDisplay()
-        case "clearFocus": _ = view.textField?.resignFirstResponder()
+        case "clearFocus": _ = view.textInput?.resignFirstResponder()
         case "setBackgroundColor":
             view.removeButtonBackground()
             view.forgetBackgroundStates()
@@ -582,21 +676,16 @@ final class AyuBridgeUI: @unchecked Sendable {
             view.setContentDescription(args.first?.string)
         case "setTextColor":
             let color = AyuBridgeUI.textColor(args[0].number ?? 0)
-            view.label?.textColor = color; view.textField?.textColor = color
+            view.label?.textColor = color; view.textField?.textColor = color; view.textView?.textColor = color
             view.checkBoxButton?.setTitleColor(color, for: .normal)
         case "setTextSize", "setTextSizeSP":
-            let size = command.method == "setTextSizeSP"
-                ? UIFontMetrics.default.scaledValue(for: number(0), compatibleWith: view.traitCollection) : number(0)
+            // `setTextSize` carries pixels of the unit model, which are points; `setTextSizeSP` carries sp.
+            let size = CGFloat(AyuBridgeDisplayUnits.pixels(
+                command.method == "setTextSizeSP" ? .scaled(Double(number(0))) : .pixels(Double(number(0))),
+                fontScale: AyuBridgeDisplayUnits.fontScale(view.traitCollection)))
             view.label?.font = AyuBridgeUI.textFont(size: size, style: view.textTypefaceStyle)
             view.textField?.font = AyuBridgeUI.textFont(size: size, style: view.textTypefaceStyle)
-            view.checkBoxButton?.titleLabel?.font = AyuBridgeUI.textFont(size: size, style: view.textTypefaceStyle)
-            view.invalidateBridgeLayout()
-        case "setTextSizePixels":
-            let windowScale = view.window?.screen.scale ?? UIScreen.main.scale
-            let scale = windowScale.isFinite && windowScale > 0 ? windowScale : 1
-            let size = number(0) / scale
-            view.label?.font = AyuBridgeUI.textFont(size: size, style: view.textTypefaceStyle)
-            view.textField?.font = AyuBridgeUI.textFont(size: size, style: view.textTypefaceStyle)
+            view.textView?.font = view.textField?.font
             view.checkBoxButton?.titleLabel?.font = AyuBridgeUI.textFont(size: size, style: view.textTypefaceStyle)
             view.invalidateBridgeLayout()
         case "setTypefaceStyle":
@@ -605,6 +694,7 @@ final class AyuBridgeUI: @unchecked Sendable {
             let size = view.label?.font.pointSize ?? view.textField?.font?.pointSize ?? 14
             view.label?.font = AyuBridgeUI.textFont(size: size, style: style)
             view.textField?.font = AyuBridgeUI.textFont(size: size, style: style)
+            view.textView?.font = view.textField?.font
             view.checkBoxButton?.titleLabel?.font = AyuBridgeUI.textFont(size: size, style: style)
             view.invalidateBridgeLayout()
         case "setInputType":
@@ -612,6 +702,9 @@ final class AyuBridgeUI: @unchecked Sendable {
             field.isSecureTextEntry = flags & 0x80 != 0
             field.autocorrectionType = flags & 0x8_0000 != 0 ? .no : .default
             field.spellCheckingType = flags & 0x8_0000 != 0 ? .no : .default
+            view.updateInputLineMode(command.method, args)
+            view.textView?.autocorrectionType = field.autocorrectionType
+            view.textView?.spellCheckingType = field.spellCheckingType
         case "setScaleType":
             switch args[0].string {
             case "CENTER": view.image?.contentMode = .center
@@ -647,18 +740,21 @@ final class AyuBridgeUI: @unchecked Sendable {
         case "setHintTextColor": view.setHintColor(AyuBridgeUI.textColor(args[0].number ?? 0))
         case "setSingleLine":
             if let value = args.first {
-                try? view.textLayoutOptions.setSingleLine(value, supportsMultiline: view.label != nil)
+                view.updateInputLineMode(command.method, args)
+                try? view.textLayoutOptions.setSingleLine(value, supportsMultiline: view.label != nil || view.textView != nil)
                 view.label?.numberOfLines = view.textLayoutOptions.numberOfLines
                 view.invalidateBridgeLayout()
             }
         case "setMinLines":
             if let value = args.first {
-                try? view.textLayoutOptions.setMinimumLines(value, supportsMultiline: view.label != nil)
+                view.updateInputLineMode(command.method, args)
+                try? view.textLayoutOptions.setMinimumLines(value, supportsMultiline: view.label != nil || view.textView != nil)
                 view.invalidateBridgeLayout()
             }
         case "setMaxLines":
             if let value = args.first {
-                try? view.textLayoutOptions.setMaximumLines(value, supportsMultiline: view.label != nil)
+                view.updateInputLineMode(command.method, args)
+                try? view.textLayoutOptions.setMaximumLines(value, supportsMultiline: view.label != nil || view.textView != nil)
                 view.label?.numberOfLines = view.textLayoutOptions.numberOfLines
                 view.invalidateBridgeLayout()
             }
@@ -667,6 +763,7 @@ final class AyuBridgeUI: @unchecked Sendable {
                 view.gravity = gravity
                 view.label?.bridgeGravity = gravity
                 if let textField = view.textField {
+                    view.textView?.textAlignment = gravity.textAlignment(for: textField.effectiveUserInterfaceLayoutDirection)
                     textField.textAlignment = gravity.textAlignment(for: textField.effectiveUserInterfaceLayoutDirection)
                 }
                 view.invalidateBridgeLayout()
@@ -697,7 +794,9 @@ final class AyuBridgeUI: @unchecked Sendable {
             view.clickCallback = args[0]["$callback"].string
             if view.clickCallback != nil { view.setBridgeClickable(true) }
             view.updateRecognizers()
-        case "setOnTouchListener": view.touchCallback = args[0]["$callback"].string; view.isUserInteractionEnabled = true
+        case "setOnTouchListener":
+            view.touchCallback = args[0]["$callback"].string; view.isUserInteractionEnabled = true
+            if view.touchCallback != nil { AyuBridgeTouch.prepareAncestors(of: view) }
         case "addTextChangedListener":
             if let registration = args.first?.object,
                let handle = registration["listener_handle"]?.string,
@@ -855,9 +954,9 @@ final class AyuBridgeUI: @unchecked Sendable {
     }
 }
 
-/// The subset of Android text layout options that can be modeled by UILabel and
-/// bounded intrinsic sizing. UITextField remains single-line and rejects the
-/// multiline-only minimum-line operation.
+/// The subset of Android text layout options that can be modeled by UILabel, the
+/// multi-line editor and bounded intrinsic sizing. A single-line UITextField
+/// rejects the multiline-only minimum-line operation.
 struct AyuBridgeTextLayoutOptions: Equatable {
     private(set) var isSingleLine = false
     private(set) var minimumLines = 0
@@ -1055,7 +1154,7 @@ final class AyuBridgeTextLabel: UILabel {
     }
 }
 
-final class AyuBridgeView: UIView, UITextFieldDelegate {
+final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     private struct TextWatcherRegistration {
         let handle: String
         let callbacks: [String: String]
@@ -1071,10 +1170,19 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
     }
 
     let textField: UITextField?
+    /// The editor of a multi-line `EditText`; it replaces `textField` on screen, which keeps its settings.
+    private(set) var textView: AyuBridgeMultilineInput?
+    private(set) var inputLineMode = AyuBridgeInputLineMode.unspecified
+    /// The control the user types in.
+    var textInput: (UIView & UITextInput)? { self.textView ?? self.textField }
+    var inputText: String { (self.textView?.text ?? self.textField?.text) ?? "" }
+    var inputEnabled: Bool { self.textView?.isEditable ?? self.textField?.isEnabled ?? false }
     let image: UIImageView?
     let scrollingView: UIScrollView?
     let progressBar: UIProgressView?
     let indeterminateProgressBar: UIActivityIndicatorView?
+    /// The wheel of a `NumberPicker` (Android's or Telegram's).
+    let numberPicker: AyuBridgeNumberPickerView?
     var progressMaximum: Int64 = 100
     var progressValue: Int64 = 0
     var bridgeChecked = false
@@ -1125,6 +1233,9 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
     private var clipOutlineMask: CAShapeLayer?
     var clickCallback: String?
     var touchCallback: String?
+    let touchState = AyuBridgeTouchState()
+    /// As `callback`, with a completion (see `AyuBridgeUI.TrackedCallback`).
+    var trackedCallback: ((String, [AyuBridgeValue], @escaping @Sendable () -> Void) -> Void)?
     private(set) var contentDescription: String?
     var callback: ((String, [AyuBridgeValue]) -> Void)?
     var textWatcherCallback: ((String, [AyuBridgeValue]) -> Void)?
@@ -1145,7 +1256,13 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         self.scrollingView = AyuBridgeUI.isScrollViewClass(className) ? UIScrollView() : nil
         self.progressBar = className == "android.widget.ProgressBar" && !isIndeterminateProgressBar ? UIProgressView(progressViewStyle: .bar) : nil
         self.indeterminateProgressBar = className == "android.widget.ProgressBar" && isIndeterminateProgressBar ? UIActivityIndicatorView(style: .medium) : nil
+        self.numberPicker = AyuBridgeNumberPicker.isPickerClass(className)
+            ? AyuBridgeNumberPickerView(flavor: className == AyuBridgeNumberPicker.telegramClassName ? .telegram : .android) : nil
         super.init(frame: .zero)
+        if let numberPicker = self.numberPicker {
+            numberPicker.send = { [weak self] callbackID, arguments in self?.callback?(callbackID, arguments) }
+            self.addSubview(numberPicker)
+        }
         if let label = self.label {
             label.numberOfLines = 0
             // `TextAppearance.Material.Small`, the text appearance of a TextView without one: 14sp.
@@ -1185,6 +1302,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
             self.addSubview(activityIndicator)
         }
         if className == AyuBridgeButtonDefaults.className { self.applyButtonDefaults() }
+        if className == AyuBridgeWebMembers.className { AyuBridgeWebView.attach(to: self) }
     }
     required init?(coder: NSCoder) { return nil }
 
@@ -1259,7 +1377,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         if self.statePressed { states.insert(16_842_919) }
         if self.bridgeSelected { states.insert(16_842_913) }
         if self.bridgeChecked { states.insert(16_842_912) }
-        if self.textField?.isFirstResponder == true { states.insert(16_842_908) }
+        if self.textInput?.isFirstResponder == true { states.insert(16_842_908) }
         return states
     }
 
@@ -1329,6 +1447,8 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         self.lastTextValue = text
         self.label?.text = self.displayedText(text)
         self.textField?.text = text
+        self.textView?.text = text
+        if self.textView != nil { self.invalidateBridgeLayout() }
         self.checkBoxButton?.setTitle(text, for: .normal)
         self.checkBoxButton?.accessibilityLabel = text
         if notifyTextWatchers { self.notifyTextWatchers(from: previous, to: text) }
@@ -1375,6 +1495,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         if let label = self.label {
             label.accessibilityLabel = description
         } else if let textField = self.textField {
+            self.textView?.accessibilityLabel = description
             textField.accessibilityLabel = description
         } else if let image = self.image {
             image.accessibilityLabel = description
@@ -1396,6 +1517,67 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         let previous = self.lastTextValue
         self.lastTextValue = newText
         self.notifyTextWatchers(from: previous, to: newText)
+    }
+
+    // MARK: Multi-line editor
+
+    @MainActor func updateInputLineMode(_ method: String, _ arguments: [AyuBridgeValue]) {
+        guard self.textField != nil,
+              let mode = AyuBridgeInputLineMode.after(method, arguments, current: self.inputLineMode) else { return }
+        self.inputLineMode = mode
+        if mode == .multiple { self.makeMultiline() }
+    }
+
+    /// Replaces the single-line field on screen by a text view with the same text and settings.
+    @MainActor private func makeMultiline() {
+        guard self.textView == nil, let field = self.textField else { return }
+        let editor = AyuBridgeMultilineInput()
+        editor.font = field.font
+        editor.textColor = field.textColor
+        editor.textAlignment = field.textAlignment
+        editor.text = field.text
+        editor.isEditable = field.isEnabled
+        editor.isSelectable = field.isEnabled
+        editor.autocorrectionType = field.autocorrectionType
+        editor.spellCheckingType = field.spellCheckingType
+        editor.accessibilityLabel = field.accessibilityLabel
+        editor.setPlaceholder(field.attributedPlaceholder?.string, color: self.hintColor)
+        if let bold = field as? AyuBridgeBoldCursorField {
+            editor.caretSource = bold
+            bold.multilineEditor = editor
+        } else {
+            editor.tintColor = field.tintColor
+        }
+        editor.delegate = self
+        let focused = field.isFirstResponder
+        field.removeFromSuperview()
+        self.addSubview(editor)
+        self.textView = editor
+        if focused { _ = editor.becomeFirstResponder() }
+        self.invalidateBridgeLayout()
+    }
+
+    func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        guard let swiftRange = Range(range, in: textView.text ?? "") else { return false }
+        return (textView.text ?? "").replacingCharacters(in: swiftRange, with: text).utf8.count <= 65_536
+    }
+
+    func textViewDidChange(_ textView: UITextView) {
+        let newText = textView.text ?? ""
+        let previous = self.lastTextValue
+        self.lastTextValue = newText
+        self.textView?.textChanged()
+        // The editor grows and shrinks with its lines.
+        self.invalidateBridgeLayout()
+        self.notifyTextWatchers(from: previous, to: newText)
+    }
+
+    func textViewDidBeginEditing(_ textView: UITextView) {
+        if self.members.observesEditing { self.membersEditingBegan() }
+    }
+
+    func textViewDidEndEditing(_ textView: UITextView) {
+        if self.members.observesEditing { self.membersEditingEnded() }
     }
 
     @MainActor private func notifyTextWatchers(from oldText: String, to newText: String) {
@@ -1438,11 +1620,13 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
     @MainActor func setHint(_ text: String) {
         guard let field = self.textField else { return }
         field.attributedPlaceholder = NSAttributedString(string: text, attributes: [.foregroundColor: self.hintColor])
+        self.textView?.setPlaceholder(text, color: self.hintColor)
     }
     @MainActor func setHintColor(_ color: UIColor) {
         self.hintColor = color
         guard let field = self.textField, let text = field.attributedPlaceholder?.string else { return }
         field.attributedPlaceholder = NSAttributedString(string: text, attributes: [.foregroundColor: color])
+        self.textView?.setPlaceholder(text, color: color)
     }
 
     /// The Android default pivot is the current center of the view. An
@@ -1676,7 +1860,10 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         self.bridgeEnabled = enabled
         self.refreshBackgroundState()
         self.textField?.isEnabled = enabled
+        self.textView?.isEditable = enabled
+        self.textView?.isSelectable = enabled
         self.checkBoxButton?.isEnabled = enabled
+        self.numberPicker?.isUserInteractionEnabled = enabled
         self.tap?.isEnabled = enabled && self.bridgeClickable
     }
     @MainActor func setBridgeChecked(_ checked: Bool, notify: Bool) {
@@ -1710,10 +1897,17 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         self.setBridgeChecked(!self.bridgeChecked, notify: true)
     }
     @objc private func clicked() { if self.bridgeEnabled && self.bridgeClickable, let id = self.clickCallback { self.callback?(id, []) } }
-    private func touch(_ touches: Set<UITouch>, action: Int) {
-        guard self.bridgeEnabled, let id = self.touchCallback, let touch = touches.first else { return }
-        let point = touch.location(in: self)
-        self.callback?(id, [.object(["action": .integer(Int64(action)), "x": .number(Double(point.x)), "y": .number(Double(point.y)), "timestamp": .number(touch.timestamp)])])
+    private func touch(_ touches: Set<UITouch>, action: Int) { AyuBridgeTouch.deliver(touches, action: action, to: self) }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if self.window != nil, self.touchCallback != nil { AyuBridgeTouch.prepareAncestors(of: self) }
+    }
+    /// Android offers a touch to the views behind a view that does not handle it (a passive overlay, a layout
+    /// without listeners); UIKit stops at the front view it finds. A view is a target here only when it listens.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if hit === self, self.touchCallback == nil, !self.bridgeClickable, (self.gestureRecognizers ?? []).isEmpty { return nil }
+        return hit
     }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { super.touchesBegan(touches, with: event); self.touch(touches, action: 0) }
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { super.touchesMoved(touches, with: event); self.touch(touches, action: 2) }
@@ -1741,6 +1935,12 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
             let textHeight = textMinimumHeight ?? CGFloat(self.textLayoutOptions.minimumHeight(lineHeight: Double(label.font.lineHeight)))
             return CGSize(width: max(fit.width, minimumWidth, textMinimumWidth), height: max(max(fit.height, textHeight), minimumHeight))
         }
+        if let editor = self.textView {
+            let width = size.width.isFinite && size.width > 0 ? size.width : max(editor.sizeThatFits(size).width, minimumWidth, textMinimumWidth)
+            let lines = editor.fittingHeight(width: width, minimumLines: self.textLayoutOptions.minimumLines,
+                                             maximumLines: self.textLayoutOptions.maximumLines)
+            return CGSize(width: max(width, minimumWidth, textMinimumWidth), height: max(36, lines, minimumHeight, textMinimumHeight ?? 0))
+        }
         if let textField = self.textField {
             let height = max(AyuBridgeView.isEditTextClass(self.className) ? max(36, textField.sizeThatFits(size).height) : 0, minimumHeight, textMinimumHeight ?? 0)
             let width = size.width.isFinite && size.width > 0 ? size.width : textField.sizeThatFits(size).width
@@ -1760,6 +1960,10 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         }
         if let checkBoxButton = self.checkBoxButton {
             let fit = checkBoxButton.sizeThatFits(size)
+            return CGSize(width: max(fit.width, minimumWidth), height: max(fit.height, minimumHeight))
+        }
+        if let numberPicker = self.numberPicker {
+            let fit = numberPicker.sizeThatFits(size)
             return CGSize(width: max(fit.width, minimumWidth), height: max(fit.height, minimumHeight))
         }
 
@@ -1864,11 +2068,13 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         self.label?.frame = content
         self.checkBoxButton?.frame = content
         self.textField?.frame = content
+        self.textView?.frame = content
         (self.textField as? AyuBridgeBoldCursorField)?.layoutLine(in: self)
         self.image?.frame = content
         self.scrollingView?.frame = content
         self.progressBar?.frame = content
         self.indeterminateProgressBar?.frame = content
+        self.numberPicker?.frame = content
         self.buttonBackground?.layout(bounds: self.bounds)
         let children = self.bridgeChildren.filter { $0.visibility != 8 }
         var plans: [(view: AyuBridgeView, left: CGFloat, top: CGFloat, right: CGFloat, bottom: CGFloat, width: CGFloat, height: CGFloat)] = []
@@ -1940,6 +2146,13 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
             for (index, plan) in plans.enumerated() {
                 // Without a placement every child keeps a zero frame: Android shows nothing either (it throws).
                 let frame = placement?.frames[index] ?? .zero
+                plan.view.bounds = CGRect(origin: .zero, size: frame.size)
+                plan.view.center = CGPoint(x: content.minX + frame.midX, y: content.minY + frame.midY)
+            }
+        } else if self.className == AyuBridgeRelativeLayout.className {
+            let frames = AyuBridgeRelativeLayout.place(plans.map { .init(size: CGSize(width: $0.width, height: $0.height), margins: ($0.left, $0.top, $0.right, $0.bottom)) },
+                container: content.size, gravity: self.gravity, rightToLeft: self.effectiveUserInterfaceLayoutDirection == .rightToLeft)
+            for (plan, frame) in zip(plans, frames) {
                 plan.view.bounds = CGRect(origin: .zero, size: frame.size)
                 plan.view.center = CGPoint(x: content.minX + frame.midX, y: content.minY + frame.midY)
             }
@@ -2173,9 +2386,27 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        // Covered by a presentation of its own (another dialog of the plugin over it) is not gone.
+        guard self.isBeingDismissed || self.presentingViewController == nil else { return }
+        self.reportDismissal()
+    }
+
+    private func reportDismissal() {
         guard !self.didReportDismissal else { return }
         self.didReportDismissal = true
         self.onDismiss?()
+    }
+
+    /// Closed by the plugin under another dialog (`AyuBridgeModal`): invisible from now on, reported as gone.
+    private(set) var closedUnderModal = false
+    func closeUnderModal() {
+        guard !self.closedUnderModal else { return }
+        self.closedUnderModal = true
+        self.viewIfLoaded?.isHidden = true
+        // The plugin may show the same view again.
+        self.content.onRootLayoutInvalidated = nil
+        if self.isViewLoaded, self.content.isDescendant(of: self.view) { self.content.removeFromSuperview() }
+        self.reportDismissal()
     }
 
     private func perform(_ action: AyuBridgeUI.DialogAction) {
@@ -2186,7 +2417,23 @@ final class AyuBridgeView: UIView, UITextFieldDelegate {
         guard recognizer.state == .ended, self.cancelable else { return }
         let point = recognizer.location(in: self.view)
         guard !self.view.subviews.contains(where: { $0.frame.contains(point) && $0 !== self.bulletin }) else { return }
-        self.dismiss(animated: true)
+        self.cancelByUser()
+    }
+
+    /// Android's `Dialog.cancel()` from the user (a touch outside, back): the cancel listener after the dialog
+    /// left, so that it can present again; the dismissal is reported as for any other way out.
+    var onCancel: (() -> Void)?
+    private func cancelByUser() {
+        guard self.cancelable, !self.closedUnderModal, !self.isBeingDismissed else { return }
+        let report = self.onCancel
+        self.onCancel = nil
+        self.dismiss(animated: true) { report?() }
+    }
+
+    override func accessibilityPerformEscape() -> Bool {
+        guard self.cancelable, !self.isFullscreen else { return false }
+        self.cancelByUser()
+        return true
     }
 
     func showBulletin(text: String, style: String) {

@@ -91,8 +91,8 @@ class ProgressDialogTests(ui.Case):
             for invalid in (1.5, "7", 2 ** 31):
                 with self.subTest(invalid=invalid), self.assertRaises(TypeError):
                     builder.set_progress(invalid)
-            with self.assertRaises(bridge.UnsupportedAPI):
-                builder.set_title("changed on screen")
+            # A builder setter on a visible dialog only fills the field, as Android's does: nothing is redrawn.
+            self.assertIs(builder.set_title("stored, not redrawn"), builder)
         config = self.host.presented()[0]
         self.assertEqual(sorted(config), ["context", "message", "negative_button", "on_cancel", "progress", "title", "value"])
         self.assertEqual((config["progress"], config["value"], config["title"]), ("loading", 25, "Download"))
@@ -116,9 +116,6 @@ class ProgressDialogTests(ui.Case):
             builder = AlertDialogBuilder(None).set_title("T").set_positive_button("OK")
             builder.set_on_cancel_listener(lambda dialog: events.append("cancel"))
             builder.set_on_dismiss_listener(lambda dialog: events.append("dismiss")).show()
-            view = bridge.runtime.jclass("android.view.View")()
-            with self.assertRaises(bridge.UnsupportedAPI):
-                AlertDialogBuilder(None).set_view(view).set_on_cancel_listener(lambda dialog: None).show()
         self.user_closed()
         ui.invoke("sample", self.host.presented()[0]["on_cancel"], [None, -2])
         self.assertEqual(events, ["cancel", "dismiss"])
@@ -129,6 +126,54 @@ class ProgressDialogTests(ui.Case):
             self.assertFalse(again.get_dialog().isShowing())
         self.assertEqual(events, ["cancel", "dismiss", "cancelled by code"])
         self.assertEqual(len(self.host.dismissed), 1)
+
+    def test_a_custom_view_dialog_takes_a_cancel_listener_and_reports_the_outside_tap(self):
+        # Android: back or a touch outside a cancelable dialog is `cancel()`: the cancel listener, then the dismissal.
+        scope = self.load()
+        events = []
+        with bridge.runtime.context(scope):
+            view = bridge.runtime.jclass("android.view.View")()
+            builder = AlertDialogBuilder(None).set_title("T").set_view(view).set_negative_button("Close", lambda b, which: events.append("button"))
+            builder.set_on_cancel_listener(lambda dialog: events.append(("cancel", dialog is builder, dialog.get_dialog().isShowing())))
+            builder.set_on_dismiss_listener(lambda dialog: events.append("dismiss"))
+            builder.create()
+            builder.set_cancelable(True)
+            builder.set_canceled_on_touch_outside(False)
+            self.assertIs(builder.show(), builder)
+            self.assertTrue(builder.get_dialog().isShowing())
+        config = self.host.presented()[0]
+        self.assertEqual(sorted(config), ["cancelable", "context", "negative_button", "on_cancel", "title", "view"])
+        self.assertIs(config["cancelable"], False)
+        self.user_closed()
+        ui.invoke("sample", config["on_cancel"], [None])
+        # The listener sees the dialog still showing, as on Android, and the dismissal follows.
+        self.assertEqual(events, [("cancel", True, True), "dismiss"])
+        self.assertEqual(scope.callbacks, {})
+        with bridge.runtime.context(scope):
+            self.assertFalse(builder.get_dialog().isShowing())
+            # Shown again after the cancel, with new callbacks; a button click is not a cancel.
+            builder.show()
+        ui.invoke("sample", self.host.presented()[1]["negative_button"]["on_click"], [None, -2])
+        self.assertEqual(events, [("cancel", True, True), "dismiss", "button", "dismiss"])
+
+    def test_a_dismiss_listener_alone_also_hears_the_users_cancel(self):
+        scope = self.load()
+        events = []
+        with bridge.runtime.context(scope):
+            view = bridge.runtime.jclass("android.view.View")()
+            custom = AlertDialogBuilder(None).set_view(view)
+            custom.set_on_dismiss_listener(lambda dialog: events.append("custom dismissed")).show()
+            plain = AlertDialogBuilder(None).set_title("T").set_positive_button("OK")
+            plain.set_on_dismiss_listener(lambda dialog: events.append("plain dismissed")).show()
+            silent = AlertDialogBuilder(None).set_view(bridge.runtime.jclass("android.view.View")()).show()
+        first, second, third = self.host.presented()
+        self.assertNotIn("on_cancel", third, "Without a listener nothing is registered")
+        self.user_closed()
+        ui.invoke("sample", first["on_cancel"], [None])
+        ui.invoke("sample", second["on_cancel"], [None, -2])
+        self.assertEqual(events, ["custom dismissed", "plain dismissed"])
+        with bridge.runtime.context(scope):
+            self.assertFalse(silent.get_dialog().isShowing())
 
     def test_the_java_dialog_shows_a_spinner_and_reports_cancel(self):
         scope = self.load()

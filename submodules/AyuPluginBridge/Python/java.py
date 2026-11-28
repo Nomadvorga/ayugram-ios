@@ -46,11 +46,16 @@ def dynamic_proxy(*interfaces):
             raise UnsupportedAPI(f"No native proxy adapter for {name}")
         names.append(name)
         methods.extend(declared)
-    return type("NativeListenerProxy", (DynamicProxy,), {
+    members = {
         "_ayu_interfaces": tuple(names),
         "_ayu_interfaces_methods": tuple(dict.fromkeys(methods)),
         "__module__": __name__,
-    })
+    }
+    if len(members["_ayu_interfaces_methods"]) == 1:
+        # Chaquopy lets an object of a functional interface be called like a function.
+        single = members["_ayu_interfaces_methods"][0]
+        members["__call__"] = lambda self, *arguments: getattr(self, single)(*arguments)
+    return type("NativeListenerProxy", (DynamicProxy,), members)
 
 
 class _Primitive:
@@ -60,6 +65,7 @@ class _Primitive:
 
     def __call__(self, value=0):
         name = self.__ayu_java_type__
+        value = _ayu_javalib.unbox(value)
         if name == "boolean":
             if type(value) is bool:
                 return value
@@ -126,6 +132,7 @@ class LocalArray(list):
 
 def _local_array(component):
     def construct(values):
+        values = _ayu_javalib.unbox(values)
         if type(values) is int:
             if values < 0 or values > 100000:
                 raise ValueError("Invalid native array length")
@@ -167,6 +174,7 @@ def jarray(component):
 
     def construct(values):
         runtime.require(scope)
+        values = _ayu_javalib.unbox(values)
         if type(values) is int:
             if values < 0 or values > 100000:
                 raise ValueError("Invalid native array length")

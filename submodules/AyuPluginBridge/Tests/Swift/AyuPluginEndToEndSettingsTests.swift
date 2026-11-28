@@ -104,8 +104,6 @@ final class AyuPluginEndToEndSettingsTests: XCTestCase {
                 mode = self.get_setting("mode", "none")
                 if mode == "mask":
                     return [EditText(key="masked", hint="Masked", mask="##-##")]
-                if mode == "length":
-                    return [EditText(key="short", hint="Short", max_length=8)]
                 if mode == "custom":
                     return [Custom(view=object())]
                 if mode == "not_rows":
@@ -114,7 +112,7 @@ final class AyuPluginEndToEndSettingsTests: XCTestCase {
         """))
         let none = try await stack.service.settings(id)
         XCTAssertEqual(none.count, 0, "None means no settings")
-        for mode in ["mask", "length", "custom", "not_rows"] {
+        for mode in ["mask", "custom", "not_rows"] {
             _ = try await stack.host(id, "settings.set", ["key": .string("mode"), "value": .string(mode)])
             do {
                 let rows = try await stack.service.settings(id)

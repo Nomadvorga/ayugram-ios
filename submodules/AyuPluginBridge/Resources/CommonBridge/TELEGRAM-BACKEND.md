@@ -1,6 +1,6 @@
 # Telegram backend for the plugin bridge
 
-Status: a real backend exists for the 14 `telegram.*` operations and the 5 `telegram.action.*` state changes.
+Status: a real backend exists for the 14 `telegram.*` operations and the 9 `telegram.action.*` state changes.
 Account-scoped notification events (`NotificationCenter.getInstance(account)`) have no operation yet. Nothing here was run on a device or in a
 linked app; what was executed and what was only type-checked is listed under *Verification*. The app declares an
 operation only while `AyuPluginTelegramAdapter` lists it.
@@ -17,7 +17,8 @@ operation only while `AyuPluginTelegramAdapter` lists it.
 | `telegram.navigation.open` | served through a closure the application binding injects |
 | `telegram.hooks.set` | served: main-session requests and responses, pushed containers, their updates, difference `other_updates` (see *Request and update hooks*); type-checked only |
 | `telegram.player` | served through a closure the application binding injects over the shared media player; type-checked only |
-| `telegram.action.delete_messages`, `.read_dialog`, `.read_all_dialogs`, `.process_updates`, `.store_peers`, `.load_full_peer`, `.add_dialogs_to_folder` | served through the engine call of the same user action (`TelegramCore/Sources/AyuPlugins/AyuPluginActions.swift`); type-checked only |
+| `telegram.action.delete_messages`, `.read_dialog`, `.read_all_dialogs`, `.process_updates`, `.store_peers`, `.load_full_peer`, `.add_dialogs_to_folder`, `.load_stickers` | served through the engine call of the same user action (`TelegramCore/Sources/AyuPlugins/AyuPluginActions.swift`); type-checked only |
+| `telegram.action.set_playlist` | served through a closure the application binding injects over the shared media player; type-checked only |
 
 ## Layers
 
@@ -44,6 +45,12 @@ operation only while `AyuPluginTelegramAdapter` lists it.
   registers accounts with the adapter before it publishes them to the bridge, binds the adapter, fills
   `AyuPluginScreenSnapshot.telegram`, and injects the navigator. `ChatControllerImpl.sendMessages` asks
   `AyuPluginTelegramAdapter.shared.hasSendMessageHooks` and routes the batch through `applySendHooks`.
+  Typed text does not take that method: the composer's `chatDisplayNode.sendMessages`
+  (`Chat/ChatControllerLoadDisplayNode.swift`) queues it itself, so that path calls
+  `ayuEnqueueMessagesThroughPluginSendHooks`, which is `enqueueMessages` behind the same hooks. While a plugin
+  holds a message (up to 30 s per plugin, `protocol-telegram.md`) the composer is cleared after 0.25 s, and at
+  once when a hook cancels; a hook that answers immediately leaves the stock send flow untouched. Never run on a
+  device.
 
 Threading: backend methods are called on the bridge's host worker and return at once. File preparation runs on the
 adapter's own queue, Postbox work in transactions, file copies on a concurrent queue, UI on main. For everything
@@ -119,6 +126,19 @@ first state that shows the action, or the state after one second. The playing it
 switching items, is reported as nothing loaded. The position is extrapolated from the status timestamp while
 playing.
 
+**`telegram.action.load_stickers`.** `ayuPluginSynchronizeStickerSets` adds the `.sync` operation of the
+namespace (stickers, masks, emoji) to the installed-packs operation log, as the handling of `updateStickerSets`
+does; `managedSynchronizeInstalledStickerPacksOperations` then compares hashes with the server. A set a plugin
+installed with a raw `messages.installStickerSet` shows up after it.
+
+**`telegram.action.set_playlist`.** `ayuPluginPlaylistMessages` parses each object with the app's converter
+(`StoreMessage(apiMessage:)`), requires a cloud id and a file the player's playlist item plays as music (`ayuPluginPlaysAsMusic` repeats its rule), and renders it with `locallyRenderedMessage`
+and the peers the account has cached (none are needed to play). `AyuPluginApplicationBinding.installPluginPlaylist`
+hands the list to a `PeerMessagesMediaPlaylist` at `.custom`, exactly as a list of found files plays a track, and
+sets it on the media manager as the music player with `.playback(.play)`. `telegram.player` then reports the
+track (`ayuPluginMessageTL` of the rendered message). A file whose reference expired cannot be refreshed when its
+chat is not cached: the message reference has no peer.
+
 **`telegram.action.*`.** `deleteMessagesInteractively` (for everyone in channels, or with `revoke`),
 `applyMaxReadIndexInteractively` at the stored message's index, `stateManager.addUpdates`, `updatePeers` with
 `AccumulatedPeers` (the app's min and access-hash rules), `fetchAndUpdateCachedPeerData`. Ghost mode therefore
@@ -149,6 +169,30 @@ plugin's result in the bridge. Differences from the contract: forwards, messages
 hook drops the whole batch, as before; a final result whose entities are invalid is discarded as a whole (with
 several plugins that loses every plugin's change to that message); entities a plugin returned unchanged with a
 text they no longer fit are moved across the changed span instead.
+
+**`hooks.reaction_send`.** The gate is in TelegramCore, not in a screen: `updateMessageReactionsInteractively`
+(`State/MessageReactions.swift`) calls `ayuPluginHookedReactionSend` (`AyuPlugins/AyuPluginReactionHook.swift`),
+which returns the unchanged signal unless the adapter's hook says a plugin hooks reactions (one lock, read on the
+caller's thread). Then one Postbox transaction rebuilds the message as TL and names the reaction being set (the
+first of the new set the account has not chosen yet), the bridge asks the plugins, and the reaction is stored and
+queued with the `isLarge` flag they answered: the user's reaction appears after the plugins answered or the hook
+timeout passed. Only the flag sent to the server changes; the animation the reacting user sees was chosen by the
+screen before the call. Not shown to plugins: a call for several messages at once, a message outside the cloud
+namespace or one that cannot be rebuilt (a service message), an account without a slot.
+
+**`hooks.message_copy`.** Listed once the binding names it in `setRoutedHookPoints`. The "Copy" action of the
+message menu declares a local `storeMessageTextInPasteboard` that calls `ayuPluginStoreCopiedMessageText`
+(`TelegramUI/Sources/Chat/AyuPluginMessageCopy.swift`), so each of its four text branches passes
+`AyuPluginTelegramAdapter.applyMessageCopyHooks`: while no plugin hooks (or the message cannot be rebuilt as TL,
+or the account has no slot) the text is stored at once on the caller's thread with its entities; otherwise the
+bridge asks the plugins and the answer is stored on main, a replaced text without entities. The "copied" toast is
+shown by the menu as before, up to the hook timeout ahead of the clipboard write.
+
+**`hooks.override.*`.** Flags, not calls: `AyuPluginTelegramBridge.hasOverride` (one lock, a scan of the loaded
+plugins) behind `AyuPluginTelegramAdapter.disablesAdminRankTap` and `disablesBoostCounterTap`, each false until the
+binding names its operation in `setRoutedHookPoints`. `ChatControllerImpl`'s `openRankInfo` returns at once while
+the first is set; `openGroupBoostInfo` returns for a call that names a user (the badge in a message; the "boosts
+applied" service message passes no user and still opens). The badges stay visible and still highlight on touch.
 
 ## What the rebuilt TL lacks
 

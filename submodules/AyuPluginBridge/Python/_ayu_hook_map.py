@@ -10,6 +10,15 @@ from __future__ import annotations
 
 import ast
 
+# Classes plugins look up that exteraGram 13.2.2 does not have (AyuGram-Android classes, classes a DEX plugin
+# would define): ``hook_utils.find_class`` logs and returns None for them there, and so does this SDK, so the
+# plugin takes the same "class not found" branch and hooks nothing. Checked against the exteraGram sources.
+ABSENT_CLASSES = frozenset({
+    "com.radolyn.ayugram.AyuInAppHandlers",
+    "com.radolyn.ayugram.utils.AyuInAppHandlers",
+    "com.extera.plugins.ayurofls.AyuRoflsCore",
+})
+
 # Position of ``xposed_hook`` per API.
 HOOK_ARGUMENT = {"hook_method": 1, "hook_all_methods": 2, "hook_all_constructors": 1}
 _LITERALS = (str, bytes, int, float)

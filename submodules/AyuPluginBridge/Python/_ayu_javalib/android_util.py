@@ -292,11 +292,12 @@ class DisplayMetrics(Object):
         self.densityDpi = self.widthPixels = self.heightPixels = 0
 
     def setTo(self, other):
-        for name in ("density", "scaledDensity", "xdpi", "ydpi", "densityDpi", "widthPixels", "heightPixels"):
-            setattr(self, name, getattr(other, name))
+        # Spelled out, so that static preflight knows the fields of this class are exactly these seven.
+        self.density, self.scaledDensity, self.xdpi, self.ydpi = other.density, other.scaledDensity, other.xdpi, other.ydpi
+        self.densityDpi, self.widthPixels, self.heightPixels = other.densityDpi, other.widthPixels, other.heightPixels
 
     def setToDefaults(self):
-        raise _l.unsupported("The device display density is only known to the host")
+        raise _l.unsupported("The display is only known to the host: fill the metrics with Display.getMetrics")
 
     def equals(self, other):
         return isinstance(other, DisplayMetrics) and all(

@@ -34,6 +34,10 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
     /// Drives the shared audio player. Injected by app UI code; without it `telegram.player` is not served.
     public typealias Player = @Sendable (_ action: AyuPluginTelegramPlayerAction,
                                          _ completion: @escaping @Sendable (Result<AyuPluginTelegramPlayerState, AyuPluginTelegramBackendError>) -> Void) -> Void
+    /// Starts `messages[index]` in the shared audio player with `messages` as its playlist, in the player's
+    /// order. Injected by app UI code; without it `telegram.action.set_playlist` is not served.
+    public typealias PlaylistStarter = @Sendable (_ account: Account, _ messages: [EngineRawMessage], _ index: Int,
+                                                  _ completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void) -> Void
 
     private struct State {
         var slots: [Int64: Slot] = [:]
@@ -41,8 +45,10 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         var describesScreen = false
         var routesSendHook = false
         var routesURLOpen = false
+        var routedHookPoints: Set<String> = []
         var navigator: Navigator?
         var player: Player?
+        var playlistStarter: PlaylistStarter?
     }
 
     private let lock = NSLock()
@@ -54,7 +60,8 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         "telegram.request", "telegram.request.cancel", "telegram.connection", "telegram.send_message", "telegram.edit_message",
         "telegram.peer", "telegram.messages", "telegram.dialogs", "telegram.files.path", "telegram.files.load",
     ]
-    /// Every action of the bridge has its TelegramCore call in `perform` below.
+    /// Every action of the bridge has its TelegramCore call in `perform` below; the playlist also needs the
+    /// app's player (`setPlaylistStarter`).
     private static let actionOperations = AyuPluginTelegramAction.operations
 
     private func read<Value>(_ body: (State) -> Value) -> Value {
@@ -86,6 +93,25 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
             $0.routesURLOpen = routesURLOpen
         }
         bridge.bind(backend: self)
+        self.installReactionSendHook(bridge)
+    }
+
+    /// Hook-point operations whose gate lives in app UI code and that the caller wired
+    /// (`applyMessageCopyHooks`): each is listed only once it is named here.
+    public func setRoutedHookPoints(_ operations: Set<String>) {
+        self.write { $0.routedHookPoints = operations.intersection(Self.uiHookPoints) }
+    }
+
+    private static let uiHookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union(["hooks.message_copy"])
+
+    /// Whether a plugin switched off the tap on a member's rank badge in a chat; cheap, read where the tap is handled.
+    public var disablesAdminRankTap: Bool { self.holds(.adminRankTap) }
+    /// Whether a plugin switched off the tap on the boost badge under a sender's name.
+    public var disablesBoostCounterTap: Bool { self.holds(.boostCounterTap) }
+
+    private func holds(_ point: AyuPluginStaticOverride) -> Bool {
+        guard let bridge = self.read({ $0.routedHookPoints.contains(point.rawValue) ? $0.bridge : nil }) else { return false }
+        return bridge.hasOverride(point)
     }
 
     public func setNavigator(_ navigator: Navigator?) {
@@ -94,6 +120,10 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
 
     public func setPlayer(_ player: Player?) {
         self.write { $0.player = player }
+    }
+
+    public func setPlaylistStarter(_ starter: PlaylistStarter?) {
+        self.write { $0.playlistStarter = starter }
     }
 
     private func account(_ reference: AyuPluginTelegramAccount) -> Account? {
@@ -128,9 +158,13 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         if state.describesScreen { result.insert("telegram.screen") }
         if state.routesSendHook { result.insert("telegram.hooks.send_message") }
         if state.routesURLOpen { result.insert("hooks.url_open") }
+        // `installReactionSendHook` wired it when this adapter was bound.
+        if state.bridge != nil { result.insert("hooks.reaction_send") }
+        result.formUnion(state.routedHookPoints)
         if ayuPluginInterceptsAllHookStreams { result.insert("telegram.hooks.set") }
         if state.navigator != nil { result.insert("telegram.navigation.open") }
         if state.player != nil { result.insert("telegram.player") }
+        if state.playlistStarter == nil { result.remove(AyuPluginTelegramAction.setPlaylistOperation) }
         return result
     }
 
@@ -325,6 +359,16 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
                 completion(.failure(Self.backendError(error)))
             })
             return
+        case let .loadStickers(kind):
+            signal = ayuPluginSynchronizeStickerSets(account: target, type: kind.rawValue)
+        case let .setPlaylist(messages, index):
+            guard let starter = self.read({ $0.playlistStarter }) else { completion(.failure(.unsupported(action.operation))); return }
+            let _ = ayuPluginPlaylistMessages(account: target, messages: messages).start(next: { rendered in
+                starter(target, rendered, index) { completion($0.map { nil }) }
+            }, error: { error in
+                completion(.failure(Self.backendError(error)))
+            })
+            return
         }
         let _ = signal.start(error: { error in
             completion(.failure(Self.backendError(error)))
@@ -407,6 +451,49 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         }
     }
 
+    // MARK: Copy hook (called by the chat screen)
+
+    /// Shows the text the chat screen is about to copy for `message` to the plugins that hook
+    /// Android's `ChatActivity.getMessageContent`. `completion` gets the text a plugin put in its
+    /// place, or nil when the text stays as it is: at once on the caller's thread while no plugin
+    /// hooks (or the message cannot be described), on main otherwise.
+    public func applyMessageCopyHooks(account: Account, message: EngineRawMessage, text: String, completion: @escaping (String?) -> Void) {
+        guard let bridge = self.read({ $0.routedHookPoints.contains("hooks.message_copy") ? $0.bridge : nil }), bridge.hasMessageCopyHooks,
+              let index = self.slotIndex(where: { $0 === account }), let described = ayuPluginMessageTL(message) else {
+            completion(nil)
+            return
+        }
+        let completion = AyuPluginURLOpenCompletion(completion)
+        bridge.interceptCopyMessage(account: index, message: described, text: text) { copied in
+            Queue.mainQueue().async { completion.body(copied == text ? nil : copied) }
+        }
+    }
+
+    // MARK: Reaction hook (called by TelegramCore)
+
+    /// Routes `updateMessageReactionsInteractively` through the plugins that hook Android's
+    /// `SendMessagesHelper.sendReaction`. TelegramCore reads `hasReactionSendHooks` first and
+    /// does nothing more while no plugin hooks; a reaction of an account without a slot passes unchanged.
+    private func installReactionSendHook(_ bridge: AyuPluginTelegramBridge) {
+        ayuPluginSetReactionSendHook(AyuPluginReactionSendHook(isActive: { bridge.hasReactionSendHooks }, intercept: { [weak self] account, reaction, completion in
+            guard let index = self?.slotIndex(where: { $0 === account }) else {
+                completion(reaction.isLarge)
+                return
+            }
+            func wire(_ value: MessageReaction.Reaction) -> AyuPluginTelegramHookedReaction.Reaction {
+                switch value {
+                case let .builtin(emoji): return .emoji(emoji)
+                case let .custom(fileId): return .customEmoji(fileId)
+                case .stars: return .star
+                }
+            }
+            let completion = AyuPluginUncheckedBox(completion)
+            let hooked = AyuPluginTelegramHookedReaction(message: reaction.message, reactions: reaction.reactions.map(wire), added: reaction.added.map(wire),
+                                                         isBig: reaction.isLarge, addToRecent: reaction.storeAsRecentlyUsed)
+            bridge.interceptSendReaction(account: index, reaction: hooked) { isLarge in completion.value(isLarge) }
+        }))
+    }
+
     /// Whether any plugin hooks outgoing messages. Cheap; the chat screen checks it before
     /// taking the asynchronous path of `applySendHooks`.
     public var hasSendMessageHooks: Bool {
@@ -479,8 +566,15 @@ private final class AyuPluginSendHookRun: @unchecked Sendable {
                 self.finish(nil)
             case let .send(hooked, remapEntities):
                 let result = AyuPluginSendHookValues.result(hooked, described: described)
-                // A result that cannot be applied changes nothing.
-                let updated = ayuPluginApplySendHook(peerId: peerId, original: original, described: described, result: result, remapEntities: remapEntities) ?? original
+                let applied = ayuPluginApplySendHook(peerId: peerId, original: original, described: described, result: result, remapEntities: remapEntities)
+                if applied == nil, ayuPluginSendHookReplacesFile(described: described, result: result) {
+                    // A plugin put another file in place of the one being sent (a copy without metadata)
+                    // and it cannot be queued: nothing is sent, never the original in its place.
+                    self.finish(nil)
+                    return
+                }
+                // Any other result that cannot be applied changes nothing.
+                let updated = applied ?? original
                 self.lock.lock(); self.messages[index] = updated; self.lock.unlock()
                 self.step(index + 1)
             }
@@ -500,6 +594,9 @@ enum AyuPluginSendHookValues {
         message.path = described.path
         message.document = described.document
         message.photo = described.photo
+        message.webPage = described.webPage
+        message.mediaWebPage = described.mediaWebPage
+        message.replyQuote = described.replyQuote.map { AyuPluginTelegramReplyQuote(text: $0.text, offset: $0.offset, entities: $0.entities) }
         message.notify = !described.silent
         message.scheduleDate = described.scheduleTime
         message.scheduleRepeatPeriod = described.scheduleRepeatPeriod
@@ -527,6 +624,9 @@ enum AyuPluginSendHookValues {
         result.invertsMedia = hooked.invertMedia
         result.effectId = hooked.effectID
         result.hasSpoiler = hooked.hasMediaSpoilers
+        result.mediaWebPage = hooked.mediaWebPage
+        result.path = hooked.path
+        result.replyQuote = hooked.replyQuote.map { AyuPluginHookedOutgoingMessage.Quote(text: $0.text, offset: $0.offset, entities: $0.entities) }
         return result
     }
 }

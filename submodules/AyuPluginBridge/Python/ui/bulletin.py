@@ -8,6 +8,7 @@ Lottie animations are not played). Any other integer raises ``UNSUPPORTED_API``.
 The stock "copied" and "saved" bulletins use fixed English texts instead of
 Telegram's localized Android strings.
 """
+import _ayu_javalib
 from ayu_bridge import UnsupportedAPI, runtime
 
 
@@ -25,6 +26,7 @@ class BulletinHelper:
         if fragment is not None:
             config["fragment"] = fragment
         reference = None
+        duration = _ayu_javalib.unbox(duration)
         if duration is not None:
             if type(duration) is not int or not 1 <= duration <= 10_000:
                 raise ValueError("Bulletin duration must be 1 to 10000 milliseconds")
@@ -46,7 +48,7 @@ class BulletinHelper:
     @staticmethod
     def _icon(icon_res_id):
         """The wire form of a bulletin icon: None for ``0``, a resource-id object for ``R.<kind>.<name>``."""
-        if type(icon_res_id) is int and icon_res_id == 0:
+        if type(_ayu_javalib.unbox(icon_res_id)) is int and icon_res_id == 0:
             return None
         resource = getattr(icon_res_id, "to_bridge", None)
         if isinstance(icon_res_id, int) and callable(resource) and "resources.resolve" in runtime.capabilities["operations"]:

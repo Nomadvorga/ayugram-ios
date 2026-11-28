@@ -15,6 +15,11 @@ Anything else is refused when the item is added (``Unsupported``), never guessed
 would evaluate but the SDK's models cannot answer (a member that raises ``UnsupportedAPI`` or is
 not modelled) is *unknown*: ``&&`` and ``||`` then still answer when the other operand decides
 the result, and an unknown result hides the item.
+
+Hook filters (``HookFilter.Condition("param.args[0] == object")``) are the same language over
+``param``, ``result`` and ``object`` with the hooked object as MVEL's context (``HookFilter.execute``):
+there ``this`` is that object, a name the variables lack is read as its property, and ``a[n]``
+indexes an array or a list.
 """
 from __future__ import annotations
 
@@ -24,6 +29,7 @@ import re
 MAX_LENGTH = 4096
 MAX_NODES = 512
 MAX_DEPTH = 32
+INDEX = "[]"                # the name of an indexing step in a chain
 
 # The keys of ``_ayu_hooks._menu_context`` whose class is certain, for static checks.
 CONTEXT_CLASSES = {
@@ -32,12 +38,14 @@ CONTEXT_CLASSES = {
     "chatFull": "org.telegram.tgnet.TLRPC$ChatFull", "encryptedChat": "org.telegram.tgnet.TLRPC$EncryptedChat",
 }
 CONTEXT_NAMES = frozenset(CONTEXT_CLASSES) | {"account", "dialog_id", "userId", "chatId", "fragment", "context"}
+# What a hook filter's expression is evaluated over (``HookFilter.execute``).
+FILTER_NAMES = frozenset({"param", "result", "object", "this"})
 
 # MVEL words this subset does not implement; as names they would mean something else there.
 _RESERVED = frozenset("""and or contains instanceof is in new if else for foreach while until do return def function empty
     with isdef var this soundslike strsim convertable_to assert import switch""".split())
 _TOKEN = re.compile(r"""\s*(?:(?P<number>\d+(?:\.\d+)?[LlFfDd]?)(?![\w$.])|(?P<name>[A-Za-z_$][\w$]*)
-    |(?P<string>'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")|(?P<operator>&&|\|\||==|!=|<=|>=|[<>!().,-]))""", re.X | re.A)
+    |(?P<string>'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")|(?P<operator>&&|\|\||==|!=|<=|>=|[<>!().,\[\]-]))""", re.X | re.A)
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"'}
 _STRING_METHODS = {
     "length": lambda text: len(text.encode("utf-16-le", "surrogatepass")) // 2,
@@ -82,8 +90,8 @@ def _tokens(text):
 
 
 class _Parser:
-    def __init__(self, text):
-        self.items, self.index, self.nodes = _tokens(text), 0, 0
+    def __init__(self, text, hook=False):
+        self.items, self.index, self.nodes, self.hook = _tokens(text), 0, 0, hook
 
     def peek(self, *operators):
         if self.index < len(self.items):
@@ -153,7 +161,7 @@ class _Parser:
                 node = self.node("value", None)
             elif value in ("true", "false"):
                 node = self.node("value", value == "true")
-            elif value in _RESERVED:
+            elif value in _RESERVED and not (self.hook and value == "this"):
                 raise Unsupported("MVEL keyword " + value)
             elif self.peek("("):
                 raise Unsupported("function call " + value + "()")
@@ -164,7 +172,7 @@ class _Parser:
             self.expect(")")
         else:
             raise Unsupported("unexpected " + value)
-        return self.chain(("of", node), depth) if self.peek(".") else node
+        return self.chain(("of", node), depth) if self.peek(".", "[") else node
 
     @staticmethod
     def escape(match):
@@ -175,7 +183,15 @@ class _Parser:
     def chain(self, root, depth):
         """``root.a.b(c).d``: one node, so that a qualified class name stays in one piece."""
         steps = []
-        while self.take("."):
+        while True:
+            if self.take("["):
+                if not self.hook:
+                    raise Unsupported("indexing")
+                steps.append((INDEX, (self.expression(depth + 1),)))
+                self.expect("]")
+                continue
+            if not self.take("."):
+                break
             if self.index >= len(self.items) or self.items[self.index][0] != "name":
                 raise Unsupported("member access")
             name = self.items[self.index][1]
@@ -194,15 +210,17 @@ class _Parser:
         return self.node("chain", root, tuple(steps))
 
 
-def compile(text):
-    """The parsed condition, or None for the empty one (which always holds). Raises ``Unsupported``."""
+def compile(text, hook=False):
+    """The parsed condition, or None for the empty one (which always holds in a menu). Raises ``Unsupported``.
+
+    ``hook`` parses a hook filter: ``this`` and indexing are part of the language there."""
     if not isinstance(text, str):
         raise TypeError("A condition is a string")
     if len(text) > MAX_LENGTH:
         raise Unsupported("the condition is too long")
     if not text:
         return None
-    parser = _Parser(text)
+    parser = _Parser(text, hook)
     if not parser.items:
         raise Unsupported("the condition is blank")
     tree = parser.expression()
@@ -279,6 +297,23 @@ def _call(target, name, arguments):
     return _modelled(lambda: getattr(target, name)(*arguments))
 
 
+def _index(target, index):
+    if target is None or type(index) is not int:
+        raise _Failed()
+    if isinstance(target, (list, tuple)):
+        if not 0 <= index < len(target):
+            raise _Failed()             # ``ArrayIndexOutOfBoundsException``
+        return target[index]
+    if isinstance(target, (str, bool, int, float, dict)):
+        raise _Unknown()
+    return _modelled(lambda: target.get(index))
+
+
+class _Scope(dict):
+    """A hook filter's variables with MVEL's context object."""
+    this = None
+
+
 def _truth(value):
     if type(value) is not bool:
         raise _Failed()
@@ -330,15 +365,22 @@ def _evaluate(node, context):
         value = _evaluate(root[1], context)
     elif root[1] in context:
         value = context[root[1]]
+    elif isinstance(context, _Scope) and root[1] == "this":
+        value = context.this
     else:
         split = _class_split(root, steps)
-        if split is None:
+        if split is not None:
+            from ayu_bridge import runtime
+            name, steps = split
+            value = _modelled(lambda: runtime.jclass(name))
+        elif isinstance(context, _Scope):
+            value = _property(context.this, root[1])        # MVEL reads a bare name from its context object
+        else:
             raise _Failed()             # a name the map lacks: Android cannot resolve it
-        from ayu_bridge import runtime
-        name, steps = split
-        value = _modelled(lambda: runtime.jclass(name))
     for name, arguments in steps:
-        if arguments is None:
+        if name == INDEX:
+            value = _index(value, _evaluate(arguments[0], context))
+        elif arguments is None:
             value = _property(value, name)
         else:
             value = _call(value, name, [_evaluate(argument, context) for argument in arguments])
@@ -355,6 +397,27 @@ def evaluate(tree, context):
         return False, True
     except _Unknown:
         return False, False
+
+
+def evaluate_filter(tree, variables, this):
+    """``(passes, known)`` for a hook filter over ``param``/``result``/``object`` and the hooked object.
+
+    Android converts the value to ``Boolean`` and takes null as false; what that conversion makes of
+    another type is not modelled, so such a value is unknown.
+    """
+    if tree is None:
+        return False, True
+    scope = _Scope(variables)
+    scope.this = this
+    try:
+        value = _evaluate(tree, scope)
+    except _Failed:
+        return False, True
+    except _Unknown:
+        return False, False
+    if value is None or type(value) is bool:
+        return bool(value), True
+    return False, False
 
 
 # --- Static inspection -----------------------------------------------------------
@@ -392,9 +455,7 @@ def _fold(node, assignments, depth=0):
     return ...
 
 
-def static_conditions(tree):
-    """``(conditions, dynamic)``: the literal condition strings of the source's menu items, and how
-    many conditions are computed in a way inspection does not follow."""
+def _assignments(tree):
     assignments = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -407,6 +468,13 @@ def static_conditions(tree):
                     if name is not None:
                         simple = isinstance(node, (ast.Assign, ast.AnnAssign)) and item is target and node.value is not None
                         assignments.setdefault(name, []).append(node.value if simple else ast.Starred(ast.Constant(0)))
+    return assignments
+
+
+def static_conditions(tree):
+    """``(conditions, dynamic)``: the literal condition strings of the source's menu items, and how
+    many conditions are computed in a way inspection does not follow."""
+    assignments = _assignments(tree)
     conditions, dynamic = set(), 0
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -426,22 +494,43 @@ def static_conditions(tree):
     return sorted(conditions), dynamic
 
 
-def blockers(conditions, tables):
+def static_filter_conditions(tree):
+    """``(conditions, dynamic)`` for the source's ``HookFilter.Condition(...)`` expressions."""
+    assignments = _assignments(tree)
+    conditions, dynamic = set(), 0
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Condition"):
+            continue
+        owner = node.func.value
+        if (owner.id if isinstance(owner, ast.Name) else owner.attr if isinstance(owner, ast.Attribute) else None) != "HookFilter":
+            continue
+        values = node.args[:1] + [keyword.value for keyword in node.keywords if keyword.arg == "condition"]
+        for value in values:
+            folded = _fold(value, assignments)
+            if isinstance(folded, str):
+                conditions.add(folded)
+            elif folded is ...:
+                dynamic += 1
+    return sorted(conditions), dynamic
+
+
+def blockers(conditions, tables, hook=False):
     """``(code, detail)`` for each literal condition the SDK cannot evaluate as Android does:
     syntax outside the subset, a class the host lacks, a member the class's model lacks."""
     found = set()
     for text in conditions:
         try:
-            tree = compile(text)
+            tree = compile(text, hook)
         except Unsupported as error:
             shown = text if len(text) <= 80 else text[:77] + "..."
-            found.add(("OPERATION", f"sdk.unprovided_member (MenuItemData condition, {error}: {shown})"))
+            kind = "HookFilter" if hook else "MenuItemData"
+            found.add(("OPERATION", f"sdk.unprovided_member ({kind} condition, {error}: {shown})"))
             continue
         for _, root, steps in _chains(tree) if tree is not None else ():
             static = False
-            if root[0] == "name" and root[1] in CONTEXT_CLASSES:
+            if not hook and root[0] == "name" and root[1] in CONTEXT_CLASSES:
                 reference = tables.named(CONTEXT_CLASSES[root[1]])
-            elif root[0] == "name" and root[1] not in CONTEXT_NAMES and _class_split(root, steps):
+            elif root[0] == "name" and root[1] not in (FILTER_NAMES if hook else CONTEXT_NAMES) and _class_split(root, steps):
                 name, steps = _class_split(root, steps)
                 reference, static = tables.named(name), True
                 if reference is None:
@@ -449,7 +538,7 @@ def blockers(conditions, tables):
             else:
                 continue
             for name, arguments in steps:
-                if reference is None:
+                if reference is None or name == INDEX:
                     break
                 capital = name[:1].upper() + name[1:]
                 # ``a.b`` is a field, a getter or a method ``b()``; ``a.b(...)`` only that method.
@@ -475,3 +564,11 @@ def preflight(conditions, capabilities):
         return [("OPERATION", "menus.add (MenuItemData condition)")] if conditions else []
     import _ayu_members
     return blockers(conditions, _ayu_members.Tables(capabilities))
+
+
+def preflight_filters(conditions, capabilities):
+    """The blockers of a source's literal hook filter conditions (the hook itself is gated on its own operation)."""
+    if not conditions:
+        return []
+    import _ayu_members
+    return blockers(conditions, _ayu_members.Tables(capabilities), hook=True)

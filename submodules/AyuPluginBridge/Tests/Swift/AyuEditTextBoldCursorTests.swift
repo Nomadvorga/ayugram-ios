@@ -47,9 +47,9 @@ final class AyuEditTextBoldCursorTests: XCTestCase {
         ayuExpect(try await session.invoke(field, "getSelectionStart"), .integer(2))
 
         // What an EditText refuses it refuses too, and its own members are not provided.
-        let multiline = await session.failure { try await session.invoke(field, "setInputType", [.integer(0x2_0001)]) }
-        XCTAssertEqual(multiline, "UNSUPPORTED_API")
-        for (method, arguments) in [("setHintText", [AyuBridgeValue.string("x")]), ("setHintColor", [.integer(1)]), ("setMaxLines", [.integer(5)])] {
+        let password = await session.failure { try await session.invoke(field, "setInputType", [.integer(0x2_0081)]) }
+        XCTAssertEqual(password, "UNSUPPORTED_API")
+        for (method, arguments) in [("setHintText", [AyuBridgeValue.string("x")]), ("setHintColor", [.integer(1)]), ("setMinLines", [.integer(3)])] {
             let refused = await session.failure { try await session.invoke(field, method, arguments) }
             XCTAssertEqual(refused, "UNSUPPORTED_API", method)
         }

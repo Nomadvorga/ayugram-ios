@@ -13,6 +13,7 @@ Nothing here patches code: a point fires only where the bridge calls ``fire``.
 from __future__ import annotations
 
 import ast
+import functools
 import itertools
 from dataclasses import dataclass
 
@@ -27,9 +28,32 @@ APIS = ("hook_method", "hook_all_methods", "hook_all_constructors")
 
 @dataclass(frozen=True)
 class HookPoint:
-    """A named event the bridge raises; ``operation`` is the host operation it cannot exist without."""
+    """A named event the bridge raises; ``operation`` is the host operation it cannot exist without.
+
+    None for a static override that holds on iOS as it is: nothing is asked of the host.
+    """
     name: str
     operation: str
+
+
+@dataclass(frozen=True)
+class Contract:
+    """What a point can honour of a callback; static preflight refuses a hook that does anything else.
+
+    ``writable`` are the argument indices a callback may assign, ``result`` whether it may set the
+    result (which also means it may skip the original), ``after`` whether an after phase can be
+    served. A callback outside the contract keeps the hook a ``hooks.java_method`` blocker: the
+    point would otherwise accept a write and drop it.
+
+    ``constant`` (a one-tuple) makes the target a static override: the hook is served only when
+    its callback sets exactly that value without reading the call, so the host needs a flag set
+    when the hook is added and never calls Python. ``after`` then says whether replacing the
+    result after the method ran is the same thing (true only for a method without side effects).
+    """
+    writable: tuple = ()
+    result: bool = False
+    after: bool = True
+    constant: tuple = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +63,7 @@ class Target:
     ``live_receiver`` lets static preflight take the method named on the class of an object it
     cannot type (``activity.getClass()``) for this target: no other class the bridge hands out
     declares a method of that name, and at run time another class has no such method.
+    ``contract`` limits what a callback may do (None: anything ``MethodHookParam`` offers).
     """
     class_name: str
     method: str
@@ -46,6 +71,7 @@ class Target:
     result: str
     point: HookPoint
     live_receiver: bool = False
+    contract: Contract = None
 
     @property
     def label(self):
@@ -64,7 +90,44 @@ URL_OPEN = Target("org.telegram.messenger.browser.Browser", "openUrl", _URL_SIGN
 URL_OPEN_SYSTEM = Target("org.telegram.messenger.browser.Browser", "openUrlInSystemBrowser", _URL_SIGNATURE, "void",
                          URL_OPEN_POINT)
 
-TARGETS = {(target.class_name, target.method): (target,) for target in (ACTIVITY_RESULT, URL_OPEN, URL_OPEN_SYSTEM)}
+REACTION_SEND_POINT = HookPoint("reaction.send", "hooks.reaction_send")
+_VISIBLE_REACTION = "org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble$VisibleReaction"
+# The one method every reaction the user sets or removes goes through. A callback may rewrite ``big``
+# (``args[3]``); the app cannot take back a reaction it already shows, so a hook that skips the call is refused.
+REACTION_SEND = Target("org.telegram.messenger.SendMessagesHelper", "sendReaction",
+                       ("org.telegram.messenger.MessageObject", "java.util.ArrayList", _VISIBLE_REACTION, "boolean", "boolean",
+                        "org.telegram.ui.ActionBar.BaseFragment", "java.lang.Runnable"), "void", REACTION_SEND_POINT,
+                       contract=Contract(writable=(3,)))
+
+MESSAGE_COPY_POINT = HookPoint("message.copy", "hooks.message_copy")
+# The text the chat screen copies for a message without a caption. A callback may set the result (an after
+# hook rewrites the text, a before hook or a replacement supplies it); the arguments are read-only.
+MESSAGE_CONTENT = Target("org.telegram.ui.ChatActivity", "getMessageContent",
+                         ("org.telegram.messenger.MessageObject", "long", "boolean"), "java.lang.CharSequence",
+                         MESSAGE_COPY_POINT, contract=Contract(result=True))
+
+_CELL = "org.telegram.ui.Cells.ChatMessageCell"
+_DISABLED = Contract(constant=(False,), after=False)
+# Touch handlers of the sender's badge in a message: a before hook that answers false leaves the badge
+# without its tap. ``checkAdminTouchEvent`` opens the member's rank, ``checkAdminMotionEvent`` the boost badge.
+ADMIN_RANK_TAP = Target(_CELL, "checkAdminTouchEvent", ("android.view.MotionEvent",), "boolean",
+                        HookPoint("chat.admin_rank.tap", "hooks.override.admin_rank_tap"), contract=_DISABLED)
+BOOST_COUNTER_TAP = Target(_CELL, "checkAdminMotionEvent", ("android.view.MotionEvent",), "boolean",
+                           HookPoint("chat.boost_counter.tap", "hooks.override.boost_counter_tap"), contract=_DISABLED)
+
+# Static overrides the iOS app already behaves like: the point has no host operation, the SDK accepts the hook
+# when its callback sets this constant and nothing happens. Each is a statement about the app, pinned in
+# ``Tests/Python/test_hook_point_wiring.py`` where the app's source can show it.
+# Every iOS screen lays out under the status bar and the home indicator.
+EDGE_TO_EDGE = Target("org.telegram.ui.ActionBar.BaseFragment", "isSupportEdgeToEdge", (), "boolean",
+                      HookPoint("layout.edge_to_edge", None), contract=Contract(constant=(True,)))
+# The iOS news feed inserts no promotional posts.
+FEED_ADS = Target("com.exteragram.messenger.feed.ads.FeedAdController", "isEnabled", (), "boolean",
+                  HookPoint("feed.ads", None), contract=Contract(constant=(False,)))
+
+TARGETS = {(target.class_name, target.method): (target,)
+           for target in (ACTIVITY_RESULT, URL_OPEN, URL_OPEN_SYSTEM, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
+                          BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS)}
 # A host class whose objects are, for naming a hook target, instances of an Android class.
 HOST_CLASSES = {"android.content.Context": "org.telegram.ui.LaunchActivity"}
 _LIVE_RECEIVER = {target.method: target for overloads in TARGETS.values() for target in overloads if target.live_receiver}
@@ -180,6 +243,11 @@ class Unhook:
             installed = hook.store.get(hook.target, [])
             if hook in installed:
                 installed.remove(hook)
+            if _is_override(hook.target):
+                from ayu_bridge import runtime
+                # The host drops a generation's overrides itself when it unloads.
+                if runtime.require().state != "unloading":
+                    _sync_override(hook.target.point, hook.store)
 
     cancel = dispose = unhook
 
@@ -210,11 +278,53 @@ def _filters(source, hook):
         pending = [item]
         while pending:
             current = pending.pop()
-            if current.filter_type == "condition":
-                raise UnsupportedAPI("MVEL hook filter conditions are not evaluated; filter in the callback")
+            if current.filter_type == "condition" and _condition(current.mvel_expression) is ...:
+                reason = _condition_error(current.mvel_expression)
+                raise UnsupportedAPI(f"This MVEL hook filter condition is not evaluated ({reason}); filter in the callback")
             pending.extend(current.or_filters or ())
         result.append(item)
     return result
+
+
+@functools.lru_cache(maxsize=256)
+def _compiled(text):
+    import _ayu_mvel
+    try:
+        return _ayu_mvel.compile(text, hook=True), None
+    except _ayu_mvel.Unsupported as error:
+        return ..., str(error)
+
+
+def _condition(text):
+    """The parsed expression of a condition filter; None where Android's filter never passes, ``...`` when unsupported."""
+    # Android keeps only a string (``to_java_filter``) and answers false without one; a blank one evaluates to null.
+    if not isinstance(text, str) or not text.strip():
+        return None
+    return _compiled(text)[0]
+
+
+def _condition_error(text):
+    return _compiled(text)[1]
+
+
+def _passes_condition(item, param, is_before):
+    import _ayu_mvel
+    tree = _condition(item.mvel_expression)
+    if tree is None or tree is ...:
+        return False
+    variables = {"param": param, "result": None if is_before else param.getResult(), "object": item.object}
+    from ayu_bridge import BridgeError
+    try:
+        passes, known = _ayu_mvel.evaluate_filter(tree, variables, param.thisObject)
+    except BridgeError:
+        passes, known = False, False
+    if not known:
+        logged = _lang().scoped_store("xposed_unknown_filters")
+        if item.mvel_expression not in logged and len(logged) < 64:
+            # Once per expression: Android may run the hook where a model of the SDK could not answer.
+            logged[item.mvel_expression] = True
+            _log(f"A hook is skipped where its filter {item.mvel_expression!r} reads something the SDK does not model")
+    return passes
 
 
 def _is_instance(value, clazz):
@@ -232,6 +342,8 @@ def _passes(item, param, is_before):
     kind = item.filter_type
     if kind == "or":
         return any(_passes(inner, param, is_before) for inner in item.or_filters or ())
+    if kind == "condition":
+        return _passes_condition(item, param, is_before)
     if kind.startswith("argument_"):
         index = item.arg_index
         if type(index) is not int or not 0 <= index < len(param.args):
@@ -308,13 +420,18 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     if scope.state == "unloading":
         raise BridgeError("PLUGIN_UNLOADING", "Cannot register during unload")
     for target in targets:
-        _ayu_operations.require(target.point.operation, f"A hook on {target.label}")
+        if target.point.operation is not None:
+            _ayu_operations.require(target.point.operation, f"A hook on {target.label}")
     phases = _phases(plugin, xposed_hook, before, after, before_filters, after_filters)
     if phases is None:
         _log(f"Could not determine hook type for {type(xposed_hook).__name__}.")
         return None
+    priority = _ayu_javalib.unbox(priority)
     if priority is not None and type(priority) is not int:
         raise TypeError("priority must be an int")
+    for target in targets:
+        if _is_override(target):
+            _require_constant(target, phases)
     store = _store()
     if sum(len(items) for items in store.values()) + len(targets) > MAX_HOOKS:
         raise BridgeError("RESOURCE_LIMIT", "Method hook limit reached")
@@ -329,9 +446,73 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
         # Xposed runs the higher priority first; equal priorities keep the order they were added in.
         installed.sort(key=lambda item: (-item.priority, item.order))
         unhooks.append(Unhook(hook))
-    if any(target.point is URL_OPEN_POINT for target in targets):
-        _route_url_open(store)
+    for point in dict.fromkeys(target.point for target in targets):
+        if point in _DISPATCHERS:
+            _route(point, store)
+    for target in dict.fromkeys(targets):
+        if _is_override(target):
+            _sync_override(target.point, store)
     return unhooks
+
+
+def _is_override(target):
+    return target.contract is not None and target.contract.constant is not None
+
+
+class _ProbeParam(MethodHookParam):
+    """The param of a static override's one trial run: there is no call for it to describe."""
+
+    def __init__(self, label):
+        self._label = label
+        self._result, self._throwable, self._return_early, self._extra = None, None, False, None
+
+    def __getattr__(self, name):
+        if name in ("args", "thisObject", "method"):
+            from ayu_bridge import UnsupportedAPI
+            raise UnsupportedAPI(f"A hook on {self._label} is served as a constant and cannot read param.{name}")
+        raise AttributeError(name)
+
+
+def _require_constant(target, phases):
+    """Refuse a hook on a static-override target unless every phase of it sets the target's constant.
+
+    The callback runs once, here, with a param that has no call to read; the host then holds a
+    flag and the callback is never run again. A callback that reads the call, sets another value
+    or sets it only after the method (where the method has side effects) cannot be served.
+    """
+    from ayu_bridge import BridgeError, UnsupportedAPI
+    _, before, after, before_filters, after_filters = phases
+    contract, expected = target.contract, target.contract.constant[0]
+    served = not before_filters and not after_filters and (before is not None or after is not None)
+    for function, allowed in ((before, True), (after, contract.after)):
+        if function is None or not served:
+            continue
+        probe = _ProbeParam(target.label)
+        try:
+            function(probe)
+        except BridgeError:
+            served = False
+            continue
+        served = (allowed and probe._return_early and probe._throwable is None
+                  and type(probe._result) is type(expected) and probe._result == expected)
+    if not served:
+        raise UnsupportedAPI(f"A hook on {target.label} is served only when it sets the constant {expected!r} "
+                             "without reading the call")
+
+
+def _sync_override(point, store):
+    """Tell the host whether this generation overrides ``point``: once when its first hook is added, once when the last goes."""
+    if point.operation is None:
+        return
+    from ayu_bridge import runtime
+    import _ayu_threads
+    if _ayu_threads.off_queue(runtime):
+        return _ayu_threads.marshal(runtime, _sync_override, point, store)
+    enabled = any(hook.active for target, hooks in store.items() if target.point is point for hook in hooks)
+    state = _lang().scoped_store("xposed_override." + point.name)
+    if state.get("enabled", False) != enabled:
+        runtime.call(point.operation, {"enabled": enabled})
+        state["enabled"] = enabled
 
 
 def _deliver_url(url, system_browser):
@@ -339,8 +520,22 @@ def _deliver_url(url, system_browser):
     return {"url": open_url(url, system_browser=system_browser is True) if isinstance(url, str) else url}
 
 
-def _route_url_open(store):
-    """Give the host this generation's ``url.open`` dispatcher, at its highest hook priority.
+def _deliver_reaction(account, message, reactions, added, big, add_to_recent):
+    """The host's ``hooks.reaction_send`` callback: ``{"big": ...}``, the flag the reaction is sent with."""
+    return {"big": send_reaction(account, message, reactions, added, big, add_to_recent)}
+
+
+def _deliver_copy(account, message, text):
+    """The host's ``hooks.message_copy`` callback: ``{"text": ...}``, the text to put on the clipboard."""
+    return {"text": copied_text(account, message, text)}
+
+
+# The function the host calls for a point it raises itself: one per plugin generation.
+_DISPATCHERS = {URL_OPEN_POINT: _deliver_url, REACTION_SEND_POINT: _deliver_reaction, MESSAGE_COPY_POINT: _deliver_copy}
+
+
+def _route(point, store):
+    """Give the host this generation's dispatcher of ``point``, at its highest hook priority.
 
     Xposed orders the callbacks of every plugin in one list; the host asks plugin by plugin, so a
     plugin stands where its highest-priority hook does.
@@ -348,15 +543,15 @@ def _route_url_open(store):
     from ayu_bridge import runtime
     import _ayu_threads
     if _ayu_threads.off_queue(runtime):
-        return _ayu_threads.marshal(runtime, _route_url_open, store)
-    priority = max(hook.priority for target in (URL_OPEN, URL_OPEN_SYSTEM) for hook in store.get(target, ()))
+        return _ayu_threads.marshal(runtime, _route, point, store)
+    priority = max(hook.priority for target, hooks in store.items() if target.point is point for hook in hooks)
     priority = max(-2 ** 31, min(2 ** 31 - 1, priority))
-    route = _lang().scoped_store("xposed_url_open")
+    route = _lang().scoped_store("xposed_route." + point.name)
     if route.get("priority") == priority:
         return
     if "callback" not in route:
-        route["callback"] = runtime.callback(_deliver_url)
-    runtime.call(URL_OPEN_POINT.operation, {"priority": priority, "callback": route["callback"]})
+        route["callback"] = runtime.callback(_DISPATCHERS[point])
+    runtime.call(point.operation, {"priority": priority, "callback": route["callback"]})
     route["priority"] = priority
 
 
@@ -397,12 +592,14 @@ def _run(function, filters, param, is_before, label):
         _log(f"Hook callback on {label} failed: {type(error).__name__}")
 
 
-def fire(target, this_object, args):
+def fire(target, this_object, args, original=None):
     """Raise ``target`` for the current plugin generation, as ``XposedBridge.handleHookedMethod`` runs its hooks.
 
     Before hooks run from the highest priority down and stop after one that set a result or a
-    throwable; the after hooks of those that ran follow in reverse. There is no original method
-    behind a point, so nothing runs between the phases. Returns the ``MethodHookParam``.
+    throwable; the after hooks of those that ran follow in reverse. ``original`` stands for the
+    hooked method where its result matters: it is called with the arguments the before hooks left,
+    unless one of them skipped it, and what it returns is the result the after hooks see. A point
+    without it has nothing to run between the phases. Returns the ``MethodHookParam``.
     """
     hooks = [hook for hook in _store().get(target, ()) if hook.active]
     param = MethodHookParam(method_of(target) if hooks else None, this_object, args)
@@ -414,6 +611,8 @@ def fire(target, this_object, args):
             break
     # What the original method would have been called with, and whether Xposed would have skipped it.
     param._call_args, param._call_skipped = list(param.args), param._return_early
+    if original is not None and hooks and not param._return_early:
+        param._result = original(param._call_args)
     # Xposed walks one snapshot of the callbacks: a hook removed while the point fires still gets its after phase.
     for hook in reversed(hooks[:ran]):
         _run(hook.after, hook.after_filters, param, False, target.label)
@@ -445,12 +644,129 @@ def open_url(url, context=None, system_browser=False):
     return str(param._call_args[1])
 
 
+class _Applied:
+    """The ``Runnable`` Android's chat screen passes to redraw the message once the server answered.
+
+    The app redraws a message when its stored reactions change, so there is nothing left to run.
+    """
+
+    def run(self):
+        return None
+
+
+def _visible_reaction(value):
+    """A ``VisibleReaction`` of the host's ``{"emoticon"}``, ``{"document_id"}`` or ``{"star"}`` description."""
+    from ayu_bridge import ProtocolError, runtime
+    reaction = runtime.jclass(_VISIBLE_REACTION)
+    if isinstance(value, dict) and len(value) == 1:
+        if isinstance(value.get("emoticon"), str):
+            return reaction.fromEmojicon(value["emoticon"])
+        if type(value.get("document_id")) is int:
+            return reaction.fromCustomEmoji(value["document_id"])
+        if value.get("star") is True:
+            return reaction.asStar()
+    raise ProtocolError("Host sent an invalid reaction")
+
+
+def send_reaction(account, message, reactions, added, big, add_to_recent):
+    """Raise ``reaction.send`` for a reaction the user is setting or removing: the ``big`` flag to send it with.
+
+    ``reactions`` are the reactions the message will have chosen, ``added`` the one being set
+    (None when one is removed), each as the host describes it. Only ``args[3]`` is read back: a
+    hook that sets a result or a throwable cannot stop a reaction the app already shows, which
+    static preflight refuses and this logs.
+    """
+    from ayu_bridge import BridgeError, ProtocolError, runtime
+    if type(big) is not bool or type(add_to_recent) is not bool or not isinstance(reactions, list):
+        raise ProtocolError("Host sent an invalid reaction event")
+    if not hook_count(REACTION_SEND):
+        return big
+    import client_utils
+    from _ayu_javalib import telegram_tl
+    chosen = telegram_tl._array_list([_visible_reaction(item) for item in reactions])
+    try:
+        fragment = client_utils.get_last_fragment()
+    except BridgeError:
+        fragment = None
+    args = [_message_object(account, message), chosen,
+            None if added is None else _visible_reaction(added), big, add_to_recent, fragment, _Applied()]
+    param = fire(REACTION_SEND, client_utils.get_send_messages_helper(account), args)
+    if param._call_skipped:
+        _log("A hook on " + REACTION_SEND.label + " skipped the call; the reaction is sent as the app set it")
+        return big
+    value = _ayu_javalib.unbox(param._call_args[3]) if len(param._call_args) > 3 else big
+    # Chaquopy turns a Python bool (or a ``Boolean`` box) into the Java ``boolean``; any other value fails the call on Android.
+    return value if type(value) is bool else big
+
+
+def _message_object(account, message):
+    from ayu_bridge import ProtocolError, runtime
+    from _ayu_javalib import telegram_tl
+    owner = telegram_tl.from_bridge(message, telegram_tl.TLRPC.Message)
+    if owner is None:
+        raise ProtocolError("Host sent a hook event without its message")
+    return runtime.jclass("org.telegram.messenger.MessageObject")(account, owner)
+
+
+def _builder(text):
+    """The ``SpannableStringBuilder`` Android's method returns, as the SDK's own class: ``str()`` of it is the text."""
+    from _ayu_javalib import android_text
+    return android_text.SpannableStringBuilder(text)
+
+
+def copied_text(account, message, text):
+    """Raise ``message.copy`` for the text the app is about to copy for one message: the text to copy.
+
+    Android's message menu calls ``getMessageContent(message, 0, false)`` only for a message
+    without a caption (a caption is copied through ``getMessageCaption``), so a message with one
+    passes untouched. ``text`` stands for what the method returns; the result the hooks leave is
+    copied as plain text. A null result or a throwable copies ``text``: Android would fail there.
+    """
+    from ayu_bridge import ProtocolError
+    if not isinstance(text, str):
+        raise ProtocolError("Host sent an invalid copy event")
+    if not hook_count(MESSAGE_CONTENT):
+        return text
+    item = _message_object(account, message)
+    if item.caption is not None:
+        return text
+    param = fire(MESSAGE_CONTENT, None, [item, 0, False], original=lambda args: _builder(text))
+    if param.hasThrowable() or param.getResult() is None:
+        return text
+    return str(param.getResult())
+
+
+def message_content(message, previous_uid, name):
+    """``ChatActivity.getMessageContent`` called by a plugin: the plugin's own hooks around Android's text.
+
+    The text is the caption, else the message text. The sender's name line (``name``) and a
+    restriction reason are not modelled and are refused.
+    """
+    from _ayu_javalib import telegram_tl
+
+    def original(args):
+        item, _, with_name = args
+        if with_name:
+            raise telegram_tl._unsupported("ChatActivity.getMessageContent with the sender's name")
+        if item.messageOwner.restriction_reason:
+            raise telegram_tl._unsupported("ChatActivity.getMessageContent of a restricted message")
+        return _builder(item.caption if item.caption is not None else item.messageText)
+
+    args = [message, previous_uid, name]
+    if not hook_count(MESSAGE_CONTENT):
+        return original(args)
+    return fire(MESSAGE_CONTENT, None, args, original=original).getResultOrThrowable()
+
+
 # --- static preflight ----------------------------------------------------------------------
 
 _CLASS_FINDERS = frozenset({"find_class", "jclass"})
 _METHOD_FINDERS = frozenset({"getDeclaredMethod", "getMethod"})
 _METHOD_LISTS = frozenset({"getDeclaredMethods", "getMethods"})
 _ACTIVITY = "org.telegram.ui.LaunchActivity"
+# ``MethodHookParam`` members a callback may use whatever the contract; the two setters are checked apart.
+_PARAM_MEMBERS = frozenset({"args", "thisObject", "method", "getResult", "getResultOrThrowable", "getThrowable",
+                            "hasThrowable", "getExtra", "setResult", "setThrowable"})
 _MAX_DEPTH = 12
 _MAX_STEPS = 20_000
 
@@ -465,6 +781,13 @@ class _Inspector:
 
     def __init__(self, tree):
         self.parents, self.bindings, self.steps = {}, {}, 0
+        self.classes, self.functions = {}, {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                self.classes.setdefault(node.name, []).append(node)
+        for node in tree.body if isinstance(tree, ast.Module) else ():
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.functions.setdefault(node.name, []).append(node)
         pending = [(tree, None)]
         while pending:
             node, scope = pending.pop()
@@ -673,10 +996,20 @@ class _Inspector:
         name = function.attr if isinstance(function, ast.Attribute) else function.id if isinstance(function, ast.Name) else None
         first = node.args[0] if node.args else None
         literal = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+        if name == "find_class" and literal in _ayu_hook_map.ABSENT_CLASSES:
+            return frozenset()
         if name in _CLASS_FINDERS and literal is not None:
             return frozenset({("class", literal)})
         if name == "forName" and literal is not None:
             return frozenset({("mirror", literal)})
+        if name in _CLASS_FINDERS and len(node.args) == 1 and not node.keywords and isinstance(first, (ast.Name, ast.Attribute)):
+            # A class named through a constant or a loop over literal names.
+            names = self.value(first, depth + 1)
+            if names and all(item[0] == "str" for item in names):
+                # ``find_class`` answers None for a class Android lacks: such a name leaves no class.
+                return frozenset(("class", item[1]) for item in names
+                                 if name != "find_class" or item[1] not in _ayu_hook_map.ABSENT_CLASSES)
+            return None
         if name == "get_method" and len(node.args) >= 2:
             owners, names = self._classes(first, depth, False), self.value(node.args[1], depth + 1)
             if owners is None or not names or any(item[0] != "str" for item in names):
@@ -704,6 +1037,220 @@ class _Inspector:
             return None if owners is None else frozenset(("methods", owner, None) for owner in owners)
         return None
 
+    def _enclosing_class(self, node):
+        current = node
+        while id(current) in self.parents:
+            current = self.parents[id(current)]
+            if isinstance(current, ast.ClassDef):
+                return current
+        return None
+
+    def _hook_class(self, node, depth=0):
+        """The class definition an expression constructs (``Hook(self)``, ``self.Hook()``, a name bound to one), or None."""
+        if depth > 4:
+            return None
+        if isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name):
+                found = self.classes.get(function.id, ())
+                bound = self._lookup(function)
+                # The name must be the class and nothing else: one definition, never assigned.
+                return found[0] if len(found) == 1 and bound == [None] else None
+            if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name) and function.value.id == "self":
+                owner = self._enclosing_class(node)
+                nested = [item for item in (owner.body if owner is not None else ()) if isinstance(item, ast.ClassDef)
+                          and item.name == function.attr]
+                return nested[0] if len(nested) == 1 and ("self", function.attr) not in self.bindings else None
+            return None
+        if isinstance(node, ast.Name) or (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                                           and node.value.id == "self"):
+            bindings = self._lookup(node)
+            if not bindings or len(bindings) != 1 or bindings[0] is None or bindings[0][0] != "value":
+                return None
+            return self._hook_class(bindings[0][1], depth + 1)
+        return None
+
+    def _callable(self, node):
+        """The function a ``before=``/``after=`` value names: ``(definition, index of its param)``, or None."""
+        if isinstance(node, ast.Lambda):
+            return node, 0
+        if isinstance(node, ast.Name):
+            found = self.functions.get(node.id, ())
+            return (found[0], 0) if len(found) == 1 and self._lookup(node) == [None] else None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+            owner = self._enclosing_class(node)
+            found = [item for item in (owner.body if owner is not None else ()) if isinstance(item, ast.FunctionDef)
+                     and item.name == node.attr]
+            if len(found) != 1 or ("self", node.attr) in self.bindings or found[0].decorator_list:
+                return None
+            return found[0], 1
+        return None
+
+    def callbacks(self, api, positional, arguments):
+        """``[(phase, definition, index of its param)]`` of one hook call, or None when they cannot be read.
+
+        As ``_phases`` decides at run time: a hook object wins over ``before=``/``after=``; a
+        ``MethodReplacement`` (or an object that only replaces) replaces, a ``MethodHook`` has the
+        phases its class defines.
+        """
+        index = _ayu_hook_map.HOOK_ARGUMENT.get(api)
+        hook = positional[index] if index is not None and len(positional) > index else arguments.get("xposed_hook")
+        if hook is not None and not (isinstance(hook, ast.Constant) and hook.value is None):
+            definition = self._hook_class(hook)
+            if definition is None or definition.decorator_list or definition.keywords:
+                return None
+            bases = [base.id if isinstance(base, ast.Name) else None for base in definition.bases]
+            if any(base not in ("MethodHook", "MethodReplacement", "XposedHook", "object") for base in bases):
+                return None
+            methods = {}
+            for item in definition.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if item.name in methods or item.decorator_list or isinstance(item, ast.AsyncFunctionDef):
+                        return None
+                    methods[item.name] = item
+                elif isinstance(item, (ast.Assign, ast.AnnAssign, ast.ClassDef)):
+                    # A phase could also be a class attribute; only plain definitions are read.
+                    return None
+            if "__getattr__" in methods or "__getattribute__" in methods:
+                return None
+            replace = methods.get("replace_hooked_method")
+            if "MethodReplacement" in bases or (replace is not None and "MethodHook" not in bases):
+                return [("replace", replace, 1)] if replace is not None else None
+            found = [(phase, methods[phase + "_hooked_method"], 1) for phase in ("before", "after")
+                     if phase + "_hooked_method" in methods]
+            return found or None
+        found = []
+        for phase in ("before", "after"):
+            value = arguments.get(phase)
+            if value is None or (isinstance(value, ast.Constant) and value.value is None):
+                continue
+            resolved = self._callable(value)
+            if resolved is None:
+                return None
+            found.append((phase,) + resolved)
+        return found or None
+
+    def _constant_violation(self, phase, definition, index, contract):
+        """Why a callback is not "set this constant and nothing else"; None when it is exactly that.
+
+        Accepted: ``param.setResult(<literal>)`` (``return <literal>`` in a replacement) as the one
+        statement that does anything, optionally inside a ``try`` whose handlers never touch the
+        param. Nothing else is: the callback runs once when the hook is added, not per call.
+        """
+        if phase == "after" and not contract.after:
+            return "runs after the method"
+        parameters = definition.args.posonlyargs + definition.args.args
+        if len(parameters) <= index or definition.args.vararg is not None or definition.args.kwarg is not None:
+            return "takes its param in a way inspection cannot read"
+        name, replace = parameters[index].arg, phase == "replace"
+        if isinstance(definition.body, list):
+            body = definition.body
+        else:
+            body = [ast.Return(definition.body) if replace else ast.Expr(definition.body)]
+        values = []
+
+        def walk(statements):
+            for position, statement in enumerate(statements):
+                if isinstance(statement, ast.Pass) or (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)):
+                    continue
+                if isinstance(statement, ast.Try) and not statement.orelse and not statement.finalbody:
+                    if any(isinstance(node, ast.Name) and node.id == name for handler in statement.handlers for node in ast.walk(handler)):
+                        return False
+                    if not walk(statement.body):
+                        return False
+                    continue
+                last = position == len(statements) - 1
+                if replace:
+                    if isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant) and last:
+                        values.append(statement.value.value)
+                        continue
+                    return False
+                if isinstance(statement, ast.Return) and last and (statement.value is None or (
+                        isinstance(statement.value, ast.Constant) and statement.value.value is None)):
+                    continue
+                call = statement.value if isinstance(statement, ast.Expr) else None
+                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "setResult"
+                        and isinstance(call.func.value, ast.Name) and call.func.value.id == name and len(call.args) == 1
+                        and not call.keywords and isinstance(call.args[0], ast.Constant)):
+                    values.append(call.args[0].value)
+                    continue
+                return False
+            return True
+
+        if not walk(body) or len(values) != 1:
+            return "does more than set a constant"
+        expected = contract.constant[0]
+        if type(values[0]) is not type(expected) or values[0] != expected:
+            return "sets " + repr(values[0]) + " where the point holds " + repr(expected)
+        return None
+
+    def violation(self, phase, definition, index, contract):
+        """What a callback does that ``contract`` cannot honour, as a short phrase; None when it stays inside.
+
+        The param may only be used through its members; ``param.args`` (also under a name it was
+        assigned to) may be indexed, measured and iterated, and assigned at the writable indices.
+        """
+        if contract.constant is not None:
+            return self._constant_violation(phase, definition, index, contract)
+        if phase == "replace" and not contract.result:
+            return "replaces the method"
+        if phase == "after" and not contract.after:
+            return "runs after the method"
+        parameters = definition.args.posonlyargs + definition.args.args
+        if len(parameters) <= index or definition.args.vararg is not None or definition.args.kwarg is not None:
+            return "takes its param in a way inspection cannot read"
+        name = parameters[index].arg
+        body = definition.body if isinstance(definition.body, list) else [definition.body]
+        nodes = [node for statement in body for node in ast.walk(statement)]
+        parents = {id(child): node for node in nodes for child in ast.iter_child_nodes(node)}
+
+        def is_args(node):
+            return isinstance(node, ast.Attribute) and node.attr == "args" and isinstance(node.value, ast.Name) and node.value.id == name
+
+        aliases = {node.targets[0].id for node in nodes if isinstance(node, ast.Assign) and len(node.targets) == 1
+                   and isinstance(node.targets[0], ast.Name) and is_args(node.value)}
+        if name in aliases:
+            return "rebinds its param"
+        for node in nodes:
+            parent = parents.get(id(node))
+            if isinstance(node, ast.arg) and node.arg in aliases | {name}:
+                return "rebinds its param"
+            if isinstance(node, ast.Name) and node.id == name:
+                if not isinstance(node.ctx, ast.Load):
+                    return "rebinds its param"
+                if not isinstance(parent, ast.Attribute) or not isinstance(parent.ctx, ast.Load):
+                    return "passes its param on"
+                if parent.attr in ("setResult", "setThrowable") and not contract.result:
+                    return "sets a result"
+                if parent.attr == "setThrowable":
+                    return "sets a throwable"
+                if parent.attr not in _PARAM_MEMBERS:
+                    return "reads param." + parent.attr
+            listed = is_args(node) or (isinstance(node, ast.Name) and node.id in aliases)
+            if not listed:
+                continue
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                if isinstance(parent, ast.Assign) and is_args(parent.value) and parent.targets == [node]:
+                    continue
+                return "rebinds the arguments"
+            if isinstance(parent, ast.Subscript) and parent.value is node:
+                if isinstance(parent.ctx, ast.Load):
+                    continue
+                position = parent.slice.value if isinstance(parent.slice, ast.Constant) else None
+                if isinstance(parent.ctx, ast.Store) and type(position) is int and position in contract.writable:
+                    continue
+                return "writes args[" + (str(position) if type(position) is int else "?") + "]"
+            if isinstance(parent, ast.Assign) and parent.value is node and len(parent.targets) == 1 \
+                    and isinstance(parent.targets[0], ast.Name):
+                continue
+            if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == "len" \
+                    and parent.args == [node] and not parent.keywords:
+                continue
+            if isinstance(parent, (ast.For, ast.comprehension)) and parent.iter is node:
+                continue
+            return "passes the arguments on"
+        return None
+
     @staticmethod
     def _target(owner, name):
         """Labels of the mapped overloads of a method, or None when it is not mapped."""
@@ -714,7 +1261,33 @@ class _Inspector:
         return None if overloads is None else {target.label for target in overloads}
 
     def site(self, api, call):
-        """Labels of the mapped targets one hook call names, or None when it names anything else."""
+        """Labels of the mapped targets one hook call names, or None when it names anything else.
+
+        A target with a contract whose callback steps outside it, or cannot be read, is listed as
+        ``<label>: <what the callback does>``, which ``requirement`` keeps a ``hooks.java_method``.
+        """
+        labels = self._site(api, call)
+        if not labels:
+            return labels
+        arguments = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
+        callbacks, checked = ..., set()
+        for label in labels:
+            class_name, _, method = label.rpartition(".")
+            reasons = set()
+            for target in TARGETS[(class_name, method)]:
+                if target.contract is None:
+                    continue
+                if callbacks is ...:
+                    callbacks = self.callbacks(api, list(call.args), arguments)
+                if callbacks is None:
+                    reasons.add("a callback inspection cannot read")
+                    continue
+                reasons.update(filter(None, (self.violation(phase, definition, index, target.contract)
+                                             for phase, definition, index in callbacks)))
+            checked.add(label + ": " + sorted(reasons)[0] if reasons else label)
+        return checked
+
+    def _site(self, api, call):
         arguments = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
         positional = list(call.args)
         if any(isinstance(item, ast.Starred) for item in positional) or any(keyword.arg is None for keyword in call.keywords):
@@ -743,7 +1316,10 @@ class _Inspector:
             owners = self.value(owner)
             if owners is None:
                 owners = {("mirror", None)}
-            if not owners or any(item[0] not in ("class", "mirror") for item in owners):
+            if not owners:
+                # The class is certainly null (a lookup of a class Android lacks): Android registers nothing.
+                return labels
+            if any(item[0] not in ("class", "mirror") for item in owners):
                 return None
             for item in owners:
                 for method_name in names:
@@ -780,6 +1356,13 @@ def static_targets(tree):
 
 
 def requirement(label):
-    """The operation requirement of a mapped target label, as ``_ayu_operations`` groups."""
+    """The operation requirement of a mapped target label, as ``_ayu_operations`` groups.
+
+    A label that carries what its callback does outside the target's contract needs the reserved
+    ``hooks.java_method``: no point serves that hook.
+    """
+    if ": " in label:
+        return (("hooks.java_method",),)
     class_name, _, method = label.rpartition(".")
-    return tuple(dict.fromkeys((target.point.operation,) for target in TARGETS[(class_name, method)]))
+    return tuple(dict.fromkeys((target.point.operation,) for target in TARGETS[(class_name, method)]
+                               if target.point.operation is not None))

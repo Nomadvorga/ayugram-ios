@@ -1132,7 +1132,8 @@ extension ChatControllerImpl {
                             shouldOpenScheduledMessages = true
                         }
                         
-                        signal = enqueueMessages(account: strongSelf.context.account, peerId: peerId, messages: transformedMessages)
+                        // MARK: AyuGram — typed messages pass the plugins' send hooks here; this path does not go through sendMessages(_:).
+                        signal = strongSelf.ayuEnqueueMessagesThroughPluginSendHooks(peerId: peerId, messages: transformedMessages)
                     }
                     
                     let _ = (signal

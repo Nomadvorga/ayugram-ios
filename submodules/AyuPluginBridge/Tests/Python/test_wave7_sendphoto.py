@@ -79,6 +79,7 @@ class GeneratePhotoSizesTests(unittest.TestCase):
         photo = self._generate(host)
         self.assertIsInstance(photo, TLRPC.TL_photo)
         self.assertEqual((photo.date, photo.file_reference, len(photo.sizes)), (1700000000, b"", 2))
+        self.assertEqual((photo.sizes.size(), photo.sizes.get(0).type), (2, "s"), "an ArrayList, as on Android")
         thumb, big = photo.sizes
         self.assertEqual([(s.type, s.w, s.h, s.size) for s in (thumb, big)], [("s", 90, 45, 1055), ("y", 1280, 640, 1080)])
         self.assertEqual(host.encoded, [("-2147483648_-210000.jpg", 90, 45, 55), ("-2147483648_-210001.jpg", 1280, 640, 80)])

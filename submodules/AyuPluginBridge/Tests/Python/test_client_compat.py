@@ -153,6 +153,13 @@ class ClientCompatTests(unittest.TestCase):
                                  lambda name=name: getattr(account_client, name)()):
                     if name in ("get_user_config", "get_messages_controller"):
                         self.assertEqual(function(), {"account": 6})
+                    elif name == "get_media_data_controller":
+                        # A Python-local class since it serves the sticker-set cache; preflight still gates the helper.
+                        before = len(self.host.client_requests)
+                        controller = function()
+                        self.assertEqual((type(controller).__name__, controller.currentAccount), ("MediaDataController", 6))
+                        self.assertEqual(len(self.host.client_requests), before)
+                        continue
                     else:
                         with self.assertRaisesRegex(bridge.BridgeError, "UNSUPPORTED_API"):
                             function()
@@ -233,7 +240,9 @@ class ClientCompatTests(unittest.TestCase):
             with self.assertRaisesRegex(bridge.BridgeError, "UNSUPPORTED_API"):
                 client.send_request({}, lambda result, error: None, account=1)
             self.assertEqual(self.scope.callbacks, before)
-            with self.assertRaises(TypeError):
+            # A delegate that is not callable is no reason to keep the request back (Android sends it), so
+            # it fails for the same reason and leaves nothing behind either.
+            with self.assertRaisesRegex(bridge.BridgeError, "UNSUPPORTED_API"):
                 client.send_request({}, None, account=1)
             self.assertEqual(self.scope.callbacks, before)
 

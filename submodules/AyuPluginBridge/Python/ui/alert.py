@@ -3,11 +3,19 @@
 The builder is a local descriptor; each ``show`` of a dialog that is not on
 screen performs one ``ui.present``. The host draws a system alert, so dim,
 blur, button colour key, resources provider and custom view height have no
-visual effect, and a button marked red keeps its default colour (logged once
-per plugin generation). What the host cannot present or report raises
-``UNSUPPORTED_API``: item icons, top images and animations, clickable message
-links, back-button listeners, a cancel listener on a custom-view dialog, and
-changing an alert that is already on screen.
+visual effect, a button marked red keeps its default colour, and the picture
+Android draws above the title (``set_top_image``, ``set_top_drawable``,
+``set_top_animation``) is left out: the dialog is shown with its texts and
+buttons, and each missing decoration is logged once per plugin generation.
+What the host cannot present or report raises ``UNSUPPORTED_API``: item icons,
+clickable message links, back-button listeners, and changing the cancel policy
+of an alert that is on screen.
+
+The builder's setters only fill fields of the dialog object, on Android too.
+Called for a dialog that is on screen they are stored and nothing is redrawn
+(Android has built the dialog's views by then); the stored description is what
+a later ``show`` presents. The dialog's own ``setTitle``/``setMessage`` do
+redraw on Android, and the Java facade refuses them for an alert on screen.
 
 The progress styles are host dialogs without buttons. ``ALERT_TYPE_SPINNER``
 draws only the spinner, as Android does; a touch asks "stop loading?" and
@@ -15,19 +23,25 @@ Stop runs the cancel listener. ``ALERT_TYPE_LOADING`` draws title, message,
 buttons and a progress line that ``set_progress`` moves while it is on screen;
 a tap outside cancels it while it is cancelable.
 
-The host calls back for the buttons and items the plugin set. It does not
-call back when the user closes a dialog another way (the Cancel button the
-host adds to a cancelable alert without a negative button, a tap outside a
-custom-view dialog), but its owned dialog answers ``isShowing``. The builder
-asks before it relies on the dialog being on screen, so such a dismissal is
-noticed, and the dismiss listener runs, the next time the plugin uses the
-builder or its dialog; it cannot be told apart from any other dismissal.
+The host calls back for the buttons and items the plugin set. When the user
+cancels a dialog (a tap outside a cancelable custom-view dialog, the Cancel
+button the host adds to a cancelable alert without a negative button) it calls
+``on_cancel``, which the builder sends whenever a cancel or a dismiss listener
+is set: the cancel listener runs, then the dismiss listener, as Android's
+``Dialog.cancel()`` does. Without either listener nothing is reported; the
+owned dialog answers ``isShowing``, and the builder asks before it relies on
+the dialog being on screen, so the dismissal is noticed the next time the
+plugin uses the builder or its dialog.
 
 Android releases the Java dialog after a dismissal and logs instead of showing
 it once that object is collected. The builder here keeps its description, so
 ``show`` after a dismissal presents the dialog again.
 """
+import _ayu_javalib
 from ayu_bridge import BridgeError, RemoteObject, UnsupportedAPI, runtime
+
+# The most rows ``set_items`` takes: ``AyuPluginApplicationBridge.maximumAlertItems`` of the host.
+MAX_ITEMS = 256
 
 
 def _log(message):
@@ -100,6 +114,7 @@ class AlertDialogBuilder:
 
     def __init__(self, context, progress_style=ALERT_TYPE_MESSAGE, resources_provider=None):
         self._scope = runtime.require()
+        progress_style = _ayu_javalib.unbox(progress_style)
         if type(progress_style) is not int:
             raise TypeError("Progress style must be an int")
         if progress_style not in (self.ALERT_TYPE_MESSAGE, self.ALERT_TYPE_LOADING, self.ALERT_TYPE_SPINNER):
@@ -125,10 +140,12 @@ class AlertDialogBuilder:
         return self._context
 
     def _set(self, key, value):
+        """Android's builder setter: a field of the dialog object, drawn by the next ``show`` that builds it.
+
+        For a dialog on screen the value is stored and nothing is redrawn, as on Android, where the
+        dialog's views already exist (``AlertDialog.Builder.setMessage`` is ``alertDialog.message = ...``).
+        """
         runtime.require(self._scope)
-        # Android's spinner dialog draws none of its texts, buttons or views.
-        if self._progress_style != self.ALERT_TYPE_SPINNER and self._on_screen():
-            raise UnsupportedAPI("Changing a dialog that is on screen requires a native adapter")
         if value is None:
             self.config.pop(key, None)
         else:
@@ -146,6 +163,13 @@ class AlertDialogBuilder:
         if clickable:
             raise UnsupportedAPI("Clickable dialog message links require a native adapter")
         return self
+
+    def _live_change(self):
+        """Before a change Android redraws on a visible dialog (``AlertDialog.setTitle``/``setMessage``): the host's alert cannot."""
+        runtime.require(self._scope)
+        # Android's spinner dialog draws none of its texts, buttons or views.
+        if self._progress_style != self.ALERT_TYPE_SPINNER and self._on_screen():
+            raise UnsupportedAPI("Changing a dialog that is on screen requires a native adapter")
 
     def _on_screen(self):
         """Whether the dialog is on screen, noticing a dismissal the host did not call back for."""
@@ -215,6 +239,7 @@ class AlertDialogBuilder:
         missing styling is logged once per plugin generation.
         """
         scope = runtime.require(self._scope)
+        button_type = _ayu_javalib.unbox(button_type)
         if type(button_type) is not int:
             raise TypeError("Button type must be an int")
         if not -2 ** 31 <= button_type < 2 ** 31:
@@ -245,8 +270,10 @@ class AlertDialogBuilder:
         if icons:
             raise UnsupportedAPI("Android item icons require a native adapter")
         labels = [_text(item) for item in items]
-        if not 1 <= len(labels) <= 32 or not all(labels):
-            raise ValueError("Dialog items must contain 1 to 32 nonempty labels")
+        # Android's list has no limit (a ScrollView of rows). The bound is the host's
+        # (``AyuPluginApplicationBridge.maximumAlertItems``): the alert's rows scroll.
+        if not 1 <= len(labels) <= MAX_ITEMS or not all(labels):
+            raise ValueError(f"Dialog items must contain 1 to {MAX_ITEMS} nonempty labels")
         return self._set("items", {"labels": labels, "on_click": self._listener(listener, "ItemsClickListener")})
 
     def set_on_dismiss_listener(self, listener=None):
@@ -295,17 +322,27 @@ class AlertDialogBuilder:
             raise UnsupportedAPI("Changing a dialog that is on screen requires a native adapter")
         self._can_cancel = bool(value)
 
+    def _undrawn(self, what):
+        """A decoration above the title that the host's system alert has no place for.
+
+        Accepted so that the dialog is still shown with its texts and buttons; what is missing is
+        logged once per plugin generation.
+        """
+        scope = runtime.require(self._scope)
+        logged = scope.__dict__.setdefault("_ayu_alert_undrawn", set())
+        if what not in logged:
+            logged.add(what)
+            _log(f"AlertDialogBuilder: the {what} is not drawn on iOS; the dialog is shown without it.")
+        return self
+
     def set_top_image(self, res_id, background_color):
-        runtime.require(self._scope)
-        raise UnsupportedAPI("Dialog top images require a native adapter")
+        return self._undrawn("top image")
 
     def set_top_drawable(self, drawable, background_color):
-        runtime.require(self._scope)
-        raise UnsupportedAPI("Dialog top images require a native adapter")
+        return self._undrawn("top image")
 
     def set_top_animation(self, res_id, size, auto_repeat, background_color, layer_colors=None):
-        runtime.require(self._scope)
-        raise UnsupportedAPI("Dialog top animations require a native adapter")
+        return self._undrawn("top animation")
 
     def set_top_animation_is_new(self, is_new):
         runtime.require(self._scope)
@@ -349,10 +386,10 @@ class AlertDialogBuilder:
             if "view" in config or "items" in config:
                 raise UnsupportedAPI("A loading dialog with items or a custom view requires a native adapter")
             config.update(progress=self._PROGRESS_KIND, value=self._progress, on_cancel=self._cancelled)
-        elif self._on_cancel is not None:
-            if "view" in config:
-                raise UnsupportedAPI("A cancel listener on a custom-view dialog requires a native adapter")
-            # Reported when the user takes the Cancel button the host adds to a cancelable alert.
+        elif self._on_cancel is not None or self._on_dismiss is not None:
+            # Android's cancel: the user's own way out of a cancelable dialog (back, a touch outside). Here it is
+            # the tap outside a custom-view dialog and the Cancel button the host adds to a cancelable alert
+            # without a negative button. The cancel listener runs, then the dismiss listener, as on Android.
             config["on_cancel"] = self._cancelled
         if config.get("progress") != "spinner" and not self._effective_cancelable():
             config["cancelable"] = False
@@ -393,6 +430,7 @@ class AlertDialogBuilder:
         if self._alert_dialog is None:
             _log("AlertDialogBuilder: set_progress called before dialog is created.")
         elif self._progress_style == self.ALERT_TYPE_LOADING:
+            progress = _ayu_javalib.unbox(progress)
             if type(progress) is not int or not -2 ** 31 <= progress < 2 ** 31:
                 raise TypeError("Progress must be a Java int")
             self._progress = progress

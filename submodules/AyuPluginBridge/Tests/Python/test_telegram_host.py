@@ -126,6 +126,21 @@ class RequestTests(TelegramCase):
         with self.assertRaises(bridge.BridgeError):
             self.fire(scope, sent["callback"], None, None)
 
+    def test_a_request_delegate_is_accepted_where_a_callback_is(self):
+        # Android wraps the callback in a RequestCallback itself, and a delegate is callable there.
+        scope = self.load()
+        self.host.results["telegram.request"] = 9
+        seen = []
+        with bridge.runtime.context(scope):
+            delegate = client.RequestCallback(lambda response, error: seen.append((response, error)))
+            self.assertTrue(callable(delegate))
+            self.assertEqual(client.send_request(R.TL_help_getConfig(), delegate), 9)
+        sent = self.host.last("telegram.request")
+        failure = R.TL_error()
+        failure.code, failure.text = 420, "FLOOD_WAIT_3"
+        self.fire(scope, sent["callback"], None, failure.to_bridge())
+        self.assertEqual([(response, error.text) for response, error in seen], [(None, "FLOOD_WAIT_3")])
+
     def test_errors_cancellation_and_invalid_requests(self):
         scope = self.load()
         self.host.results["telegram.request"] = 8
@@ -311,10 +326,12 @@ class HookTests(TelegramCase):
             params = messenger.SendMessageParams._ayu_from_wire({"peer": 5, "message": "x", "path": "/a"}, 0)
             self.assertEqual((params.entities, params.notify, params.path, params.scheduleDate), (None, True, "/a", 0))
             # Android has these fields, the hook contract does not: no default is invented for them.
-            for read in (lambda: params.replyMarkup, lambda: getattr(params, "webPage", None), lambda: hasattr(params, "ttl")):
+            for read in (lambda: params.replyMarkup, lambda: getattr(params, "poll", None), lambda: hasattr(params, "ttl")):
                 with self.assertRaises(bridge.UnsupportedAPI) as caught:
                     read()
                 self.assertNotIsInstance(caught.exception, AttributeError)
+            # The link preview is part of the contract: a message without a loaded one has none.
+            self.assertEqual((params.webPage, params.mediaWebPage), (None, None))
             self.assertFalse(hasattr(params, "caption_entities"))
             params.message = "y"
             self.assertEqual(params._ayu_to_wire()["message"], "y")
@@ -362,7 +379,7 @@ class ReflectionTests(TelegramCase):
                          lambda: hook_utils.set_static_private_field(R, "LAYER", 1),
                          lambda: hook_utils.get_method(R.TL_message, "readParams"),
                          lambda: hook_utils.get_constructor(messenger.MessageObject),
-                         lambda: hook_utils.find_class("org.telegram.ui.Cells.ChatMessageCell")):
+                         lambda: hook_utils.find_class("org.telegram.ui.Cells.DialogCell")):
                 with self.subTest(call=call), self.assertRaises(bridge.UnsupportedAPI):
                     call()
 
@@ -755,14 +772,28 @@ class PreflightTests(TelegramCase):
                  "        self.getPhoto()\n    def getPhoto(self):\n        return None\n")
         expected = [("OPERATION", "hooks.java_method (zwylib.HookUtils.hook_before)"),
                     ("OPERATION", "hooks.java_method (zwylib.hook_max_args_method)"),
-                    ("OPERATION", "sdk.unprovided_member (getDecorView())"),
-                    ("OPERATION", "sdk.unprovided_member (getWindow())"),
                     ("OPERATION", "sdk.unprovided_member (smoothScrollBy())"),
                     ("OPERATION", "telegram.files.path (get_file_loader())"),
-                    ("OPERATION", "telegram.request (zwylib.Requests.send)")]
+                    ("OPERATION", "telegram.request (zwylib.Requests.send)"),
+                    ("OPERATION", "window.decor (getDecorView())"),
+                    ("OPERATION", "window.decor (getWindow())")]
         self.assertEqual(self.blockers(text)[1], expected)
         self.host.capabilities["operations"] += OPERATIONS
-        self.assertEqual(self.blockers(text)[1], expected[:5])
+        self.assertEqual(self.blockers(text)[1], expected[:3] + expected[5:])
+
+    def test_a_font_variation_needs_the_host_operation(self):
+        self.assertEqual(_ayu_operations.requirements([], ["set_variation_by_name", "set_variation_by_axes"]),
+                         {"set_variation_by_axes()": [["sdk.unprovided_member"]], "set_variation_by_name()": [["image.font.vary"]]})
+        self.assertIn("image.font.vary", __import__("_ayu_images").OPERATIONS)
+
+    def test_the_view_the_user_types_in_is_not_reachable(self):
+        # A plugin that watches the app's focused view for typing would otherwise load and stay silent.
+        text = harness.source(
+            "focus", imports="from client_utils import get_last_fragment\n",
+            body="    def on_plugin_load(self):\n        fragment = get_last_fragment()\n"
+                 "        self.views = [fragment.getParentActivity().getCurrentFocus(), self.root.findFocus()]\n")
+        self.assertEqual([item for item in self.blockers(text)[1] if "unprovided" in item[1]],
+                         [("OPERATION", "sdk.unprovided_member (findFocus())"), ("OPERATION", "sdk.unprovided_member (getCurrentFocus())")])
         # Importing the classes needs nothing; every member that reaches the host is in the table.
         unused = harness.source("unused", imports="from zwylib import HookUtils, Requests\n")
         self.assertEqual(self.blockers(unused)[1], [])

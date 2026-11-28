@@ -728,6 +728,8 @@ public struct AyuPluginImportPreview: Sendable {
         }.value }
         catch { throw Failure.storage }
         self.defaults.removeObject(forKey: "AyuPluginBridge.v1." + id)
+        // What the plugin's web views stored (cookies, DOM storage, caches) goes with it.
+        AyuBridgeWebView.removeWebsiteData(owner: id)
         self.plugins.removeAll { $0.id == id }; self.changed()
     }
 

@@ -204,9 +204,13 @@ extension AyuPluginService {
         }) {
             navigation.pushViewController(controller, animated: true)
         } else {
-            let navigation = UINavigationController(rootViewController: controller)
+            let navigation = AyuPluginScreenNavigationController(rootViewController: controller)
             navigation.overrideUserInterfaceStyle = presenter.overrideUserInterfaceStyle
             presenter.present(navigation, animated: true)
         }
     }
+}
+
+extension AyuPluginRegistryHostProvider: AyuPluginOverlayHost {
+    @MainActor func bridgeOverlayParent(pluginID: String) -> UIView? { (self.base as? AyuPluginOverlayHost)?.bridgeOverlayParent(pluginID: pluginID) }
 }

@@ -62,6 +62,7 @@ image-service operation set; see `Python/_ayu_images.py` and
 | `image.draw` | Draw a bounded list of validated commands into an owned image. Java `Paint`/`Path` values are resolved as typed, owned references. |
 | `image.font.load` | Load a bounded system or app-accessible font and return its metrics and an owned handle. |
 | `image.font.measure` | Measure bounded text with an owned font and optional bounded stroke width. |
+| `image.font.vary` | Derive a named instance of an owned variable font as a new owned handle. |
 
 The Pillow and Android facades expose only the subsets backed by these operations. Unsupported
 Pillow methods and Android drawing APIs raise an explicit unsupported-API error; a clean

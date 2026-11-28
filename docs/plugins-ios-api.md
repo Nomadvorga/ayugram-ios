@@ -219,9 +219,13 @@ byte-tested.
 
 ## Web content (SandBox-class)
 
-Web-content support is limited to the documented exact-source SandBox adapter;
-it is not a general Android WebView facade for arbitrary plugins. Native
-animation, navigation and source-hash requirements are specific to that route.
+The exact-source SandBox adapter keeps its own native route. For every other
+plugin `android.webkit.WebView` is a host view over `WKWebView` with
+`WebSettings`, `WebViewClient`, `ValueCallback`, `evaluateJavascript` and
+`addJavascriptInterface`; pages load from `https`, `about:blank` or a string the
+plugin passes, in a website data store of the plugin alone. What is served,
+refused and bounded is specified under "Web views" in
+`submodules/AyuPluginBridge/Python/protocol.md`. Nothing of it has run on a device.
 
 ## Explicit unsupported list
 

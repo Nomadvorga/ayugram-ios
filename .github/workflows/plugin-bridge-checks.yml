@@ -2,7 +2,7 @@ name: Plugin bridge checks
 
 on:
   push:
-    branches: [plugins-test]
+    branches: [master, plugins-test]
     paths:
       - 'submodules/AyuPluginBridge/**'
       - 'tools/plugin_inspector/**'

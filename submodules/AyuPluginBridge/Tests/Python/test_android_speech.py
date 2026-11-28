@@ -164,7 +164,7 @@ class SpeechWiringTests(unittest.TestCase):
         self.assertIn(f"             {names},\n", host)
         composite = (root / "Integration/AyuPluginMenuBridge.swift").read_text(encoding="utf-8")
         composite = composite[composite.index("public final class AyuPluginMenuHostProvider"):]
-        self.assertIn("+ self.speech.capabilities }", composite)
+        self.assertIn("+ self.speech.capabilities ", composite)
         self.assertIn('if operation.hasPrefix("speech.") { return try self.speech.prepareCall(', composite)
         self.assertIn("self.speech.detach(pluginID: pluginID)", composite)
         self.assertEqual(speech._MAX_INPUT, int(re.search(r"static let maximumTextUnits = (\d+)", provider).group(1)))

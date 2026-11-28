@@ -343,7 +343,7 @@ import UIKit
     func testAndroidUtilitiesRunOnUIThreadSchedulesOwnedRunnable() async throws {
         let provider = AyuPluginApplicationBridge()
         let delivered = XCTestExpectation(description: "AndroidUtilities runnable callbacks")
-        delivered.expectedFulfillmentCount = 2
+        delivered.expectedFulfillmentCount = 3
         delivered.assertForOverFulfill = true
         let host = self.host(provider, registry: try provider.classRegistry(), callback: { owner, callbackID, arguments in
             XCTAssertEqual(owner, "alpha")
@@ -371,8 +371,19 @@ import UIKit
         XCTAssertEqual(immediate["result"], .null)
         let delayed = try await self.invoke(host, utilities, "runOnUIThread", args: [runnable["result"], .integer(5)])
         XCTAssertEqual(delayed["result"], .null)
+        // Chaquopy takes a Python callable for a single-method interface; the SDK sends it as a callback reference.
+        let callable: AyuBridgeValue = .object(["$callback": .string("android-utilities-run")])
+        let direct = try await self.invoke(host, utilities, "runOnUIThread", args: [callable])
+        XCTAssertEqual(direct["result"], .null, "\(direct)")
         let waitResult = await XCTWaiter.fulfillment(of: [delivered], timeout: 1.0)
         XCTAssertEqual(waitResult, .completed)
+
+        let listener = try await self.call(host, "java.proxy", [
+            "interfaces": .array([.string("android.view.View$OnClickListener")]),
+            "callbacks": .object(["onClick": .object(["$callback": .string("android-utilities-click")])])
+        ])
+        let wrongInterface = try await self.invoke(host, utilities, "runOnUIThread", args: [listener["result"]])
+        XCTAssertNotEqual(wrongInterface["error"], .null)
 
         let unsupportedCancellation = try await self.invoke(host, utilities, "cancelRunOnUIThread", args: [runnable["result"]])
         XCTAssertEqual(unsupportedCancellation["error"]["code"], .string("UNSUPPORTED_API"))
@@ -538,7 +549,9 @@ import UIKit
         XCTAssertEqual(codes, Array(repeating: "INVALID_ARGUMENTS", count: 6) + ["RESOURCE_LIMIT"])
     }
 
-    func testCustomDialogBulletinRejectsFragmentAndUnimplementedOptions() async throws {
+    /// A bulletin is the application provider's whether or not a dialog of the plugin is on screen: it is drawn over
+    /// the topmost dialog with its fragment, duration and button, as anywhere else. (Needs a window scene.)
+    func testABulletinOverACustomDialogTakesItsFragmentDurationAndButton() async throws {
         let provider = AyuPluginApplicationBridge()
         provider.updateAccounts([AyuPluginAccountSnapshot(index: 0, identity: UUID(), userID: 12)], selected: 0)
         let screen = AyuPluginScreenSnapshot(identity: UUID(), accountIndex: 0)
@@ -557,13 +570,18 @@ import UIKit
         XCTAssertEqual(customViewDialog["error"]["code"], .string("UNSUPPORTED_API"))
         await self.flushMain()
         let extras: [[String: AyuBridgeValue]] = [["fragment": fragment["result"]], ["duration_ms": .integer(5000)],
-                      ["button": .object(["text": .string("Run"), "on_click": .null])], ["icon": .integer(7)]]
+                      ["button": .object(["text": .string("Run"), "on_click": .null])]]
         for extra in extras {
             var config: [String: AyuBridgeValue] = ["style": .string("simple"), "text": .string("Synthetic")]
             config.merge(extra) { _, new in new }
-            let rejected = try await self.call(host, "ui.present", ["kind": .string("bulletin"), "config": .object(config)])
-            XCTAssertEqual(rejected["error"]["code"], .string("UNSUPPORTED_API"))
+            let shown = try await self.call(host, "ui.present", ["kind": .string("bulletin"), "config": .object(config)])
+            XCTAssertEqual(shown["error"], .null, "\(shown)")
+            await self.flushMain()
         }
+        // An icon the host has no picture for is refused, with or without a dialog.
+        let unknownIcon = try await self.call(host, "ui.present", ["kind": .string("bulletin"), "config": .object([
+            "style": .string("simple"), "text": .string("Synthetic"), "icon": .integer(7)])])
+        XCTAssertNotEqual(unknownIcon["error"], .null)
         let plain = try await self.call(host, "ui.present", ["kind": .string("bulletin"), "config": .object([
             "style": .string("simple"), "text": .string("Dialog feedback"), "fragment": .null
         ])])
@@ -778,6 +796,31 @@ import UIKit
         XCTAssertEqual(stillFirst["result"], .integer(first.userID))
     }
 
+    func testIsPremiumFollowsTheAccountsOwnUser() async throws {
+        let provider = AyuPluginApplicationBridge()
+        let identity = UUID(), other = UUID()
+        // Android answers false while it has no current user; a snapshot without the flag is that state.
+        provider.updateAccounts([AyuPluginAccountSnapshot(index: 0, identity: identity, userID: 12),
+                                 AyuPluginAccountSnapshot(index: 1, identity: other, userID: 13, firstName: "Paid", isPremium: true)], selected: 0)
+        let host = self.host(provider, registry: try provider.classRegistry())
+        try await self.authorize(host)
+        let config = try await self.client(host, "get_user_config")
+        let unknown = try await self.invoke(host, config["result"], "isPremium")
+        XCTAssertEqual(unknown["result"], .bool(false))
+        let paid = try await self.client(host, "get_user_config", kwargs: ["account": .integer(1)])
+        let premium = try await self.invoke(host, paid["result"], "isPremium")
+        XCTAssertEqual(premium["result"], .bool(true))
+        let wrong = try await self.invoke(host, paid["result"], "isPremium", args: [.bool(true)])
+        XCTAssertEqual(wrong["error"]["code"], .string("INVALID_ARGUMENTS"))
+        // The same handle reads the account's current state: the user subscribed, the other one lapsed.
+        provider.updateAccounts([AyuPluginAccountSnapshot(index: 0, identity: identity, userID: 12, firstName: "Now", isPremium: true),
+                                 AyuPluginAccountSnapshot(index: 1, identity: other, userID: 13, firstName: "Paid")], selected: 0)
+        let subscribed = try await self.invoke(host, config["result"], "isPremium")
+        XCTAssertEqual(subscribed["result"], .bool(true))
+        let lapsed = try await self.invoke(host, paid["result"], "isPremium")
+        XCTAssertEqual(lapsed["result"], .bool(false))
+    }
+
     func testLogoutSlotIdentityAndPluginOwnershipRejectOldConfig() async throws {
         let provider = AyuPluginApplicationBridge()
         provider.updateAccounts([AyuPluginAccountSnapshot(index: 3, identity: UUID(), userID: 11)], selected: 3)
@@ -936,7 +979,10 @@ import UIKit
         let fragment = try await self.client(host, "get_last_fragment")
         let context = try await self.invoke(host, fragment["result"], "getContext")
         let resources = try await self.invoke(host, context["result"], "getResources")
-        let metrics = try await self.invoke(host, resources["result"], "getDisplayMetrics")
+        // `getDisplayMetrics()` is not the host's: the SDK fills its own `DisplayMetrics` from `window.metrics`.
+        let hostMetrics = try await self.invoke(host, resources["result"], "getDisplayMetrics")
+        XCTAssertEqual(hostMetrics["error"]["code"], .string("UNSUPPORTED_API"))
+        let metrics = try await self.call(host, "window.metrics", [:])
         let configuration = try await self.invoke(host, resources["result"], "getConfiguration")
         XCTAssertEqual(configuration["result"]["$class"], .string("android.content.res.Configuration"))
         let orientation = try await self.call(host, "java.get_field", ["target": configuration["result"], "name": .string("orientation")])
@@ -955,19 +1001,22 @@ import UIKit
         }
         let orientationWrite = try await self.call(host, "java.set_field", ["target": configuration["result"], "name": .string("orientation"), "value": .integer(2)])
         XCTAssertEqual(orientationWrite["error"]["code"], .string("UNSUPPORTED_API"))
-        let density = try await self.call(host, "java.get_field", ["target": metrics["result"], "name": .string("density")])
-        XCTAssertEqual(density["result"].number, Double(window.screen.scale))
-        let typedValue: AyuBridgeValue = .object(["class_name": .string("android.util.TypedValue")])
-        let pixels = try await self.invoke(host, typedValue, "applyDimension", args: [.integer(1), .number(12), metrics["result"]])
-        XCTAssertEqual(pixels["result"].number, 12 * Double(window.screen.scale))
-        let densityIndependentPixels = try await self.invoke(host, typedValue, "applyDimension", args: [.integer(0), .number(12), metrics["result"]])
-        XCTAssertEqual(densityIndependentPixels["result"].number, 12)
-        let scaledPixels = try await self.invoke(host, typedValue, "applyDimension", args: [.integer(2), .number(12), metrics["result"]])
-        XCTAssertEqual(scaledPixels["result"].number, 12 * Double(window.screen.scale))
-        let unsupportedUnit = try await self.invoke(host, typedValue, "applyDimension", args: [.integer(3), .number(12), metrics["result"]])
-        XCTAssertEqual(unsupportedUnit["error"]["code"], .string("UNSUPPORTED_API"))
-        let invalidMetrics = try await self.invoke(host, typedValue, "applyDimension", args: [.integer(1), .number(12), .null])
-        XCTAssertNotNil(invalidMetrics["error"]["code"].string)
+        // One unit model: the window in points at a density of 1, whatever `window.screen.scale` is,
+        // and the configuration states the same numbers in dp.
+        XCTAssertEqual(metrics["result"]["density"].number, 1)
+        XCTAssertEqual(metrics["result"]["width"], .integer(320))
+        XCTAssertEqual(metrics["result"]["height"], .integer(640))
+        let insets = (metrics["result"]["insets"].array ?? []).compactMap(\.integer)
+        XCTAssertEqual(insets.count, 4)
+        for (name, expected) in [("screenWidthDp", Int64(320)), ("screenHeightDp", 640 - insets[1] - insets[3]), ("densityDpi", 160)] {
+            let value = try await self.call(host, "java.get_field", ["target": configuration["result"], "name": .string(name)])
+            XCTAssertEqual(value["result"], .integer(expected), name)
+        }
+        let fontScale = try await self.call(host, "java.get_field", ["target": configuration["result"], "name": .string("fontScale")])
+        XCTAssertEqual(fontScale["result"].number, metrics["result"]["font_scale"].number)
+        // `TypedValue` and `DisplayMetrics` are Python-local classes; the host declares neither.
+        let registry = try provider.classRegistry()
+        for name in ["android.util.TypedValue", "android.util.DisplayMetrics"] { XCTAssertNil(registry.adapters[name], name) }
         // Theme colours come from the bound presentation theme, not from the window's traits.
         provider.presentation.bind(palette: { AyuPluginThemePalette(isDark: true, isNight: false, colors: [.listItemBackground: 0xFFFF_FFFF]) }, language: nil)
         let theme: AyuBridgeValue = .object(["class_name": .string("org.telegram.ui.ActionBar.Theme")])
@@ -980,7 +1029,7 @@ import UIKit
         XCTAssertEqual(staleConfiguration["error"]["code"], .string("SCREEN_UNAVAILABLE"))
         let expiredConfiguration = try await self.call(host, "java.get_field", ["target": configuration["result"], "name": .string("orientation")])
         XCTAssertEqual(expiredConfiguration["error"]["code"], .string("SCREEN_UNAVAILABLE"))
-        let staleMetrics = try await self.invoke(host, typedValue, "applyDimension", args: [.integer(1), .number(12), metrics["result"]])
+        let staleMetrics = try await self.call(host, "window.metrics", [:])
         XCTAssertEqual(staleMetrics["error"]["code"], .string("SCREEN_UNAVAILABLE"))
     }
 

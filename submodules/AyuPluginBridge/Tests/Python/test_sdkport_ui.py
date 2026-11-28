@@ -99,8 +99,8 @@ class AlertTests(Case):
             created.set_cancelable(True)
             with self.assertRaises(bridge.UnsupportedAPI):
                 created.set_canceled_on_touch_outside(True)
-            with self.assertRaises(bridge.UnsupportedAPI):
-                created.set_title("changed on screen")
+            # A builder setter on a visible dialog only fills the field, as Android's does: nothing is redrawn.
+            self.assertIs(created.set_title("stored, not redrawn"), created)
         first, second = self.host.presented()
         self.assertNotIn("cancelable", first)
         self.assertIs(second["cancelable"], False)
@@ -164,9 +164,10 @@ class AlertTests(Case):
             builder.set_on_dismiss_listener(lambda dialog: events.append("dismiss")).show()
             self.assertIs(builder.show(), builder)
             self.assertEqual(len(self.host.presented()), 1)
-            # The user closes it with the host's own Cancel button: no callback reaches Python.
+            # The dialog leaves the screen without a callback reaching Python (the application locked).
+            # Two callbacks are registered: the button and, for the dismiss listener, the user's cancel.
             self.host.showing.clear()
-            self.assertEqual((events, len(scope.callbacks)), ([], 1))
+            self.assertEqual((events, len(scope.callbacks)), ([], 2))
             self.assertFalse(builder.get_dialog().isShowing())
             self.assertEqual((events, scope.callbacks), (["dismiss"], {}))
             # Nothing is stuck: setters work again and show() presents a second time.
@@ -211,8 +212,6 @@ class AlertTests(Case):
             builder = AlertDialogBuilder(None, 0, object()).set_title(None).set_view(view, 300)
             builder.set_positive_button("OK").set_dim_enabled(False).set_blurred_background(True).show()
             for call in (lambda: AlertDialogBuilder(None, 1),
-                         lambda: AlertDialogBuilder(None).set_top_image(1, 0),
-                         lambda: AlertDialogBuilder(None).set_top_animation(1, 1, True, 0),
                          lambda: AlertDialogBuilder(None).set_message_text_view_clickable(True),
                          lambda: AlertDialogBuilder(None).set_view("not a view"),
                          lambda: builder.get_button(AlertDialogBuilder.BUTTON_POSITIVE),

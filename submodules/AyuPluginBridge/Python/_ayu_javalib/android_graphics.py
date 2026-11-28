@@ -937,10 +937,6 @@ HOST_MEMBERS = {
     "android.view.Gravity": {
         "FILL": 119, "FILL_VERTICAL": 112, "FILL_HORIZONTAL": 7, "CLIP_VERTICAL": 128, "CLIP_HORIZONTAL": 8,
     },
-    "android.view.MotionEvent": {
-        "ACTION_OUTSIDE": 4, "ACTION_POINTER_DOWN": 5, "ACTION_POINTER_UP": 6, "ACTION_MASK": 0xFF,
-        "ACTION_POINTER_INDEX_MASK": 0xFF00, "ACTION_POINTER_INDEX_SHIFT": 8,
-    },
     "android.view.HapticFeedbackConstants": {
         "VIRTUAL_KEY": 1, "KEYBOARD_TAP": 3, "CONTEXT_CLICK": 6, "KEYBOARD_PRESS": 3, "KEYBOARD_RELEASE": 7,
         "VIRTUAL_KEY_RELEASE": 8, "TEXT_HANDLE_MOVE": 9, "GESTURE_START": 12, "GESTURE_END": 13,

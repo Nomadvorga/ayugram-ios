@@ -180,8 +180,10 @@ class BuilderTests(DialogCase):
             self.assertFalse(plain.isShowing())
         config, = self.presented()
         self.assertEqual({key: config[key] if key in ("title", "message", "cancelable") else config[key]["text"]
-                          for key in config if key != "context"},
+                          for key in config if key not in ("context", "on_cancel")},
                          {"title": "T", "message": "M", "negative_button": "No", "cancelable": False})
+        # The facade always listens for the dismissal, so the user's own cancel is reported to it.
+        self.assertIn("$callback", config["on_cancel"])
         self.assertEqual(len(self.dismissed), 1)
 
     def test_what_the_host_alert_lacks_is_refused_or_logged_not_hidden(self):
@@ -233,7 +235,9 @@ class PreflightTests(DialogCase):
             "dialog.getButton(AlertDialog.BUTTON_POSITIVE)",
             "AlertDialog.Builder(ctx).setOnCancelListener(None)",
             "AlertDialog.Builder(ctx).show().getWindow()",
-        ]), [("MEMBER", DIALOG + "$Builder.setOnCancelListener"), ("MEMBER", DIALOG + ".getButton"),
+        ]), [# Any ``getWindow()`` also names the window operations, which this host lacks.
+             ("OPERATION", "window.decor (getWindow())"),
+             ("MEMBER", DIALOG + "$Builder.setOnCancelListener"), ("MEMBER", DIALOG + ".getButton"),
              ("MEMBER", DIALOG + ".getWindow")])
 
     def test_a_literal_progress_style_is_a_missing_constructor(self):

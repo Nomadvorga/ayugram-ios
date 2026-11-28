@@ -1424,6 +1424,11 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
                                         }
                                     }
                                     
+                                    // AyuGram plugins: a hook on Android's `ChatActivity.getMessageContent` may rewrite the copied text first.
+                                    // Without such a hook this stores the text at once, as before.
+                                    func storeMessageTextInPasteboard(_ text: String, entities: [MessageTextEntity]?) {
+                                        ayuPluginStoreCopiedMessageText(context: context, message: message, text: text, entities: entities)
+                                    }
                                     if let restrictedText = restrictedText {
                                         storeMessageTextInPasteboard(restrictedText, entities: nil)
                                     } else {

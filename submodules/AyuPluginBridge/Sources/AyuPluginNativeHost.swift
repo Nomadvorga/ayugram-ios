@@ -30,17 +30,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     }
     public typealias DeliverySink = @Sendable (Delivery) -> Void
     public typealias OwnerResolver = @Sendable () -> String?
-    private struct Remote {
-        let owner: String
-        let className: String
-        let kind: String
-        var fields: [String: AyuBridgeValue]
-        var arrayCost: ArrayCost? = nil
-    }
-    private struct ArrayCost {
-        let elements: Int
-        let encodedBytes: Int
-    }
+    private typealias Remote = AyuBridgeRemote
+    private typealias ArrayCost = AyuBridgeArrayCost
     private struct Session: @unchecked Sendable {
         let generation: UUID
         var backgroundOutlineProviderHandle: String? = nil
@@ -52,8 +43,39 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         var startedTimers: Set<String> = []
         var state: [String: AyuBridgeValue] = [:]
         var callbackIDs: Set<String> = []
+        /// Callback ids an object owns (a listener proxy's methods, a view's listener slot): registered while
+        /// a live object names them, forgotten by `collect` afterwards.
         var persistentCallbackIDs: Set<String> = []
+        /// What a dialog or sheet on screen keeps alive, by presentation token: its content view and its reference.
+        var presented: [String: [String]] = [:]
+        /// Objects an operation's result handed to an adapter or the provider, with the callbacks it resolved in
+        /// that operation: kept while one of those callbacks is registered, since it may be sent with them.
+        var companions: [String: [String]] = [:]
+        /// Objects and callbacks of deliveries that wait for the plugin: kept until the delivery ends.
+        var pinnedObjects: [String: Int] = [:]
+        var pinnedCallbacks: [String: Int] = [:]
+        /// Callbacks released while a delivery of theirs waits: forgotten when it ends.
+        var deferredForgets: Set<String> = []
+        /// End actions of animations that run: the id stays registered until the deadline (uptime nanoseconds).
+        var timedCallbacks: [String: UInt64] = [:]
+        /// Object-owned callback ids an adapter or the provider resolved and has neither scheduled nor released.
+        var heldCallbacks: Set<String> = []
+        /// Callback ids that left the registry since the SDK last asked (`objects.sync`).
+        var forgottenCallbacks: [String] = []
+        /// References the SDK dropped since the last collection, and what the last complete collection left.
+        var releasedSinceCollection = 0
+        var objectsAfterCollection = 0
+        var viewsAfterCollection = 0
+        var callbacksAfterCollection = 0
     }
+    /// Seconds between a dialog's report that it left the screen and the release of what it held; tests shorten it.
+    var presentationGrace: Double = 1
+    /// The views of `owner` that exist on main; tests compare it with the table's count.
+    @MainActor func nativeViewCount(owner: String) -> Int { self.ui.viewCount(owner: owner) }
+    /// Worker-only: callbacks an adapter or the provider resolved in the operation being dispatched.
+    private var resolvedCallbacks: [String] = []
+    /// Worker-only: `Self.methods(for:)` of the view classes asked so far.
+    private var viewMethods: [String: Set<String>] = [:]
     private let worker = DispatchQueue(label: "AyuPluginBridge.native")
     private let workerKey = DispatchSpecificKey<Bool>()
     private let delivery = DispatchQueue(label: "AyuPluginBridge.callbacks")
@@ -69,12 +91,15 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private let callbackGate = AyuBridgeCallbackGate()
     private let images = AyuBridgeImageService()
     private var sessions: [String: Session] = [:]
-    private var objects: [String: Remote] = [:]
+    private var objects = AyuBridgeObjectTable()
     private var staticFieldHandles: [String: [String: String]] = [:]
     private var commands: UInt64 = 0
     private var queueNanoseconds: UInt64 = 0
     private lazy var ui: AyuBridgeUI = AyuBridgeUI(limit: self.limits.pendingUICommands, byteLimit: self.limits.pendingUIBytes, callback: { [weak self] owner, generation, callbackID, args in
         self?.enqueueCallback(owner: owner, generation: generation, callbackID: callbackID, arguments: args)
+    }, tracked: { [weak self] owner, generation, callbackID, args, completed in
+        guard let self else { completed(); return }
+        self.enqueueCallback(owner: owner, generation: generation, callbackID: callbackID, arguments: args, completed: completed)
     })
 
     /// `delivery` replaces `callback` for an embedding that queues callbacks and reports their outcome.
@@ -104,7 +129,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         return self.worker.sync {
             self.queueNanoseconds &+= DispatchTime.now().uptimeNanoseconds - received
             var id = AyuBridgeValue.null
-            defer { self.responseLimit = nil }
+            self.objects.beginRequest()
+            self.resolvedCallbacks.removeAll(keepingCapacity: true)
+            defer { self.responseLimit = nil; self.objects.endRequest() }
             do {
                 let data = Data(request.utf8)
                 try AyuBridgeJSONValidation.validate(data)
@@ -123,6 +150,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 if carriesTL { self.responseLimit = self.limits.telegramResponseBytes }
                 self.commands &+= 1
                 let result = try self.perform(owner: owner, operation: value.operation, arguments: value.arguments)
+                let response = AyuBridgeResponse(id: id, result: result, error: nil)
+                if let data = try? AyuBridgeJSON.encode(response.value), data.count <= self.responseLimit ?? self.limits.responseBytes, let text = String(data: data, encoding: .utf8) {
+                    // The SDK holds every object this answer names until it says otherwise (`objects.sync`).
+                    self.markHeld(result, owner: owner)
+                    return text
+                }
                 return self.encode(id: id, result: result)
             } catch let error as AyuBridgeFailure {
                 return self.encode(id: id, error: error)
@@ -158,7 +191,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             guard self.sessions[owner] == nil else { throw AyuBridgeFailure("invalid_state", "Plugin is already authorized") }
             guard self.sessions.count < self.limits.plugins else { throw AyuBridgeFailure("resource_limit", "Too many plugins") }
             if let requirements = arguments["operations"]?.array {
-                let known = Set(self.operations + AyuBridgeImageService.operations + self.provider.capabilities)
+                let known = Set(self.operations + AyuBridgeImageService.operations + self.windowOperations + self.audioOperations + self.provider.capabilities)
                 guard requirements.allSatisfy({ $0.string.map(known.contains) ?? false }) else { throw AyuBridgeFailure("unsupported_api", "Plugin requires an unsupported operation") }
             }
             if let requirements = arguments["requirements"]?.array, !requirements.isEmpty {
@@ -196,7 +229,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         case "plugin.deactivate":
             if let generation = session.sdkGeneration, arguments["generation"]?.string != generation { throw AyuBridgeFailure("callback_expired", "Stale plugin generation") }
             self.cleanup(owner: owner); return .null
-        case "host.metrics": return .object(["commands": .integer(Int64(clamping: self.commands)), "queue_nanoseconds": .integer(Int64(clamping: self.queueNanoseconds)), "objects": .integer(Int64(self.objects.values.filter { $0.owner == owner }.count))])
+        case "host.metrics": return .object(["commands": .integer(Int64(clamping: self.commands)), "queue_nanoseconds": .integer(Int64(clamping: self.queueNanoseconds)), "objects": .integer(Int64(self.objects.counts(owner: owner).objects)), "views": .integer(Int64(self.objects.counts(owner: owner).views)),
+            "callbacks": .integer(Int64(session.callbackIDs.count)), "held": .integer(Int64(self.objects.values.filter { $0.owner == owner && $0.held }.count))])
         case "state.get": return session.state[try self.text(arguments, "key")] ?? arguments["default"] ?? .null
         case "state.set":
             let key = try self.text(arguments, "key")
@@ -260,13 +294,13 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 }
                 if let constant = self.constants(for: remote.className)[name] { return .object(["kind": .string("field"), "value": constant]) }
                 if self.classRegistry.adapters[remote.className]?.staticFields[name] != nil {
-                    let snapshot = self.objects
+                    let snapshot = self.objects.mark()
                     do {
                         let value = try self.getField(owner: owner, arguments: arguments)
                         let member: AyuBridgeValue = .object(["kind": .string("field"), "value": value])
                         try self.validateAdapterResponse(member)
                         return member
-                    } catch { self.objects = snapshot; throw error }
+                    } catch { self.objects.rollback(to: snapshot); throw error }
                 }
             }
             if remote.kind == "layout", self.isReadableLayoutField(name, className: remote.className) {
@@ -293,10 +327,10 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             }
             var layoutFields = remote.fields
             if try AyuBridgeLayoutParams.setField(name, value: arguments["value"] ?? .null, in: &layoutFields) {
-                let snapshot = self.objects
+                let snapshot = self.objects.mark()
                 self.objects[target]?.fields = layoutFields
                 do { try self.propagateLayoutParams(owner: owner, generation: session.generation, layoutHandle: target) }
-                catch { self.objects = snapshot; throw error }
+                catch { self.objects.rollback(to: snapshot); throw error }
                 return .null
             }
             let number = try self.number(arguments["value"] ?? .null)
@@ -305,10 +339,10 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             } else {
                 guard number >= 0 || ((name == "width" || name == "height") && (number == -1 || number == -2)) else { throw AyuBridgeFailure("invalid_arguments", "Invalid layout dimension") }
             }
-            let snapshot = self.objects
+            let snapshot = self.objects.mark()
             self.objects[target]?.fields[name] = .number(number)
             do { try self.propagateLayoutParams(owner: owner, generation: session.generation, layoutHandle: target) }
-            catch { self.objects = snapshot; throw error }
+            catch { self.objects.rollback(to: snapshot); throw error }
             return .null
         case "java.release":
             let target = try self.target(arguments); let remote = try self.remote(target, owner: owner)
@@ -430,7 +464,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             guard Self.schedulerQueues.contains(queue) else { throw AyuBridgeFailure.unsupported("scheduler queue " + queue) }
             let callbackID = try self.callbackID(arguments["callback"] ?? .null, owner: owner, method: "run")
             let delay = try self.number(arguments["delay_ms"] ?? .number(0))
-            guard delay >= 0 && delay <= 86_400_000, session.timers.count < self.limits.callbacksPerPlugin else { throw AyuBridgeFailure("resource_limit", "Scheduler limit exceeded") }
+            guard delay >= 0 && delay <= 86_400_000, session.timers.count < self.limits.pendingCallbacksPerPlugin else { throw AyuBridgeFailure("resource_limit", "Scheduler limit exceeded") }
             let token = UUID().uuidString
             self.callbackGate.register(token: token, owner: owner)
             let item = DispatchWorkItem { [weak self] in
@@ -451,6 +485,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             self.callbackGate.cancel(token: token, owner: owner)
             self.finishTimer(owner: owner, token: token)
             item?.cancel(); return .null
+        case "objects.sync": return try self.synchronizeObjects(owner: owner, arguments: arguments)
         case "ui.mount":
             let target = try self.target(arguments); let remote = try self.remote(target, owner: owner)
             guard remote.kind == "view", remote.fields["parent"] == nil || remote.fields["parent"]?.string == "$mount" else { throw AyuBridgeFailure("invalid_state", "Mount requires an unparented view") }
@@ -461,7 +496,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             guard let calls = arguments["commands"]?.array, calls.count <= self.limits.commandsPerTransaction else { throw AyuBridgeFailure("resource_limit", "UI transaction is too large") }
             // Validate all before applying anything. Only explicitly
             // batch-dispatchable methods may reach the UIKit command applier.
-            let snapshot = self.objects
+            let snapshot = self.objects.mark()
             var batch: [AyuBridgeUI.Command] = []
             do {
                 for call in calls {
@@ -472,10 +507,11 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                     }
                     let command = try self.uiCommand(owner: owner, arguments: args, generation: session.generation)
                     self.track(command)
+                    if method.hasPrefix("setOn") { self.recordListener(owner: owner, view: command.handle, method: method, arguments: args["args"]?.array ?? []) }
                     batch.append(command)
                 }
                 try self.ui.enqueue(batch)
-            } catch { self.objects = snapshot; throw error }
+            } catch { self.objects.rollback(to: snapshot); throw error }
             return .null
         case "ui.animate":
             var args = arguments; args["method"] = .string("animate"); args["args"] = .array([arguments["properties"] ?? .object([:])])
@@ -483,11 +519,18 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         case "ui.layout_params":
             let request = try AyuBridgeLayoutParams.request(arguments) {
                 DispatchQueue.main.sync {
-                    AyuBridgeLayoutParams.Environment(isRightToLeft: UIView.userInterfaceLayoutDirection(for: .unspecified) == .rightToLeft,
-                                                      screenScale: Double(UIScreen.main.scale))
+                    AyuBridgeLayoutParams.Environment(isRightToLeft: UIView.userInterfaceLayoutDirection(for: .unspecified) == .rightToLeft)
                 }
             }
             return try self.store(owner: owner, className: request.className, kind: "layout", fields: request.fields)
+        case _ where operation.hasPrefix("window."):
+            // Dialog windows, the application's decor view and the window service's overlays (`AyuBridgeWindow.swift`).
+            guard self.windowOperations.contains(operation) else { throw AyuBridgeFailure.unsupported(operation) }
+            return try AyuBridgeWindowOperations.perform(operation, arguments, access: self.windowAccess(owner: owner, generation: session.generation))
+        case _ where operation.hasPrefix("audio."):
+            guard self.audioOperations.contains(operation) else { throw AyuBridgeFailure.unsupported(operation) }
+            return try AyuBridgeAudio.shared.perform(operation, arguments, owner: owner,
+                                                    callback: { try self.adapterContext(owner: owner, generation: session.generation).callback($0) })
         case _ where operation.hasPrefix("image."):
             // Pixel work runs here, on the host worker. A draw command may name a Paint or Path the plugin owns.
             return try self.images.perform(owner: owner, operation: operation, arguments: arguments) { reference in
@@ -495,35 +538,34 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 return (remote.className, remote.fields)
             }
         case "client.call", "hooks.register", "hooks.unregister", "menus.register", "menus.unregister", "menus.add", "resources.resolve", "ui.present",
-             "plugins.list", "plugins.settings", "intents.launch", "hooks.url_open",
+             "plugins.list", "plugins.settings", "intents.launch", "hooks.url_open", "hooks.reaction_send", "hooks.message_copy", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap",
              "speech.speak", "speech.stop", "speech.language", "speech.speaking",
+             "media.player.prepare", "media.player.start", "media.player.pause", "media.player.seek", "media.player.configure", "media.player.position", "media.player.release",
+             "media.pool.load", "media.pool.play", "media.pool.stream", "media.pool.configure", "media.pool.unload", "media.pool.release",
+             "media.describe",
+             "media.tone.start", "media.tone.stop", "media.tone.release",
+             "haptics.capabilities", "haptics.vibrate", "haptics.effect", "haptics.cancel",
              _ where operation.hasPrefix("telegram."):
             if operation == "ui.present", let kind = arguments["kind"]?.string, let config = arguments["config"]?.object {
                 if kind == "alert", config["view"] != nil {
                     return try self.presentCustomDialog(owner: owner, config: config, generation: session.generation)
                 }
-                if kind == "bulletin", DispatchQueue.main.sync(execute: { self.ui.hasVisibleCustomDialog(owner: owner) }) {
-                    // The dialog-local overlay cannot validate screen fragments
-                    // or implement custom durations/buttons. Reject those options
-                    // instead of silently bypassing the application provider.
-                    guard Set(arguments.keys) == ["kind", "config"],
-                          Set(config.keys).isSubset(of: ["style", "text", "fragment"]),
-                          config["fragment"] == nil || config["fragment"] == .null else {
-                        throw AyuBridgeFailure.unsupported("custom-dialog bulletin options or fragment")
-                    }
-                    guard let text = config["text"]?.string, !text.isEmpty, text.utf8.count <= 4096,
-                          let style = config["style"]?.string, ["simple", "success", "error"].contains(style) else {
-                        throw AyuBridgeFailure("invalid_arguments", "Invalid custom-dialog bulletin")
-                    }
-                    DispatchQueue.main.sync { self.ui.showDialogBulletin(owner: owner, text: text, style: style) }
-                    return .null
+                if kind == "sheet" {
+                    return try self.presentSheet(owner: owner, config: config, generation: session.generation)
                 }
+                if kind == "dialog" {
+                    guard !self.windowOperations.isEmpty else { throw AyuBridgeFailure.unsupported("dialog windows") }
+                    return try AyuBridgeWindowOperations.presentDialog(config, access: self.windowAccess(owner: owner, generation: session.generation))
+                }
+                // A bulletin is the provider's whether or not a dialog of the plugin is on screen: the provider
+                // draws it over the topmost dialog, with its fragment, duration, button and icon as anywhere else.
             }
             guard self.provider.capabilities.contains(operation) else { throw AyuBridgeFailure.unsupported(operation) }
             try self.validateReferences(.object(arguments), owner: owner)
             let prepared = try self.provider.prepareCall(pluginID: owner, operation: operation, arguments: arguments, context: self.adapterContext(owner: owner, generation: session.generation))
             do {
                 let result = try self.adapterResult(prepared.result, owner: owner)
+                self.accompany(result, owner: owner)
                 prepared.commit(result)
                 return result
             } catch { prepared.rollback(); throw error }
@@ -584,9 +626,11 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
            args.count != 1 || args[0].object?["$handle"] == nil {
             throw AyuBridgeFailure.unsupported("CheckBox constructor")
         }
+        // Telegram's `NumberPicker(Context, Theme.ResourcesProvider)`: only without a provider.
+        let providerArgument = name == AyuBridgeNumberPicker.telegramClassName && args.count == 2 && args[1] == .null
         let contextArgument = progressBarMode != nil
             ? (args.first == .null || args.first?.object?["$handle"] != nil)
-            : (args.isEmpty || (args.count == 1 && (args[0] == .null || args[0].object?["$handle"] != nil)))
+            : (args.isEmpty || ((args.count == 1 || providerArgument) && (args[0] == .null || args[0].object?["$handle"] != nil)))
         guard Self.viewClasses.contains(name), contextArgument else { throw AyuBridgeFailure.unsupported("constructor " + name) }
         var viewFields: [String: AyuBridgeValue] = [:]
         if let progressBarMode {
@@ -614,7 +658,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     }
 
     private func presentCustomDialog(owner: String, config: [String: AyuBridgeValue], generation: UUID) throws -> AyuBridgeValue {
-        guard Set(config.keys).isSubset(of: ["context", "title", "message", "view", "positive_button", "negative_button", "neutral_button", "cancelable", "fullscreen"]),
+        guard Set(config.keys).isSubset(of: ["context", "title", "message", "view", "positive_button", "negative_button", "neutral_button", "cancelable", "fullscreen", "on_cancel"]),
               config["view"] != nil else { throw AyuBridgeFailure.unsupported("alert configuration") }
         // `android.app.Dialog` with a full-screen theme: its content view only.
         let fullscreen = config["fullscreen"] != nil
@@ -626,13 +670,17 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         let content = try self.remote(viewHandle, owner: owner)
         guard content.kind == "view", content.fields["parent"] == nil else { throw AyuBridgeFailure("invalid_state", "Dialog content must be an unparented view") }
         let title = try self.dialogText(config["title"], limit: 1024)
-        let message = try self.dialogText(config["message"], limit: 8192)
+        let message = try self.dialogText(config["message"], limit: AyuPluginApplicationBridge.maximumAlertMessageBytes)
         guard let dialogHost = self.provider as? AyuPluginDialogHost else { throw AyuBridgeFailure.unsupported("dialog host") }
+        // Android's `OnCancelListener`: the user left a cancelable dialog on their own (here: a tap outside it).
+        var cancelCallbackID: String?
+        if let callback = config["on_cancel"], callback != .null { cancelCallbackID = try self.callbackID(callback, owner: owner, method: "onCancel") }
         let token = UUID().uuidString
         try dialogHost.reserveDialogToken(token, pluginID: owner)
         let reference = try self.store(owner: owner, className: "org.telegram.ui.ActionBar.AlertDialog", kind: "adapter", fields: ["token": .string(token)])
         var actions: [AyuBridgeUI.DialogAction] = []
-        for (key, which, style) in [("neutral_button", Int64(-3), 0), ("negative_button", Int64(-2), 1), ("positive_button", Int64(-1), 0)] {
+        // A refused button gives the reservation back: a dialog that is never shown must not hold a place.
+        do { for (key, which, style) in [("neutral_button", Int64(-3), 0), ("negative_button", Int64(-2), 1), ("positive_button", Int64(-1), 0)] {
             guard let value = config[key] else { continue }
             guard let button = value.object, Set(button.keys) == ["text", "on_click"],
                   let text = button["text"]?.string, !text.isEmpty, text.utf8.count <= 1024,
@@ -648,20 +696,134 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 guard let self, let callbackID else { return }
                 self.enqueueCallback(owner: owner, generation: generation, callbackID: callbackID, arguments: [reference, .integer(which)])
             }))
-        }
+        } } catch { dialogHost.dismissBridgeDialog(token: token, pluginID: owner); throw error }
         let cancelable = config["cancelable"]?.bool ?? true
+        // While the dialog is on screen it holds its content and its reference (`onClick(dialog, which)`),
+        // whatever the plugin kept; its direct callbacks are forgotten once it is gone.
+        var presentationCallbacks: [String] = []
+        for key in ["neutral_button", "negative_button", "positive_button"] {
+            if let id = config[key]?["on_click"]["$callback"].string { presentationCallbacks.append(id) }
+        }
+        if let id = config["on_cancel"]?["$callback"].string { presentationCallbacks.append(id) }
+        self.sessions[owner]?.presented[token] = [viewHandle] + (reference["$handle"].string.map { [$0] } ?? [])
         do {
             try DispatchQueue.main.sync {
                 let controller = try self.ui.makeCustomDialog(owner: owner, generation: generation, handle: viewHandle, title: title, message: message, actions: actions, cancelable: cancelable && !fullscreen, fullscreen: fullscreen)
-                controller.onDismiss = { [weak self] in (self?.provider as? AyuPluginDialogHost)?.dismissBridgeDialog(token: token, pluginID: owner) }
+                controller.onDismiss = { [weak self, presentationCallbacks] in
+                    (self?.provider as? AyuPluginDialogHost)?.dismissBridgeDialog(token: token, pluginID: owner)
+                    self?.finishPresentation(owner: owner, generation: generation, token: token, callbacks: presentationCallbacks)
+                }
+                if let cancelCallbackID {
+                    controller.onCancel = { [weak self] in
+                        self?.enqueueCallback(owner: owner, generation: generation, callbackID: cancelCallbackID, arguments: [reference])
+                    }
+                }
                 self.ui.trackCustomDialog(owner: owner, controller: controller)
                 try dialogHost.presentBridgeDialog(controller, token: token, pluginID: owner)
             }
         } catch {
+            self.sessions[owner]?.presented.removeValue(forKey: token)
             dialogHost.dismissBridgeDialog(token: token, pluginID: owner)
             throw error
         }
         return reference
+    }
+
+    /// Telegram's `BottomSheet` (`AyuBridgeSheetViewController`): a title and a plugin view, item rows or a QR code.
+    private func presentSheet(owner: String, config: [String: AyuBridgeValue], generation: UUID) throws -> AyuBridgeValue {
+        let configuration = try AyuBridgeSheetConfiguration(config)
+        if let context = config["context"], context != .null { _ = try self.remote(self.handle(context), owner: owner) }
+        var viewHandle: String?
+        if let view = config["view"], view != .null {
+            let handle = try self.handle(view)
+            let content = try self.remote(handle, owner: owner)
+            guard content.kind == "view", content.fields["parent"] == nil else { throw AyuBridgeFailure("invalid_state", "Sheet content must be an unparented view") }
+            viewHandle = handle
+        }
+        func callback(_ key: String, _ method: String) throws -> String? {
+            guard let value = config[key], value != .null else { return nil }
+            return try self.callbackID(value, owner: owner, method: method)
+        }
+        let itemCallback = try callback("on_item", "onClick"), dismissCallback = try callback("on_dismiss", "onDismiss")
+        guard let dialogHost = self.provider as? AyuPluginDialogHost else { throw AyuBridgeFailure.unsupported("dialog host") }
+        let token = UUID().uuidString
+        try dialogHost.reserveDialogToken(token, pluginID: owner)
+        do {
+            let reference = try self.store(owner: owner, className: "org.telegram.ui.ActionBar.AlertDialog", kind: "adapter", fields: ["token": .string(token)])
+            // As for a dialog: the sheet holds its content while it is on screen and its direct callbacks until it is gone.
+            let presentationCallbacks = ["on_item", "on_dismiss"].compactMap { config[$0]?["$callback"].string }
+            self.sessions[owner]?.presented[token] = (viewHandle.map { [$0] } ?? []) + (reference["$handle"].string.map { [$0] } ?? [])
+            try DispatchQueue.main.sync {
+                let controller = try self.ui.makeSheet(owner: owner, generation: generation, handle: viewHandle, configuration: configuration)
+                controller.onItem = { [weak self] index in
+                    guard let self, let itemCallback else { return }
+                    self.enqueueCallback(owner: owner, generation: generation, callbackID: itemCallback, arguments: [.integer(Int64(index))])
+                }
+                controller.onDismiss = { [weak self] in
+                    (self?.provider as? AyuPluginDialogHost)?.dismissBridgeDialog(token: token, pluginID: owner)
+                    self?.finishPresentation(owner: owner, generation: generation, token: token, callbacks: presentationCallbacks)
+                    guard let self, let dismissCallback else { return }
+                    self.enqueueCallback(owner: owner, generation: generation, callbackID: dismissCallback, arguments: [])
+                }
+                self.ui.trackCustomDialog(owner: owner, controller: controller)
+                try dialogHost.presentBridgeDialog(controller, token: token, pluginID: owner)
+            }
+            return reference
+        } catch {
+            self.sessions[owner]?.presented.removeValue(forKey: token)
+            dialogHost.dismissBridgeDialog(token: token, pluginID: owner)
+            throw error
+        }
+    }
+
+    /// The window operations exist where the provider gives the application's window.
+    private var windowOperations: [String] { self.provider is AyuPluginOverlayHost ? AyuBridgeWindowOperations.operations : [] }
+    private var audioOperations: [String] { AyuBridgeAudio.operations }
+
+    /// What the window operations (`AyuBridgeWindow.swift`) take from this host's state. Worker-only.
+    private func windowAccess(owner: String, generation: UUID) -> AyuBridgeWindowAccess {
+        AyuBridgeWindowAccess(owner: owner, generation: generation, ui: self.ui, provider: self.provider,
+            callback: { try self.adapterContext(owner: owner, generation: generation).callback($0) },
+            view: { value in
+                let handle = try self.handle(value)
+                let remote = try self.remote(handle, owner: owner)
+                guard remote.kind == "view" else { throw AyuBridgeFailure("invalid_arguments", "Expected a view") }
+                return (handle, remote.fields["parent"] != nil)
+            },
+            setRoot: { handle, isRoot in
+                if isRoot { self.objects[handle]?.fields["parent"] = .string("$mount") } else { self.objects[handle]?.fields.removeValue(forKey: "parent") }
+            },
+            makeFrame: {
+                let name = "android.widget.FrameLayout"
+                let value = try self.store(owner: owner, className: name, kind: "view", fields: ["parent": .string("$mount")])
+                let handle = value["$handle"].string!
+                DispatchQueue.main.sync { self.ui.create(owner: owner, generation: generation, handle: handle, className: name) }
+                return handle
+            },
+            viewReference: { handle in
+                guard let remote = self.objects[handle], remote.owner == owner, remote.kind == "view" else { return nil }
+                return self.reference(handle, className: remote.className)
+            },
+            makeDialog: { token in
+                try self.store(owner: owner, className: "org.telegram.ui.ActionBar.AlertDialog", kind: "adapter", fields: ["token": .string(token)])
+            },
+            dialogToken: { value in
+                let remote = try self.remote(self.handle(value), owner: owner)
+                guard remote.kind == "adapter", remote.className == "org.telegram.ui.ActionBar.AlertDialog", let token = remote.fields["token"]?.string else {
+                    throw AyuBridgeFailure("invalid_arguments", "Expected a dialog")
+                }
+                return token
+            },
+            presented: { token, handles in self.sessions[owner]?.presented[token] = handles },
+            dismissed: { [weak self] token in self?.finishPresentation(owner: owner, generation: generation, token: token, callbacks: [], after: 0) })
+    }
+
+    /// A dialog or sheet reported that it left the screen. The callback of the button that closed it is sent
+    /// right after that report, so what the presentation held is let go a moment later, behind that send.
+    private func finishPresentation(owner: String, generation: UUID, token: String, callbacks: [String], after seconds: Double? = nil) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (seconds ?? self.presentationGrace)) { [weak self] in
+            self?.worker.async { self?.endPresentation(owner: owner, generation: generation, token: token, callbacks: callbacks) }
+        }
     }
 
     private func dialogText(_ value: AyuBridgeValue?, limit: Int) throws -> String? {
@@ -671,6 +833,35 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     }
 
     private func invoke(owner: String, arguments: [String: AyuBridgeValue], generation: UUID) throws -> AyuBridgeValue {
+        let result = try self.invokeMember(owner: owner, arguments: arguments, generation: generation)
+        if let method = arguments["name"]?.string ?? arguments["method"]?.string, method.hasPrefix("setOn"),
+           let view = arguments["target"]?["$handle"].string {
+            self.recordListener(owner: owner, view: view, method: method, arguments: arguments["args"]?.array ?? [])
+        }
+        return result
+    }
+
+    /// A listener slot of a view (`setOn...Listener`) owns what was put into it, as the Android view does: the
+    /// listener proxy stays alive and its callbacks registered while the view lives, and the previous listener
+    /// of the slot is the plugin's alone again.
+    private func recordListener(owner: String, view: String, method: String, arguments: [AyuBridgeValue]) {
+        guard let remote = self.objects[view], remote.owner == owner, remote.kind == "view" else { return }
+        var references: [AyuBridgeValue] = []
+        for argument in arguments {
+            if let id = argument["$callback"].string {
+                references.append(argument)
+                if self.sessions[owner]?.callbackIDs.contains(id) == true { self.sessions[owner]?.persistentCallbackIDs.insert(id) }
+            } else if let handle = argument["$handle"].string, self.objects[handle]?.owner == owner, self.objects[handle]?.kind == "proxy" {
+                references.append(argument)
+            }
+        }
+        var listeners = remote.fields["listeners"]?.object ?? [:]
+        guard !references.isEmpty || listeners[method] != nil else { return }
+        listeners[method] = references.isEmpty ? nil : .array(references)
+        self.objects[view]?.fields["listeners"] = listeners.isEmpty ? nil : .object(listeners)
+    }
+
+    private func invokeMember(owner: String, arguments: [String: AyuBridgeValue], generation: UUID) throws -> AyuBridgeValue {
         try self.validateJavaArguments(arguments)
         let remote = try self.targetRemote(arguments, owner: owner)
         let method = arguments["name"]?.string ?? arguments["method"]?.string ?? ""
@@ -730,7 +921,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 guard (arguments["args"]?.array ?? []).isEmpty else {
                     throw AyuBridgeFailure("invalid_arguments", "Class.getDeclaredMethods takes no arguments")
                 }
-                let snapshot = self.objects
+                let snapshot = self.objects.mark()
                 do {
                     let results = try self.declaredMethods(for: remote.className).sorted().map {
                         try self.store(owner: owner, className: "java.lang.reflect.Method", kind: "method", fields: ["name": .string($0), "declaring_class": .string(remote.className)])
@@ -744,7 +935,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 } catch {
                     // Reflection results are transactional: a failed response
                     // must not retain method handles that the caller never saw.
-                    self.objects = snapshot
+                    self.objects.rollback(to: snapshot)
                     throw error
                 }
             }
@@ -865,11 +1056,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 }
                 delay = requestedDelay
             }
-            let runnable = try self.remote(self.handle(args[0]), owner: owner)
-            guard runnable.kind == "proxy", runnable.className == "java.lang.Runnable" else {
-                throw AyuBridgeFailure("invalid_arguments", "View.post requires an owned Runnable proxy")
-            }
-            let callbackID = try self.callbackID(runnable.fields["run"] ?? .null, owner: owner, method: "run")
+            let callbackID = try self.runnableCallbackID(args[0], owner: owner, what: "View." + method)
             let prepared = try self.prepareScheduledCallback(owner: owner, generation: generation,
                 callbackID: callbackID, delayMilliseconds: delay)
             guard case let .value(value) = prepared.result else {
@@ -885,7 +1072,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             guard let handler = self.classRegistry.adapters[remote.className]?.methods[method] else { throw AyuBridgeFailure.unsupported(remote.className + "." + method) }
             let handle = try self.target(arguments)
             var fields = remote.fields
-            let snapshot = self.objects
+            let snapshot = self.objects.mark()
             do {
                 let result = try handler(&fields, arguments["args"]?.array ?? [], self.adapterContext(owner: owner, generation: generation))
                 do {
@@ -915,7 +1102,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                     return reference
                 }
                 return try self.adapterResult(result, owner: owner, expected: self.classRegistry.adapters[remote.className]?.results[method])
-            } catch { self.objects = snapshot; throw error }
+            } catch { self.objects.rollback(to: snapshot); throw error }
         }
         if remote.kind == "animator" {
             guard let viewHandle = remote.fields["view"]?.string else {
@@ -984,15 +1171,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 return self.reference(animatorHandle, className: updated.className)
             case "withEndAction":
                 guard args.count == 1 else { throw AyuBridgeFailure("invalid_arguments", "Animator end action requires one Runnable") }
+                // The animator holds the action until it starts; from then the running animation does.
+                updated.fields["end_action"] = args[0] == .null ? nil : args[0]
                 if args[0] == .null {
                     updated.fields.removeValue(forKey: "end_callback")
                 } else {
-                    let runnableHandle = try self.handle(args[0])
-                    let runnable = try self.remote(runnableHandle, owner: owner)
-                    guard runnable.kind == "proxy", runnable.className == "java.lang.Runnable" else {
-                        throw AyuBridgeFailure.unsupported("ViewPropertyAnimator.withEndAction Runnable")
-                    }
-                    let callbackID = try self.callbackID(runnable.fields["run"] ?? .null, owner: owner, method: "run")
+                    let callbackID = try self.runnableCallbackID(args[0], owner: owner, what: "ViewPropertyAnimator.withEndAction")
                     updated.fields["end_callback"] = .string(callbackID)
                 }
                 self.objects[animatorHandle] = updated
@@ -1008,10 +1192,17 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                     layoutClassName: nil, layoutHandle: nil,
                     animationCompletionCallbackID: updated.fields["end_callback"]?.string)
                 try self.ui.enqueue([command])
+                if let callbackID = command.animationCompletionCallbackID {
+                    // The end action is called when the animation ends, whoever still holds the Runnable then.
+                    // An animation that is cancelled or whose view leaves never ends, so the hold has a deadline.
+                    let milliseconds = (options["duration_ms"]?.number ?? 250) + (options["start_delay_ms"]?.number ?? 0) + 5_000
+                    self.sessions[owner]?.timedCallbacks[callbackID] = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, milliseconds)) * 1_000_000
+                }
                 // Android consumes the pending property and completion action
                 // when a run starts; do not replay them on a later start().
                 updated.fields["properties"] = .object([:])
                 updated.fields.removeValue(forKey: "end_callback")
+                updated.fields.removeValue(forKey: "end_action")
                 self.objects[animatorHandle] = updated
                 return .null
             case "cancel":
@@ -1026,16 +1217,35 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             let values = try (arguments["args"]?.array ?? []).map(self.number)
             guard values.count == 4, values.allSatisfy({ abs($0) <= 100_000 }) else { throw AyuBridgeFailure("invalid_arguments", "Invalid layout margins") }
             let layoutHandle = try self.target(arguments)
-            let snapshot = self.objects
+            let snapshot = self.objects.mark()
             self.objects[layoutHandle]?.fields["margins"] = .array(values.map { .number($0) })
             do { try self.propagateLayoutParams(owner: owner, generation: generation, layoutHandle: layoutHandle) }
-            catch { self.objects = snapshot; throw error }
+            catch { self.objects.rollback(to: snapshot); throw error }
             return .null
         }
-        guard remote.kind == "view", Self.methods(for: remote.className).contains(method) else { throw AyuBridgeFailure.unsupported(remote.className + "." + method) }
+        guard remote.kind == "view", self.cachedMethods(for: remote.className).contains(method) else { throw AyuBridgeFailure.unsupported(remote.className + "." + method) }
         let handle = try self.target(arguments)
+        if AyuBridgeNumberPicker.arity(of: method, className: remote.className) != nil, AyuBridgeNumberPicker.isPickerClass(remote.className) {
+            // The wheel is the state: the call runs on main and answers (or fails) like the Android member.
+            let call = try AyuBridgeNumberPicker.prepare(method: method, className: remote.className, args: arguments["args"]?.array ?? [], strings: { reference in
+                let array = try self.remote(self.handle(reference), owner: owner)
+                guard array.kind == "array", array.fields["component"] == .string("java.lang.String"), let values = array.fields["values"]?.array else {
+                    throw AyuBridgeFailure("invalid_arguments", "Expected a String[]")
+                }
+                return values
+            }, callback: { try self.callbackID($0, owner: owner, method: $1) })
+            return try DispatchQueue.main.sync { try AyuBridgeNumberPicker.perform(call, on: try self.ui.currentView(owner: owner, handle: handle)) }
+        }
+        if remote.className == AyuBridgeWebMembers.className, AyuBridgeWebMembers.members[method] != nil {
+            // The web view is the state: the call runs on main and answers (or fails) like the Android member.
+            let call = try AyuBridgeWebMembers.prepare(method: method, args: arguments["args"]?.array ?? [],
+                                                       callback: { try self.callbackID($0, owner: owner, method: "") })
+            return try DispatchQueue.main.sync { try AyuBridgeWebMembers.perform(call, on: try self.ui.currentView(owner: owner, handle: handle)) }
+        }
         if method == "requestFocus" {
             guard (arguments["args"]?.array ?? []).isEmpty else { throw AyuBridgeFailure("invalid_arguments", "requestFocus takes no arguments") }
+            // A container is not focusable in touch mode: Android hands the focus to its first descendant that can take it and answers false when there is none.
+            if Self.viewGroupClasses.contains(remote.className) { return .bool(DispatchQueue.main.sync { self.ui.requestFocusInDescendants(owner: owner, handle: handle) }) }
             guard Self.isEditTextClass(remote.className) else { throw AyuBridgeFailure.unsupported(remote.className + ".requestFocus") }
             return .bool(DispatchQueue.main.sync { self.ui.requestFocus(owner: owner, handle: handle) })
         }
@@ -1257,10 +1467,13 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             let args = arguments["args"]?.array ?? []
             guard args.count == 1 else { throw AyuBridgeFailure("invalid_arguments", method + " takes an int[2]") }
             let location = try DispatchQueue.main.sync { try self.ui.read(owner: owner, handle: handle, method: method) }
-            // A Python sequence is copied into the int[] and never copied back (Chaquopy): only a Java array is filled.
+            // Chaquopy copies a Python sequence into a new int[] and, after the call, that array back into the
+            // sequence when it is mutable (`copy_output_args`). The filled array is the answer; the SDK stores it.
             if let copied = args[0].array {
-                guard copied.count >= 2, copied.allSatisfy({ $0.integer != nil }) else { throw AyuBridgeFailure("invalid_arguments", "outLocation must be an array of two integers") }
-                return .null
+                guard copied.count >= 2, copied.allSatisfy({ $0.integer != nil }), let point = location.array, point.count == 2 else {
+                    throw AyuBridgeFailure("invalid_arguments", "outLocation must be an array of two integers")
+                }
+                return .array([point[0], point[1]] + copied.dropFirst(2))
             }
             let arrayHandle = try self.handle(args[0])
             let array = try self.remote(arrayHandle, owner: owner)
@@ -1275,17 +1488,18 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         if Self.readMethods.contains(method) || (Self.isScrollViewClass(remote.className) && Self.scrollReadMethods.contains(method)) {
             guard (arguments["args"]?.array ?? []).isEmpty else { throw AyuBridgeFailure("invalid_arguments", method + " takes no arguments") }
             guard method != "getText" || ["android.widget.TextView", "android.widget.Button", "android.widget.CheckBox"].contains(remote.className) else { throw AyuBridgeFailure.unsupported(method) }
+            guard method != "getTextSize" || ["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox"].contains(remote.className) else { throw AyuBridgeFailure.unsupported(method) }
             if ["hasFocus", "getSelectionStart", "getSelectionEnd"].contains(method), !Self.isEditTextClass(remote.className) {
                 throw AyuBridgeFailure.unsupported(remote.className + "." + method)
             }
             return try DispatchQueue.main.sync { try self.ui.read(owner: owner, handle: handle, method: method) }
         }
-        let snapshot = self.objects
+        let snapshot = self.objects.mark()
         do {
             let command = try self.uiCommand(owner: owner, arguments: arguments, generation: generation)
             try self.ui.enqueue([command])
             self.track(command)
-        } catch { self.objects = snapshot; throw error }
+        } catch { self.objects.rollback(to: snapshot); throw error }
         return method == "performHapticFeedback" ? .bool(true) : .null
     }
 
@@ -1488,7 +1702,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private func uiCommand(owner: String, arguments: [String: AyuBridgeValue], generation: UUID) throws -> AyuBridgeUI.Command {
         let handle = try self.target(arguments); let remote = try self.remote(handle, owner: owner)
         let method = arguments["method"]?.string ?? arguments["name"]?.string ?? ""
-        guard remote.kind == "view", Self.methods(for: remote.className).contains(method),
+        guard remote.kind == "view", self.cachedMethods(for: remote.className).contains(method),
               let arity = Self.writeMethods[method] ?? Self.scrollWriteMethods[method] ?? Self.otherWriteMethods[method] else {
             throw AyuBridgeFailure.unsupported(remote.className + "." + method)
         }
@@ -1504,7 +1718,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         try self.validateReferences(.array(args), owner: owner)
         if ["setText", "setTextColor", "setTextSize", "setHint", "setHintTextColor", "setSingleLine", "setMinLines"].contains(method),
            !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox"].contains(remote.className) { throw AyuBridgeFailure.unsupported(method) }
-        if ["setMaxLines", "setEllipsize", "setTextAlignment"].contains(method), !Self.isTextViewClass(remote.className) { throw AyuBridgeFailure.unsupported(method) }
+        if ["setMaxLines", "setEllipsize", "setTextAlignment"].contains(method), !Self.isTextViewClass(remote.className),
+           !(method == "setMaxLines" && Self.isEditTextClass(remote.className)) { throw AyuBridgeFailure.unsupported(method) }
         if method == "setTypeface", !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor"].contains(remote.className) { throw AyuBridgeFailure.unsupported(method) }
         if method == "setInputType", !Self.isEditTextClass(remote.className) { throw AyuBridgeFailure.unsupported(method) }
         if ["setMax", "setProgress", "setProgressTintList"].contains(method),
@@ -1527,8 +1742,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 guard childRemote.fields["parent"] == nil else { throw AyuBridgeFailure("invalid_state", "Child already has a parent") }
                 var ancestor: String? = handle
                 while let current = ancestor { guard current != child else { throw AyuBridgeFailure("invalid_arguments", "View hierarchy cycle") }; ancestor = self.objects[current]?.fields["parent"]?.string }
-                let childCount = self.objects.values.filter { $0.owner == owner && $0.fields["parent"]?.string == handle }.count
-                guard childCount < 64 else { throw AyuBridgeFailure("resource_limit", "Too many child views") }
+                let childCount = remote.fields["children"]?.array?.count ?? 0
+                guard childCount < self.limits.childrenPerView else { throw AyuBridgeFailure("resource_limit", "Too many child views") }
                 if Self.isScrollViewClass(remote.className) {
                     guard childCount == 0 else { throw AyuBridgeFailure("invalid_state", "ScrollView accepts only one direct child") }
                 }
@@ -1545,6 +1760,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                         ? ["android.view.ViewGroup$LayoutParams", "android.widget.LinearLayout$LayoutParams"].contains(layout.className)
                         : remote.className == AyuBridgeGridLayout.className
                         ? ["android.view.ViewGroup$LayoutParams", AyuBridgeGridLayout.paramsClassName].contains(layout.className)
+                        : remote.className == AyuBridgeRelativeLayout.className
+                        ? ["android.view.ViewGroup$LayoutParams", AyuBridgeRelativeLayout.paramsClassName].contains(layout.className)
                         : ["android.view.ViewGroup$LayoutParams", "android.widget.FrameLayout$LayoutParams"].contains(layout.className)
                     guard accepted else { throw AyuBridgeFailure("invalid_arguments", "LayoutParams do not match the parent") }
                     if args.count == 2 {
@@ -1617,7 +1834,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         } else if method == "setLayoutParams" {
             let layout = try self.remote(self.handle(args[0]), owner: owner)
             guard layout.kind == "layout" else { throw AyuBridgeFailure("invalid_arguments", "Expected LayoutParams") }
-            guard ["android.view.ViewGroup$LayoutParams", "android.widget.LinearLayout$LayoutParams", "android.widget.FrameLayout$LayoutParams", AyuBridgeGridLayout.paramsClassName].contains(layout.className) else {
+            guard ["android.view.ViewGroup$LayoutParams", "android.widget.LinearLayout$LayoutParams", "android.widget.FrameLayout$LayoutParams", AyuBridgeGridLayout.paramsClassName, AyuBridgeRelativeLayout.paramsClassName].contains(layout.className) else {
                 throw AyuBridgeFailure("invalid_arguments", "Unsupported LayoutParams class")
             }
             layoutClassName = layout.className
@@ -1682,10 +1899,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             if args[0] != .null { args[0] = .string(try self.textValue(args[0], owner: owner)) }
         } else if method == "setInputType" {
             guard let inputType = args[0].integer else { throw AyuBridgeFailure("invalid_arguments", "Expected EditText input type") }
-            if inputType & 0x2_0000 != 0 { throw AyuBridgeFailure.unsupported("EditText multiline input") }
-            guard [1, 0x8_0001, 0x81, 0x8_0081].contains(inputType) else {
+            let multiline = inputType & AyuBridgeInputLineMode.multilineFlag != 0
+            guard [1, 0x8_0001, 0x81, 0x8_0081].contains(inputType & ~AyuBridgeInputLineMode.multilineFlag) else {
                 throw AyuBridgeFailure.unsupported("EditText input type flags")
             }
+            // The masked editor is the single-line field.
+            if multiline, inputType & 0x80 != 0 { throw AyuBridgeFailure.unsupported("EditText multi-line password") }
         } else if method == "setScaleType" {
             let scaleType = try self.remote(self.handle(args[0]), owner: owner)
             guard scaleType.kind == "adapter", scaleType.className == "android.widget.ImageView$ScaleType",
@@ -1739,21 +1958,28 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             nativeMethod = "setTypefaceStyle"
             args = [.integer(typeface.packed)]
         } else if method == "setTextSize" {
-            let size: AyuBridgeValue
+            // `setTextSize(size)` is sp; `(unit, size)` follows `TypedValue.applyDimension` (`AyuBridgeDisplayUnits`):
+            // a pixel is a point, never a physical pixel of the screen.
+            let unit: Int64
             if args.count == 1 {
-                size = args[0]
-                nativeMethod = "setTextSizeSP"
+                unit = 2
             } else {
-                guard let unit = args[0].integer else { throw AyuBridgeFailure("invalid_arguments", "Expected TextView size unit") }
-                guard (0...2).contains(unit) else { throw AyuBridgeFailure.unsupported("TextView.setTextSize unit") }
-                size = args[1]
-                if unit == 0 { nativeMethod = "setTextSizePixels" }
-                if unit == 2 { nativeMethod = "setTextSizeSP" }
+                guard let given = args[0].integer else { throw AyuBridgeFailure("invalid_arguments", "Expected TextView size unit") }
+                unit = given
             }
-            guard let value = size.number, value.isFinite, (1...256).contains(value) else {
+            guard let value = args[args.count - 1].number, value.isFinite else {
                 throw AyuBridgeFailure("invalid_arguments", "Invalid font size")
             }
-            args = [size]
+            guard let size = AyuBridgeDisplayUnits.textSize(unit: unit, value: value) else {
+                throw AyuBridgeFailure.unsupported("TextView.setTextSize unit")
+            }
+            let amount: Double
+            switch size {
+            case let .pixels(pixels): amount = pixels
+            case let .scaled(scaled): amount = scaled; nativeMethod = "setTextSizeSP"
+            }
+            guard (1...256).contains(amount) else { throw AyuBridgeFailure("invalid_arguments", "Invalid font size") }
+            args = [.number(amount)]
         } else if method == "setMaxLines" {
             guard let maximum = args[0].integer, (1...64).contains(maximum) else {
                 throw AyuBridgeFailure("invalid_arguments", "Invalid maximum line count")
@@ -1899,11 +2125,14 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             }
             guard args[0].bool != nil else { throw AyuBridgeFailure("invalid_arguments", "Expected scrollbar boolean") }
         } else if method == "setClipToPadding" {
-            guard Self.isScrollViewClass(remote.className) else {
-                throw AyuBridgeFailure.unsupported(remote.className + ".setClipToPadding")
-            }
             guard let clip = args[0].bool else { throw AyuBridgeFailure("invalid_arguments", "Expected clip-to-padding boolean") }
-            guard clip else { throw AyuBridgeFailure.unsupported("ScrollView.setClipToPadding(false)") }
+            if Self.isScrollViewClass(remote.className) {
+                guard clip else { throw AyuBridgeFailure.unsupported("ScrollView.setClipToPadding(false)") }
+            } else {
+                // A frame or linear layout here never clips its children to its padding: only `false` is what is drawn.
+                guard Self.viewGroupClasses.contains(remote.className) else { throw AyuBridgeFailure.unsupported(remote.className + ".setClipToPadding") }
+                guard !clip else { throw AyuBridgeFailure.unsupported(remote.className + ".setClipToPadding(true)") }
+            }
         } else if method == "setOverScrollMode" {
             guard Self.isScrollViewClass(remote.className) else {
                 throw AyuBridgeFailure.unsupported(remote.className + ".setOverScrollMode")
@@ -2061,6 +2290,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
 
     private func isReadableLayoutField(_ name: String, className: String) -> Bool {
         if className == AyuBridgeGridLayout.paramsClassName { return AyuBridgeGridLayout.paramsFields.contains(name) }
+        if className == AyuBridgeRelativeLayout.paramsClassName { return AyuBridgeRelativeLayout.paramsFields.contains(name) }
         return Self.layoutFields.contains(name) || (className == "android.widget.LinearLayout$LayoutParams" && name == "weight")
     }
 
@@ -2068,19 +2298,20 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     /// pending. A timer keeps its slot until the embedding hands it to the interpreter, the
     /// other until the embedding reports the delivery, so the handoff bound below does not
     /// apply to them.
-    private func enqueueCallback(owner: String, generation: UUID, callbackID: String, arguments: [AyuBridgeValue], token: String? = nil, substitute: [AyuBridgeValue]? = nil) {
+    private func enqueueCallback(owner: String, generation: UUID, callbackID: String, arguments: [AyuBridgeValue], token: String? = nil, substitute: [AyuBridgeValue]? = nil, completed: (@Sendable () -> Void)? = nil) {
         let guaranteed = token != nil || substitute != nil
-        guard self.callbackGate.reserve(owner: owner, generation: generation, limit: guaranteed ? Int.max : self.limits.callbacksPerPlugin) else {
+        guard self.callbackGate.reserve(owner: owner, generation: generation, limit: guaranteed ? Int.max : self.limits.pendingCallbacksPerPlugin) else {
             if let token { self.worker.async { self.finishTimer(owner: owner, token: token) } }
             else if self.callbackGate.isLive(owner: owner, generation: generation, token: nil) {
                 // Over the handoff bound: reported to the embedding instead of vanishing.
                 self.reportDropped(owner: owner, callbackID: callbackID)
             }
+            completed?()
             return
         }
         self.worker.async {
             guard let session = self.sessions[owner], session.active, session.generation == generation, session.callbackIDs.contains(callbackID) else {
-                self.callbackGate.finish(owner: owner); return
+                self.callbackGate.finish(owner: owner); completed?(); return
             }
             let payload: [AyuBridgeValue]
             do {
@@ -2094,17 +2325,25 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                     self.callbackGate.finish(owner: owner)
                     if let token { self.finishTimer(owner: owner, token: token) }
                     self.reportDropped(owner: owner, callbackID: callbackID)
+                    completed?()
                     return
                 }
             } catch {
                 self.callbackGate.finish(owner: owner)
                 if let token { self.finishTimer(owner: owner, token: token) }
+                completed?()
                 return
+            }
+            // What the delivery names stays alive until it ends: the plugin may have dropped its last reference
+            // to a view whose click is on its way, and the callback's owner may leave the screen meanwhile.
+            let pinned = self.pin(owner: owner, callbackID: callbackID, payload: payload)
+            let unpin: @Sendable () -> Void = {
+                self.worker.async { self.unpin(owner: owner, generation: generation, callbackID: callbackID, handles: pinned) }
             }
             let sink = self.deliver, gate = self.callbackGate
             self.delivery.async {
                 defer { gate.finish(owner: owner) }
-                guard gate.isLive(owner: owner, generation: generation, token: token) else { return }
+                guard gate.isLive(owner: owner, generation: generation, token: token) else { unpin(); completed?(); return }
                 // The token stays registered until the completion, so a cancelled timer that is
                 // still queued in the embedding is discarded there. Its slot and callback id are
                 // returned at the hand-over to the interpreter: a callback that schedules itself
@@ -2116,6 +2355,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                               },
                               completion: {
                                   if let token { self.worker.async { self.finishTimer(owner: owner, token: token) } }
+                                  unpin()
+                                  completed?()
                               }))
             }
         }
@@ -2143,8 +2384,259 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         if let id = self.sessions[owner]?.timerCallbacks.removeValue(forKey: token),
            self.sessions[owner]?.timerCallbacks.values.contains(id) != true,
            self.sessions[owner]?.persistentCallbackIDs.contains(id) != true {
-            self.sessions[owner]?.callbackIDs.remove(id)
+            self.forgetCallback(owner: owner, id)
         }
+    }
+
+    // MARK: Object lifetimes
+
+    /// The SDK answers a quota error with exactly one of these messages by collecting and repeating the operation.
+    static let objectQuotaMessage = "Remote object quota exceeded"
+    static let callbackQuotaMessage = "Callback registry quota exceeded"
+
+    /// Handles and callback ids a value names. A handle is a UUID string, so only strings of that length are
+    /// looked up; a string that merely looks like one keeps an object alive, never frees one.
+    private static func references(in value: AyuBridgeValue, handles: inout [String], callbacks: inout [String]) {
+        switch value {
+        case let .string(text):
+            if text.utf8.count == 36 { handles.append(text) }
+        case let .array(items):
+            for item in items { self.references(in: item, handles: &handles, callbacks: &callbacks) }
+        case let .object(fields):
+            if fields.count == 1, let id = fields["$callback"]?.string { callbacks.append(id); return }
+            for item in fields.values { self.references(in: item, handles: &handles, callbacks: &callbacks) }
+        default: break
+        }
+    }
+
+    /// The plugin's Python side holds every object an answer names, until `objects.sync` says it dropped it.
+    private func markHeld(_ value: AyuBridgeValue, owner: String) {
+        switch value {
+        case let .array(items):
+            for item in items { self.markHeld(item, owner: owner) }
+        case let .object(fields):
+            if let handle = fields["$handle"]?.string {
+                if let remote = self.objects[handle], remote.owner == owner, !remote.held { self.objects[handle]?.held = true }
+                return
+            }
+            for item in fields.values { self.markHeld(item, owner: owner) }
+        default: break
+        }
+    }
+
+    private func pin(owner: String, callbackID: String, payload: [AyuBridgeValue]) -> [String] {
+        var handles: [String] = [], callbacks: [String] = []
+        for value in payload { Self.references(in: value, handles: &handles, callbacks: &callbacks) }
+        let pinned = Array(Set(handles.filter { self.objects[$0]?.owner == owner }))
+        for handle in pinned { self.sessions[owner]?.pinnedObjects[handle, default: 0] += 1 }
+        self.sessions[owner]?.pinnedCallbacks[callbackID, default: 0] += 1
+        return pinned
+    }
+
+    private func unpin(owner: String, generation: UUID, callbackID: String, handles: [String]) {
+        guard self.sessions[owner]?.generation == generation else { return }
+        for handle in handles {
+            guard let count = self.sessions[owner]?.pinnedObjects[handle] else { continue }
+            self.sessions[owner]?.pinnedObjects[handle] = count > 1 ? count - 1 : nil
+        }
+        if let count = self.sessions[owner]?.pinnedCallbacks[callbackID] {
+            self.sessions[owner]?.pinnedCallbacks[callbackID] = count > 1 ? count - 1 : nil
+        }
+        if self.sessions[owner]?.pinnedCallbacks[callbackID] == nil, self.sessions[owner]?.deferredForgets.remove(callbackID) != nil {
+            self.reportForgotten(owner: owner, callbackID)
+        }
+    }
+
+    /// A callback id leaves the registry. The SDK learns of it with its next `objects.sync` and lets go of the
+    /// function, unless a delivery of the callback still waits: then it learns once that delivery has ended.
+    private func forgetCallback(owner: String, _ id: String) {
+        let registered = self.sessions[owner]?.callbackIDs.remove(id) != nil
+        let owned = self.sessions[owner]?.persistentCallbackIDs.remove(id) != nil
+        self.sessions[owner]?.heldCallbacks.remove(id)
+        self.sessions[owner]?.timedCallbacks.removeValue(forKey: id)
+        guard registered || owned else { return }
+        if self.sessions[owner]?.pinnedCallbacks[id] != nil { self.sessions[owner]?.deferredForgets.insert(id) }
+        else { self.reportForgotten(owner: owner, id) }
+    }
+
+    private func reportForgotten(owner: String, _ id: String) {
+        // An SDK that never asks loses nothing but the chance to free the function early.
+        guard let waiting = self.sessions[owner]?.forgottenCallbacks.count, waiting < 16_384 else { return }
+        self.sessions[owner]?.forgottenCallbacks.append(id)
+    }
+
+    /// An adapter or the provider let go of a callback it resolved (`AyuBridgeNativeCallback.release`).
+    private func releaseCallback(owner: String, _ id: String) {
+        self.sessions[owner]?.heldCallbacks.remove(id)
+        guard let session = self.sessions[owner], !session.persistentCallbackIDs.contains(id), !session.timerCallbacks.values.contains(id) else { return }
+        self.forgetCallback(owner: owner, id)
+    }
+
+    /// An object the result of an operation handed to an adapter or the provider stays while a callback that
+    /// operation resolved is registered: the callback is sent with it (`onClick(dialog, which)`).
+    private func accompany(_ result: AyuBridgeValue, owner: String) {
+        guard !self.resolvedCallbacks.isEmpty else { return }
+        var handles: [String] = [], callbacks: [String] = []
+        Self.references(in: result, handles: &handles, callbacks: &callbacks)
+        for handle in handles where self.objects[handle]?.owner == owner {
+            self.sessions[owner]?.companions[handle] = self.resolvedCallbacks
+        }
+    }
+
+    /// A dialog or sheet left the screen: its content and its reference are the plugin's alone again, and the
+    /// callbacks of its buttons are not called any more.
+    private func endPresentation(owner: String, generation: UUID, token: String, callbacks: [String]) {
+        guard self.sessions[owner]?.generation == generation else { return }
+        self.sessions[owner]?.presented.removeValue(forKey: token)
+        for id in callbacks { self.releaseCallback(owner: owner, id) }
+    }
+
+    private func pressure(owner: String) -> Bool {
+        guard let session = self.sessions[owner] else { return false }
+        let counts = self.objects.counts(owner: owner)
+        func over(_ count: Int, _ limit: Int, _ after: Int) -> Bool { count >= max(1, max(limit / 2, after + (limit - after) / 2)) }
+        return over(counts.objects, self.limits.objectsPerPlugin, session.objectsAfterCollection)
+            || over(counts.views, self.limits.viewsPerPlugin, session.viewsAfterCollection)
+            || over(session.callbackIDs.count, self.limits.callbacksPerPlugin, session.callbacksAfterCollection)
+    }
+
+    /// `objects.sync`: what the SDK retained and dropped since it last said, then a collection when one is due.
+    private func synchronizeObjects(owner: String, arguments: [String: AyuBridgeValue]) throws -> AyuBridgeValue {
+        guard Set(arguments.keys).isSubset(of: ["retained", "released", "mode"]) else { throw AyuBridgeFailure("invalid_arguments", "Unexpected objects.sync arguments") }
+        func handles(_ key: String) throws -> [String] {
+            guard let value = arguments[key] else { return [] }
+            guard let items = value.array, items.count <= 16_384 else { throw AyuBridgeFailure("invalid_arguments", "objects.sync takes lists of handles") }
+            return try items.map { item in
+                guard let handle = item.string else { throw AyuBridgeFailure("invalid_arguments", "objects.sync takes lists of handles") }
+                return handle
+            }
+        }
+        let mode = arguments["mode"]?.string ?? "note"
+        guard ["note", "collect", "trial"].contains(mode) else { throw AyuBridgeFailure("invalid_arguments", "Unknown objects.sync mode") }
+        let released = try handles("released"), retained = try handles("retained")
+        // A handle the host freed meanwhile, or never had, is nothing to keep or drop.
+        for handle in released where self.objects[handle]?.owner == owner && self.objects[handle]?.held == true {
+            self.objects[handle]?.held = false
+            self.sessions[owner]?.releasedSinceCollection += 1
+        }
+        for handle in retained where self.objects[handle]?.owner == owner && self.objects[handle]?.held == false {
+            self.objects[handle]?.held = true
+        }
+        var graph = AyuBridgeValue.null
+        if let session = self.sessions[owner], mode != "note" || session.releasedSinceCollection >= max(64, session.objectsAfterCollection / 4) {
+            if mode == "trial" { self.responseLimit = self.limits.telegramResponseBytes }
+            graph = self.collect(owner: owner, trial: mode == "trial", complete: mode != "note")
+        }
+        let counts = self.objects.counts(owner: owner)
+        // As many ids as an answer of the ordinary size holds; the rest goes with the next one.
+        let waiting = self.sessions[owner]?.forgottenCallbacks ?? []
+        let forgotten = Array(waiting.prefix(2048))
+        self.sessions[owner]?.forgottenCallbacks.removeFirst(forgotten.count)
+        return .object([
+            "forgotten": .array(forgotten.map(AyuBridgeValue.string)), "more": .bool(waiting.count > forgotten.count),
+            "objects": .integer(Int64(counts.objects)), "views": .integer(Int64(counts.views)),
+            "callbacks": .integer(Int64(self.sessions[owner]?.callbackIDs.count ?? 0)),
+            "pressure": .bool(self.pressure(owner: owner)), "graph": graph,
+        ])
+    }
+
+    /// Frees the objects of `owner` that nothing holds and forgets the callbacks only they owned.
+    ///
+    /// An object is alive while it is reachable, through the handles in object state, from something the host
+    /// keeps (a mounted or presented view, an object a waiting delivery names, a result handed to the provider
+    /// with a callback) or from an object the plugin's Python side holds. An object-owned callback id stays
+    /// registered while a live object names it, a timer or a waiting delivery will call it, an animation that
+    /// runs ends with it, or an adapter resolved it.
+    ///
+    /// With `trial` the answer describes the objects that only Python keeps alive and that lead to callbacks:
+    /// `[[handle or null, [node index...], [callback id...]]...]`. A listener closes over its view, so such a
+    /// callback's function may be all that holds the Python reference which keeps the callback's owner alive.
+    /// Only Python's collector can tell: the SDK ties those functions to the references instead of its registry,
+    /// collects, and reports what it then dropped.
+    private func collect(owner: String, trial: Bool, complete: Bool) -> AyuBridgeValue {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let timed = self.sessions[owner]?.timedCallbacks, !timed.isEmpty {
+            self.sessions[owner]?.timedCallbacks = timed.filter { $0.value > now }
+        }
+        if let companions = self.sessions[owner]?.companions, !companions.isEmpty, let registered = self.sessions[owner]?.callbackIDs {
+            self.sessions[owner]?.companions = companions.filter { self.objects[$0.key] != nil && $0.value.contains(where: registered.contains) }
+        }
+        guard let session = self.sessions[owner] else { return .null }
+        var mine: [String] = [], hostRoots: [String] = [], heldRoots: [String] = []
+        for (handle, remote) in self.objects where remote.owner == owner {
+            mine.append(handle)
+            if remote.held { heldRoots.append(handle) }
+            if remote.kind == "view", remote.fields["parent"]?.string == "$mount" { hostRoots.append(handle) }
+        }
+        for handles in session.presented.values { hostRoots.append(contentsOf: handles) }
+        hostRoots.append(contentsOf: session.pinnedObjects.keys)
+        hostRoots.append(contentsOf: session.companions.keys)
+
+        var edges: [String: (handles: [String], callbacks: [String])] = [:]
+        func reach(_ roots: [String], into reached: inout Set<String>, outside: Set<String>) {
+            var pending = roots
+            while let handle = pending.popLast() {
+                guard !outside.contains(handle), !reached.contains(handle), let remote = self.objects[handle], remote.owner == owner else { continue }
+                reached.insert(handle)
+                var handles: [String] = [], callbacks: [String] = []
+                for value in remote.fields.values { Self.references(in: value, handles: &handles, callbacks: &callbacks) }
+                edges[handle] = (handles, callbacks)
+                pending.append(contentsOf: handles)
+            }
+        }
+        var rooted: Set<String> = [], dependent: Set<String> = []
+        reach(hostRoots, into: &rooted, outside: [])
+        reach(heldRoots, into: &dependent, outside: rooted)
+
+        var views: [String] = []
+        for handle in mine where !rooted.contains(handle) && !dependent.contains(handle) {
+            if self.objects[handle]?.kind == "view" { views.append(handle) }
+            self.objects.removeValue(forKey: handle)
+        }
+        if !views.isEmpty { DispatchQueue.main.sync { self.ui.release(owner: owner, handles: views) } }
+
+        var rootedCallbacks: Set<String> = Set(session.timerCallbacks.values)
+        rootedCallbacks.formUnion(session.pinnedCallbacks.keys)
+        rootedCallbacks.formUnion(session.timedCallbacks.keys)
+        rootedCallbacks.formUnion(session.heldCallbacks)
+        for handle in rooted { rootedCallbacks.formUnion(edges[handle]?.callbacks ?? []) }
+        var named = rootedCallbacks
+        for handle in dependent { named.formUnion(edges[handle]?.callbacks ?? []) }
+        for id in session.persistentCallbackIDs where !named.contains(id) { self.forgetCallback(owner: owner, id) }
+
+        self.sessions[owner]?.releasedSinceCollection = 0
+        if complete {
+            let counts = self.objects.counts(owner: owner), callbacks = self.sessions[owner]?.callbackIDs.count ?? 0
+            self.sessions[owner]?.objectsAfterCollection = counts.objects
+            self.sessions[owner]?.viewsAfterCollection = counts.views
+            self.sessions[owner]?.callbacksAfterCollection = callbacks
+        }
+        guard trial else { return .null }
+
+        // The objects only Python keeps alive, with the callbacks nothing but they own.
+        var owned: [String: [String]] = [:], targets: [String: [String]] = [:], sources: [String: [String]] = [:]
+        for handle in dependent {
+            guard let entry = edges[handle] else { continue }
+            let callbacks = entry.callbacks.filter { session.persistentCallbackIDs.contains($0) && !rootedCallbacks.contains($0) }
+            if !callbacks.isEmpty { owned[handle] = Array(Set(callbacks)) }
+            let reached = Set(entry.handles.filter { $0 != handle && dependent.contains($0) })
+            targets[handle] = Array(reached)
+            for target in reached { sources[target, default: []].append(handle) }
+        }
+        // Only the objects that lead to such a callback matter to Python.
+        var useful = Set(owned.keys), pending = Array(owned.keys)
+        while let handle = pending.popLast() {
+            for source in sources[handle] ?? [] where useful.insert(source).inserted { pending.append(source) }
+        }
+        let order = Array(useful)
+        let index = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
+        return .array(order.map { handle in
+            .array([
+                self.objects[handle]?.held == true ? .string(handle) : .null,
+                .array((targets[handle] ?? []).compactMap { index[$0].map { .integer(Int64($0)) } }),
+                .array((owned[handle] ?? []).map(AyuBridgeValue.string)),
+            ])
+        })
     }
 
     /// View and Handler one-shot callbacks share the bounded worker-owned timer
@@ -2155,7 +2647,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
               session.callbackIDs.contains(callbackID) else {
             throw AyuBridgeFailure("callback_expired", "Callback is unavailable")
         }
-        guard (0...60_000).contains(delayMilliseconds), session.timers.count < self.limits.callbacksPerPlugin else {
+        guard (0...60_000).contains(delayMilliseconds), session.timers.count < self.limits.pendingCallbacksPerPlugin else {
             throw AyuBridgeFailure("resource_limit", "Pending callback limit exceeded")
         }
         return AyuBridgeProviderResult(.value(.bool(true)), commit: { [weak self] _ in
@@ -2165,7 +2657,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
 
     private func scheduleCallback(owner: String, generation: UUID, callbackID: String, delayMilliseconds: Int64) {
         guard let session = self.sessions[owner], session.active, session.generation == generation,
-              session.callbackIDs.contains(callbackID), session.timers.count < self.limits.callbacksPerPlugin else { return }
+              session.callbackIDs.contains(callbackID), session.timers.count < self.limits.pendingCallbacksPerPlugin else { return }
         let token = UUID().uuidString
         self.callbackGate.register(token: token, owner: owner)
         let item = DispatchWorkItem { [weak self] in
@@ -2187,14 +2679,19 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         self.callbackGate.revoke(owner: owner)
         guard let session = self.sessions.removeValue(forKey: owner) else { return }
         for timer in session.timers.values { timer.cancel() }
-        self.objects = self.objects.filter { $0.value.owner != owner }
+        self.objects.removeAll(owner: owner)
         self.staticFieldHandles.removeValue(forKey: owner)
         self.provider.detach(pluginID: owner)
+        AyuBridgeAudio.shared.detach(owner: owner)
         self.images.removeAll(owner: owner)
         DispatchQueue.main.sync { self.ui.remove(owner: owner) }
     }
     private func store(owner: String, className: String, kind: String, fields: [String: AyuBridgeValue] = [:]) throws -> AyuBridgeValue {
-        guard self.objects.values.filter({ $0.owner == owner }).count < self.limits.objectsPerPlugin else { throw AyuBridgeFailure("resource_limit", "Remote object quota exceeded") }
+        // Both count what is alive: the SDK reports what the plugin dropped and `collect` frees what nothing holds.
+        // The SDK answers exactly these two messages by collecting once more and repeating the operation.
+        let counts = self.objects.counts(owner: owner)
+        guard counts.objects < self.limits.objectsPerPlugin else { throw AyuBridgeFailure("resource_limit", Self.objectQuotaMessage) }
+        guard kind != "view" || counts.views < self.limits.viewsPerPlugin else { throw AyuBridgeFailure("resource_limit", Self.objectQuotaMessage) }
         var cachedArrayCost: ArrayCost?
         if kind == "array" {
             guard let component = fields["component"]?.string, let values = fields["values"]?.array else {
@@ -2258,12 +2755,24 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private func number(_ value: AyuBridgeValue) throws -> Double {
         guard let number = value.number, number.isFinite, abs(number) <= 4_294_967_295 else { throw AyuBridgeFailure("invalid_arguments", "Expected finite bounded number") }; return number
     }
+    /// A `Runnable` argument: an owned proxy of the interface, or a plain Python callable, which the SDK sends as a
+    /// callback reference. Chaquopy lets a callable stand in wherever Java expects a single-method interface.
+    private func runnableCallbackID(_ value: AyuBridgeValue, owner: String, what: String) throws -> String {
+        if value["$callback"].string == nil {
+            let runnable = try self.remote(self.handle(value), owner: owner)
+            guard runnable.kind == "proxy", runnable.className == "java.lang.Runnable" else {
+                throw AyuBridgeFailure("invalid_arguments", what + " requires a Runnable: an owned proxy or a callable")
+            }
+        }
+        return try self.callbackID(value, owner: owner, method: "run")
+    }
+
     private func callbackID(_ value: AyuBridgeValue, owner: String, method: String) throws -> String {
         let id: String?
         if let direct = value["$callback"].string { id = direct }
         else { let remote = try self.remote(self.handle(value), owner: owner); id = remote.kind == "proxy" ? remote.fields[method]?["$callback"].string : nil }
         guard let id, !id.isEmpty, id.utf8.count <= 128 else { throw AyuBridgeFailure("invalid_arguments", "Expected callback token") }
-        guard let session = self.sessions[owner], session.callbackIDs.contains(id) || session.callbackIDs.count < self.limits.callbacksPerPlugin else { throw AyuBridgeFailure("resource_limit", "Callback registry quota exceeded") }
+        guard let session = self.sessions[owner], session.callbackIDs.contains(id) || session.callbackIDs.count < self.limits.callbacksPerPlugin else { throw AyuBridgeFailure("resource_limit", Self.callbackQuotaMessage) }
         self.sessions[owner]?.callbackIDs.insert(id)
         return id
     }
@@ -2438,6 +2947,10 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 }
             } else if let name = values["$java_class"]?.string {
                 guard values.count == 1, self.knownClass(name) else { throw AyuBridgeFailure.unsupported("class reference") }
+            } else if values[AyuBridgeTouch.wireTag] != nil {
+                // A touch event exists only in what the host sends; a plugin cannot supply one.
+                guard !registerCallbacks, AyuBridgeTouch.isEvent(values) else { throw AyuBridgeFailure("invalid_arguments", "Malformed touch event") }
+                return
             } else if values.keys.contains(where: { $0.hasPrefix("$") }) { throw AyuBridgeFailure("invalid_arguments", "Unknown reserved wire tag") }
             for item in values.values { try self.validateReferences(item, owner: owner, depth: depth + 1, registerCallbacks: registerCallbacks) }
         } else if let values = value.array { for item in values { try self.validateReferences(item, owner: owner, depth: depth + 1, registerCallbacks: registerCallbacks) } }
@@ -2491,7 +3004,14 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private func constants(for name: String) -> [String: AyuBridgeValue] { self.classRegistry.adapters[name]?.constants ?? Self.classes[name] ?? [:] }
     private func methods(for name: String) -> Set<String> {
         if let adapter = self.classRegistry.adapters[name] { return Set(adapter.methods.keys).union(["getClass"]) }
-        return Self.methods(for: name)
+        return self.cachedMethods(for: name)
+    }
+    /// `Self.methods(for:)` builds its answer from the tables on every call, and every member call asks.
+    private func cachedMethods(for name: String) -> Set<String> {
+        if let known = self.viewMethods[name] { return known }
+        let methods = Self.methods(for: name)
+        self.viewMethods[name] = methods
+        return methods
     }
     private func adapterContext(owner: String, generation: UUID) -> AyuBridgeAdapterContext {
         AyuBridgeAdapterContext(pluginID: owner, resolveCallback: { [weak self] reference in
@@ -2513,6 +3033,10 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             guard self.sessions[owner]?.callbackIDs.contains(id) == true else {
                 throw AyuBridgeFailure("invalid_arguments", "Expected a declared callback reference")
             }
+            // The sender outlives the object that owns the callback (an observer registered with the
+            // application): the id stays until the sender is released or handed to a timer.
+            if self.sessions[owner]?.persistentCallbackIDs.contains(id) == true { self.sessions[owner]?.heldCallbacks.insert(id) }
+            self.resolvedCallbacks.append(id)
             return AyuBridgeNativeCallback(id: id, sink: { [weak self] arguments in
                 self?.enqueueCallback(owner: owner, generation: generation, callbackID: id, arguments: arguments)
             }, guaranteed: { [weak self] arguments, substitute in
@@ -2520,9 +3044,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             }, release: { [weak self] in
                 // Queued behind a preceding `send`, whose registry check therefore still passes.
                 self?.worker.async {
-                    guard let self, let session = self.sessions[owner], session.generation == generation,
-                          !session.persistentCallbackIDs.contains(id), !session.timerCallbacks.values.contains(id) else { return }
-                    self.sessions[owner]?.callbackIDs.remove(id)
+                    guard let self, self.sessions[owner]?.generation == generation else { return }
+                    self.releaseCallback(owner: owner, id)
                 }
             })
         }, resolve: { [weak self] reference in
@@ -2537,6 +3060,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             return AyuBridgeAdapterSnapshot(className: remote.className, state: remote.fields)
         }, schedule: { [weak self] callback, delayMilliseconds in
             guard let self, DispatchQueue.getSpecific(key: self.workerKey) == true else { throw AyuBridgeFailure("wrong_queue", "Callback scheduling is worker-only") }
+            // The timer holds the callback from here on.
+            self.sessions[owner]?.heldCallbacks.remove(callback.id)
             return try self.prepareScheduledCallback(owner: owner, generation: generation, callbackID: callback.id, delayMilliseconds: delayMilliseconds)
         }, readAnimationPreference: {
             DispatchQueue.main.sync { !UIAccessibility.isReduceMotionEnabled }
@@ -2547,9 +3072,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         try self.validateReferences(.object(fields), owner: owner, registerCallbacks: false)
         try adapter.validateState(fields)
         let size = try JSONEncoder().encode(fields).count
-        let other = try self.objects.filter { $0.key != replacing && $0.value.owner == owner && $0.value.kind == "adapter" }.values.reduce(0) { size, remote in
-            size + (try JSONEncoder().encode(remote.fields).count)
-        }
+        let other = try self.objects.adapterStateBytes(owner: owner, excluding: replacing)
         guard size <= self.limits.adapterStateBytesPerPlugin, other <= self.limits.adapterStateBytesPerPlugin - size else {
             throw AyuBridgeFailure("resource_limit", "Owned adapter state quota exceeded")
         }
@@ -2561,6 +3084,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         case let .prepared(prepared):
             do {
                 let value = try self.adapterResult(prepared.result, owner: owner, expected: expected)
+                self.accompany(value, owner: owner)
                 prepared.commit(value); return value
             } catch { prepared.rollback(); throw error }
         case let .value(value):
@@ -2648,7 +3172,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         return width.intValue * height.intValue * 4
     }
 
-    private let operations = ["runtime.capabilities", "plugin.authorize", "plugin.activate", "plugin.deactivate", "settings.get", "settings.set", "settings.all", "settings.replace", "state.get", "state.set", "log.write", "java.member", "java.construct", "java.invoke", "java.get_field", "java.set_field", "java.get_private_field", "java.set_private_field", "java.array", "java.length", "java.get_item", "java.set_item", "java.cast", "java.proxy", "java.release", "scheduler.schedule", "scheduler.cancel", "ui.mount", "ui.transaction", "ui.animate", "ui.layout_params", "host.metrics"]
+    private let operations = ["runtime.capabilities", "plugin.authorize", "plugin.activate", "plugin.deactivate", "settings.get", "settings.set", "settings.all", "settings.replace", "state.get", "state.set", "log.write", "java.member", "java.construct", "java.invoke", "java.get_field", "java.set_field", "java.get_private_field", "java.set_private_field", "java.array", "java.length", "java.get_item", "java.set_item", "java.cast", "java.proxy", "java.release", "objects.sync", "scheduler.schedule", "scheduler.cancel", "ui.mount", "ui.transaction", "ui.animate", "ui.layout_params", "host.metrics"]
     private static let modules = [
         "base_plugin", "client_utils", "android_utils", "hook_utils", "java", "java.chaquopy", "jarray", "tlrpc",
         "ui", "ui.settings", "ui.alert", "ui.bulletin", "plugin_settings", "requests", "requests.exceptions", "zwylib",
@@ -2663,7 +3187,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "bs4", "cachetools", "certifi", "humanize", "mpmath", "mutagen", "packaging", "soupsieve", "tinydb",
         "typing_extensions", "urllib3", "yaml",
     ]
-    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], "android.view.View$OnClickListener": ["onClick"], "android.view.View$OnTouchListener": ["onTouch"], "android.view.View$OnLongClickListener": ["onLongClick"], "android.view.View$OnFocusChangeListener": ["onFocusChange"], "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"], "android.widget.CompoundButton$OnCheckedChangeListener": ["onCheckedChanged"], "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate": ["didReceivedNotification"]]
+    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], "android.view.View$OnClickListener": ["onClick"], "android.view.View$OnTouchListener": ["onTouch"], "android.view.View$OnLongClickListener": ["onLongClick"], "android.view.View$OnFocusChangeListener": ["onFocusChange"], "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"], "android.widget.CompoundButton$OnCheckedChangeListener": ["onCheckedChanged"], "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate": ["didReceivedNotification"], "android.widget.NumberPicker$OnValueChangeListener": ["onValueChange"], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": ["onValueChange"]]
     private static let arrayClasses = ["byte": "[B", "short": "[S", "char": "[C", "int": "[I", "long": "[J", "float": "[F", "double": "[D", "boolean": "[Z"]
     private static let arrayComponentNames = ["[B": "byte", "[S": "short", "[C": "char", "[I": "int",
         "[J": "long", "[F": "float", "[D": "double", "[Z": "boolean"]
@@ -2675,7 +3199,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "java.lang.CharSequence", "android.text.Spanned", "android.view.ViewParent", "android.text.style.UpdateAppearance", "android.text.style.UpdateLayout",
     ])
     private static let enumClassNames: Set<String> = [
-        "android.graphics.Paint$Cap", "android.graphics.Paint$Join", "android.graphics.Paint$Style",
+        "android.graphics.Paint$Cap", "android.graphics.Paint$Join", "android.graphics.Paint$Style", "android.graphics.Shader$TileMode",
         "android.graphics.PorterDuff$Mode", "android.text.TextUtils$TruncateAt", "android.widget.ImageView$ScaleType",
         "android.view.ViewOutlineProvider",
     ]
@@ -2687,7 +3211,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private static let arrayMethods: Set<String> = ["newInstance", "getLength", "get", "set", "getBoolean", "getByte", "getChar", "getShort", "getInt", "getLong", "getFloat", "getDouble", "setBoolean", "setByte", "setChar", "setShort", "setInt", "setLong", "setFloat", "setDouble"]
     private func capabilities() -> AyuBridgeValue {
         var result: [String: AyuBridgeValue] = [
-            "operations": .array(Array(Set(self.operations + AyuBridgeImageService.operations + self.provider.capabilities)).sorted().map(AyuBridgeValue.string)),
+            "operations": .array(Array(Set(self.operations + AyuBridgeImageService.operations + self.windowOperations + self.audioOperations + self.provider.capabilities)).sorted().map(AyuBridgeValue.string)),
             "classes": .array((Array(Self.classes.keys) + Array(self.classRegistry.adapters.keys)).sorted().map(AyuBridgeValue.string)),
             "modules": .array(Self.modules.map(AyuBridgeValue.string)),
             // An interface is offered only with its class: the SDK rejects a proxy whose class is undeclared.
@@ -2712,6 +3236,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 fields = Self.layoutFields
                 if name == "android.widget.LinearLayout$LayoutParams" { fields.insert("weight") }
                 if name == AyuBridgeGridLayout.paramsClassName { fields = AyuBridgeGridLayout.paramsFields }
+                if name == AyuBridgeRelativeLayout.paramsClassName { fields = AyuBridgeRelativeLayout.paramsFields }
                 writableFields = fields
             }
             var staticFields = Set(self.constants(for: name).keys)
@@ -2779,8 +3304,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         return String(data: (try? JSONEncoder().encode(manifest)) ?? Data(), encoding: .utf8) ?? "{}"
     }
 
-    private static let viewClasses: Set<String> = ["android.view.View", "android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.TextView", "android.widget.ImageView", "android.widget.ImageButton", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.ProgressBar", "android.widget.CheckBox", "android.widget.GridLayout", "android.widget.Button"]
-    private static let viewGroupClasses: Set<String> = ["android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.GridLayout"]
+    private static let viewClasses: Set<String> = ["android.view.View", "android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.TextView", "android.widget.ImageView", "android.widget.ImageButton", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.ProgressBar", "android.widget.CheckBox", "android.widget.GridLayout", "android.widget.Button", "android.widget.NumberPicker", "org.telegram.ui.Components.NumberPicker", "android.webkit.WebView", "android.widget.RelativeLayout"]
+    private static let viewGroupClasses: Set<String> = ["android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.GridLayout", "android.widget.RelativeLayout"]
     private static let backgroundDrawableClasses: Set<String> = ["android.graphics.drawable.ColorDrawable", "android.graphics.drawable.GradientDrawable", "android.graphics.drawable.ShapeDrawable", "android.graphics.drawable.RippleDrawable", "android.graphics.drawable.StateListDrawable"]
     private static let layoutFields: Set<String> = ["width", "height", "x", "y", "gravity", "leftMargin", "topMargin", "rightMargin", "bottomMargin"]
     private static let classes: [String: [String: AyuBridgeValue]] = [
@@ -2804,6 +3329,11 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "android.widget.GridLayout": ["HORIZONTAL": .integer(0), "VERTICAL": .integer(1), "UNDEFINED": .integer(-2_147_483_648), "ALIGN_BOUNDS": .integer(0), "ALIGN_MARGINS": .integer(1)],
         "android.widget.GridLayout$LayoutParams": ["MATCH_PARENT": .integer(-1), "WRAP_CONTENT": .integer(-2)],
         "android.widget.GridLayout$Spec": [:],
+        "android.widget.RelativeLayout": [:],
+        "android.widget.RelativeLayout$LayoutParams": ["MATCH_PARENT": .integer(-1), "WRAP_CONTENT": .integer(-2)],
+        "android.widget.NumberPicker": [:], "android.widget.NumberPicker$OnValueChangeListener": [:],
+        "org.telegram.ui.Components.NumberPicker": [:], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": [:],
+        "android.webkit.WebView": ["VISIBLE": .integer(0), "INVISIBLE": .integer(4), "GONE": .integer(8)],
         "java.lang.Class": [:], "java.lang.reflect.Method": [:], "java.lang.reflect.Array": [:], "[B": [:], "[S": [:], "[C": [:], "[I": [:], "[J": [:], "[F": [:], "[D": [:], "[Z": [:],
         "java.lang.Runnable": [:], "android.view.View$OnClickListener": [:], "android.view.View$OnTouchListener": [:], "android.view.View$OnLongClickListener": [:], "android.view.View$OnFocusChangeListener": [:]
     ]
@@ -2813,8 +3343,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "setClipToPadding": 1, "setOverScrollMode": 1, "scrollTo": 2, "scrollBy": 2, "smoothScrollTo": 2]
     private static let otherWriteMethods: [String: Int] = ["setImageBitmap": 1, "setBackgroundDrawable": 1, "setMax": 1, "setProgress": 1, "setProgressTintList": 1, "setChecked": 1, "setButtonTintList": 1, "setOnCheckedChangeListener": 1,
         "setIncludeFontPadding": 1, "setLineSpacing": 2, "setLetterSpacing": 1, "setMinHeight": 1, "setMinWidth": 1, "setTextIsSelectable": 1, "setShadowLayer": 4,
-        "setSelectAllOnFocus": 1, "setCursorVisible": 1, "setCursorColor": 1, "setCursorSize": 1, "setCursorWidth": 1, "setLineColors": 3, "setOnFocusChangeListener": 1, "setOnLongClickListener": 1, "setLongClickable": 1,
-        "setWeightSum": 1, "setAllCaps": 1, "setColumnCount": 1, "setRowCount": 1, "setAlignmentMode": 1, "setIndeterminate": 1, "setIndeterminateTintList": 1, "setProgressBackgroundTintList": 1]
+        "setSelectAllOnFocus": 1, "setCursorVisible": 1, "setBackgroundTintList": 1, "setCursorColor": 1, "setCursorSize": 1, "setCursorWidth": 1, "setLineColors": 3, "setOnFocusChangeListener": 1, "setOnLongClickListener": 1, "setLongClickable": 1,
+        "setWeightSum": 1, "setAllCaps": 1, "requestDisallowInterceptTouchEvent": 1, "setColumnCount": 1, "setRowCount": 1, "setAlignmentMode": 1, "setIndeterminate": 1, "setIndeterminateTintList": 1, "setProgressBackgroundTintList": 1]
     /// Commands accepted by `AyuBridgeUI.apply`. Keep transaction input narrower
     /// than the general View method registry: direct-only methods such as
     /// requestFocus, setSelection, findViewById, post/postDelayed and setTag
@@ -2834,7 +3364,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "bringToFront", "setOnClickListener", "setOnTouchListener", "addTextChangedListener", "removeTextChangedListener",
         "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource", "setColorFilter", "clearColorFilter", "unmount", "animate",
     ]
-    private static let readMethods: Set<String> = ["getWidth", "getHeight", "getMeasuredWidth", "getMeasuredHeight", "getX", "getY", "getId", "getMinimumWidth", "getMinimumHeight", "getElevation", "getAlpha", "getRotation", "getRotationX", "getRotationY", "getPivotX", "getPivotY", "getCameraDistance", "getScaleX", "getScaleY", "getTranslationX", "getTranslationY", "getVisibility", "getOrientation", "getGravity", "getClipChildren", "getClipToOutline", "getOutlineProvider", "getBackground", "getContext", "getResources", "isEnabled", "isClickable", "isFocusable", "isSelected", "isShown", "hasFocus", "getSelectionStart", "getSelectionEnd", "getColorFilter", "isAttachedToWindow", "getText", "getContentDescription", "getPaddingLeft", "getPaddingTop", "getPaddingRight", "getPaddingBottom", "getParent", "getRootView", "getTag", "getChildCount", "getChildAt", "getLayoutParams", "isAllCaps", "getColumnCount", "getRowCount", "getAlignmentMode", "getTypeface", "getIncludeFontPadding", "getLineSpacingExtra", "getLineSpacingMultiplier", "getLetterSpacing", "getMinHeight", "getMinWidth", "isTextSelectable", "getShadowRadius", "getShadowDx", "getShadowDy", "getShadowColor", "getLocationOnScreen", "getLocationInWindow", "isCursorVisible", "getCursorColor", "isLongClickable", "getWeightSum", "isIndeterminate"]
+    private static let readMethods: Set<String> = ["getWidth", "getHeight", "getMeasuredWidth", "getMeasuredHeight", "getX", "getY", "getId", "getMinimumWidth", "getMinimumHeight", "getElevation", "getAlpha", "getRotation", "getRotationX", "getRotationY", "getPivotX", "getPivotY", "getCameraDistance", "getScaleX", "getScaleY", "getTranslationX", "getTranslationY", "getVisibility", "getOrientation", "getGravity", "getClipChildren", "getClipToOutline", "getOutlineProvider", "getBackground", "getContext", "getResources", "isEnabled", "isClickable", "isFocusable", "isSelected", "isShown", "hasFocus", "getSelectionStart", "getSelectionEnd", "getColorFilter", "isAttachedToWindow", "getText", "getContentDescription", "getPaddingLeft", "getPaddingTop", "getPaddingRight", "getPaddingBottom", "getParent", "getRootView", "getTag", "getChildCount", "getChildAt", "getLayoutParams", "isAllCaps", "getColumnCount", "getRowCount", "getAlignmentMode", "getTypeface", "getIncludeFontPadding", "getLineSpacingExtra", "getLineSpacingMultiplier", "getLetterSpacing", "getMinHeight", "getMinWidth", "isTextSelectable", "getShadowRadius", "getShadowDx", "getShadowDy", "getShadowColor", "getLocationOnScreen", "getLocationInWindow", "isCursorVisible", "getCursorColor", "isLongClickable", "getWeightSum", "isIndeterminate", "getTextSize"]
     private static let writeMethods: [String: Int] = ["setAlpha": 1, "setTranslationX": 1, "setTranslationY": 1, "setRotation": 1, "setRotationX": 1, "setRotationY": 1, "setPivotX": 1, "setPivotY": 1, "setCameraDistance": 1, "setScaleX": 1, "setScaleY": 1, "setVisibility": 1, "setId": 1, "findViewById": 1, "setTag": 1, "setEnabled": 1, "setClickable": 1, "setFocusable": 1, "setSelected": 1, "setMinimumWidth": 1, "setMinimumHeight": 1, "setElevation": 1, "setClipChildren": 1, "setClipToOutline": 1, "setOutlineProvider": 1, "requestLayout": 0, "invalidate": 0, "post": 1, "postDelayed": 2, "performHapticFeedback": 1, "setBackgroundColor": 1, "setBackground": 1, "setText": 1, "setTextColor": 1, "setTextSize": 1, "setTypeface": 1, "setMaxLines": 1, "setEllipsize": 1, "setTextAlignment": 1, "setHint": 1, "setHintTextColor": 1, "setInputType": 1, "setScaleType": 1, "setSingleLine": 1, "setMinLines": 1, "setSelection": 1, "setColorFilter": 1, "clearColorFilter": 0, "setGravity": 1, "setOrientation": 1, "setPadding": 4, "setLayoutParams": 1, "setFrame": 4, "addView": 1, "removeView": 1, "removeAllViews": 0, "bringToFront": 0, "setOnClickListener": 1, "setOnTouchListener": 1, "addTextChangedListener": 1, "removeTextChangedListener": 1, "clearFocus": 0, "requestFocus": 0, "setContentDescription": 1, "setImageBase64": 1, "setImageDrawable": 1, "setImageResource": 1, "unmount": 0, "animate": 1]
     private static func methods(for name: String) -> Set<String> {
         if name == "android.view.ViewPropertyAnimator" {
@@ -2851,28 +3381,47 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         else { result.subtract(Self.progressReadMethods); result.subtract(["setMax", "setProgress", "setProgressTintList"]) }
         if name == "android.widget.CheckBox" { result.formUnion(["getText", "setText", "setTextSize", "setTextColor", "isChecked", "setChecked", "setButtonTintList", "setOnCheckedChangeListener"]) }
         else { result.subtract(["isChecked", "setChecked", "setButtonTintList", "setOnCheckedChangeListener"]) }
-        if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox"].contains(name) { result.subtract(["getText", "setText", "setTextSize", "setTextColor", "setHint", "setHintTextColor", "setSingleLine", "setMinLines", "addTextChangedListener", "removeTextChangedListener"]) }
+        if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox"].contains(name) { result.subtract(["getText", "setText", "setTextSize", "getTextSize", "setTextColor", "setHint", "setHintTextColor", "setSingleLine", "setMinLines", "addTextChangedListener", "removeTextChangedListener"]) }
         if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor"].contains(name) { result.subtract(["setTypeface", "getTypeface"]) }
         if Self.isEditTextClass(name) { result.formUnion(["setInputType", "setSelection", "getSelectionStart", "getSelectionEnd"]) }
         if Self.isImageViewClass(name) { result.formUnion(["setColorFilter", "clearColorFilter", "getColorFilter", "setScaleType", "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource"]) }
         if !Self.isImageViewClass(name) { result.subtract(["setColorFilter", "clearColorFilter", "getColorFilter", "setScaleType", "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource"]) }
         if !self.viewGroupClasses.contains(name) { result.subtract(["setClipChildren", "getClipChildren"]) }
         if Self.isScrollViewClass(name) { result.subtract(["setClipChildren", "getClipChildren"]) }
-        if !Self.isTextViewClass(name) { result.subtract(["setMaxLines", "setEllipsize"]) }
+        if !Self.isTextViewClass(name) { result.subtract(Self.isEditTextClass(name) ? ["setEllipsize"] : ["setMaxLines", "setEllipsize"]) }
         if !Self.isTextViewClass(name) { result.remove("setTextAlignment") }
-        if !Self.isEditTextClass(name) { result.subtract(["hasFocus", "clearFocus", "requestFocus", "setSelection", "getSelectionStart", "getSelectionEnd"]) }
+        if !Self.isEditTextClass(name) { result.subtract(["hasFocus", "clearFocus", "setSelection", "getSelectionStart", "getSelectionEnd"]) }
+        if !Self.isEditTextClass(name), !self.viewGroupClasses.contains(name) { result.remove("requestFocus") }
         if !self.viewGroupClasses.contains(name) { result.subtract(["getChildCount", "getChildAt"]) }
         if name != "android.widget.LinearLayout" { result.remove("setOrientation") }
         if name != "android.widget.LinearLayout" { result.remove("getOrientation") }
-        if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.LinearLayout"].contains(name) { result.remove("setGravity") }
+        if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.LinearLayout", "android.widget.RelativeLayout"].contains(name) { result.remove("setGravity") }
         if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.LinearLayout"].contains(name) { result.remove("getGravity") }
         if !self.viewGroupClasses.contains(name) { result.subtract(["addView", "removeView", "removeAllViews", "getChildCount"]) }
         result.subtract(AyuBridgeViewMembers.unavailable(for: name))
+        // The literals name the members for the static inventory; `AyuBridgeNumberPicker` holds their arities.
+        let pickerMethods: Set<String> = ["setMinValue", "getMinValue", "setMaxValue", "getMaxValue", "setValue", "getValue", "setWrapSelectorWheel", "getWrapSelectorWheel",
+                                          "setDisplayedValues", "setTextColor", "setOnValueChangedListener", "setFormatterSource", "setFormattedValues", "setItemCount", "getItemsCount"]
+        if AyuBridgeNumberPicker.isPickerClass(name) {
+            result.formUnion(pickerMethods.filter { AyuBridgeNumberPicker.arity(of: $0, className: name) != nil })
+        } else {
+            result.subtract(pickerMethods.subtracting(["setTextColor"]))
+        }
+        // The literals name the members for the static inventory; `AyuBridgeWebMembers` holds their arities.
+        let webMethods: Set<String> = ["loadUrl", "loadData", "loadDataWithBaseURL", "getUrl", "getTitle", "getProgress", "stopLoading", "reload",
+                                       "canGoBack", "goBack", "canGoForward", "goForward", "clearCache", "clearHistory", "clearFormData", "onPause", "onResume", "destroyWebView",
+                                       "setBackgroundColor", "setVerticalScrollBarEnabled", "setHorizontalScrollBarEnabled", "setLayerType", "setFocusableInTouchMode",
+                                       "requestFocus", "removeAllViews", "evaluateScript", "setWebSource", "applyWebSetting", "readWebSetting", "setWebClient",
+                                       "answerNavigation", "addWebInterface", "removeWebInterface"]
+        if name == AyuBridgeWebMembers.className { result.formUnion(webMethods.filter { AyuBridgeWebMembers.members[$0] != nil }) }
         if Self.isScrollViewClass(name) {
             result.formUnion(Self.scrollReadMethods)
             result.formUnion(Self.scrollWriteMethods.keys)
             if name == "android.widget.ScrollView" { result.remove("setHorizontalScrollBarEnabled") }
             if name == "android.widget.HorizontalScrollView" { result.remove("setVerticalScrollBarEnabled") }
+        } else if Self.viewGroupClasses.contains(name) {
+            // `setClipToPadding(false)`: what a layout here draws anyway.
+            result.insert("setClipToPadding")
         }
         return result
     }

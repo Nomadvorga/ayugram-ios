@@ -52,7 +52,8 @@ a plugin works.
 ## Implemented source paths (device/native-test execution unverified)
 
 - `UserConfig`: live read-only `selectedAccount`; `getInstance(index)`,
-  `getClientUserId()`, `isClientActivated()`, `getCurrentUser()`. Profile snapshots
+  `getClientUserId()`, `isClientActivated()`, `isPremium()` (the Premium flag of the
+  account's own user, false until the app knows the user), `getCurrentUser()`. Profile snapshots
   expose only `id`, `first_name`, `last_name`, `username`. Missing profile data fails
   explicitly. No phone, access hash, credentials or native account objects.
 - `client_utils`: `get_selected_account`, `get_user_config`, `get_last_fragment`,
@@ -92,8 +93,9 @@ a plugin works.
   follow the native view's layout direction. `EditText` supports horizontal
   gravity and center/unspecified vertical gravity.
  - `TextView.setTextSize(size)` and `setTextSize(PX|DIP|SP, size)` accept finite
-  sizes from 1–256. PX converts using the visible screen scale; DIP and SP map
-  to iOS points, without Android font-scale emulation. `ViewGroup.addView` accepts
+  sizes from 1–256 points. A PX size is a point size (never divided by the screen
+  scale), DIP is points and SP is multiplied by the Dynamic Type font scale
+  ("Units" in `Python/protocol.md`); PT, IN and MM follow 160 dpi. `ViewGroup.addView` accepts
   `(child)`, `(child, index)`, `(child, LayoutParams)` and
   `(child, index, LayoutParams)` for the supported Frame/Linear/Scroll groups;
    indices are bounded against current children and `-1` appends. Other overloads
@@ -281,12 +283,14 @@ a plugin works.
   tokenization, line reads and boolean/signed-integer token methods. File/stream/
   URL constructors, custom delimiters/locales/radices, floating-point parsing and
   resource APIs are not implemented.
-- `Context.getResources().getDisplayMetrics()` snapshots the explicit presentation
-  window's display scale and dimensions as read-only `density`, `densityDpi`,
-  `widthPixels`, `heightPixels`. Density uses 160 Android dpi per iOS display scale;
-  it is a compatibility conversion, not the panel's physical dpi. `TypedValue`
-  supports PX and DIP only, requires an owned metrics handle from a still-visible
-  screen, and scales DIP using that snapshot. No Android font-scale emulation.
+- `Context.getResources().getDisplayMetrics()` is served by the SDK, not by this
+  bridge: a Python-local `DisplayMetrics` filled from `window.metrics`, the same
+  numbers as `Display.getMetrics` and `AndroidUtilities.displayMetrics` (the window
+  in points, `density` 1, 160 dpi; "Units" in `Python/protocol.md`). `TypedValue` is
+  the Python-local class with Android's `applyDimension` for all six units. The
+  bridge declares neither class. `Configuration` adds `screenWidthDp`,
+  `screenHeightDp`, `smallestScreenWidthDp`, `densityDpi` and `fontScale` from the
+  same window.
 - `AndroidUtilities.runOnUIThread(Runnable[, delayMs])` accepts the owned
   `java.lang.Runnable` proxy and an optional 0–60,000 ms delay. It schedules a
   one-shot, generation-revocable callback onto the serial Python queue; it does
@@ -342,6 +346,13 @@ a plugin works.
 - `AndroidUtilities.addToClipboard(text)` shares the same bounded clipboard-write
   route, visible-screen/account checks and native feedback; it does not add
   clipboard-read or background access.
+- `client.call` `read_clipboard {peek}` backs `ClipboardManager.getPrimaryClip`,
+  `getText`, `hasPrimaryClip`, `hasText` and `getPrimaryClipDescription`: with
+  `peek: false` it returns `{text}` with the pasteboard's string or null (over
+  262,144 bytes is `resource_limit`), with `peek: true` only whether there is
+  text (`UIPasteboard.hasStrings`, which does not read the content). Both need
+  a visible screen. iOS shows its paste notice, or asks the user, when the text
+  itself is read; nothing reads it unless a plugin calls a reading member.
 - `BasePlugin.add_menu_item` for `MESSAGE_CONTEXT_MENU`: bounded native rows
   appear in the chat message context menu. Existing Telegram rows are published
   immediately; plugin rows are appended after asynchronous Python conditions

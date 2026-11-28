@@ -32,6 +32,50 @@ final class AyuBridgeImageServiceTests: XCTestCase {
         }
     }
 
+    /// A variable font of the system: one face with named instances.
+    func testAVariableFontLoadsAtItsDefaultAndTakesANamedInstance() throws {
+        let file = "/System/Library/Fonts/SFNS.ttf"
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: file), "This system has no variable font at " + file)
+        let service = AyuBridgeImageService()
+        func advance(_ font: AyuBridgeValue) throws -> Double {
+            try XCTUnwrap(try self.call(service, "font.measure", ["font": .string(try XCTUnwrap(font["font"].string)), "text": .string("Hamburgefonstiv")])["advance"].number)
+        }
+        let loaded = try self.call(service, "font.load", ["path": .string(file), "size": .number(40)])
+        let names = try XCTUnwrap(loaded["variations"].array).compactMap(\.string)
+        try XCTSkipUnless(names.contains("Regular") && names.contains("Bold"), "The font names its instances otherwise: \(names.prefix(12))")
+        let id = try XCTUnwrap(loaded["font"].string)
+
+        // The file's first instance is a light one; the font loads as FreeType loads it, at the defaults.
+        let regular = try self.call(service, "font.vary", ["font": .string(id), "name": .string("Regular")])
+        let bold = try self.call(service, "font.vary", ["font": .string(id), "name": .string("Bold")])
+        let first = try self.call(service, "font.vary", ["font": .string(id), "name": .string(names[0])])
+        XCTAssertEqual(try advance(loaded), try advance(regular), accuracy: 0.01)
+        XCTAssertGreaterThan(try advance(bold), try advance(regular) + 5)
+        if names[0] != "Regular" { XCTAssertNotEqual(try advance(first), try advance(loaded), accuracy: 0.5) }
+        // An instance is a font of its own with the same instances; the source stays as it was.
+        XCTAssertEqual(bold["variations"], loaded["variations"])
+        XCTAssertNotEqual(bold["font"], loaded["font"])
+        let again = try self.call(service, "font.vary", ["font": .string(try XCTUnwrap(bold["font"].string)), "name": .string("Regular")])
+        XCTAssertEqual(try advance(again), try advance(regular), accuracy: 0.01)
+        XCTAssertEqual(service.usage(owner: self.owner).fonts, 5)
+
+        self.assertFailure("INVALID_ARGUMENTS") { _ = try self.call(service, "font.vary", ["font": .string(id), "name": .string("No Such Style")]) }
+        self.assertFailure("INVALID_ARGUMENTS") { _ = try self.call(service, "font.vary", ["font": .string(id), "name": .string("Bold"), "size": .number(10)]) }
+        self.assertFailure("INVALID_HANDLE") { _ = try self.call(service, "font.vary", ["font": .string("nope"), "name": .string("Bold")]) }
+        // One face: Pillow's index is not an index of instances.
+        self.assertFailure("INVALID_ARGUMENTS") { _ = try self.call(service, "font.load", ["path": .string(file), "size": .number(40), "index": .integer(1)]) }
+        // A font without variations has none to take.
+        let system = try self.call(service, "font.load", ["size": .number(20)])
+        XCTAssertEqual(system["variations"], .array([]))
+        self.assertFailure("INVALID_ARGUMENTS") { _ = try self.call(service, "font.vary", ["font": .string(try XCTUnwrap(system["font"].string)), "name": .string("Bold")]) }
+
+        var limits = AyuBridgeImageLimits()
+        limits.fontsPerPlugin = 1
+        let small = AyuBridgeImageService(limits: limits)
+        let only = try self.call(small, "font.load", ["path": .string(file), "size": .number(40)])
+        self.assertFailure("RESOURCE_LIMIT") { _ = try self.call(small, "font.vary", ["font": .string(try XCTUnwrap(only["font"].string)), "name": .string("Bold")]) }
+    }
+
     private func temporary(_ name: String) -> String {
         FileManager.default.temporaryDirectory.appendingPathComponent("ayu-image-tests-" + UUID().uuidString + "-" + name).path
     }
@@ -463,7 +507,7 @@ final class AyuBridgeImageServiceTests: XCTestCase {
         let capabilities = try dispatch("inspector", "runtime.capabilities", [:], plugin: "$runtime")
         let declared = Set((capabilities["operations"].array ?? []).compactMap(\.string))
         XCTAssertTrue(Set(AyuBridgeImageService.operations).isSubset(of: declared))
-        XCTAssertEqual(AyuBridgeImageService.operations.count, 25)
+        XCTAssertEqual(AyuBridgeImageService.operations.count, 26)
         let modules = Set((capabilities["modules"].array ?? []).compactMap(\.string))
         XCTAssertTrue(modules.isSuperset(of: ["PIL", "PIL.Image", "PIL.ImageDraw", "PIL.ImageFont", "PIL.ImageFilter", "PIL.ImageOps", "PIL.ImageEnhance", "PIL.ImageChops", "PIL.ImageColor"]))
 

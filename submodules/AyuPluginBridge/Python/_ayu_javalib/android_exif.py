@@ -21,10 +21,14 @@ _TAGS = {
     "Software": (_PRIMARY, 305), "DateTime": (_PRIMARY, 306), "Artist": (_PRIMARY, 315),
     "Copyright": (_PRIMARY, 33432),
     "DateTimeOriginal": (_EXIF, 36867), "DateTimeDigitized": (_EXIF, 36868), "UserComment": (_EXIF, 37510),
+    "ExposureTime": (_EXIF, 33434), "FNumber": (_EXIF, 33437), "ISOSpeedRatings": (_EXIF, 34855),
+    "FocalLength": (_EXIF, 37386), "LensModel": (_EXIF, 42036),
     "GPSLatitudeRef": (_GPS, 1), "GPSLatitude": (_GPS, 2), "GPSLongitudeRef": (_GPS, 3),
     "GPSLongitude": (_GPS, 4), "GPSAltitudeRef": (_GPS, 5), "GPSAltitude": (_GPS, 6),
     "GPSTimeStamp": (_GPS, 7), "GPSDateStamp": (_GPS, 29),
 }
+# AOSP answers these as decimal numbers, as its first version did, and every other rational as a fraction.
+_DECIMAL_TAGS = frozenset(("ExposureTime", "FNumber"))
 _POINTERS = {_EXIF: 34665, _GPS: 34853}
 _SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
 _FORMATS = {3: "H", 4: "I", 8: "h", 9: "i", 11: "f", 12: "d"}
@@ -155,6 +159,11 @@ class ExifInterface(Object):
     TAG_DATETIME_ORIGINAL = "DateTimeOriginal"
     TAG_DATETIME_DIGITIZED = "DateTimeDigitized"
     TAG_USER_COMMENT = "UserComment"
+    TAG_EXPOSURE_TIME = "ExposureTime"
+    TAG_F_NUMBER = "FNumber"
+    TAG_ISO_SPEED_RATINGS = "ISOSpeedRatings"
+    TAG_FOCAL_LENGTH = "FocalLength"
+    TAG_LENS_MODEL = "LensModel"
     TAG_GPS_LATITUDE_REF = "GPSLatitudeRef"
     TAG_GPS_LATITUDE = "GPSLatitude"
     TAG_GPS_LONGITUDE_REF = "GPSLongitudeRef"
@@ -182,7 +191,11 @@ class ExifInterface(Object):
             raise _l.unsupported("ExifInterface opens a file path or a File on iOS")
         try:
             with open(path, "rb") as handle:
-                data = handle.read()
+                data = handle.read(12)
+                # Only an image is read whole: nothing past the first bytes of any other file is looked at,
+                # and a video may be larger than memory.
+                if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                    data += handle.read()
         except OSError as error:
             raise FileNotFoundException(f"{path}: open failed: {os.strerror(error.errno or 2)}") from None
         self._path, self._data, self._removed, self._tiff, self._span = path, data, set(), None, None
@@ -215,6 +228,8 @@ class ExifInterface(Object):
 
     def getAttribute(self, tag):
         value = self._value(tag)
+        if value is not None and tag in _DECIMAL_TAGS:
+            return self._decimal(value)
         if value is None or isinstance(value, str):
             return value
         kind, value = value[-1], value[:-1]
@@ -227,6 +242,24 @@ class ExifInterface(Object):
         if kind in (11, 12):
             raise _l.unsupported("ExifInterface floating point values are not formatted on iOS")
         return ",".join(str(item) for item in value)
+
+    @staticmethod
+    def _decimal(value):
+        """``Double.toString`` of a value that is one number; null for anything else, as AOSP answers."""
+        if isinstance(value, str):
+            try:
+                return _l.double_to_string(_l.parse_double(value))
+            except _l.NumberFormatException:
+                return None
+        kind, value = value[-1], value[:-1]
+        if len(value) != 1:
+            return None
+        number = value[0]
+        if kind in (5, 10):
+            numerator, denominator = number
+            # Java divides doubles: a zero denominator is an infinity, or NaN for 0/0.
+            number = numerator / denominator if denominator else float("nan") if not numerator else float("inf") * numerator
+        return _l.double_to_string(number)
 
     def getAttributeInt(self, tag, defaultValue):
         value = self._value(tag)

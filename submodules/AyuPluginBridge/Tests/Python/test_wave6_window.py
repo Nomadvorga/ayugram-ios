@@ -18,7 +18,8 @@ class WindowLayoutParamsTests(unittest.TestCase):
         self.assertIs(javalib.local_classes()["android.view.WindowManager$LayoutParams"], view.LayoutParams)
         # Wave 7 registers the interface for its nested constants; preflight blocks the window service.
         self.assertIs(javalib.local_classes()["android.view.WindowManager"].LayoutParams, view.LayoutParams)
-        self.assertNotIn("android.view.Window", javalib.local_classes())
+        # The windows themselves are ``android_window``'s.
+        self.assertIn("android.view.Window", javalib.local_classes())
 
     def test_constants_match_aosp(self):
         params = view.LayoutParams
@@ -50,9 +51,11 @@ class WindowLayoutParamsTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 view.LayoutParams(*bad)
 
-    def test_reaching_a_window_is_still_refused(self):
-        self.assertIn("getWindow", operations.UNPROVIDED_MEMBERS)
-        self.assertIn("getDecorView", operations.UNPROVIDED_MEMBERS)
+    def test_reaching_a_window_needs_the_window_operations(self):
+        self.assertNotIn("getWindow", operations.UNPROVIDED_MEMBERS)
+        required = operations.requirements((), (), window_services=["getWindow()", "getDecorView()"])
+        self.assertEqual(operations.missing(required, {"ui.present"}), ["window.decor (getDecorView())", "window.decor (getWindow())"])
+        self.assertEqual(operations.missing(required, {"window.decor", "window.metrics", "window.keep_screen_on"}), [])
 
 
 if __name__ == "__main__":

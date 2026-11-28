@@ -16,6 +16,7 @@ CONTEXT = "android.content.Context"
 LOADER = "org.telegram.messenger.ApplicationLoader"
 UTILITIES = "org.telegram.messenger.AndroidUtilities"
 RESOURCES = "android.content.res.Resources"
+# The Python-local class: the host declares no DisplayMetrics, every one is filled from ``window.metrics``.
 METRICS = "android.util.DisplayMetrics"
 
 
@@ -95,16 +96,31 @@ class HostCase(unittest.TestCase):
         found = [(item["code"], item["detail"]) for item in self.preflight(imports, body)["blockers"]]
         return [detail for kind, detail in found if kind == code] if code else found
 
-    def declare_application(self, scale=3.0, pixels=(1206, 2622), density=1.0):
-        """The application adapters of today's host that the composed members read, with their tables."""
+    def declare_application(self, window=(402, 874), insets=(0, 62, 0, 34), density=1.0, font_scale=1.0):
+        """The application adapters of today's host that the composed members read, with their tables.
+
+        ``self.window`` is the answer of ``window.metrics``, the one source of display sizes; a test may
+        replace it (``None`` is a host without a visible screen).
+        """
+        self.window = {"width": window[0], "height": window[1], "insets": list(insets),
+                       "visible": [0, insets[1], window[0], window[1] - insets[3]], "rotation": 0, "refresh_rate": 60,
+                       "density": density, "font_scale": font_scale}
+        self.operations("window.metrics")
+        perform = self.host.perform
+
+        def measured(request):
+            if request["operation"] == "window.metrics":
+                if self.window is None:
+                    raise bridge.BridgeError("screen_unavailable", "No visible application window")
+                return self.window
+            return perform(request)
+
+        self.host.perform = measured
         context = {"$handle": "context", "$class": CONTEXT}
         self.declare(LOADER, {"applicationContext": context},
                      entry(static_fields=["applicationContext"], results={"applicationContext": CONTEXT}))
         self.declare(CONTEXT, {"getResources": lambda target, args: {"$handle": "resources", "$class": RESOURCES}},
                      entry(methods=["getClass", "getResources"], results={"getResources": RESOURCES}))
-        self.declare(RESOURCES, {"getDisplayMetrics": lambda target, args: {"$handle": "metrics", "$class": METRICS}},
-                     entry(methods=["getDisplayMetrics"], results={"getDisplayMetrics": METRICS}))
-        self.declare(METRICS, {"density": scale, "widthPixels": pixels[0], "heightPixels": pixels[1]},
-                     entry(fields=["density", "densityDpi", "widthPixels", "heightPixels"]))
+        self.declare(RESOURCES, table=entry(methods=["getClass", "getConfiguration"]))
         self.declare(UTILITIES, {"dpf2": lambda target, args: args[0] * density},
                      entry(static_methods=["dp", "dpf2"]))

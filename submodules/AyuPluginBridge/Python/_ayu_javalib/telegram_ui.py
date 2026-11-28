@@ -9,7 +9,7 @@ Views, cells and everything a plugin would patch with a method hook are not mode
 """
 from __future__ import annotations
 
-from . import returns
+from . import returns, unbox
 from . import telegram_messenger as messenger
 from . import telegram_tl as tl
 
@@ -45,6 +45,7 @@ def _absolute_gravity(gravity, rtl):
 
 
 def _number(value, what):
+    value = unbox(value)
     if type(value) not in (int, float) or value != value or abs(value) > 100_000:
         raise TypeError(f"{what} must be a bounded number")
     return value
@@ -64,6 +65,7 @@ class LayoutHelper(_Java):
         arguments = {"kind": kind, "width": _number(width, "width"), "height": _number(height, "height")}
         if weight is not None:
             arguments["weight"] = float(_number(weight, "weight"))
+        gravity = unbox(gravity)
         if gravity is not None:
             if type(gravity) is not int:
                 raise TypeError("gravity must be an integer")
@@ -116,7 +118,7 @@ class LayoutHelper(_Java):
     @staticmethod
     def createLinear(width, height, *rest):
         """Android's ``createLinear`` overloads: a ``float`` third argument is the weight, an ``int`` the gravity."""
-        count = len(rest)
+        count, rest = len(rest), tuple(map(unbox, rest))
         weight = gravity = margins = None
         if count in (1, 5):
             weight, gravity = (rest[0], None) if type(rest[0]) is float else (None, rest[0])
@@ -134,6 +136,7 @@ class LayoutHelper(_Java):
         """Android hands the absolute gravity to ``LayoutParams(width, height, weight)``: it is the weight."""
         if margins and len(margins) != 4:
             raise TypeError("createLinearRelatively takes 3 or 7 arguments")
+        gravity = unbox(gravity)
         if type(gravity) is not int:
             raise TypeError("gravity must be an integer")
         return LayoutHelper._params("linear", width, height, float(_absolute_gravity(gravity, _is_rtl())), None,
@@ -178,6 +181,7 @@ def _bundle_long(arguments, key):
         value = arguments.get(key, 0)
     else:
         value = arguments.getLong(key, 0) or arguments.getInt(key, 0)
+    value = unbox(value)
     if type(value) is not int:
         raise TypeError(f"Bundle value {key} must be an integer")
     return value
@@ -225,6 +229,12 @@ class BaseFragment(_Java):
 
     def getArguments(self):
         return self.arguments
+
+    def isSupportEdgeToEdge(self):
+        """Every iOS screen lays out under the status bar and the home indicator (Android: a per-fragment constant)."""
+        return True
+
+    isSupportEdgeToEdge.__ayu_java_signature__ = ((), "boolean")
 
     def getCurrentAccount(self):
         if self._info is not None:
@@ -304,6 +314,14 @@ class ChatActivity(_Navigable):
         if messageId is not None:
             arguments["message_id"] = messenger._int(messageId, 32, "messageId")
         return ChatActivity(arguments)
+
+    def getMessageContent(messageObject, previousUid, name):
+        """The method behind the ``message.copy`` hook point (``_ayu_xposed``): a message's text for the clipboard."""
+        import _ayu_xposed
+        return _ayu_xposed.message_content(messageObject, previousUid, name)
+
+    getMessageContent.__ayu_java_signature__ = (("org.telegram.messenger.MessageObject", "long", "boolean"), "java.lang.CharSequence")
+    getMessageContent = staticmethod(getMessageContent)
 
     def _controller(self):
         return messenger.MessagesController._ayu_usable().getInstance(self.getCurrentAccount())
@@ -396,8 +414,9 @@ class AlertDialog(messenger._l.Object):
 
     The dialog is a description until ``show``; the host then presents one alert and answers
     ``isShowing``/``dismiss`` for it. Listeners receive this object as Android's ``dialog``.
-    What ``ui.alert`` refuses is refused here the same way: changing an alert that is on screen
-    raises ``UNSUPPORTED_API``, and a red button is only logged. The progress styles
+    What ``ui.alert`` refuses is refused here the same way, and a red button is only logged. ``setTitle``
+    and ``setMessage`` of the dialog redraw it on Android; for an alert on screen they raise
+    ``UNSUPPORTED_API``. The other setters, the builder's included, only fill fields on Android too. The progress styles
     (``ALERT_TYPE_LOADING``, ``ALERT_TYPE_SPINNER``) are the host's button-less progress dialogs.
     Members the host alert has no counterpart for (button views, the window, top images,
     back-button listeners) are not defined.
@@ -410,6 +429,7 @@ class AlertDialog(messenger._l.Object):
 
     def __init__(self, context, progressStyle, resourcesProvider=None):
         from ui.alert import AlertDialogBuilder
+        progressStyle = unbox(progressStyle)
         if type(progressStyle) is not int:
             raise TypeError("AlertDialog takes (Context, int progressStyle[, ResourcesProvider])")
         presenter = AlertDialogBuilder(context, progressStyle, resourcesProvider)
@@ -465,9 +485,11 @@ class AlertDialog(messenger._l.Object):
         return self._presenter.get_dialog().isShowing()
 
     def setTitle(self, text):
+        self._presenter._live_change()
         self._presenter.set_title(text)
 
     def setMessage(self, text):
+        self._presenter._live_change()
         self._presenter.set_message(text)
 
     def setMessageTextViewClickable(self, value):
@@ -512,6 +534,7 @@ class _AlertDialogBuilder(messenger._l.Object):
     def __init__(self, context, *arguments):
         # Builder(Context), Builder(Context, ResourcesProvider), Builder(Context, int progressViewStyle, ResourcesProvider)
         style, provider = arguments if len(arguments) == 2 else (0, *arguments) if len(arguments) == 1 else (0, None)
+        style = unbox(style)
         if len(arguments) > 2 or type(style) is not int or type(provider) in (bool, int, float, str):
             raise TypeError("AlertDialog.Builder takes (Context[, [int progressViewStyle,] ResourcesProvider])")
         self._dialog = AlertDialog(context, style, provider)
@@ -524,11 +547,12 @@ class _AlertDialogBuilder(messenger._l.Object):
         return self._dialog.getContext()
 
     def setTitle(self, title):
-        self._dialog.setTitle(title)
+        # The builder only fills the dialog's field (``alertDialog.title = title``); the dialog's own setTitle redraws.
+        self._dialog._presenter.set_title(title)
         return self
 
     def setMessage(self, message):
-        self._dialog.setMessage(message)
+        self._dialog._presenter.set_message(message)
         return self
 
     def setMessageTextViewClickable(self, value):
@@ -642,6 +666,7 @@ class ProgressDialog(messenger._l.Object):
 
     def __init__(self, context, theme=0):
         from ui.alert import IndeterminateDialog
+        theme = unbox(theme)
         if type(theme) is not int:
             raise TypeError("ProgressDialog takes (Context[, int theme])")
         presenter = IndeterminateDialog(context)
@@ -670,6 +695,7 @@ class ProgressDialog(messenger._l.Object):
         return self._presenter.get_dialog().isShowing()
 
     def setTitle(self, text):
+        self._presenter._live_change()
         self._presenter.set_title(text)
 
     def setMessage(self, text):
@@ -692,87 +718,130 @@ class ProgressDialog(messenger._l.Object):
         self._presenter.set_canceled_on_touch_outside(cancel)
 
 
-class _AndroidStyle(messenger._l.Object):
-    """``android.R.style``: the framework themes ``Dialog`` below can present (AOSP ``public.xml`` ids)."""
-    Theme_Black_NoTitleBar = 0x01030009
-    Theme_Black_NoTitleBar_Fullscreen = 0x0103000a
+class VisibleReaction(messenger._l.Object):
+    """``ReactionsLayoutInBubble.VisibleReaction``: a reaction as the chat screen handles it (an emoji, a custom emoji or a star).
 
-
-class _AndroidR(messenger._l.Object):
-    """``android.R``: only ``style``; the other resource kinds name Android assets iOS lacks."""
-    style = _AndroidStyle
-
-
-class Dialog(messenger._l.Object):
-    """``android.app.Dialog`` with a black full-screen theme: the content view alone covers the screen.
-
-    Only ``Dialog(context, theme)`` with ``Theme_Black_NoTitleBar[_Fullscreen]`` has a host presentation;
-    the floating default theme is refused, and the window accessor is not defined. iOS has no
-    back button, so the dialog closes through ``dismiss``/``cancel`` only and the listeners are exact.
+    The fields and the conversions are Android's. ``flatten``, ``toCharSequence`` and the text of a
+    custom emoji need the document cache of the animated-emoji views and are not defined.
     """
-    __ayu_requires__ = ("ui.present",)
-    _THEMES = (_AndroidStyle.Theme_Black_NoTitleBar, _AndroidStyle.Theme_Black_NoTitleBar_Fullscreen)
 
-    def __init__(self, context, themeResId=0):
-        if type(themeResId) is not int:
-            raise TypeError("Dialog takes (Context[, int themeResId])")
-        if themeResId not in self._THEMES:
-            raise _unsupported("android.app.Dialog is presented with a black full-screen theme only")
-        self._scope = _runtime().require()
-        self._context, self._view, self._native = context, None, None
-        self._on_dismiss = self._on_cancel = None
+    def __init__(self):
+        self.isStar = self.isEffect = self.premium = self.sticker = False
+        self.effectId = self.documentId = self.hash = 0
+        self.emojicon = None
+
+    @staticmethod
+    def _hash(text):
+        return tl._signed(messenger._java_hash(text), 32)
+
+    @staticmethod
+    def asStar():
+        reaction = VisibleReaction()
+        reaction.isStar = True
+        return reaction
+
+    @staticmethod
+    def fromTL(value):
+        reaction = VisibleReaction()
+        if isinstance(value, tl.TLRPC.TL_availableEffect):
+            reaction.isEffect, reaction.effectId, reaction.hash = True, value.id, value.id
+            reaction.sticker, reaction.documentId = value.effect_animation_id == 0, value.effect_sticker_id
+            reaction.premium, reaction.emojicon = value.premium_required, value.emoticon
+        elif isinstance(value, tl.TLRPC.TL_reactionPaid):
+            reaction.isStar = True
+        elif isinstance(value, tl.TLRPC.TL_reactionEmoji):
+            reaction.emojicon = value.emoticon
+            reaction.hash = VisibleReaction._hash(value.emoticon)
+        elif isinstance(value, tl.TLRPC.TL_reactionCustomEmoji):
+            reaction.documentId = reaction.hash = value.document_id
+        elif value is not None and not isinstance(value, tl.TLRPC.Reaction):
+            raise TypeError("VisibleReaction.fromTL takes a TLRPC.Reaction or a TL_availableEffect")
+        return reaction
+
+    @staticmethod
+    def fromEmojicon(value):
+        """``fromEmojicon(TL_availableReaction | String)``; a string ``animated_<id>`` names a custom emoji."""
+        if isinstance(value, tl.TLRPC.TL_availableReaction):
+            value = value.reaction
+        elif value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise TypeError("VisibleReaction.fromEmojicon takes a String or a TL_availableReaction")
+        reaction = VisibleReaction()
+        if value.startswith("animated_"):
+            try:
+                reaction.documentId = reaction.hash = messenger._l.Long.parseLong(value[9:])
+                return reaction
+            except Exception:
+                pass
+        reaction.emojicon, reaction.hash = value, VisibleReaction._hash(value)
+        return reaction
+
+    @staticmethod
+    def fromCustomEmoji(documentId):
+        reaction = VisibleReaction()
+        reaction.documentId = reaction.hash = messenger._int(documentId, 64, "documentId")
+        return reaction
+
+    def toTLReaction(self):
+        if self.isStar:
+            return tl.TLRPC.TL_reactionPaid()
+        if self.emojicon is not None:
+            result = tl.TLRPC.TL_reactionEmoji()
+            result.emoticon = self.emojicon
+            return result
+        result = tl.TLRPC.TL_reactionCustomEmoji()
+        result.document_id = self.documentId
+        return result
+
+    def isSame(self, reaction):
+        if isinstance(reaction, tl.TLRPC.TL_reactionEmoji):
+            return reaction.emoticon == self.emojicon
+        if isinstance(reaction, tl.TLRPC.TL_reactionCustomEmoji):
+            return reaction.document_id == self.documentId
+        return False
+
+    def __eq__(self, other):
+        return type(other) is VisibleReaction and other.documentId == self.documentId and other.emojicon == self.emojicon
+
+    def __hash__(self):
+        return self.hashCode()
+
+    def hashCode(self):
+        """``Objects.hash(emojicon, documentId)``."""
+        text = 0 if self.emojicon is None else messenger._java_hash(self.emojicon)
+        number = (self.documentId ^ (self.documentId >> 32)) & 0xFFFFFFFF
+        return tl._signed((31 * (31 + text) + number) & 0xFFFFFFFF, 32)
+
+    def toString(self):
+        if self.emojicon:
+            return self.emojicon
+        if self.documentId != 0:
+            raise _unsupported("VisibleReaction.toString of a custom emoji reads the animated-emoji document cache")
+        return "VisibleReaction{0, " + ("null" if self.emojicon is None else self.emojicon) + "}"
+
+
+class ReactionsLayoutInBubble(messenger._l.Object):
+    """``ReactionsLayoutInBubble``: only its nested ``VisibleReaction``; the view that draws a message's reactions is not modelled."""
+    VisibleReaction = VisibleReaction
+
+    def __init__(self, *args):
+        raise _unsupported("ReactionsLayoutInBubble is a view of the Android chat screen")
 
     @staticmethod
     def __ayu_constructs__(arguments):
-        return len(arguments) == 2 and (arguments[1] is ... or arguments[1] in Dialog._THEMES)
+        return False
 
-    def getContext(self):
-        return self._context
 
-    def setContentView(self, view):
-        from ayu_bridge import RemoteObject
-        if not isinstance(view, RemoteObject):
-            raise _unsupported("Dialog.setContentView takes a view owned by the native host")
-        if self.isShowing():
-            raise _unsupported("Changing the content of a dialog that is on screen")
-        self._view = view
+class ChatMessageCell(messenger._l.Object):
+    """``ChatMessageCell``: a name for hook targets only (``_ayu_xposed``); the view that draws a message is not modelled."""
 
-    def isShowing(self):
-        _runtime().require(self._scope)
-        return self._native is not None and bool(self._native.isShowing())
+    def __init__(self, *args):
+        raise _unsupported("ChatMessageCell is a view of the Android chat screen")
 
-    def show(self):
-        runtime = _runtime()
-        runtime.require(self._scope)
-        if self.isShowing():
-            return
-        if self._view is None:
-            raise _unsupported("A Dialog without a content view")
-        self._native = runtime.call("ui.present", {"kind": "alert", "config": {
-            "context": self._context, "view": self._view, "fullscreen": True}})
-
-    def _close(self, cancelled):
-        _runtime().require(self._scope)
-        if self._native is None:
-            return
-        native, self._native = self._native, None
-        native.dismiss()
-        # Android: cancel() reports the cancel listener, then dismisses.
-        for listener in ((self._on_cancel, self._on_dismiss) if cancelled else (self._on_dismiss,)):
-            if listener is not None:
-                listener(self)
-
-    def dismiss(self):
-        self._close(False)
-
-    def cancel(self):
-        self._close(True)
-
-    def setOnDismissListener(self, listener):
-        self._on_dismiss = _dialog_listener(listener, "onDismiss")
-
-    def setOnCancelListener(self, listener):
-        self._on_cancel = _dialog_listener(listener, "onCancel")
+    @staticmethod
+    def __ayu_constructs__(arguments):
+        return False
 
 
 AlertDialog.Builder = _AlertDialogBuilder
@@ -791,9 +860,9 @@ CLASSES = {
     PACKAGE + "ActionBar.AlertDialog": AlertDialog,
     PACKAGE + "ActionBar.AlertDialog$Builder": _AlertDialogBuilder,
     PACKAGE + "ActionBar.AlertDialog$OnButtonClickListener": _OnButtonClickListener,
+    PACKAGE + "Cells.ChatMessageCell": ChatMessageCell,
+    PACKAGE + "Components.Reactions.ReactionsLayoutInBubble": ReactionsLayoutInBubble,
+    PACKAGE + "Components.Reactions.ReactionsLayoutInBubble$VisibleReaction": VisibleReaction,
     "android.app.ProgressDialog": ProgressDialog,
-    "android.app.Dialog": Dialog,
-    "android.R": _AndroidR,
-    "android.R$style": _AndroidStyle,
 }
 messenger._l.register(CLASSES)

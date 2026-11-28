@@ -10,6 +10,7 @@ from __future__ import annotations
 import enum
 import math
 import os
+import weakref
 
 import _ayu_images
 
@@ -157,49 +158,78 @@ def _resample(resample, allowed, default):
     return int(resample)
 
 
+# Strips of rows ``PixelAccess`` keeps per image (each at most ``TRANSFER_BYTES``): 32 MiB.
+_KEPT_STRIPS = 256
+
+
 class PixelAccess:
     """``image.load()``: ``pixels[x, y]`` reads and writes single pixels.
 
-    Reads are served from a cached strip of rows; a write, and any other change made through
-    the image object, discards the strip.
+    The pixels are fetched from the host a strip of rows at a time and kept by the image, so a
+    loop over the pixels costs one host call per strip, not per pixel. Writes change the kept
+    strips and reach the host together, before the next host operation that names the image
+    (``Image._handle``); a change the host makes to the image discards the strips
+    (``Image._touch``), so a kept strip never differs from the host's pixels except by the
+    writes that are still to be sent.
     """
 
     def __init__(self, image):
         self._image = image
-        self._strip = None
+        self._epoch = None
 
-    def _position(self, xy):
+    def _refresh(self):
+        image = self._image
+        handle = image._raw
+        handle.require()
+        self._width, self._height, self._bands, self._mode = handle.width, handle.height, handle.bands, handle.mode
+        self._rows = _strip_rows(handle)
+        self._strips, self._dirty, self._epoch = image._strips, image._dirty, image._epoch
+
+    def _locate(self, xy):
+        """The strip index, the strip and the offset of a pixel in it."""
+        if self._epoch != self._image._epoch:
+            self._refresh()
         try:
             x, y = xy
         except (TypeError, ValueError):
             raise TypeError("argument must be sequence of length 2") from None
-        width, height = self._image.size
+        if x.__class__ is not int or y.__class__ is not int:
+            # Pillow truncates other numbers.
+            x, y = int(x), int(y)
+        width = self._width
         if x < 0:
             x += width
         if y < 0:
-            y += height
-        if not (isinstance(x, int) and isinstance(y, int)) or not (0 <= x < width and 0 <= y < height):
+            y += self._height
+        if not (0 <= x < width and 0 <= y < self._height):
             raise IndexError("image index out of range")
-        return x, y
+        index, row = divmod(y, self._rows)
+        strip = self._strips.get(index)
+        if strip is None:
+            strip = self._image._keep(index)
+        return index, strip, (row * width + x) * self._bands
 
     def __getitem__(self, xy):
-        x, y = self._position(xy)
-        image = self._image
-        bands, width = image._handle.bands, image.width
-        strip = self._strip
-        if strip is None or strip[0] != image._version or not strip[1] <= y < strip[2]:
-            rows = max(1, _ayu_images.TRANSFER_BYTES // (width * bands))
-            top = y - y % rows
-            bottom = min(image.height, top + rows)
-            strip = self._strip = (image._version, top, bottom, _ayu_images.read(image._handle, (0, top, width, bottom)))
-        start = ((y - strip[1]) * width + x) * bands
-        return strip[3][start] if bands == 1 else tuple(strip[3][start:start + bands])
+        _, strip, start = self._locate(xy)
+        bands = self._bands
+        return strip[start] if bands == 1 else tuple(strip[start:start + bands])
 
     def __setitem__(self, xy, color):
-        x, y = self._position(xy)
-        image = self._image
-        _ayu_images.write(image._handle, bytes(_ink(color, image.mode)), (x, y, x + 1, y + 1))
-        image._touch()
+        index, strip, start = self._locate(xy)
+        bands = self._bands
+        try:
+            # The common case: one value per band, each already a byte.
+            if color.__class__ is tuple and len(color) == bands:
+                strip[start:start + bands] = bytes(color)
+            else:
+                strip[start:start + bands] = bytes(_ink(color, self._mode))
+        except (TypeError, ValueError):
+            strip[start:start + bands] = bytes(_ink(color, self._mode))
+        self._dirty.add(index)
+
+
+def _strip_rows(handle):
+    return max(1, _ayu_images.TRANSFER_BYTES // (handle.width * handle.bands))
 
 
 class Image:
@@ -213,8 +243,8 @@ class Image:
     @classmethod
     def _wrap(cls, handle, source=None):
         image = object.__new__(cls)
+        image._epoch = 0
         image._handle = handle
-        image._version = 0
         image.info = dict(source.info) if source is not None else {}
         image.readonly = 0
         image._frames = 1
@@ -226,19 +256,19 @@ class Image:
 
     @property
     def mode(self):
-        return self._handle.mode
+        return self._raw.mode
 
     @property
     def size(self):
-        return self._handle.size
+        return self._raw.size
 
     @property
     def width(self):
-        return self._handle.width
+        return self._raw.width
 
     @property
     def height(self):
-        return self._handle.height
+        return self._raw.height
 
     @property
     def n_frames(self):
@@ -257,11 +287,60 @@ class Image:
     def __exit__(self, *arguments):
         pass
 
+    @property
+    def _handle(self):
+        """The host image, with the pixels written through ``PixelAccess`` already in it.
+
+        Every host operation names the image through this (or ``_id``), so the host never works
+        on pixels older than the plugin's writes. ``_raw`` is the same handle without the flush,
+        for what does not read the host's pixels (the size, the mode, the strips themselves).
+        """
+        if self._dirty:
+            self._flush()
+        return self._raw
+
+    @_handle.setter
+    def _handle(self, handle):
+        self._raw = handle
+        self._forget()
+
+    def _forget(self):
+        """Drop the strips ``PixelAccess`` keeps; every accessor notices by the epoch."""
+        self._strips, self._dirty = {}, set()
+        self._epoch += 1
+
+    def _write_strip(self, index):
+        handle = self._raw
+        rows = _strip_rows(handle)
+        top = index * rows
+        _ayu_images.write(handle, bytes(self._strips[index]), (0, top, handle.width, min(handle.height, top + rows)))
+        self._dirty.discard(index)
+
+    def _flush(self):
+        """Send the strips ``PixelAccess`` changed, one host call each. A strip that fails stays dirty."""
+        for index in sorted(self._dirty):
+            self._write_strip(index)
+
+    def _keep(self, index):
+        """Fetch a strip of rows and keep it, letting go of the oldest half when too many are kept."""
+        strips = self._strips
+        if len(strips) >= _KEPT_STRIPS:
+            for old in list(strips)[:len(strips) // 2]:
+                if old in self._dirty:
+                    self._write_strip(old)
+                del strips[old]
+        handle = self._raw
+        rows = _strip_rows(handle)
+        top = index * rows
+        strip = strips[index] = bytearray(_ayu_images.read(handle, (0, top, handle.width, min(handle.height, top + rows))))
+        return strip
+
     def _id(self):
         return self._handle.require()
 
     def _touch(self):
-        self._version += 1
+        """The host image changed: what ``PixelAccess`` kept of it is stale."""
+        self._forget()
 
     def _new(self, operation, arguments):
         return Image._wrap(_host.new(operation, arguments), self)
@@ -272,11 +351,21 @@ class Image:
         self._touch()
 
     def close(self):
-        self._handle.release()
+        self._raw.release()
+        self._forget()
 
     def load(self):
-        self._id()
+        """An accessor that keeps the image alive, as Pillow's does. What it reads is kept by the image."""
+        self._raw.require()
         return PixelAccess(self)
+
+    def _pixels(self):
+        """The image's own accessor for ``getpixel``/``putpixel``; it refers back weakly, so the image
+        is still freed the moment its last reference goes, not at the next garbage collection."""
+        access = self.__dict__.get("_access")
+        if access is None:
+            access = self._access = PixelAccess(weakref.proxy(self))
+        return access
 
     def verify(self):
         """The file was decoded completely when it was opened; nothing is left to check."""
@@ -494,10 +583,10 @@ class Image:
     # Pixels
 
     def getpixel(self, xy):
-        return PixelAccess(self)[xy]
+        return self._pixels()[xy]
 
     def putpixel(self, xy, value):
-        PixelAccess(self)[xy] = value
+        self._pixels()[xy] = value
 
     def tobytes(self, encoder_name="raw", *arguments):
         if encoder_name != "raw" or arguments not in ((), (self.mode,)):

@@ -70,6 +70,7 @@ public final class AyuBridgeImageService: @unchecked Sendable {
         "image.merge", "image.putalpha", "image.pixels.get", "image.pixels.put", "image.point", "image.stats",
         "image.crop", "image.resize", "image.transpose", "image.transform", "image.paste", "image.alpha_composite",
         "image.blend", "image.chop", "image.filter", "image.draw", "image.font.load", "image.font.measure",
+        "image.font.vary",
     ]
 
     public let limits: AyuBridgeImageLimits
@@ -369,6 +370,17 @@ public final class AyuBridgeImageService: @unchecked Sendable {
             } else {
                 font = try AyuBridgeImageFont.file(path: try args.path("path"), size: size, index: try args.optionalInt("index") ?? 0, limit: self.limits.fileBytes)
             }
+            let id = UUID().uuidString
+            self.fonts[owner, default: [:]][id] = font
+            var result = font.description
+            result["font"] = .string(id)
+            return .object(result)
+        case "image.font.vary":
+            try args.only(["font", "name"])
+            let name = try args.string("name")
+            guard name.utf8.count <= 256 else { throw AyuBridgeFailure("invalid_arguments", "Invalid variation name") }
+            guard (self.fonts[owner]?.count ?? 0) < self.limits.fontsPerPlugin else { throw AyuBridgeFailure("resource_limit", "Font quota exceeded") }
+            let font = try self.font(try args.string("font"), owner: owner).varied(name)
             let id = UUID().uuidString
             self.fonts[owner, default: [:]][id] = font
             var result = font.description

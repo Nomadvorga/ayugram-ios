@@ -8,8 +8,11 @@ public struct AyuPluginAccountSnapshot: Sendable {
     public let identity: UUID
     public let userID: Int64
     public let user: [String: AyuBridgeValue]?
-    public init(index: Int64, identity: UUID, userID: Int64, firstName: String? = nil, lastName: String? = nil, username: String? = nil) {
-        self.index = index; self.identity = identity; self.userID = userID
+    /// Whether the account's own user has Telegram Premium; false until the app knows the user.
+    public let isPremium: Bool
+    public init(index: Int64, identity: UUID, userID: Int64, firstName: String? = nil, lastName: String? = nil, username: String? = nil,
+                isPremium: Bool = false) {
+        self.index = index; self.identity = identity; self.userID = userID; self.isPremium = isPremium
         self.user = firstName.map { first in ["id": .integer(userID), "first_name": .string(String(first.prefix(256))),
             "last_name": .string(String((lastName ?? "").prefix(256))), "username": username.map { .string(String($0.prefix(256))) } ?? .null] }
     }
@@ -47,7 +50,7 @@ public protocol AyuPluginSendHookSource: AnyObject, Sendable {
     func sendHooks() -> [AyuPluginSendHook]
 }
 
-public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginSendHookSource, AyuPluginDialogHost, @unchecked Sendable {
+public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginSendHookSource, AyuPluginDialogHost, AyuPluginOverlayHost, @unchecked Sendable {
     public static let shared = AyuPluginApplicationBridge()
     public let capabilities = ["client.call", "ui.present", "hooks.register", "hooks.unregister", "intents.launch"]
     /// Pickers, the share sheet and links started by plugin intents (`intents.launch`).
@@ -60,8 +63,18 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     private var sendHooksByToken: [String: SendHook] = [:]
     private var pendingSendHooks: [String: Reservation] = [:]
     private var sendHookOrder: UInt64 = 0
-    private struct Reservation { let owner: String; let generation: UUID }
+    private struct Reservation { let owner: String; let generation: UUID; var bulletin = false }
     private var reservations: [String: Reservation] = [:]
+    /// Dialogs a plugin may have on screen at once, over one another (Android stacks them: a game's board, a
+    /// confirmation over it, the result and a spinner are four), and in all plugins together. Each is one view
+    /// controller; the views inside are the plugin's and have their own bounds.
+    static let maximumDialogsPerPlugin = 8
+    static let maximumDialogs = 32
+    /// Bulletins and toasts a plugin has asked for and the main thread has not drawn or expired yet. They are
+    /// counted apart from dialogs: a bulletin over a full stack of dialogs is ordinary. On screen a plugin's new
+    /// bulletin replaces its previous one, as Android's does, so only a burst main cannot keep up with reaches this.
+    static let maximumBulletinsPerPlugin = 16
+    static let maximumBulletins = 64
     private var clipboardReservations: [String: Reservation] = [:]
     private struct URLReservation {
         let owner: String
@@ -72,6 +85,9 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     }
     private var urlReservations: [String: URLReservation] = [:]
     private let clipboardWriter: @MainActor @Sendable (String) -> Void
+    /// The pasteboard's text; with `true` only whether there is text (any non-nil string).
+    private let clipboardReader: @MainActor @Sendable (Bool) -> String?
+    static let clipboardReadBytes = 262_144
     // Descriptor ids are stable host-owned state; every show gets a fresh token.
     private var feedbackTokens: [String: String] = [:]
     private struct Observation { let event: Int64; let sink: AyuBridgeNativeCallback }
@@ -79,6 +95,11 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     @MainActor private var screenSource: (() -> AyuPluginScreenSnapshot?)?
     @MainActor private var localeIdentifierSource: (() -> String)?
     @MainActor private var presenterSource: (() -> UIViewController?)?
+    /// Stands for the application's window where none can exist (a test runner without a window scene).
+    @MainActor var windowStandIn: UIView?
+    /// The application's window as plugins measure it (`window.metrics`, `Configuration`, the bar heights) and
+    /// draw over it: the window of the bound presenter. One definition, so those sizes cannot disagree.
+    @MainActor private func applicationWindow() -> UIView? { self.windowStandIn ?? self.presenterSource?()?.viewIfLoaded?.window }
     @MainActor private var urlOpenerSource: ((AyuPluginScreenSnapshot, URL) -> Void)?
     @MainActor private var screenCloserSource: ((AyuPluginScreenSnapshot, Bool) -> Void)?
     // Read by worker-side preparation; written by bindScreen under `lock`.
@@ -86,6 +107,21 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     private var closeRouteBound = false
     @MainActor private var alertPresenter: ((UIAlertController) -> Void)?
     @MainActor private var dialogs: [String: UIViewController] = [:]
+    /// A dialog that was told to leave and is still in UIKit's presentation chain: on its way out, or a "ghost"
+    /// closed under a dialog that stays (`AyuPluginModalStack`).
+    private struct Departure { let controller: UIViewController; var ghost: Bool; var since: CFTimeInterval; var retries = 0; var keepUntil: CFTimeInterval }
+    @MainActor private var departures: [ObjectIdentifier: Departure] = [:]
+    /// A dialog accepted while the top of the chain was leaving or still appearing: presented once that settled.
+    private struct WaitingDialog { let token: String; let controller: UIViewController; let deadline: CFTimeInterval }
+    @MainActor private var waiting: [WaitingDialog] = []
+    /// When each dialog's presentation was issued, to tell one UIKit has not started showing from one that is gone.
+    @MainActor private var issuedAt: [ObjectIdentifier: CFTimeInterval] = [:]
+    @MainActor private var reconcileScheduled = false
+    @MainActor private var reconcileUntil: CFTimeInterval = 0
+    /// How long a dialog waits for the one before it to leave or to finish appearing.
+    static let stackPatience: CFTimeInterval = 3
+    /// How long UIKit gets to perform a dismissal before it is issued again.
+    static let dismissalGrace: CFTimeInterval = 0.45
     @MainActor private var bulletins: [String: UIView] = [:]
     @MainActor private var bulletinScreens: [String: AyuPluginScreenSnapshot] = [:]
     @MainActor private var appBulletin: UIView?
@@ -94,11 +130,17 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     /// The app's presentation theme and interface language, bound by the application binding.
     public let presentation = AyuPluginPresentation()
 
-    public init() { self.clipboardWriter = { UIPasteboard.general.string = $0 } }
+    public init() {
+        self.clipboardWriter = { UIPasteboard.general.string = $0 }
+        // `hasStrings` does not touch the content; reading `string` is what iOS notices or asks the user about.
+        self.clipboardReader = { peek in peek ? (UIPasteboard.general.hasStrings ? "" : nil) : UIPasteboard.general.string }
+    }
 
     // Synthetic tests exercise commit/revoke without touching the device pasteboard.
-    init(clipboardWriter: @escaping @MainActor @Sendable (String) -> Void) {
+    init(clipboardWriter: @escaping @MainActor @Sendable (String) -> Void,
+         clipboardReader: @escaping @MainActor @Sendable (Bool) -> String? = { _ in nil }) {
         self.clipboardWriter = clipboardWriter
+        self.clipboardReader = clipboardReader
     }
 
     /// Called from the app's real active-account signals, on main. Indices are
@@ -136,14 +178,15 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     /// dismissal callbacks are fabricated for revoked presentations.
     @MainActor public func invalidatePresentations() {
         self.lock.lock(); let tokens = Array(self.reservations.keys); self.reservations.removeAll(); self.feedbackTokens.removeAll(); self.clipboardReservations.removeAll(); self.urlReservations.removeAll(); self.lock.unlock()
-        for token in tokens { self.removePresentation(token) }
+        self.removePresentations(tokens)
         self.intents.invalidate()
     }
 
     /// App-owned feedback for native adapters. It uses the same explicit
     /// presenter as plugin bulletins but has no plugin reservation or callback.
     @MainActor public func showBulletin(_ text: String, style: String = "simple", in hostView: UIView? = nil) {
-        let view = hostView ?? self.presenterSource?()?.viewIfLoaded
+        // Over the plugin's topmost dialog: a notice drawn on the screen below would be covered by it.
+        let view = hostView ?? self.feedbackSurface()
         guard text.utf8.count <= 4096, !text.isEmpty, let view, view.window != nil else { return }
         self.appBulletin?.removeFromSuperview()
         self.appBulletinGeneration += 1
@@ -205,6 +248,16 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             guard kwargs.isEmpty, args.count == 1, let text = args[0].string, text.utf8.count <= 65_536 else { throw Self.invalid() }
             return try self.prepareClipboard(text, owner: pluginID)
         }
+        if name == "read_clipboard" {
+            // `{peek: true}` answers whether the pasteboard holds text; `{peek: false}` its text or null.
+            guard args.isEmpty, Set(kwargs.keys) == ["peek"], let peek = kwargs["peek"]?.bool else { throw Self.invalid() }
+            guard let screen = self.currentScreen() else { throw AyuBridgeFailure("screen_unavailable", "Clipboard requires a visible screen") }
+            _ = try self.account(.integer(screen.accountIndex))
+            let text = DispatchQueue.main.sync { self.clipboardReader(peek) }
+            if peek { return AyuBridgeProviderResult(.value(.object(["text": .bool(text != nil)]))) }
+            guard (text?.utf8.count ?? 0) <= Self.clipboardReadBytes else { throw AyuBridgeFailure("resource_limit", "Clipboard text is too large") }
+            return AyuBridgeProviderResult(.value(.object(["text": text.map { .string($0) } ?? .null])))
+        }
         guard args.isEmpty else { throw Self.invalid() }
         switch name {
         case "get_selected_account":
@@ -248,7 +301,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         let revoked = Set(tokens)
         self.feedbackTokens = self.feedbackTokens.filter { !revoked.contains($0.value) }
         self.lock.unlock()
-        DispatchQueue.main.async { for token in tokens { self.removePresentation(token) } }
+        DispatchQueue.main.async { self.removePresentations(tokens) }
     }
 
     private func prepareClipboard(_ text: String, owner: String) throws -> AyuBridgeProviderResult {
@@ -296,6 +349,8 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             DispatchQueue.main.async {
                 guard let current = self.screenSource?(), current.identity == screen.identity,
                       current.accountIndex == screen.accountIndex else { return }
+                // From a plugin's settings the fragment that finishes is the settings screen, as on Android.
+                if AyuPluginScreenNavigationController.closeAll(animated: animated) { return }
                 self.screenCloserSource?(screen, animated)
             }
         })
@@ -342,6 +397,9 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 guard valid, let reservation,
                       let current = self.screenSource?(), current.identity == reservation.screen.identity,
                       current.accountIndex == reservation.screen.accountIndex else { return }
+                // Telegram opens a link in its own navigation, below the manager's modal screens: a chat or a page
+                // opened from a plugin's settings would not be seen. Android pushes it over the settings; here they close.
+                AyuPluginScreenNavigationController.closeAll(animated: true)
                 self.urlOpenerSource?(reservation.screen, reservation.url)
             }
         })
@@ -459,9 +517,14 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     /// The bound screen, presenter and link route as `intents.launch` reads them.
     private func intentEnvironment() -> AyuPluginIntentBridge.Environment {
         AyuPluginIntentBridge.Environment(screen: { [unowned self] state in try self.screen(state: state) },
-            visible: { [unowned self] in (self.screenSource?(), self.presenterSource?()) },
+            // A picker or a share sheet goes over the plugin's topmost dialog, as an Android chooser does.
+            visible: { [unowned self] in (self.screenSource?(), self.topPresenter()) },
             hasURLRoute: { [unowned self] in self.isURLRouteBound() },
-            openURL: { [unowned self] screen, url in self.urlOpenerSource?(screen, url) },
+            openURL: { [unowned self] screen, url in
+                // As `Browser.openUrl`: the link opens below the manager's modal screens, so they close first.
+                AyuPluginScreenNavigationController.closeAll(animated: true)
+                self.urlOpenerSource?(screen, url)
+            },
             notify: { [unowned self] text in self.showBulletin(text, style: "error") })
     }
 
@@ -556,6 +619,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             }], staticFields: ["selectedAccount": { _ in .value(.integer(try self.account(nil).index)) }], methods: [
                 "getClientUserId": { state, args, _ in guard args.isEmpty else { throw Self.invalid() }; return .value(.integer(try self.account(state: state).userID)) },
                 "isClientActivated": { state, args, _ in guard args.isEmpty else { throw Self.invalid() }; _ = try self.account(state: state); return .value(.bool(true)) },
+                "isPremium": { state, args, _ in guard args.isEmpty else { throw Self.invalid() }; return .value(.bool(try self.account(state: state).isPremium)) },
                 "getCurrentUser": { state, args, _ in
                     guard args.isEmpty else { throw Self.invalid() }
                     return try self.profile(self.account(state: state))
@@ -611,31 +675,22 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 guard args.isEmpty else { throw Self.invalid() }
                 let screen = try self.screen(state: state)
                 return .instance(className: Self.configuration, state: try self.configurationState(screen))
-            },
-            "getDisplayMetrics": { state, args, _ in
-                guard args.isEmpty else { throw Self.invalid() }
-                let screen = try self.screen(state: state)
-                return .instance(className: Self.displayMetrics, state: try self.displayMetricsState(screen))
             }
-        ], results: ["getConfiguration": Self.configuration, "getDisplayMetrics": Self.displayMetrics], validateState: { state in try Self.validateIdentityState(state, identity: "screenIdentity") })
+            // `getDisplayMetrics()` is the SDK's: the Python-local `DisplayMetrics` filled from `window.metrics`,
+            // as `Display.getMetrics` and `AndroidUtilities.displayMetrics` are, so they cannot disagree.
+        ], results: ["getConfiguration": Self.configuration], validateState: { state in try Self.validateIdentityState(state, identity: "screenIdentity") })
         let configurationAdapter = AyuBridgeClassAdapter(name: Self.configuration,
             constants: ["ORIENTATION_UNDEFINED": .integer(0), "ORIENTATION_PORTRAIT": .integer(1), "ORIENTATION_LANDSCAPE": .integer(2)],
-            readableFields: ["orientation"], validateState: { state in
-                try Self.validateIdentityState(state.filter { $0.key != "orientation" }, identity: "screenIdentity")
-                guard Set(state.keys) == ["accountIndex", "screenIdentity", "orientation"],
-                      let orientation = state["orientation"]?.integer, (0...2).contains(orientation) else { throw Self.invalid() }
+            readableFields: ["orientation", "screenWidthDp", "screenHeightDp", "smallestScreenWidthDp", "densityDpi", "fontScale"], validateState: { state in
+                try Self.validateIdentityState(state.filter { !Self.configurationFields.contains($0.key) }, identity: "screenIdentity")
+                guard Set(state.keys) == Self.configurationFields.union(["accountIndex", "screenIdentity"]),
+                      let orientation = state["orientation"]?.integer, (0...2).contains(orientation),
+                      let fontScale = state["fontScale"]?.number, fontScale.isFinite, fontScale > 0,
+                      ["screenWidthDp", "screenHeightDp", "smallestScreenWidthDp", "densityDpi"].allSatisfy({
+                          (state[$0]?.integer).map { (0...1_000_000).contains($0) } ?? false
+                      }) else { throw Self.invalid() }
                 _ = try self.screen(state: ["accountIndex": state["accountIndex"] ?? .null,
                                             "screenIdentity": state["screenIdentity"] ?? .null])
-            })
-        let displayMetricsAdapter = AyuBridgeClassAdapter(name: Self.displayMetrics,
-            readableFields: ["density", "densityDpi", "widthPixels", "heightPixels"], validateState: { state in
-                let fields: Set<String> = ["density", "densityDpi", "widthPixels", "heightPixels"]
-                try Self.validateIdentityState(state.filter { !fields.contains($0.key) }, identity: "screenIdentity")
-                guard Set(state.keys) == fields.union(["accountIndex", "screenIdentity"]),
-                      let density = state["density"]?.number, density.isFinite, density > 0, density <= 16,
-                      let dpi = state["densityDpi"]?.integer, dpi > 0, dpi <= 2560,
-                      let width = state["widthPixels"]?.integer, width > 0, width <= 100_000,
-                      let height = state["heightPixels"]?.integer, height > 0, height <= 100_000 else { throw Self.invalid() }
             })
         let messagesControllerAdapter = AyuBridgeClassAdapter(name: Self.messagesController,
             staticMethods: ["getInstance": { args, _ in
@@ -657,17 +712,6 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             guard Set(state.keys) == ["id", "broadcast", "megagroup"], let id = state["id"]?.integer, id > 0,
                   state["broadcast"]?.bool != nil, state["megagroup"]?.bool != nil else { throw Self.invalid() }
         })
-        let typedValueAdapter = AyuBridgeClassAdapter(name: Self.typedValue,
-            constants: ["COMPLEX_UNIT_DIP": .integer(1), "COMPLEX_UNIT_PX": .integer(0), "COMPLEX_UNIT_SP": .integer(2)],
-            staticMethods: ["applyDimension": { args, context in
-                guard args.count == 3, let unit = args[0].integer,
-                      let value = args[1].number, value.isFinite, abs(value) <= 100_000 else { throw Self.invalid() }
-                guard (0...2).contains(unit) else { throw AyuBridgeFailure.unsupported("TypedValue.applyDimension unit") }
-                let metrics = try context.snapshot(of: args[2])
-                guard metrics.className == Self.displayMetrics, let density = metrics.state["density"]?.number else { throw Self.invalid() }
-                _ = try self.screen(state: ["accountIndex": metrics.state["accountIndex"] ?? .null, "screenIdentity": metrics.state["screenIdentity"] ?? .null])
-                return .value(.number(unit == 0 ? value : value * density))
-            }])
         let bulletinFactoryAdapter = AyuBridgeClassAdapter(name: Self.bulletinFactory,
             staticMethods: [
                 "of": { args, context in
@@ -736,17 +780,17 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             "getTypeface": AyuBridgeJavaRuntime.androidUtilitiesGetTypeface,
             "dp": { args, _ in
                 guard args.count == 1, let value = args[0].number, value.isFinite, abs(value) <= 100_000 else { throw Self.invalid() }
-                // Android dp(float) rounds density-scaled dimensions upward.
-                // Bridge layout uses UIKit points (density 1), so preserve point
-                // units and do not multiply by the physical screen pixel scale.
-                return .value(.integer(Int64(ceil(value))))
+                // Android dp(float) rounds density-scaled dimensions upward. The density is the unit
+                // model's (`AyuBridgeDisplayUnits`: 1, UIKit points), never the physical screen scale.
+                return .value(.integer(AyuBridgeDisplayUnits.dp(value)))
             },
             "dpf2": { args, _ in
                 guard args.count == 1, let value = args[0].number, value.isFinite, abs(value) <= 100_000 else { throw Self.invalid() }
-                // Fractional dp is already expressed in native UIKit points.
-                return .value(.number(value))
+                // Fractional dp, at the same density.
+                return .value(.number(AyuBridgeDisplayUnits.dpf2(value)))
             },
-            "dpRatio": { args, _ in guard args.isEmpty else { throw Self.invalid() }; return .value(.number(Self.screenScale(main: true))) },
+            // Android: the density, for bitmaps drawn per dp. The model's density, not the screen scale.
+            "dpRatio": { args, _ in guard args.isEmpty else { throw Self.invalid() }; return .value(.number(AyuBridgeDisplayUnits.density)) },
             "getPx": { args, _ in throw AyuBridgeFailure.unsupported("AndroidUtilities.getPx") },
             "addToClipboard": { args, context in
                 guard args.count == 1, let text = args[0].string, text.utf8.count <= 65_536 else { throw Self.invalid() }
@@ -754,9 +798,12 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             },
             "runOnUIThread": { args, context in
                 guard args.count == 1 || args.count == 2 else { throw Self.invalid() }
-                let runnable = try context.snapshot(of: args[0])
-                guard runnable.className == "java.lang.Runnable" else {
-                    throw AyuBridgeFailure.unsupported("AndroidUtilities.runOnUIThread callback")
+                // A Runnable proxy, or a plain callable (a callback reference): Chaquopy takes a callable for a single-method interface.
+                if args[0]["$callback"].string == nil {
+                    let runnable = try context.snapshot(of: args[0])
+                    guard runnable.className == "java.lang.Runnable" else {
+                        throw AyuBridgeFailure.unsupported("AndroidUtilities.runOnUIThread callback")
+                    }
                 }
                 let delay: Int64
                 if args.count == 2 {
@@ -772,8 +819,8 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 return .prepared(AyuBridgeProviderResult(.value(.null), rollback: reservation.rollback, commit: reservation.commit))
             }
         ], staticFields: [
-            "statusBarHeight": { _ in .value(.integer(try self.windowInset(\.top))) },
-            "navigationBarHeight": { _ in .value(.integer(try self.windowInset(\.bottom))) },
+            "statusBarHeight": { _ in .value(.integer(try self.windowInset(1))) },
+            "navigationBarHeight": { _ in .value(.integer(try self.windowInset(3))) },
         ], results: ["bold": "android.graphics.Typeface", "getTypeface": "android.graphics.Typeface"])
         let applicationLoaderAdapter = AyuBridgeClassAdapter(name: Self.applicationLoader,
             staticFields: ["applicationContext": { _ in
@@ -855,66 +902,53 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             ], results: ["getGlobalInstance": Self.notificationCenter], validateState: { state in guard state == Self.notificationCenterState else { throw Self.invalid() } })
         let notificationDelegate = AyuBridgeClassAdapter(name: Self.notificationDelegate,
             validateState: { state in guard state.isEmpty else { throw Self.invalid() } })
-        return try .standard.adding([localeControllerAdapter, localeInfoAdapter, accountAdapter, accountInstanceAdapter, userAdapter, fragmentAdapter, contextAdapter, resourcesAdapter, configurationAdapter, displayMetricsAdapter, messagesControllerAdapter, chatAdapter, typedValueAdapter, bulletinFactoryAdapter, bulletinAdapter, photoViewerAdapter, toastAdapter, applicationLoaderAdapter, browserAdapter, androidUtilitiesAdapter, dialogAdapter, notificationCenter, notificationDelegate] + AyuPluginTheme.adapters(presentation: self.presentation))
+        return try .standard.adding([localeControllerAdapter, localeInfoAdapter, accountAdapter, accountInstanceAdapter, userAdapter, fragmentAdapter, contextAdapter, resourcesAdapter, configurationAdapter, messagesControllerAdapter, chatAdapter, bulletinFactoryAdapter, bulletinAdapter, photoViewerAdapter, toastAdapter, applicationLoaderAdapter, browserAdapter, androidUtilitiesAdapter, dialogAdapter, notificationCenter, notificationDelegate] + AyuPluginTheme.adapters(presentation: self.presentation))
     }
 
     private static let notificationCenter = "org.telegram.messenger.NotificationCenter"
     private static let notificationDelegate = "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate"
     private static let resourceManager = "android.content.res.Resources"
     private static let configuration = "android.content.res.Configuration"
-    private static let displayMetrics = "android.util.DisplayMetrics"
+    /// `Configuration` fields: the orientation and the numbers of the unit model (`AyuBridgeDisplayUnits`).
+    private static let configurationFields: Set<String> = ["orientation", "screenWidthDp", "screenHeightDp", "smallestScreenWidthDp",
+                                                           "densityDpi", "fontScale"]
     private static let messagesController = "org.telegram.messenger.MessagesController"
     private static let accountInstance = "org.telegram.messenger.AccountInstance"
     private static let chat = "org.telegram.tgnet.TLRPC$Chat"
-    private static func screenScale(main: Bool) -> Double {
-        // Android dp ≈ iOS pt on 1x density; return the plain scale factor.
-        return main ? DispatchQueue.main.sync { UIScreen.main.scale / 3.0 * 3.0 } : UIScreen.main.scale / 3.0 * 3.0
-    }
-    private func displayMetricsState(_ screen: AyuPluginScreenSnapshot) throws -> [String: AyuBridgeValue] {
-        try DispatchQueue.main.sync {
-            guard self.screenSource?()?.identity == screen.identity,
-                  let window = self.presenterSource?()?.viewIfLoaded?.window else {
-                throw AyuBridgeFailure("screen_unavailable", "No visible display context")
-            }
-            let display = window.screen
-            let scale = display.scale
-            var state = screen.state
-            state["density"] = .number(Double(scale))
-            state["densityDpi"] = .integer(Int64((scale * 160).rounded()))
-            state["widthPixels"] = .integer(Int64((display.bounds.width * scale).rounded()))
-            state["heightPixels"] = .integer(Int64((display.bounds.height * scale).rounded()))
-            return state
-        }
-    }
     private func configurationState(_ screen: AyuPluginScreenSnapshot) throws -> [String: AyuBridgeValue] {
         try DispatchQueue.main.sync {
-            guard self.screenSource?()?.identity == screen.identity,
-                  let window = self.presenterSource?()?.viewIfLoaded?.window else {
+            guard self.screenSource?()?.identity == screen.identity, let window = self.applicationWindow() else {
                 throw AyuBridgeFailure("screen_unavailable", "No visible configuration context")
             }
             let orientation: Int64
-            switch window.windowScene?.interfaceOrientation ?? .unknown {
+            switch ((window as? UIWindow) ?? window.window)?.windowScene?.interfaceOrientation ?? .unknown {
             case .portrait, .portraitUpsideDown: orientation = 1
             case .landscapeLeft, .landscapeRight: orientation = 2
             case .unknown: orientation = 0
             @unknown default: orientation = 0
             }
+            // The same numbers as `window.metrics`, in dp: the display size every `DisplayMetrics` states.
+            let metrics = AyuBridgeDisplayUnits.Window(of: window)
             var state = screen.state
             state["orientation"] = .integer(orientation)
+            state["screenWidthDp"] = .integer(metrics.screenWidthDp)
+            state["screenHeightDp"] = .integer(metrics.screenHeightDp)
+            state["smallestScreenWidthDp"] = .integer(min(metrics.screenWidthDp, metrics.screenHeightDp))
+            state["densityDpi"] = .integer(metrics.densityDpi)
+            state["fontScale"] = .number(metrics.fontScale)
             return state
         }
     }
-    /// The safe-area insets of the window that shows the bound screen, in points:
-    /// the Android status bar and navigation bar heights at density 1.
-    private func windowInset(_ edge: KeyPath<UIEdgeInsets, CGFloat>) throws -> Int64 {
+    /// The safe-area insets of the window that shows the bound screen: the Android status bar and
+    /// navigation bar heights, the `insets` of `window.metrics` (left, top, right, bottom).
+    private func windowInset(_ edge: Int) throws -> Int64 {
         try DispatchQueue.main.sync {
-            guard self.screenSource?() != nil, let window = self.presenterSource?()?.viewIfLoaded?.window else {
+            guard self.screenSource?() != nil, let window = self.applicationWindow() else {
                 throw AyuBridgeFailure("screen_unavailable", "No visible window")
             }
-            return Int64(window.safeAreaInsets[keyPath: edge].rounded())
+            return AyuBridgeDisplayUnits.Window(of: window).insets[edge]
         }
     }
-    private static let typedValue = "android.util.TypedValue"
     private static let bulletinFactory = "org.telegram.ui.Components.BulletinFactory"
     private static let bulletin = "org.telegram.ui.Components.Bulletin"
     private static let photoViewer = "org.telegram.ui.PhotoViewer"
@@ -1077,13 +1111,28 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         var cancel: AyuBridgeNativeCallback? = nil
     }
 
+    /// The most rows `AlertDialog.Builder.setItems` shows (`MAX_ITEMS` in `Python/ui/alert.py`). Android has no
+    /// limit; the rows of the system alert scroll, and the bound keeps one request and one alert finite.
+    static let maximumAlertItems = 256
+    /// The longest message of an alert, in UTF-8 bytes. Android has no limit: the message scrolls, and so does the
+    /// system alert's. Plugins put whole texts there (a log, a summary a service wrote), and in Cyrillic 8,192 bytes
+    /// were about 4,500 characters. The bound stays well inside one dispatch request and is the clipboard's.
+    static let maximumAlertMessageBytes = 65_536
+
     private func preparePresentation(_ arguments: [String: AyuBridgeValue], context: AyuBridgeAdapterContext, expectedScreen: UUID? = nil, token suppliedToken: String? = nil) throws -> AyuBridgeProviderResult {
         guard Set(arguments.keys) == ["kind", "config"], let kind = arguments["kind"]?.string,
                let config = arguments["config"]?.object, let screen = self.currentScreen() else { throw AyuBridgeFailure("screen_unavailable", "No explicit visible presentation context") }
         guard expectedScreen == nil || expectedScreen == screen.identity else { throw AyuBridgeFailure("screen_unavailable", "Original feedback screen expired") }
         _ = try self.account(.integer(screen.accountIndex))
-        let ready = DispatchQueue.main.sync { self.presenterSource?()?.viewIfLoaded?.window != nil }
-        guard ready else { throw AyuBridgeFailure("screen_unavailable", "Presentation root is not visible") }
+        // 0: not visible; 1: something that is not the bridge's covers the screen; 2: presentable.
+        let ready: Int = DispatchQueue.main.sync {
+            guard let base = self.presenterSource?(), base.viewIfLoaded?.window != nil else { return 0 }
+            if kind == "alert", case .refuse = self.stackDecision(base) { return 1 }
+            return 2
+        }
+        guard ready != 0 else { throw AyuBridgeFailure("screen_unavailable", "Presentation root is not visible") }
+        // Never accepted and then dropped: an alert that cannot be stacked over what is on screen is refused here.
+        guard ready == 2 else { throw AyuBridgeFailure("screen_unavailable", "Another screen covers the plugin's screen") }
         let title: String?, text: String?, style: String
         var actions: [AlertAction] = []
         var durationMilliseconds: Int64 = 3000
@@ -1112,11 +1161,11 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 guard [Self.context, Self.fragment].contains(snapshot.className), try self.screen(state: snapshot.state).identity == screen.identity else { throw Self.invalid() }
             }
             title = try Self.optionalText(config["title"], limit: 1024)
-            text = try Self.optionalText(config["message"], limit: 8192)
+            text = try Self.optionalText(config["message"], limit: Self.maximumAlertMessageBytes)
             style = "simple"
             if let items = config["items"] {
                 guard let values = items.object, Set(values.keys) == ["labels", "on_click"], let labels = values["labels"]?.array,
-                      (1...32).contains(labels.count), let callback = values["on_click"] else { throw Self.invalid() }
+                      (1...Self.maximumAlertItems).contains(labels.count), let callback = values["on_click"] else { throw Self.invalid() }
                 let sink = callback == .null ? nil : try context.callback(callback)
                 for (index, label) in labels.enumerated() {
                     guard let title = try Self.optionalText(label, limit: 1024), !title.isEmpty else { throw Self.invalid() }
@@ -1160,14 +1209,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             title = nil; text = value; style = supplied
         } else { throw AyuBridgeFailure.unsupported("presentation kind") }
         let token = suppliedToken ?? UUID().uuidString
-        self.lock.lock()
-        guard self.reservations[token] == nil, self.reservations.count < 16, self.reservations.values.filter({ $0.owner == context.pluginID }).count < 4 else {
-            self.lock.unlock(); throw AyuBridgeFailure("resource_limit", "Presentation quota exceeded")
-        }
-        let generation = self.ownerGenerations[context.pluginID] ?? UUID()
-        self.ownerGenerations[context.pluginID] = generation
-        self.reservations[token] = Reservation(owner: context.pluginID, generation: generation)
-        self.lock.unlock()
+        let generation = try self.reserve(token, owner: context.pluginID, bulletin: kind == "bulletin")
         let presentation = Presentation(token: token, owner: context.pluginID, generation: generation, screen: screen, kind: kind, title: title, text: text, style: style, actions: actions, durationMilliseconds: durationMilliseconds, button: bulletinButton, icon: bulletinIcon,
                                         progress: progress, progressValue: progressValue, cancelable: alertCancelable, canCancel: canCancel, cancel: cancelSink)
         let result: AyuBridgeAdapterResult = kind == "alert" ? .instance(className: Self.dialog, state: ["token": .string(token)]) : .value(.null)
@@ -1180,6 +1222,21 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         if value == nil || value == .null { return nil }
         guard let text = value?.string, text.utf8.count <= limit else { throw Self.invalid() }
         return text
+    }
+
+    /// Reserves a dialog or a bulletin of a plugin and answers the plugin's presentation generation.
+    private func reserve(_ token: String, owner: String, bulletin: Bool) throws -> UUID {
+        self.lock.lock(); defer { self.lock.unlock() }
+        let same = self.reservations.values.filter { $0.bulletin == bulletin }
+        let total = bulletin ? Self.maximumBulletins : Self.maximumDialogs
+        let perPlugin = bulletin ? Self.maximumBulletinsPerPlugin : Self.maximumDialogsPerPlugin
+        guard self.reservations[token] == nil, same.count < total, same.filter({ $0.owner == owner }).count < perPlugin else {
+            throw AyuBridgeFailure("resource_limit", "Presentation quota exceeded")
+        }
+        let generation = self.ownerGenerations[owner] ?? UUID()
+        self.ownerGenerations[owner] = generation
+        self.reservations[token] = Reservation(owner: owner, generation: generation, bulletin: bulletin)
+        return generation
     }
 
     private func cancelReservation(_ token: String) {
@@ -1210,31 +1267,235 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                     self.cancelReservation(token); self.removePresentation(token); return false
                 }
             }
-            return self.dialogs[token]?.presentingViewController != nil || self.bulletins[token]?.window != nil
+            // A dialog waiting for the one before it to settle is showing to its plugin, as on Android after `show()`.
+            return self.dialogs[token]?.presentingViewController != nil || self.waiting.contains(where: { $0.token == token })
+                || self.bulletins[token]?.window != nil
         }
     }
 
     public func reserveDialogToken(_ token: String, pluginID: String) throws {
         guard UUID(uuidString: token) != nil else { throw Self.invalid() }
-        self.lock.lock()
-        guard self.reservations[token] == nil,
-              self.reservations.count < 16,
-              self.reservations.values.filter({ $0.owner == pluginID }).count < 4 else {
-            self.lock.unlock(); throw AyuBridgeFailure("resource_limit", "Presentation quota exceeded")
-        }
-        let generation = self.ownerGenerations[pluginID] ?? UUID()
-        self.ownerGenerations[pluginID] = generation
-        self.reservations[token] = Reservation(owner: pluginID, generation: generation)
-        self.lock.unlock()
+        _ = try self.reserve(token, owner: pluginID, bulletin: false)
     }
 
     @MainActor public func presentBridgeDialog(_ controller: UIViewController, token: String, pluginID: String) throws {
         guard self.isCurrent(token, owner: pluginID), let presenter = self.presenterSource?(),
-              presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else {
+              presenter.viewIfLoaded?.window != nil else {
             throw AyuBridgeFailure("screen_unavailable", "Presentation root is not visible")
         }
-        self.dialogs[token] = controller
-        presenter.present(controller, animated: true)
+        // Android stacks dialogs: this one goes over whatever dialog, sheet or settings screen is on top.
+        try self.stack(controller, token: token, base: presenter)
+    }
+
+    // MARK: Stacked dialogs (`AyuPluginModalStack`)
+
+    /// What a controller in the presentation chain is to this bridge.
+    @MainActor private func standing(of node: any AyuPluginPresentationNode) -> AyuPluginModalStack.Standing {
+        guard let controller = node as? UIViewController else { return .foreign }
+        let id = ObjectIdentifier(controller)
+        if let departure = self.departures[id] { return departure.ghost ? .ghost : .leaving }
+        if controller.isBeingDismissed || (controller as? (any AyuBridgeModal))?.isLeaving == true { return .leaving }
+        if self.dialogs.values.contains(where: { $0 === controller }) {
+            return controller.isBeingPresented ? .arriving : .modal
+        }
+        if controller is AyuPluginScreenNavigationController { return controller.isBeingPresented ? .arriving : .hostScreen }
+        return .foreign
+    }
+
+    @MainActor private func stackDecision(_ base: UIViewController) -> AyuPluginModalStack.Decision {
+        AyuPluginModalStack.decide(base: base, windowRoot: base.viewIfLoaded?.window?.rootViewController, standing: { self.standing(of: $0) })
+    }
+
+    /// The controller a picker or a share sheet is presented from: the top of the plugin dialogs on screen,
+    /// or the bound screen. Nil while something foreign covers the screen or its top dialog is in transition.
+    @MainActor private func topPresenter() -> UIViewController? {
+        guard let base = self.presenterSource?() else { return nil }
+        guard base.viewIfLoaded?.window != nil else { return base }
+        guard case let .present(from) = self.stackDecision(base) else { return nil }
+        return (from as? UIViewController) ?? base
+    }
+
+    /// The view bulletins and toasts are drawn in: the topmost dialog the bridge shows (or the plugin settings
+    /// screen), otherwise the bound screen. Android's toast is above every dialog.
+    @MainActor private func feedbackSurface() -> UIView? {
+        guard let base = self.presenterSource?(), let view = base.viewIfLoaded, let window = view.window else { return nil }
+        let top = AyuPluginModalStack.top(base: base, windowRoot: window.rootViewController, standing: { self.standing(of: $0) })
+        guard let top = top as? UIViewController else { return view }
+        // A system alert's own view is its card: its bulletin goes into the window, over the alert, and stays
+        // there when the alert's button closes it.
+        if top is UIAlertController { return window }
+        return top.viewIfLoaded ?? view
+    }
+
+    /// Puts a reserved dialog on screen over whatever the bridge shows. Throws when something that is not the
+    /// bridge's covers the screen; behind a dialog that is still leaving or appearing it waits for that to end.
+    @MainActor private func stack(_ controller: UIViewController, token: String, base: UIViewController) throws {
+        switch self.stackDecision(base) {
+        case .refuse:
+            throw AyuBridgeFailure("screen_unavailable", "Another screen covers the plugin's screen")
+        case let .present(from):
+            self.dialogs[token] = controller
+            self.show(controller, from: (from as? UIViewController) ?? base, base: base)
+        case .wait:
+            self.dialogs[token] = controller
+            self.waiting.append(WaitingDialog(token: token, controller: controller, deadline: CACurrentMediaTime() + Self.stackPatience))
+            self.reconcileSoon()
+        }
+    }
+
+    @MainActor private func show(_ controller: UIViewController, from presenter: UIViewController, base: UIViewController) {
+        self.issuedAt[ObjectIdentifier(controller)] = CACurrentMediaTime()
+        if presenter === base, let alert = controller as? UIAlertController, let alertPresenter = self.alertPresenter { alertPresenter(alert) }
+        else { presenter.present(controller, animated: true) }
+    }
+
+    /// Takes a dialog that is no longer in `dialogs` off the screen.
+    @MainActor private func take(_ dialog: UIViewController) {
+        let id = ObjectIdentifier(dialog), now = CACurrentMediaTime()
+        let issued = self.issuedAt.removeValue(forKey: id)
+        if let index = self.waiting.firstIndex(where: { $0.controller === dialog }) {
+            // Closed before its turn came: it was never on screen, and its listeners still hear that it is gone.
+            self.waiting.remove(at: index)
+            dialog.dismiss(animated: false)
+            return
+        }
+        // UIKit may not have started a presentation issued a moment ago: watch for it to appear after all.
+        let keepUntil = (issued ?? now - 1) + 1
+        if AyuPluginModalStack.closesAsGhost(dialog, standing: { self.standing(of: $0) }) {
+            // Android closes a dialog under another one and leaves the upper one. UIKit would take the upper one
+            // along, so this one only disappears and is removed when nothing hangs on it any more.
+            self.departures[id] = Departure(controller: dialog, ghost: true, since: now, keepUntil: keepUntil)
+            self.rehomeBulletins(leaving: dialog)
+            if let modal = dialog as? (any AyuBridgeModal) { modal.closeUnderModal() } else { dialog.viewIfLoaded?.isHidden = true }
+        } else {
+            self.departures[id] = Departure(controller: dialog, ghost: false, since: now, keepUntil: keepUntil)
+            self.rehomeBulletins(leaving: dialog)
+            self.dismissFromScreen(dialog)
+        }
+        self.reconcileSoon()
+    }
+
+    @MainActor private func dismissFromScreen(_ dialog: UIViewController) {
+        if dialog.presentedViewController != nil, !(dialog is AyuBridgeSheetViewController), let presenting = dialog.presentingViewController {
+            // `dismiss` of a controller that presents something removes only what it presents (the spinner's
+            // "stop loading?" prompt, a picker): dismissing from below removes both.
+            presenting.dismiss(animated: false)
+        } else {
+            dialog.dismiss(animated: false)
+        }
+    }
+
+    /// A dialog left or is about to: ghosts with nothing above them go, waiting dialogs get their turn.
+    @MainActor private func reconcileSoon() {
+        self.reconcileUntil = max(self.reconcileUntil, CACurrentMediaTime() + 1)
+        self.scheduleReconcile()
+    }
+
+    @MainActor private func scheduleReconcile() {
+        guard !self.reconcileScheduled else { return }
+        self.reconcileScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+            guard let self else { return }
+            self.reconcileScheduled = false
+            self.reconcile()
+        }
+    }
+
+    @MainActor private func reconcile() {
+        let now = CACurrentMediaTime()
+        for (id, departure) in Array(self.departures) {
+            let dialog = departure.controller
+            guard dialog.presentingViewController != nil else {
+                if now >= departure.keepUntil { self.departures.removeValue(forKey: id) }
+                continue
+            }
+            if departure.ghost {
+                guard !AyuPluginModalStack.closesAsGhost(dialog, standing: { self.standing(of: $0) }) else { continue }
+                // What was shown over it is leaving: let that finish, then the ghost goes.
+                if let upper = dialog.presentedViewController, self.standing(of: upper) == .leaving { continue }
+                self.departures[id] = Departure(controller: dialog, ghost: false, since: now, keepUntil: departure.keepUntil)
+                self.dismissFromScreen(dialog)
+            } else if !dialog.isBeingDismissed, !dialog.isBeingPresented, now - departure.since >= Self.dismissalGrace {
+                // UIKit does not carry out every dismissal issued while the controller's own presentation or
+                // another transition is in flight. A dialog its plugin closed must not stay on screen.
+                guard departure.retries < 8 else { self.departures.removeValue(forKey: id); continue }
+                self.departures[id]?.retries += 1
+                self.departures[id]?.since = now
+                self.dismissFromScreen(dialog)
+            }
+        }
+        if !self.waiting.isEmpty {
+            let base = self.presenterSource?().flatMap { $0.viewIfLoaded?.window != nil ? $0 : nil }
+            var still: [WaitingDialog] = []
+            for entry in self.waiting {
+                guard self.dialogs[entry.token] === entry.controller else { continue }
+                var decision = AyuPluginModalStack.Decision.refuse
+                if let base, still.isEmpty { decision = self.stackDecision(base) }
+                else if !still.isEmpty { decision = .wait }
+                switch decision {
+                case let .present(from):
+                    self.show(entry.controller, from: (from as? UIViewController) ?? base!, base: base!)
+                case .wait where now < entry.deadline:
+                    still.append(entry)
+                case .wait, .refuse:
+                    // The screen went away or stayed covered: the dialog is gone before it was seen. Its plugin
+                    // learns it as it learns any dismissal (the dialog's listeners, `isShowing`).
+                    NSLog("AyuPluginBridge: a dialog could not be presented over the screen and was dismissed")
+                    self.dialogs.removeValue(forKey: entry.token)
+                    self.cancelReservation(entry.token)
+                    entry.controller.dismiss(animated: false)
+                }
+            }
+            self.waiting = still
+        }
+        let cutoff = now - 2
+        self.issuedAt = self.issuedAt.filter { $0.value >= cutoff }
+        if !self.waiting.isEmpty || self.departures.values.contains(where: { !$0.ghost }) || now < self.reconcileUntil { self.scheduleReconcile() }
+    }
+
+    /// Bulletins drawn in a dialog that is leaving move to what is shown below it: Android's bulletin belongs
+    /// to the screen and outlives the dialog.
+    @MainActor private func rehomeBulletins(leaving dialog: UIViewController) {
+        guard let view = dialog.viewIfLoaded else { return }
+        let own = self.bulletins.values.filter { $0.isDescendant(of: view) }
+        guard !own.isEmpty else { return }
+        // The dialog is a departure by now: the surface is what stays on screen.
+        let surface = self.feedbackSurface()
+        for bulletin in own {
+            guard let surface, surface !== bulletin.superview else { bulletin.removeFromSuperview(); continue }
+            bulletin.removeFromSuperview()
+            Self.attach(bulletin: bulletin, to: surface)
+        }
+    }
+
+    private static func attach(bulletin: UIView, to surface: UIView) {
+        surface.addSubview(bulletin)
+        bulletin.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            bulletin.leadingAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            bulletin.trailingAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            bulletin.bottomAnchor.constraint(equalTo: surface.safeAreaLayoutGuide.bottomAnchor, constant: -12)
+        ])
+    }
+
+    /// The window that shows the bound screen: plugin overlays go over the application there
+    /// (`window.decor`, `window.overlay.*`). Nil while no screen is visible, so a locked or inactive
+    /// application takes no new overlay.
+    @MainActor public func bridgeOverlayParent(pluginID: String) -> UIView? {
+        guard self.screenSource?() != nil else { return nil }
+        return self.applicationWindow()
+    }
+
+    /// Whether a presented controller is a dialog of the bridge (a `Dialog`, a custom-view alert or a sheet).
+    /// The application's binding keeps the screen below such a dialog visible to plugins: the plugin that
+    /// shows a dialog still has its activity, as on Android.
+    ///
+    /// A screen of the plugin manager (a plugin's settings, `AyuPluginScreenNavigationController`) counts too. It is
+    /// a UIKit modal over the manager's screen, and Android shows plugin settings as a fragment of the same activity:
+    /// a settings row that shows a bulletin, opens a dialog or asks for `get_last_fragment()` has its screen, and
+    /// what it presents appears over the settings.
+    @MainActor public static func isBridgeDialog(_ controller: UIViewController?) -> Bool {
+        controller is (any AyuBridgeModal) || controller is AyuPluginScreenNavigationController
     }
 
     public func dismissBridgeDialog(token: String, pluginID: String) {
@@ -1248,13 +1509,24 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
               let screen = self.screenSource?(), screen.identity == presentation.screen.identity, screen.accountIndex == presentation.screen.accountIndex,
               let presenter = self.presenterSource?(), presenter.viewIfLoaded?.window != nil else { self.cancelReservation(presentation.token); return }
         if presentation.kind == "alert" {
-            guard presenter.presentedViewController == nil, self.dialogs.isEmpty else { self.cancelReservation(presentation.token); return }
+            // Over whatever dialog of the bridge is on screen (Android stacks dialogs). The request was accepted
+            // only while that was possible; a foreign screen that appeared since is logged, not ignored.
+            let stack: @MainActor (UIViewController) -> Void = { [weak self] controller in
+                guard let self else { return }
+                do { try self.stack(controller, token: presentation.token, base: presenter) } catch {
+                    NSLog("AyuPluginBridge: an accepted alert could not be presented: the screen was covered meanwhile")
+                    self.cancelReservation(presentation.token)
+                }
+            }
             if let progress = presentation.progress {
                 // Closes the dialog once and reports afterwards, so the callback can present again.
                 let close: @MainActor (@escaping @MainActor () -> Void) -> Void = { [weak self] report in
                     guard let self, self.isCurrent(presentation.token, owner: presentation.owner, generation: presentation.generation) else { return }
                     self.cancelReservation(presentation.token)
-                    guard let dialog = self.dialogs.removeValue(forKey: presentation.token), let presenting = dialog.presentingViewController else { report(); return }
+                    guard let dialog = self.dialogs.removeValue(forKey: presentation.token) else { report(); return }
+                    self.waiting.removeAll { $0.controller === dialog }
+                    self.reconcileSoon()
+                    guard let presenting = dialog.presentingViewController else { report(); return }
                     presenting.dismiss(animated: true) { report() }
                 }
                 let dialog = AyuPluginProgressDialogController(
@@ -1273,8 +1545,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                     prompt.addAction(UIAlertAction(title: "Остановить", style: .cancel) { _ in close { presentation.cancel?.send([reference]) } })
                     dialog.present(prompt, animated: true)
                 }
-                self.dialogs[presentation.token] = dialog
-                presenter.present(dialog, animated: true)
+                stack(dialog)
                 return
             }
             let alert = UIAlertController(title: presentation.title, message: presentation.text, preferredStyle: .alert)
@@ -1283,15 +1554,22 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                     guard let self, self.isCurrent(presentation.token, owner: presentation.owner, generation: presentation.generation) else { return }
                     self.cancelReservation(presentation.token)
                     self.dialogs.removeValue(forKey: presentation.token)
+                    // A dialog closed under this alert goes now, and one that waited for it gets its turn.
+                    self.reconcileSoon()
                     // Deliver after native dismissal, so a callback can safely
                     // present another alert/bulletin without racing this modal.
                     alert?.dismiss(animated: true) { action.callback?.send([reference, .integer(action.which)]) }
                 })
             }
-            self.dialogs[presentation.token] = alert
-            if let alertPresenter = self.alertPresenter { alertPresenter(alert) }
-            else { presenter.present(alert, animated: true) }
+            stack(alert)
         } else {
+            // Android shows one bulletin at a time: the plugin's new one replaces its previous one.
+            self.lock.lock()
+            let replaced = self.bulletins.keys.filter { $0 != presentation.token && self.reservations[$0]?.owner == presentation.owner }
+            for token in replaced { self.reservations.removeValue(forKey: token) }
+            self.feedbackTokens = self.feedbackTokens.filter { !replaced.contains($0.value) }
+            self.lock.unlock()
+            for token in replaced { self.removePresentation(token) }
             let label = UILabel()
             label.text = presentation.text; label.numberOfLines = 0
             label.textColor = .white; label.font = .preferredFont(forTextStyle: .subheadline)
@@ -1307,8 +1585,10 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             let container = UIView()
             container.backgroundColor = presentation.style == "error" ? .systemRed : presentation.style == "success" ? .systemGreen : .darkGray
             container.layer.cornerRadius = 12
-            container.addSubview(label); presenter.view.addSubview(container)
-            container.translatesAutoresizingMaskIntoConstraints = false; label.translatesAutoresizingMaskIntoConstraints = false
+            // The dialogs of the bridge cover the screen: a bulletin and a toast go over the topmost one, as Android's toast goes over every Dialog.
+            let surface: UIView = self.feedbackSurface() ?? presenter.view
+            container.addSubview(label); Self.attach(bulletin: container, to: surface)
+            label.translatesAutoresizingMaskIntoConstraints = false
             let button: UIButton?
             if let action = presentation.button {
                 let control = UIButton(type: .system)
@@ -1331,9 +1611,6 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 button = control
             } else { button = nil }
             NSLayoutConstraint.activate([
-                container.leadingAnchor.constraint(equalTo: presenter.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-                container.trailingAnchor.constraint(equalTo: presenter.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-                container.bottomAnchor.constraint(equalTo: presenter.view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
                 label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12), label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
                 label.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
                 label.bottomAnchor.constraint(equalTo: button?.topAnchor ?? container.bottomAnchor, constant: -12)
@@ -1360,11 +1637,15 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     }
 
     @MainActor private func removePresentation(_ token: String) {
-        if let dialog = self.dialogs.removeValue(forKey: token) {
-            // A progress dialog may carry its "stop loading?" prompt; dismissing from below removes both.
-            ((dialog as? AyuPluginProgressDialogController)?.presentingViewController ?? dialog).dismiss(animated: false)
-        }
+        if let dialog = self.dialogs.removeValue(forKey: token) { self.take(dialog) }
         self.bulletins.removeValue(forKey: token)?.removeFromSuperview()
         self.bulletinScreens.removeValue(forKey: token)
+    }
+
+    /// Several at once (unload, lock, account change): none of them is a dialog that stays, so none becomes a ghost.
+    @MainActor private func removePresentations(_ tokens: [String]) {
+        let dialogs = tokens.compactMap { self.dialogs.removeValue(forKey: $0) }
+        for dialog in dialogs { self.take(dialog) }
+        for token in tokens { self.removePresentation(token) }
     }
 }

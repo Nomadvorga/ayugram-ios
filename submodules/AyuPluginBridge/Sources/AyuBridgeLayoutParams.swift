@@ -2,12 +2,12 @@ import UIKit
 
 /// `ui.layout_params` and the per-child placement rules of `FrameLayout`/`LinearLayout` layout
 /// parameters. Stored sizes and margins are native points: Android dp at the density
-/// `AndroidUtilities.dp` uses, rounded up as it rounds.
+/// `AndroidUtilities.dp` uses (`AyuBridgeDisplayUnits`), rounded up as it rounds; a pixel
+/// margin is a point as it is.
 enum AyuBridgeLayoutParams {
-    /// Read on main, and only for `relative` or `margins_in_pixels`.
+    /// Read on main, and only for `relative`.
     struct Environment: Sendable {
         let isRightToLeft: Bool
-        let screenScale: Double
     }
 
     struct Request: Equatable {
@@ -45,7 +45,7 @@ enum AyuBridgeLayoutParams {
         }
         let relative = try self.flag(arguments["relative"])
         let pixels = try self.flag(arguments["margins_in_pixels"])
-        let environment = relative || pixels ? environment() : Environment(isRightToLeft: false, screenScale: 1)
+        let environment = relative ? environment() : Environment(isRightToLeft: false)
         if let value = arguments["gravity"], let gravity = try self.gravity(value) {
             // `createFrameRelatively` stores the absolute gravity; other factories keep the flags they were given.
             fields["gravity"] = .integer(relative ? self.absoluteGravity(gravity, rightToLeft: environment.isRightToLeft) : gravity)
@@ -53,14 +53,9 @@ enum AyuBridgeLayoutParams {
         if let value = arguments["margins"] {
             guard let values = value.array, values.count == 4 else { throw self.invalid("Four margins are required") }
             var margins = try values.map(self.margin)
-            if pixels {
-                guard environment.screenScale.isFinite, environment.screenScale > 0 else {
-                    throw AyuBridgeFailure("screen_unavailable", "Screen scale is unavailable")
-                }
-                margins = margins.map { $0 / environment.screenScale }
-            } else {
-                margins = margins.map { $0.rounded(.up) }
-            }
+            // `createFrameMarginPx` takes pixels, which are points here (never the screen's physical pixels);
+            // every other factory takes dp and rounds up as `AndroidUtilities.dp` does.
+            if !pixels { margins = margins.map { Double(AyuBridgeDisplayUnits.dp($0)) } }
             if relative && environment.isRightToLeft { margins.swapAt(0, 2) }
             fields["margins"] = .array(margins.map(AyuBridgeValue.number))
         }
@@ -111,6 +106,8 @@ enum AyuBridgeLayoutParams {
             return Request(className: self.linearClassName, fields: result)
         case AyuBridgeGridLayout.className:
             return Request(className: AyuBridgeGridLayout.paramsClassName, fields: fields(-2, -2))
+        case AyuBridgeRelativeLayout.className:
+            return Request(className: AyuBridgeRelativeLayout.paramsClassName, fields: fields(-2, -2))
         default:
             // FrameLayout, and the scroll views that extend it.
             return Request(className: self.frameClassName, fields: fields(-1, -1))
@@ -186,7 +183,7 @@ enum AyuBridgeLayoutParams {
         guard let number = value?.number, number.isFinite, number == -1 || number == -2 || (0...self.limit).contains(number) else {
             throw self.invalid("Invalid layout size")
         }
-        return number < 0 ? number : number.rounded(.up)
+        return number < 0 ? number : Double(AyuBridgeDisplayUnits.dp(number))
     }
 
     private static func flag(_ value: AyuBridgeValue?) throws -> Bool {

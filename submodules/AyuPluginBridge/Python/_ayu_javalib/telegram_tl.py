@@ -17,6 +17,8 @@ import base64
 import struct
 import zlib
 
+from . import unbox
+
 PACKAGE = "org.telegram.tgnet."
 WIRE_KEY = "tl"
 VECTOR = 0x1CB5C415
@@ -62,6 +64,7 @@ def _integer(value, bits, what):
     A Java ``long`` is signed and is never wrapped. A 32-bit word or a byte is also taken
     unsigned, because constructor ids and flag words are written that way.
     """
+    value = unbox(value)
     if type(value) is not int:
         raise TypeError(f"{what} must be an integer")
     if not -(1 << (bits - 1)) <= value < (1 << (bits - 1 if bits == 64 else bits)):
@@ -70,7 +73,11 @@ def _integer(value, bits, what):
 
 
 def _field_integer(value, bits, where):
-    """A Java ``int``/``long`` field value: signed and in range, as Java could hold it."""
+    """A Java ``int``/``long`` field value: signed and in range, as Java could hold it.
+
+    A ``java.lang`` box (``req.id.add(Integer(id))``, ``peer.channel_id = Long(id)``) is written as its number.
+    """
+    value = unbox(value)
     if type(value) is not int:
         raise TypeError(f"{where} must be an integer, not {type(value).__name__}")
     if not -(1 << (bits - 1)) <= value < 1 << (bits - 1):
@@ -97,6 +104,7 @@ def as_bytes(value, what="byte[]"):
         raise ValueError(f"{what} exceeds the TL object size limit")
     result = bytearray(len(items))
     for index, item in enumerate(items):
+        item = unbox(item)
         if type(item) is not int or not -128 <= item <= 255:
             raise TypeError(f"{what} must contain byte values")
         result[index] = item & 0xFF
@@ -122,7 +130,7 @@ class AbstractSerializedData:
             return
         if len(args) != 1:
             raise _unsupported(type(self).__name__ + " constructor overload is not implemented")
-        value = args[0]
+        value = unbox(args[0])
         if type(value) is bool:
             self._calculate = value
         elif type(value) is int:
@@ -160,6 +168,7 @@ class AbstractSerializedData:
         self._write(struct.pack("<Q", _integer(x, 64, "long")))
 
     def writeBool(self, value):
+        value = unbox(value)
         if type(value) is not bool:
             raise TypeError("boolean expected")
         self.writeInt32(BOOL_TRUE if value else BOOL_FALSE)
@@ -197,12 +206,20 @@ class AbstractSerializedData:
         self._write(struct.pack("<f", float(f)))
 
     def writeByteBuffer(self, buffer):
+        """Android writes the buffer from its start to its limit and leaves it at the limit."""
         if not isinstance(buffer, AbstractSerializedData):
             raise TypeError("NativeByteBuffer expected")
-        self.writeByteArray(buffer._readable())
+        if not buffer._positional:
+            self.writeByteArray(buffer._readable())
+            return
+        end = buffer._end()
+        self.writeByteArray(bytes(buffer._data[:end]))
+        if not self._calculate:
+            buffer._position = end
 
     @staticmethod
     def _slice(data, offset, count):
+        offset, count = unbox(offset), unbox(count)
         if type(offset) is not int or type(count) is not int or offset < 0 or count < 0 or offset + count > len(data):
             raise IndexError("Byte range is outside the array")
         return data[offset:offset + count]
@@ -254,6 +271,7 @@ class AbstractSerializedData:
             b[:] = data if isinstance(b, bytearray) else [_signed(item, 8) for item in data]
 
     def readData(self, count, exception=False):
+        count = unbox(count)
         if type(count) is not int:
             raise TypeError("count must be an integer")
         data = self._read(count, exception, "data")
@@ -295,6 +313,7 @@ class AbstractSerializedData:
         return 0.0 if data is None else struct.unpack("<d", data)[0]
 
     def skip(self, count):
+        count = unbox(count)
         if type(count) is not int or count < 0:
             raise ValueError("Invalid skip count")
         if self._calculate or not (self._input or self._positional):
@@ -328,10 +347,23 @@ class SerializedData(AbstractSerializedData):
 class NativeByteBuffer(AbstractSerializedData):
     _positional = True
 
+    @property
+    def buffer(self):
+        """Android's public ``ByteBuffer buffer``: the same bytes, position and limit as this object.
+
+        ``null`` for a size-calculating buffer, as on Android.
+        """
+        if self._calculate:
+            return None
+        view = self.__dict__.get("_view")
+        if view is None:
+            view = self._view = _direct_view(self)
+        return view
+
     def position(self, *args):
         if not args:
             return self._position
-        (value,) = args
+        value = unbox(args[0]) if len(args) == 1 else args
         if type(value) is not int or not 0 <= value <= self._end():
             raise ValueError("Invalid buffer position")
         self._position = value
@@ -340,7 +372,7 @@ class NativeByteBuffer(AbstractSerializedData):
     def limit(self, *args):
         if not args:
             return self._end()
-        (value,) = args
+        value = unbox(args[0]) if len(args) == 1 else args
         if type(value) is not int or not 0 <= value <= self._capacity():
             raise ValueError("Invalid buffer limit")
         self._limit = value
@@ -358,6 +390,67 @@ class NativeByteBuffer(AbstractSerializedData):
 
     def reuse(self):
         self._position, self._limit = 0, None
+
+
+_VIEW = []
+
+
+def _direct_view(owner):
+    """A direct little-endian ``java.nio.ByteBuffer`` over a ``NativeByteBuffer``.
+
+    Android's ``NativeByteBuffer`` keeps its position and limit in that buffer, so here the buffer
+    reads and writes them on the owner: moving either one moves the other.
+    """
+    if not _VIEW:
+        from . import java_nio
+
+        class DirectByteBuffer(java_nio.ByteBuffer):
+            _ayu_java_name = "java.nio.DirectByteBuffer"
+            _offset, _read_only, _direct, _big = 0, False, True, False
+
+            @property
+            def _data(self):
+                return self._owner._data
+
+            @property
+            def _capacity(self):
+                return len(self._owner._data)
+
+            @property
+            def _position(self):
+                return self._owner._position
+
+            @_position.setter
+            def _position(self, value):
+                self._owner._position = value
+
+            @property
+            def _limit(self):
+                return self._owner._end()
+
+            @_limit.setter
+            def _limit(self, value):
+                self._owner._limit = value
+
+            def get(self, *args):
+                if args:
+                    return java_nio.ByteBuffer.get(self, *args)
+                # Plugins copy a downloaded file out of this buffer one byte at a time.
+                owner = self._owner
+                position = owner._position
+                if position >= (len(owner._data) if owner._limit is None else owner._limit):
+                    raise java_nio.BufferUnderflowException()
+                owner._position = position + 1
+                value = owner._data[position]
+                return value - 256 if value > 127 else value
+
+            def toString(self):
+                return f"java.nio.DirectByteBuffer[pos={self._position} lim={self._limit} cap={self._capacity}]"
+
+        _VIEW.append(DirectByteBuffer)
+    view = object.__new__(_VIEW[0])
+    view._owner, view._mark = owner, -1
+    return view
 
 
 def _class_name(cls):
@@ -383,12 +476,13 @@ class _Plan:
     """Per-class layout derived once from the generated table."""
 
     def __init__(self, cls):
-        immutable, factories, names = {}, [], set()
+        immutable, factories, names, kinds = {}, [], set(), {}
         for base in reversed(cls.__mro__):
             for part in base.__dict__.get("_ayu_own", "").split():
                 name, _, spec = part.partition(":")
                 kind, _, default = spec.partition("=")
                 names.add(name)
+                kinds[name] = kind
                 immutable.pop(name, None)
                 factories[:] = [item for item in factories if item[0] != name]
                 if kind == "A":
@@ -404,6 +498,10 @@ class _Plan:
         text = cls.__dict__.get("_ayu_wire")
         self.wire = None if text is None else _parse_wire(text)
         self.words = () if self.wire is None else tuple(item[0] for item in self.wire if item[1] == "#")
+        # TL ``bytes`` that Android declares as an object, not ``byte[]``: its ``NativeByteBuffer`` fields
+        # (``upload.File.bytes``, the file parts, the encrypted payloads).
+        self.buffers = frozenset() if self.wire is None else frozenset(
+            item[0] for item in self.wire if item[1] == "y" and kinds.get(item[0]) == "o")
         self.derived = () if self.wire is None else tuple(
             (word, 1 << bit, name, "t" if code == "t" else mode)
             for name, code, word, bit, mode in self.wire if word is not None and (code == "t" or mode))
@@ -441,6 +539,7 @@ def _write_value(stream, code, value, where, depth):
     elif code == "l":
         stream.writeInt64(_field_integer(value, 64, where))
     elif code == "d":
+        value = unbox(value)
         if type(value) not in (int, float):
             raise TypeError(f"{where} must be a number")
         stream.writeDouble(value)
@@ -449,7 +548,10 @@ def _write_value(stream, code, value, where, depth):
             raise TypeError(f"{where} must be a String, not {type(value).__name__}")
         stream.writeString(value)
     elif code == "y":
-        stream.writeByteArray(as_bytes(value, where))
+        if isinstance(value, NativeByteBuffer):
+            stream.writeByteBuffer(value)
+        else:
+            stream.writeByteArray(as_bytes(value, where))
     elif code == "B":
         stream.writeBool(value)
     elif code in "qQ":
@@ -578,7 +680,7 @@ class TLObject(metaclass=_TLMeta):
     def _flags(self, plan):
         """Flag words as Android writes them; the object's fields are updated like Java's."""
         values = self.__dict__
-        words = [values[name] & 0xFFFFFFFF if type(values[name]) is int else 0 for name in plan.words]
+        words = [word & 0xFFFFFFFF if type(word) is int else 0 for word in (unbox(values[name]) for name in plan.words)]
         for word, mask, name, mode in plan.derived:
             on = bool(values[name]) if mode == "t" else _present(values[name], mode)
             words[word] = words[word] | mask if on else words[word] & ~mask
@@ -612,7 +714,7 @@ class TLObject(metaclass=_TLMeta):
             elif code == "t":
                 values[name] = bool(words[word] >> bit & 1)
             elif word is None or words[word] >> bit & 1:
-                values[name] = _read_value(stream, code, depth)
+                values[name] = stream.readByteBuffer(True) if name in plan.buffers else _read_value(stream, code, depth)
 
     def serializeToStream(self, stream):
         if not isinstance(stream, AbstractSerializedData):
@@ -651,6 +753,7 @@ class TLObject(metaclass=_TLMeta):
     @classmethod
     def TLdeserialize(cls, stream, constructor, exception=False):
         """The object for ``constructor`` when it is this class or one of its subclasses."""
+        constructor = unbox(constructor)
         if not isinstance(stream, AbstractSerializedData) or type(constructor) is not int:
             raise TypeError("TLdeserialize(stream, constructor, exception)")
         try:

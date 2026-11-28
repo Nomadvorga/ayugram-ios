@@ -4,9 +4,10 @@ import Foundation
 /// The backend calls the `intercept…` methods for objects whose constructor
 /// `hookFilter` lists; each plugin is asked in descending priority (ties in
 /// ascending plugin id), at most once per event, and has
-/// `Limits.hookAnswerTimeout` to answer before the chain continues as if it
-/// had returned strategy 0. Completions run on the bridge's queue, or on the
-/// caller's thread when no plugin is interested.
+/// `Limits.hookAnswerTimeout` (`sendHookAnswerTimeout` for an outgoing
+/// message) to answer before the chain continues as if it had returned
+/// strategy 0. Completions run on the bridge's queue, or on the caller's
+/// thread when no plugin is interested.
 extension AyuPluginTelegramBridge {
     struct Participant: Sendable {
         let owner: String
@@ -112,19 +113,42 @@ extension AyuPluginTelegramBridge {
         self.lock.unlock()
     }
 
-    /// `hooks.url_open {priority, callback}`: the generation's one dispatcher for its
-    /// `Browser.openUrl` hooks; a second call replaces the first.
-    func prepareURLOpenHook(owner: String, arguments: [String: AyuBridgeValue], context: AyuBridgeAdapterContext) throws -> AyuBridgeProviderResult {
+    /// `hooks.url_open`, `hooks.reaction_send` and `hooks.message_copy` `{priority, callback}`: the
+    /// generation's one dispatcher for its hooks of that point; a second call replaces the first.
+    func preparePointHook(_ point: WritableKeyPath<Owner, PointHook?>, owner: String, arguments: [String: AyuBridgeValue],
+                          context: AyuBridgeAdapterContext) throws -> AyuBridgeProviderResult {
         try Self.closed(arguments, required: ["priority", "callback"])
-        let hook = URLHook(priority: Int32(try Self.integer(arguments["priority"], Self.int32Range, "priority")),
-                           callbackID: try Self.callback(arguments["callback"], context: context).id)
+        let hook = PointHook(priority: Int32(try Self.integer(arguments["priority"], Self.int32Range, "priority")),
+                             callbackID: try Self.callback(arguments["callback"], context: context).id)
         return AyuBridgeProviderResult(.value(.null), commit: { _ in
             self.lock.lock()
             var state = self.owners[owner] ?? Owner()
-            state.urlHook = hook
+            state[keyPath: point] = hook
             self.owners[owner] = state
             self.lock.unlock()
         })
+    }
+
+    /// `hooks.override.* {enabled}`: whether this generation holds the override. The SDK sends
+    /// it when the plugin's first hook on the point is added and when its last one is removed;
+    /// the plugin's callback, which only sets a constant, is never called for it.
+    func prepareOverride(_ point: AyuPluginStaticOverride, owner: String, arguments: [String: AyuBridgeValue]) throws -> AyuBridgeProviderResult {
+        try Self.closed(arguments, required: ["enabled"])
+        let enabled = try Self.bool(arguments["enabled"], "enabled")
+        return AyuBridgeProviderResult(.value(.null), commit: { _ in
+            self.lock.lock()
+            var state = self.owners[owner] ?? Owner()
+            if enabled { state.overrides.insert(point) } else { state.overrides.remove(point) }
+            self.owners[owner] = state
+            self.lock.unlock()
+        })
+    }
+
+    /// Whether any plugin holds `point`. One lock and a scan of the loaded plugins; the app
+    /// reads it where the user action the point stands for begins.
+    public func hasOverride(_ point: AyuPluginStaticOverride) -> Bool {
+        self.lock.lock(); defer { self.lock.unlock() }
+        return self.owners.values.contains { $0.overrides.contains(point) }
     }
 
     /// Recomputes the union filter. Returns it only when it changed, with the
@@ -214,6 +238,13 @@ extension AyuPluginTelegramBridge {
     /// priority-ordered chain; a plugin registered both ways is asked through
     /// the typed hook only. A plugin result that is invalid, or that changes a
     /// field outside the backend's `sendHookMutableFields`, changes nothing.
+    ///
+    /// A plugin has `Limits.sendHookAnswerTimeout` for its answer, long enough for the
+    /// blocking request Android plugins make here; the message waits and is then sent as
+    /// the plugin decided. A plugin that fails or runs out of time changes nothing and the
+    /// message is sent: it is never lost to a slow hook. The messages of one chat complete
+    /// in the order of these calls, so a later message whose hooks answer at once does not
+    /// overtake an earlier one that is still with a plugin.
     public func interceptSendMessage(account: Int64, message: AyuPluginTelegramHookedMessage,
                                      completion: @escaping @Sendable (AyuPluginTelegramSendDecision) -> Void) {
         var initial = message
@@ -222,7 +253,21 @@ extension AyuPluginTelegramBridge {
         if initial.entities?.isEmpty == true { initial.entities = nil }
         let mutable = self.currentBackend()?.sendHookMutableFields ?? []
         let limits = self.limits
-        self.runChain(self.sendParticipants(), state: SendState(message: initial), arguments: { state, participant in
+        let participants = self.sendParticipants()
+        let lane = SendLane(account: account, peer: message.peer)
+        self.lock.lock()
+        let queued = self.sendLanes[lane]?.count ?? 0
+        // Nothing to ask and nothing ahead: the caller's thread, as before. Past the bound a
+        // message takes no place in the order rather than queue without limit.
+        let ticket = (!participants.isEmpty || queued > 0) && queued < limits.pendingHookEvents ? SendTicket() : nil
+        if let ticket { self.sendLanes[lane, default: []].append(ticket) }
+        self.lock.unlock()
+        let finish: @Sendable (AyuPluginTelegramSendDecision) -> Void = { decision in
+            guard let ticket else { completion(decision); return }
+            // Always from the bridge's queue, so that releases cannot pass each other.
+            self.queue.async { self.releaseSend(ticket, lane: lane) { completion(decision) } }
+        }
+        self.runChain(participants, state: SendState(message: initial), timeout: limits.sendHookAnswerTimeout, arguments: { state, participant in
             if participant.epoch == nil {
                 return AyuBridgeSendHookChain(message: state.message.message, caption: state.message.caption,
                                               peerID: state.message.peer, accountIndex: account).arguments
@@ -234,8 +279,24 @@ extension AyuPluginTelegramBridge {
             participant.epoch == nil ? Self.legacySendStep(answer, state: state, account: account, mutable: mutable)
                 : Self.typedSendStep(answer, state: state, mutable: mutable, limit: limits.inboundTLBytes)
         }, completion: { state in
-            completion(state.map { .send($0.message, remapEntities: $0.remapEntities) } ?? .cancel)
+            finish(state.map { .send($0.message, remapEntities: $0.remapEntities) } ?? .cancel)
         })
+    }
+
+    /// The hooks of `ticket` are done. Hands over, oldest first, every message of the chat
+    /// that is done and has nothing unfinished before it. Runs on `queue`.
+    private func releaseSend(_ ticket: SendTicket, lane: SendLane, _ release: @escaping @Sendable () -> Void) {
+        self.lock.lock()
+        ticket.release = release
+        var tickets = self.sendLanes[lane] ?? []
+        var ready: [@Sendable () -> Void] = []
+        while let release = tickets.first?.release {
+            ready.append(release)
+            tickets.removeFirst()
+        }
+        self.sendLanes[lane] = tickets.isEmpty ? nil : tickets
+        self.lock.unlock()
+        for release in ready { release() }
     }
 
     /// Whether any plugin hooks the URLs the app opens.
@@ -261,6 +322,64 @@ extension AyuPluginTelegramBridge {
     }
 
     static let maximumURLBytes = 8192
+
+    /// Whether any plugin hooks the reactions the user sets. Cheap: the app checks it before it
+    /// describes a reaction.
+    public var hasReactionSendHooks: Bool {
+        self.lock.lock(); defer { self.lock.unlock() }
+        return self.owners.values.contains { $0.reactionHook != nil }
+    }
+
+    /// Before the app applies a reaction the user set or removed. Each hooking plugin is asked
+    /// once, in priority order, and may rewrite the `big` flag; `completion` gets the flag to
+    /// send the reaction with. A plugin cannot stop the reaction, and an answer of any other
+    /// shape changes nothing.
+    public func interceptSendReaction(account: Int64, reaction: AyuPluginTelegramHookedReaction, completion: @escaping @Sendable (Bool) -> Void) {
+        let participants = self.participants { $0.reactionHook.map { ($0.priority, $0.callbackID) } }
+        let limits = self.limits
+        guard AyuPluginTelegramTL.isBoxed(reaction.message), reaction.reactions.count <= Self.maximumReactions else {
+            completion(reaction.isBig)
+            return
+        }
+        self.runChain(participants, state: reaction.isBig, arguments: { big, _ in
+            Self.hookArguments([.integer(account), AyuPluginTelegramTL.encode(reaction.message), .array(reaction.reactions.map(\.wire)),
+                                reaction.added?.wire ?? .null, .bool(big), .bool(reaction.addToRecent)], payload: reaction.message.count, limits: limits)
+        }, apply: { big, _, answer in
+            guard let fields = answer.object, Set(fields.keys) == ["big"], let value = fields["big"]?.bool else { return .next(big) }
+            return .next(value)
+        }, completion: { completion($0 ?? reaction.isBig) })
+    }
+
+    /// More chosen reactions than any message holds; a longer list is not shown to plugins.
+    static let maximumReactions = 64
+
+    /// Whether any plugin hooks the text the chat screen copies. Cheap: the app checks it before
+    /// it describes the message.
+    public var hasMessageCopyHooks: Bool {
+        self.lock.lock(); defer { self.lock.unlock() }
+        return self.owners.values.contains { $0.copyHook != nil }
+    }
+
+    /// Before the app puts the text of one message on the clipboard. Each hooking plugin is
+    /// asked once, in priority order, and may replace the text; `completion` gets the text to
+    /// copy. No answer, an answer of another shape or a text above the limit changes nothing.
+    public func interceptCopyMessage(account: Int64, message: Data, text: String, completion: @escaping @Sendable (String) -> Void) {
+        let participants = self.participants { $0.copyHook.map { ($0.priority, $0.callbackID) } }
+        let limits = self.limits
+        guard AyuPluginTelegramTL.isBoxed(message) else { completion(text); return }
+        self.runChain(participants, state: text, arguments: { current, _ in
+            // A text too long to show a plugin passes it by unchanged.
+            guard current.utf8.count <= Self.maximumCopiedTextBytes else { return nil }
+            return Self.hookArguments([.integer(account), AyuPluginTelegramTL.encode(message), .string(current)],
+                                      payload: message.count + current.utf8.count, limits: limits)
+        }, apply: { current, _, answer in
+            guard let fields = answer.object, Set(fields.keys) == ["text"], let next = fields["text"]?.string,
+                  next.utf8.count <= Self.maximumCopiedTextBytes else { return .next(current) }
+            return .next(next)
+        }, completion: { completion($0 ?? text) })
+    }
+
+    static let maximumCopiedTextBytes = 65_536
 
     // MARK: Chains
 
@@ -328,7 +447,7 @@ extension AyuPluginTelegramBridge {
         return values
     }
 
-    private func runChain<State: Sendable>(_ participants: [Participant], state: State,
+    private func runChain<State: Sendable>(_ participants: [Participant], state: State, timeout: TimeInterval? = nil,
                                            arguments: @escaping @Sendable (State, Participant) -> [AyuBridgeValue]?,
                                            apply: @escaping @Sendable (State, Participant, AyuBridgeValue) -> Step<State>,
                                            completion: @escaping @Sendable (State?) -> Void) {
@@ -341,15 +460,16 @@ extension AyuPluginTelegramBridge {
         }
         self.activeChains += 1
         self.lock.unlock()
+        let timeout = timeout ?? self.limits.hookAnswerTimeout
         self.queue.async {
-            self.step(participants, 0, state, arguments, apply) { result in
+            self.step(participants, 0, state, timeout, arguments, apply) { result in
                 self.lock.lock(); self.activeChains -= 1; self.lock.unlock()
                 completion(result)
             }
         }
     }
 
-    private func step<State: Sendable>(_ participants: [Participant], _ index: Int, _ state: State,
+    private func step<State: Sendable>(_ participants: [Participant], _ index: Int, _ state: State, _ timeout: TimeInterval,
                                        _ arguments: @escaping @Sendable (State, Participant) -> [AyuBridgeValue]?,
                                        _ apply: @escaping @Sendable (State, Participant, AyuBridgeValue) -> Step<State>,
                                        _ finish: @escaping @Sendable (State?) -> Void) {
@@ -357,16 +477,16 @@ extension AyuPluginTelegramBridge {
         let participant = participants[index]
         // An object too large to show a plugin passes it by unchanged.
         guard let values = arguments(state, participant) else {
-            self.step(participants, index + 1, state, arguments, apply, finish)
+            self.step(participants, index + 1, state, timeout, arguments, apply, finish)
             return
         }
-        self.ask(participant, values) { answer in
+        self.ask(participant, values, timeout: timeout) { answer in
             guard let answer else {
-                self.step(participants, index + 1, state, arguments, apply, finish)
+                self.step(participants, index + 1, state, timeout, arguments, apply, finish)
                 return
             }
             switch apply(state, participant, answer) {
-            case let .next(next): self.step(participants, index + 1, next, arguments, apply, finish)
+            case let .next(next): self.step(participants, index + 1, next, timeout, arguments, apply, finish)
             case let .final(next): finish(next)
             case .cancel: finish(nil)
             }
@@ -374,8 +494,9 @@ extension AyuPluginTelegramBridge {
     }
 
     /// One bounded round trip. `completion` runs once on `queue` with the
-    /// decoded answer, or nil after the timeout, a failed callback or a detach.
-    private func ask(_ participant: Participant, _ arguments: [AyuBridgeValue], completion: @escaping @Sendable (AyuBridgeValue?) -> Void) {
+    /// decoded answer, or nil after `timeout`, a failed callback or a detach.
+    private func ask(_ participant: Participant, _ arguments: [AyuBridgeValue], timeout: TimeInterval,
+                     completion: @escaping @Sendable (AyuBridgeValue?) -> Void) {
         let queue = self.queue
         let box = AnswerBox(owner: participant.owner) { value in queue.async { completion(value) } }
         let registered = participant.epoch != nil || (self.currentEnvironment()?.legacySendHooks() ?? []).contains {
@@ -390,8 +511,13 @@ extension AyuPluginTelegramBridge {
             return
         }
         self.pendingAnswers[key] = box
+        let timer = self.hookTimer
         self.lock.unlock()
-        queue.asyncAfter(deadline: .now() + self.limits.hookAnswerTimeout) { self.resolve(key, nil) }
+        if let timer {
+            timer(timeout) { self.resolve(key, nil) }
+        } else {
+            queue.asyncAfter(deadline: .now() + timeout) { self.resolve(key, nil) }
+        }
         invoker(participant.owner, participant.callbackID, arguments) { value in self.resolve(key, value) }
     }
 
@@ -404,6 +530,9 @@ extension AyuPluginTelegramBridge {
 
     // MARK: Send-message hook values
 
+    /// The longest quote a hook may set, in UTF-16 units: four times the server's current limit of 1024.
+    static let maximumQuoteUnits = 4096
+
     /// `params` to the plugin. Defaults are omitted: the SDK object then holds Android's.
     static func hookParameters(_ message: AyuPluginTelegramHookedMessage) -> [String: AyuBridgeValue] {
         var params: [String: AyuBridgeValue] = ["peer": .integer(message.peer), "notify": .bool(message.notify)]
@@ -415,6 +544,13 @@ extension AyuPluginTelegramBridge {
         if let path = message.path { params["path"] = .string(path) }
         if let document = message.document { params["document"] = AyuPluginTelegramTL.encode(document) }
         if let photo = message.photo { params["photo"] = AyuPluginTelegramTL.encode(photo) }
+        if let page = message.webPage { params["webPage"] = AyuPluginTelegramTL.encode(page) }
+        if let media = message.mediaWebPage { params["mediaWebPage"] = AyuPluginTelegramTL.encode(media) }
+        // A quote is a range of the replied message: without that message the hook cannot be shown it.
+        if let quote = message.replyQuote, params["replyToMsg"] != nil {
+            params["replyQuote"] = .object(["text": .string(quote.text), "offset": quote.offset.map { .integer(Int64($0)) } ?? .null,
+                                            "entities": .array(quote.entities.map(AyuPluginTelegramTL.encode))])
+        }
         if message.scheduleDate != 0 { params["scheduleDate"] = .integer(Int64(message.scheduleDate)) }
         if message.scheduleRepeatPeriod != 0 { params["scheduleRepeatPeriod"] = .integer(Int64(message.scheduleRepeatPeriod)) }
         if !message.searchLinks { params["searchLinks"] = .bool(false) }
@@ -439,11 +575,14 @@ extension AyuPluginTelegramBridge {
         case 1: return .cancel
         case 2, 3:
             var next = state
-            if let params = object["params"]?.object, let (message, changed) = Self.modifiedMessage(params, current: state.message, limit: limit),
+            let params = object["params"]?.object
+            if let params, let (message, changed) = Self.modifiedMessage(params, current: state.message, limit: limit),
                changed.isSubset(of: mutable) {
                 next.message = message
                 // The plugin's entities belong to the text it returned.
                 if !changed.isDisjoint(with: ["message", "caption", "entities"]) { next.remapEntities = false }
+            } else if let params, Self.stopsWhenRefused(params) {
+                return .cancel
             }
             return strategy == 3 ? .final(next) : .next(next)
         default: return .next(state)
@@ -465,6 +604,17 @@ extension AyuPluginTelegramBridge {
         }
         return chain.isFinal ? .final(next) : .next(next)
     }
+
+    /// Whether a typed answer that cannot be applied stops the message instead of leaving it unchanged: it
+    /// names `path`, the file the plugin put in place of the one being sent (a copy it stripped or
+    /// re-encoded). The original file is never sent in its place. The SDK answers `path` only when the
+    /// hook changed it.
+    static func stopsWhenRefused(_ params: [String: AyuBridgeValue]) -> Bool {
+        params["path"] != nil
+    }
+
+    /// The longest file path a hook may answer, in UTF-8 bytes (`PATH_MAX` of the platform is 1024).
+    static let maximumPathBytes = 4096
 
     /// The message a typed hook result asks for and the fields it changes, or
     /// nil for a result of the wrong shape. Text can be rewritten, not moved
@@ -529,10 +679,48 @@ extension AyuPluginTelegramBridge {
             case "effect_id":
                 guard let effect = value.integer else { return nil }
                 note(key, \.effectID, effect)
+            case "path":
+                // Another file for a message that is sent from a local file; any other message has none to replace.
+                guard let path = value.string, current.path != nil, path.hasPrefix("/"), !path.utf8.contains(0),
+                      path.utf8.count <= Self.maximumPathBytes else { return nil }
+                note(key, \.path, path)
+            case "mediaWebPage":
+                // Only a message that carries a preview has one to resize or to leave to the server.
+                guard current.webPage != nil else { return nil }
+                var media: Data?
+                if value != .null {
+                    guard let data = try? AyuPluginTelegramTL.decode(value, limit: limit, what: key) else { return nil }
+                    media = data
+                }
+                note(key, \.mediaWebPage, media)
+            case "replyQuote":
+                var quote: AyuPluginTelegramReplyQuote?
+                if value != .null {
+                    guard let object = value.object, Set(object.keys) == ["text", "offset", "entities"], let text = object["text"]?.string,
+                          !text.isEmpty, text.utf16.count <= Self.maximumQuoteUnits, let items = object["entities"]?.array, items.count <= 1024 else { return nil }
+                    var offset: Int32?
+                    if object["offset"] != .null {
+                        guard let raw = object["offset"]?.integer, (0...Int64(Int32.max)).contains(raw) else { return nil }
+                        offset = Int32(raw)
+                    }
+                    var entities: [Data] = []
+                    for item in items {
+                        guard let data = try? AyuPluginTelegramTL.decode(item, limit: limit, what: key) else { return nil }
+                        entities.append(data)
+                    }
+                    quote = AyuPluginTelegramReplyQuote(text: text, offset: offset, entities: entities)
+                }
+                note(key, \.replyQuote, quote)
             default:
                 return nil
             }
         }
+        if changed.contains("replyToMsg"), !changed.contains("replyQuote") {
+            // The quote was a part of the message the reply went to before.
+            next.replyQuote = nil
+        }
+        // A quote needs the message it is a part of.
+        guard next.replyQuote == nil || next.replyToMessageID != nil else { return nil }
         return (next, changed)
     }
 }

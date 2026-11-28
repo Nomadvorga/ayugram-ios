@@ -22,6 +22,14 @@ public enum UpdateMessageReaction {
 }
 
 public func updateMessageReactionsInteractively(account: Account, messageIds: [MessageId], reactions: [UpdateMessageReaction], isLarge: Bool, storeAsRecentlyUsed: Bool, add: Bool = false) -> Signal<Never, NoError> {
+    // AyuGram plugins: a hook on Android's `SendMessagesHelper.sendReaction` may rewrite `isLarge` first.
+    // Without such a hook this is the signal below, unchanged.
+    return ayuPluginHookedReactionSend(account: account, messageIds: messageIds, reactions: reactions, isLarge: isLarge, storeAsRecentlyUsed: storeAsRecentlyUsed, add: add, apply: { isLarge in
+        return applyMessageReactionsInteractively(account: account, messageIds: messageIds, reactions: reactions, isLarge: isLarge, storeAsRecentlyUsed: storeAsRecentlyUsed, add: add)
+    })
+}
+
+private func applyMessageReactionsInteractively(account: Account, messageIds: [MessageId], reactions: [UpdateMessageReaction], isLarge: Bool, storeAsRecentlyUsed: Bool, add: Bool) -> Signal<Never, NoError> {
     return account.postbox.transaction { transaction -> Void in
         guard let chatPeerId = messageIds.first?.peerId else {
             return

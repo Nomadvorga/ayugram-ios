@@ -197,7 +197,7 @@ class RequestsCompatibilityTests(unittest.TestCase):
                     compat.get(url)
                 self.assertNotIn("secret", str(caught.exception))
             for options in ({"stream": 1}, {"verify": False}, {"timeout": None},
-                            {"timeout": (1, 2)}, {"files": {"x": "unsupported"}},
+                            {"timeout": (1, 2, 3)}, {"files": {"x": ("unsupported",)}}, {"proxies": {}},
                             {"headers": {"Authorization": "Bearer secret\r\nX-Evil:1"}},
                             {"headers": {"Host": "another.example"}}):
                 with self.assertRaises(compat.UnsupportedOption):
@@ -286,7 +286,7 @@ class RequestsCompatibilityTests(unittest.TestCase):
                 handler.redirect_request(urlrequest.Request("https://a.example/"), None, 302, "", {}, "https://b.example/")
         with patch.object(compat, "_make_opener") as factory:
             with self.assertRaises(compat.UnsupportedOption):
-                compat.get("https://example.test/", timeout=61)
+                compat.get("https://example.test/", timeout=0)
             factory.assert_not_called()
 
     def test_session_headers_are_not_shared_and_close_is_final(self):

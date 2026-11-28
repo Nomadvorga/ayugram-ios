@@ -79,6 +79,47 @@ class DirectoryTests(ContextCase):
                     context.getExternalFilesDir(kind)
             self.assertFalse(os.path.exists(self.path("Library", "up")))
 
+    def test_databases_are_files_of_the_container_and_delete_database_answers_like_android(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            context = self.context()
+            path = context.getDatabasePath("scores.db")
+            self.assertIs(type(path), java_io.File)
+            self.assertEqual(path.getAbsolutePath(), self.path(*STORAGE, "databases", "scores.db"))
+            self.assertEqual(context.databaseList(), [])
+            # Android's old WebView databases do not exist (as on a current Android): nothing to delete.
+            self.assertIs(context.deleteDatabase("webview.db"), False)
+            self.assertIs(context.getApplicationContext().deleteDatabase("webviewCache.db"), False)
+            # A database the plugin made goes with SQLite's companion files, and only those.
+            names = ["scores.db", "scores.db-journal", "scores.db-wal", "scores.db-shm", "scores.db-mj1A2B", "scores.db.bak", "other.db"]
+            for name in names:
+                open(self.path(*STORAGE, "databases", name), "wb").close()
+            self.assertEqual(context.databaseList(), sorted(names))
+            self.assertIs(context.deleteDatabase("scores.db"), True)
+            self.assertEqual(context.databaseList(), ["other.db", "scores.db.bak"])
+            self.assertIs(context.deleteDatabase("scores.db"), False)
+            # Only a companion is left: Android still answers true.
+            open(self.path(*STORAGE, "databases", "other.db-wal"), "wb").close()
+            os.remove(self.path(*STORAGE, "databases", "other.db"))
+            self.assertIs(context.deleteDatabase("other.db"), True)
+            # An absolute path is used as it is; a directory is not a database.
+            elsewhere = self.path(*STORAGE, "notes.sqlite")
+            open(elsewhere, "wb").close()
+            self.assertEqual(context.getDatabasePath(elsewhere).getAbsolutePath(), elsewhere)
+            self.assertIs(context.deleteDatabase(elsewhere), True)
+            self.assertFalse(os.path.exists(elsewhere))
+            self.assertIs(context.deleteDatabase(self.path(*STORAGE, "databases")), False)
+            self.assertTrue(os.path.isdir(self.path(*STORAGE, "databases")))
+            with self.assertRaises(java_lang.IllegalArgumentException) as caught:
+                context.deleteDatabase("a/b.db")
+            self.assertEqual(caught.exception.getMessage(), "File a/b.db contains a path separator")
+            for name, arguments in (("deleteDatabase", ()), ("deleteDatabase", (1,)), ("getDatabasePath", (None,)), ("databaseList", (1,))):
+                with self.subTest(name=name, arguments=arguments), self.assertRaises(TypeError):
+                    getattr(context, name)(*arguments)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                context.deleteDatabase("")
+            self.assertEqual(self.host_requests(), [])
+
     def test_without_an_application_container_the_directories_are_unsupported(self):
         scope = self.load()
         with bridge.runtime.context(scope), patch.dict(os.environ, {"HOME": "relative"}):
@@ -136,7 +177,7 @@ class IdentityTests(ContextCase):
         with bridge.runtime.context(scope):
             context = self.context()
             self.assertEqual(context.getPackageName(), "host.package")
-            self.assertEqual(self.host_requests(), [(CONTEXT, "getPackageName")])
+            self.assertEqual(self.host_requests("java.invoke"), [(CONTEXT, "getPackageName")])
             self.assertIs(type(context.getFilesDir()), java_io.File)
 
 

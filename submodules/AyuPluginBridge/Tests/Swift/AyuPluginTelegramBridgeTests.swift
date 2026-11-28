@@ -677,6 +677,148 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         XCTAssertEqual(self.code(try self.call(bridge, "hooks.url_open", ["priority": .integer(1), "callback": callback("x")])), "UNSUPPORTED_API")
     }
 
+    func testReactionSendHooksRewriteTheBigFlagInPriorityOrder() throws {
+        let backend = FakeTelegramBackend()
+        let bridge = self.makeBridge(backend)
+        let message = tl(0x9815cec8, words: 2)
+        let reaction = AyuPluginTelegramHookedReaction(message: message, reactions: [.emoji("👍"), .customEmoji(Int64.max), .star],
+                                                       added: .emoji("👍"), isBig: false, addToRecent: true)
+        func send(_ answers: [String: AyuBridgeValue?], _ reaction: AyuPluginTelegramHookedReaction) throws -> (Bool, [(String, [AyuBridgeValue])]) {
+            let asked = self.script(bridge, answers)
+            let big: Bool = try self.await { bridge.interceptSendReaction(account: 3, reaction: reaction, completion: $0) }
+            return (big, asked.value)
+        }
+        func answer(_ big: AyuBridgeValue) -> AyuBridgeValue { .object(["big": big]) }
+        XCTAssertFalse(bridge.hasReactionSendHooks)
+        var result = try send([:], reaction)
+        XCTAssertFalse(result.0)
+        XCTAssertTrue(result.1.isEmpty, "Nobody hooks: nobody is asked")
+
+        func register(_ owner: String, _ priority: Int64, _ id: String) throws {
+            _ = try self.call(bridge, "hooks.reaction_send", ["priority": .integer(priority), "callback": callback(id)], owner: owner)
+        }
+        try register("low", 10, "low:reaction")
+        try register("high", 90, "high:old")
+        try register("high", 90, "high:reaction")
+        XCTAssertTrue(bridge.hasReactionSendHooks)
+        XCTAssertFalse(bridge.hasURLOpenHooks, "A point's dispatcher is that point's only")
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.reaction_send", ["priority": .integer(1)])), "INVALID_ARGUMENTS")
+
+        result = try send(["high": answer(.bool(true)), "low": answer(.bool(true))], reaction)
+        XCTAssertTrue(result.0)
+        XCTAssertEqual(result.1.map { $0.0 }, ["high:reaction", "low:reaction"], "Descending priority; the second registration replaced the first")
+        let chosen: AyuBridgeValue = .array([.object(["emoticon": .string("👍")]), .object(["document_id": .integer(Int64.max)]), .object(["star": .bool(true)])])
+        XCTAssertEqual(result.1[0].1, [.integer(3), wire(message), chosen, .object(["emoticon": .string("👍")]), .bool(false), .bool(true)])
+        XCTAssertEqual(result.1[1].1[4], AyuBridgeValue.bool(true), "The next plugin sees the rewritten flag")
+
+        // A removal has no added reaction; a plugin may also clear the flag.
+        var removal = reaction
+        removal.added = nil
+        removal.isBig = true
+        result = try send(["high": answer(.bool(false))], removal)
+        XCTAssertFalse(result.0)
+        XCTAssertEqual(result.1[0].1[3], AyuBridgeValue.null)
+
+        // A missing answer (timeout) and an answer of any other shape change nothing: a plugin cannot stop a reaction.
+        result = try send(["high": .object(["cancel": .bool(true)]), "low": answer(.integer(1))], reaction)
+        XCTAssertFalse(result.0)
+        result = try send(["high": .null, "low": .object(["big": .bool(true), "extra": .bool(true)])], reaction)
+        XCTAssertFalse(result.0)
+
+        var unboxed = reaction
+        unboxed.message = Data([1, 2, 3])
+        result = try send(["high": answer(.bool(true))], unboxed)
+        XCTAssertFalse(result.0)
+        XCTAssertTrue(result.1.isEmpty, "A message that is no boxed TL object is not shown to plugins")
+
+        bridge.detach(pluginID: "high")
+        bridge.detach(pluginID: "low")
+        XCTAssertFalse(bridge.hasReactionSendHooks, "A deactivated generation leaves no dispatcher")
+        backend.state.update { $0.operations.remove("hooks.reaction_send") }
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.reaction_send", ["priority": .integer(1), "callback": callback("x")])), "UNSUPPORTED_API")
+    }
+
+    func testMessageCopyHooksReplaceTheTextInPriorityOrder() throws {
+        let backend = FakeTelegramBackend()
+        let bridge = self.makeBridge(backend)
+        let message = tl(0x9815cec8, words: 2)
+        func copy(_ answers: [String: AyuBridgeValue?], _ text: String = "hello", message: Data = message) throws -> (String, [(String, [AyuBridgeValue])]) {
+            let asked = self.script(bridge, answers)
+            let copied: String = try self.await { bridge.interceptCopyMessage(account: 3, message: message, text: text, completion: $0) }
+            return (copied, asked.value)
+        }
+        func answer(_ text: AyuBridgeValue) -> AyuBridgeValue { .object(["text": text]) }
+        XCTAssertFalse(bridge.hasMessageCopyHooks)
+        var result = try copy([:])
+        XCTAssertEqual(result.0, "hello")
+        XCTAssertTrue(result.1.isEmpty, "Nobody hooks: nobody is asked")
+
+        _ = try self.call(bridge, "hooks.message_copy", ["priority": .integer(10), "callback": callback("low:copy")], owner: "low")
+        _ = try self.call(bridge, "hooks.message_copy", ["priority": .integer(90), "callback": callback("high:copy")], owner: "high")
+        XCTAssertTrue(bridge.hasMessageCopyHooks)
+        XCTAssertFalse(bridge.hasReactionSendHooks)
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.message_copy", ["priority": .integer(1), "callback": callback("x"), "extra": .null])), "INVALID_ARGUMENTS")
+
+        result = try copy(["high": answer(.string("[1] hello")), "low": answer(.string("<[1] hello>"))])
+        XCTAssertEqual(result.0, "<[1] hello>")
+        XCTAssertEqual(result.1.map { $0.0 }, ["high:copy", "low:copy"])
+        XCTAssertEqual(result.1[0].1, [.integer(3), wire(message), .string("hello")])
+        XCTAssertEqual(result.1[1].1[2], AyuBridgeValue.string("[1] hello"), "The next plugin sees the replaced text")
+
+        // An empty text is a text; no answer, a null and an answer of another shape change nothing.
+        result = try copy(["high": answer(.string(""))])
+        XCTAssertEqual(result.0, "")
+        result = try copy(["high": answer(.null), "low": .object(["text": .string("x"), "extra": .bool(true)])])
+        XCTAssertEqual(result.0, "hello")
+        result = try copy(["high": answer(.string(String(repeating: "x", count: AyuPluginTelegramBridge.maximumCopiedTextBytes + 1)))])
+        XCTAssertEqual(result.0, "hello")
+
+        let long = String(repeating: "x", count: AyuPluginTelegramBridge.maximumCopiedTextBytes + 1)
+        result = try copy(["high": answer(.string("short"))], long)
+        XCTAssertEqual(result.0, long)
+        XCTAssertTrue(result.1.isEmpty, "A text too long to show a plugin passes it by")
+        result = try copy(["high": answer(.string("short"))], message: Data([1, 2, 3]))
+        XCTAssertEqual(result.0, "hello")
+        XCTAssertTrue(result.1.isEmpty)
+
+        bridge.detach(pluginID: "high")
+        bridge.detach(pluginID: "low")
+        XCTAssertFalse(bridge.hasMessageCopyHooks)
+        backend.state.update { $0.operations.remove("hooks.message_copy") }
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.message_copy", ["priority": .integer(1), "callback": callback("x")])), "UNSUPPORTED_API")
+    }
+
+    func testStaticOverridesAreFlagsHeldPerGeneration() throws {
+        let backend = FakeTelegramBackend()
+        let bridge = self.makeBridge(backend)
+        let asked = self.script(bridge, [:])
+        func set(_ point: AyuPluginStaticOverride, _ enabled: Bool, owner: String) throws {
+            XCTAssertEqual(try self.call(bridge, point.rawValue, ["enabled": .bool(enabled)], owner: owner), .null)
+        }
+        XCTAssertEqual(Set(AyuPluginStaticOverride.allCases.map(\.rawValue)), ["hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap"])
+        XCTAssertTrue(AyuPluginStaticOverride.allCases.allSatisfy { AyuPluginTelegramBridge.Operation.hookPoints.contains($0.rawValue) && !bridge.hasOverride($0) })
+
+        try set(.adminRankTap, true, owner: "alpha")
+        try set(.adminRankTap, true, owner: "beta")
+        XCTAssertTrue(bridge.hasOverride(.adminRankTap))
+        XCTAssertFalse(bridge.hasOverride(.boostCounterTap), "Each point is its own flag")
+        try set(.adminRankTap, false, owner: "alpha")
+        XCTAssertTrue(bridge.hasOverride(.adminRankTap), "Another plugin still holds it")
+        bridge.detach(pluginID: "beta")
+        XCTAssertFalse(bridge.hasOverride(.adminRankTap), "A deactivated generation leaves no override")
+
+        // A reserved call is not committed; arguments are closed.
+        _ = try self.call(bridge, "hooks.override.boost_counter_tap", ["enabled": .bool(true)], commit: false)
+        XCTAssertFalse(bridge.hasOverride(.boostCounterTap))
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.override.boost_counter_tap", [:])), "INVALID_ARGUMENTS")
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.override.boost_counter_tap", ["enabled": .integer(1)])), "INVALID_ARGUMENTS")
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.override.boost_counter_tap", ["enabled": .bool(true), "callback": callback("x")])), "INVALID_ARGUMENTS")
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.override.unknown", ["enabled": .bool(true)])), "UNSUPPORTED_API")
+        backend.state.update { $0.operations.remove("hooks.override.boost_counter_tap") }
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.override.boost_counter_tap", ["enabled": .bool(true)])), "UNSUPPORTED_API")
+        XCTAssertTrue(asked.value.isEmpty, "An override never calls a plugin")
+    }
+
     func testTypedAndThreeFieldSendHooksShareOneOrderedChain() throws {
         let backend = FakeTelegramBackend()
         let bridge = self.makeBridge(backend)
@@ -734,7 +876,7 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         let refused: [[String: AyuBridgeValue]] = [
             changing(["peer": .integer(5)]), changing(["scheduleDate": .integer(99)]), changing(["replyToTopMsg": .integer(2)]),
             changing(["message": .null]), changing(["message": .string("")]), changing(["caption": .string("moved")]),
-            changing(["entities": .array([.string("x")])]), changing(["path": .string("/a")]), changing(["notify": .integer(0)]),
+            changing(["entities": .array([.string("x")])]), changing(["notify": .integer(0)]),
             changing(["message": .string(String(repeating: "a", count: 65_537))]),
         ]
         for params in refused {
@@ -742,6 +884,11 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
             XCTAssertEqual(result.0, .send(expected, remapEntities: false), "\(params.keys.sorted())")
             XCTAssertEqual(result.1.count, 3)
         }
+        // A file the plugin put in place of the one being sent is the exception: when it cannot be applied
+        // (this message has no file) the message is stopped, never sent with the original.
+        result = try run(["legacy": typed(0, [:]), "typed": typed(2, changing(["path": .string("/a")])), "both": typed(0, [:])])
+        XCTAssertEqual(result.0, .cancel)
+        XCTAssertEqual(result.1.count, 2)
         backend.state.update { $0.sendHookMutableFields = [] }
         result = try run(["legacy": typed(3, ["message": .string("changed")]), "typed": typed(1, [:])])
         XCTAssertEqual(result.0, .send(expected, remapEntities: false), "A final three-field result ends the chain even when it cannot be applied")
@@ -1004,11 +1151,12 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         let provider = AyuPluginMenuHostProvider(application: application, menus: AyuPluginMenuBridge(), telegram: bridge)
         let delivered = AyuTestBox<[(String, [AyuBridgeValue])]>([])
         var limits = AyuPluginBridgeLimits()
-        limits.callbacksPerPlugin = 8
+        // The two hook-point dispatchers registered below stay registered; the rest of the budget is as tight as before.
+        limits.callbacksPerPlugin = 9
         let host = AyuPluginNativeHost(defaults: UserDefaults(suiteName: "AyuPluginTelegramHostTests." + UUID().uuidString)!, provider: provider,
                                        limits: limits, trustedOwner: { "alpha" }, callback: { _, id, arguments in delivered.update { $0.append((id, arguments)) } })
         func operations() async throws -> [String] {
-            try await self.call(host, "runtime.capabilities")["result"]["operations"].array?.compactMap(\.string).filter { $0.hasPrefix("telegram.") || $0 == "hooks.url_open" } ?? []
+            try await self.call(host, "runtime.capabilities")["result"]["operations"].array?.compactMap(\.string).filter { $0.hasPrefix("telegram.") || AyuPluginTelegramBridge.Operation.hookPoints.contains($0) } ?? []
         }
         let authorized = try await self.call(host, "plugin.authorize")
         XCTAssertEqual(authorized["result"], .bool(true))
@@ -1034,6 +1182,10 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         let routed = try await self.call(host, "hooks.url_open", ["priority": .integer(50), "callback": callback("g:url")])
         XCTAssertEqual(routed["result"], .null, "\(routed)")
         XCTAssertTrue(bridge.hasURLOpenHooks, "The host and the composite provider route the operation to the Telegram bridge")
+        XCTAssertFalse(bridge.hasReactionSendHooks)
+        let reactions = try await self.call(host, "hooks.reaction_send", ["priority": .integer(50), "callback": callback("g:reaction")])
+        XCTAssertEqual(reactions["result"], .null, "\(reactions)")
+        XCTAssertTrue(bridge.hasReactionSendHooks)
         let undeclared = try await self.call(host, "telegram.stickers")
         XCTAssertEqual(undeclared["error"]["code"], .string("UNSUPPORTED_API"))
 

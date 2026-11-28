@@ -549,7 +549,8 @@ import UniformTypeIdentifiers
         if let navigationController = self.navigationController {
             navigationController.pushViewController(controller, animated: true)
         } else {
-            let navigationController = UINavigationController(rootViewController: controller)
+            // A screen of the manager: plugin dialogs and bulletins are presented over it (`AyuPluginModalStack`).
+            let navigationController = AyuPluginScreenNavigationController(rootViewController: controller)
             navigationController.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle
             self.presentManaged(navigationController)
         }
@@ -835,7 +836,7 @@ import UniformTypeIdentifiers
 
     private func openReport(_ controller: UIViewController) {
         if let navigationController = self.navigationController { navigationController.pushViewController(controller, animated: true) }
-        else { self.presentManaged(UINavigationController(rootViewController: controller)) }
+        else { self.presentManaged(AyuPluginScreenNavigationController(rootViewController: controller)) }
     }
 }
 
@@ -911,6 +912,8 @@ import UniformTypeIdentifiers
     /// last alias is scrolled to and highlighted; each alias before it opens that row's sub-page.
     private var pendingLinkAlias: [String]
     private var highlightedRow: Int?
+    /// The delegate of the text field of the alert on screen (a text field keeps its delegate weakly).
+    private var lengthFilter: AyuPluginSettingsLengthFilter?
     init(service: AyuPluginService, plugin: AyuInstalledPlugin, subpageCallback: String? = nil, title: String = "Настройки плагина", linkAlias: [String] = []) {
         self.service = service; self.plugin = plugin; self.subpageCallback = subpageCallback; self.pendingLinkAlias = linkAlias
         super.init(style: .insetGrouped); self.title = title
@@ -1025,7 +1028,6 @@ import UniformTypeIdentifiers
             toggle.isEnabled = row.descriptor["enabled"] != .bool(false)
             toggle.addTarget(self, action: #selector(self.switchChanged(_:)), for: .valueChanged); cell.accessoryView = toggle
         } else if row.type == "Selector", let index = row.value.integer, let items = row.descriptor["items"].array, index >= 0, index < Int64(items.count) { cell.detailTextLabel?.text = items[Int(index)].string; cell.accessoryType = .disclosureIndicator }
-        else if row.type == "Input", row.descriptor["multiline"] == .bool(true) { cell.detailTextLabel?.text = "Многострочный ввод пока не поддерживается"; cell.selectionStyle = .none }
         else if row.type == "Input" { cell.detailTextLabel?.text = row.isSecret ? (row.value.string?.isEmpty == false ? "Сохранено" : "Не задано") : String((row.value.string ?? "").prefix(128)); cell.accessoryType = .disclosureIndicator }
         else if !["Text", "Divider", "Header"].contains(row.type) { cell.detailTextLabel?.text = "Этот тип настройки не поддерживается"; cell.selectionStyle = .none }
         return cell
@@ -1034,7 +1036,7 @@ import UniformTypeIdentifiers
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         guard !self.loading, self.rows.indices.contains(indexPath.row) else { return }
-        let row = self.rows[indexPath.row]; guard row.descriptor["enabled"] != .bool(false), !(row.type == "Input" && row.descriptor["multiline"] == .bool(true)) else { return }
+        let row = self.rows[indexPath.row]; guard row.descriptor["enabled"] != .bool(false) else { return }
         if let callback = row.descriptor["create_sub_fragment"]["$callback"].string {
             let page = AyuPluginSettingsViewController(service: self.service, plugin: self.plugin, subpageCallback: callback, title: row.text)
             self.navigationController?.pushViewController(page, animated: true)
@@ -1044,11 +1046,27 @@ import UniformTypeIdentifiers
             self.service.activate(row, pluginID: self.plugin.id, presenter: self) { [weak self] in self?.reload() }
             return
         }
-        if row.type == "Input" {
+        // Android's `EditText` row: at most `max_length` UTF-16 units, enforced while typing and when saving.
+        let limit = AyuPluginSettingsTextLimit.limit(row)
+        if row.type == "Input", row.descriptor["multiline"] == .bool(true), let navigation = self.navigationController {
+            let service = self.service, pluginID = self.plugin.id
+            let editor = AyuPluginSettingsTextEditorViewController(title: row.text, hint: String((row.descriptor["hint"].string ?? "").prefix(256)), text: row.value.string ?? "", limit: limit) { [weak self] text, done in
+                Task { @MainActor in
+                    do { try await service.set(row, value: .string(text), pluginID: pluginID); done(true) }
+                    catch { (self?.navigationController?.topViewController ?? self)?.present(AyuPluginAlerts.error(error), animated: true); done(false) }
+                }
+            }
+            navigation.pushViewController(editor, animated: true)
+        } else if row.type == "Input" {
             let alert = UIAlertController(title: row.text, message: nil, preferredStyle: .alert)
-            alert.addTextField { field in field.isSecureTextEntry = row.isSecret; field.text = row.value.string; field.placeholder = String((row.descriptor["hint"].string ?? "").prefix(128)); field.autocorrectionType = .no; field.autocapitalizationType = .none }
+            let filter = AyuPluginSettingsLengthFilter(limit: limit)
+            self.lengthFilter = filter
+            alert.addTextField { field in
+                field.isSecureTextEntry = row.isSecret; field.text = AyuPluginSettingsTextLimit.stored(row.value.string ?? "", limit: limit); field.placeholder = String((row.descriptor["hint"].string ?? "").prefix(128)); field.autocorrectionType = .no; field.autocapitalizationType = .none
+                field.delegate = filter; field.addTarget(filter, action: #selector(AyuPluginSettingsLengthFilter.editingChanged(_:)), for: .editingChanged)
+            }
             alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-            alert.addAction(UIAlertAction(title: "Сохранить", style: .default) { [weak self, weak alert] _ in self?.save(indexPath.row, .string(alert?.textFields?.first?.text ?? "")) }); self.present(alert, animated: true)
+            alert.addAction(UIAlertAction(title: "Сохранить", style: .default) { [weak self, weak alert] _ in self?.save(indexPath.row, .string(AyuPluginSettingsTextLimit.stored(alert?.textFields?.first?.text ?? "", limit: limit))) }); self.present(alert, animated: true)
         } else if row.type == "Selector", let items = row.descriptor["items"].array, items.count <= 128 {
             let alert = UIAlertController(title: row.text, message: nil, preferredStyle: .actionSheet)
             for (index, item) in items.enumerated() { alert.addAction(UIAlertAction(title: String((item.string ?? "—").prefix(128)), style: .default) { [weak self] _ in self?.save(indexPath.row, .integer(Int64(index))) }) }

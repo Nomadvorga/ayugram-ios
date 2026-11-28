@@ -78,6 +78,11 @@ def _unsupported(message):
     return UnsupportedAPI(message)
 
 
+def _unbox(value):
+    import _ayu_javalib
+    return _ayu_javalib.unbox(value)
+
+
 def _lang():
     from _ayu_javalib import java_lang
     return java_lang
@@ -251,7 +256,7 @@ def plan(intent, for_result):
             raise _unsupported(f"{name} with the extra {item} cannot be launched")
         if target.getData() is not None:
             raise _unsupported(f"{name} with a data URI cannot be launched")
-        multiple = target._extras.get(EXTRA_ALLOW_MULTIPLE, False)
+        multiple = _unbox(target._extras.get(EXTRA_ALLOW_MULTIPLE, False))
         if type(multiple) is not bool:
             raise TypeError("EXTRA_ALLOW_MULTIPLE must be a boolean")
         return {"kind": "pick", "types": _mime_types(target, action), "multiple": multiple}
@@ -339,6 +344,7 @@ def start(context, intent, request_code=None):
     from _ayu_javalib import android_intents
     if not isinstance(intent, android_intents.Intent):
         raise TypeError(f"Expected an android.content.Intent, got {type(intent).__name__}")
+    request_code = _unbox(request_code)
     if request_code is not None and (type(request_code) is not int or not _lang().fits_int(request_code)):
         raise TypeError("requestCode must be a 32-bit int")
     # Android reports no result for a negative request code.
@@ -412,17 +418,86 @@ def _own_package(node):
     return not (isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value != PACKAGE_NAME)
 
 
+def _overlay_refused(test):
+    """Whether an ``if`` test holds only while ``Settings.canDrawOverlays`` answers false.
+
+    ``not <x>.canDrawOverlays(...)``, alone or as one operand of an ``and``.
+    """
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return any(_overlay_refused(value) for value in test.values)
+    return (isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Call)
+            and isinstance(test.operand.func, ast.Attribute) and test.operand.func.attr == "canDrawOverlays")
+
+
+def _without_overlay_permission(tree):
+    """The ``id`` of every node that runs only after ``Settings.canDrawOverlays`` answered false.
+
+    It never does here (``_ayu_javalib.android_provider``), so what such code asks of Android is
+    never asked. Two shapes, nothing else: the body of an ``if`` whose test ``_overlay_refused``
+    accepts; and a method of a class whose only base is ``BasePlugin`` that has no decorator, is
+    not a name the SDK calls and is named nowhere in the source (as a name, an attribute or a
+    string) except inside such code or inside itself. A source that defines ``canDrawOverlays``
+    itself gets nothing.
+    """
+    import base_plugin
+    definitions, uses, strings = {}, {}, set()
+    dead = set()
+
+    def mark(nodes):
+        for node in nodes:
+            dead.update(id(inner) for inner in ast.walk(node))
+
+    def visit(node, owner, bases):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                definitions.setdefault(child.name, []).append((child, owner, bases))
+                # Nested definitions belong to their outer function.
+                visit(child, child, None)
+            elif isinstance(child, ast.ClassDef):
+                visit(child, owner, [base.id if isinstance(base, ast.Name) else None for base in child.bases])
+            else:
+                if isinstance(child, ast.If) and _overlay_refused(child.test):
+                    mark(child.body)
+                name = child.attr if isinstance(child, ast.Attribute) else child.id if isinstance(child, ast.Name) else None
+                if name is not None:
+                    uses.setdefault(name, []).append((child, owner))
+                elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+                    strings.add(child.value)
+                visit(child, owner, bases)
+
+    visit(tree, None, None)
+    if "canDrawOverlays" in definitions or not dead:
+        return set()
+    for _ in range(8):
+        grown = False
+        for name, found in definitions.items():
+            function, owner, bases = found[0]
+            if (len(found) != 1 or id(function) in dead or function.decorator_list or name in strings
+                    or name.startswith("__") or hasattr(base_plugin.BasePlugin, name)
+                    or owner is not None or bases != ["BasePlugin"]):
+                continue
+            outside = [node for node, user in uses.get(name, ()) if user is not function]
+            if outside and all(id(node) in dead for node in outside):
+                mark([function])
+                grown = True
+        if not grown:
+            break
+    return dead
+
+
 def static_actions(tree):
     """What a source gives to an ``Intent`` that only Android can serve, sorted.
 
     Found from the AST alone: an action given to the constructor or to ``setAction`` as
     ``<anything>.ACTION_<NAME>`` of the table above, its string value, ``Settings.ACTION_<NAME>``
     or an ``android.settings.`` string; and a literal package of another application given to
-    ``setPackage``, ``setClassName`` or ``ComponentName``.
+    ``setPackage``, ``setClassName`` or ``ComponentName``. An intent built only after
+    ``Settings.canDrawOverlays`` answered false (``_without_overlay_permission``) is not counted.
     """
     found = set()
+    unreached = _without_overlay_permission(tree)
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not node.args:
+        if not isinstance(node, ast.Call) or not node.args or id(node) in unreached:
             continue
         function = node.func
         name = function.attr if isinstance(function, ast.Attribute) else function.id if isinstance(function, ast.Name) else ""

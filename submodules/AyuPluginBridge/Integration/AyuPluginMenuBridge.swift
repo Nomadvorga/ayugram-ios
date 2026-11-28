@@ -241,26 +241,43 @@ public final class AyuPluginMenuHostProvider: AyuPluginHostProvider, AyuPluginSe
     private let menus: AyuPluginMenuBridge
     private let telegram: AyuPluginTelegramBridge
     private let speech: AyuPluginSpeechBridge
-    public init(application: AyuPluginApplicationBridge, menus: AyuPluginMenuBridge = .shared, telegram: AyuPluginTelegramBridge = .shared, speech: AyuPluginSpeechBridge = .shared) {
-        self.application = application; self.menus = menus; self.telegram = telegram; self.speech = speech
+    private let players: AyuPluginMediaPlayerBridge
+    private let pools: AyuPluginSoundPoolBridge
+    private let extractors: AyuPluginMediaExtractorBridge
+    private let haptics: AyuPluginHapticsBridge
+    private let tones: AyuPluginToneBridge
+    public init(application: AyuPluginApplicationBridge, menus: AyuPluginMenuBridge = .shared, telegram: AyuPluginTelegramBridge = .shared, speech: AyuPluginSpeechBridge = .shared,
+                players: AyuPluginMediaPlayerBridge = .shared, pools: AyuPluginSoundPoolBridge = .shared,
+                extractors: AyuPluginMediaExtractorBridge = .shared, haptics: AyuPluginHapticsBridge = .shared,
+                tones: AyuPluginToneBridge = .shared) {
+        self.application = application; self.menus = menus; self.telegram = telegram; self.speech = speech; self.players = players; self.pools = pools; self.extractors = extractors; self.haptics = haptics; self.tones = tones
         menus.typed.setTLSource { [weak telegram] in telegram?.menuContextSource() }
         telegram.setEnvironment(application.telegramEnvironment())
     }
-    public var capabilities: [String] { self.application.capabilities + self.menus.capabilities + self.telegram.capabilities + self.speech.capabilities }
+    public var capabilities: [String] { self.application.capabilities + self.menus.capabilities + self.telegram.capabilities + self.speech.capabilities + self.extractors.capabilities + self.haptics.capabilities + self.tones.capabilities + self.players.capabilities + self.pools.capabilities }
     public func call(pluginID: String, operation: String, arguments: [String: AyuBridgeValue]) throws -> AyuBridgeValue {
         try self.application.call(pluginID: pluginID, operation: operation, arguments: arguments)
     }
     public func prepareCall(pluginID: String, operation: String, arguments: [String: AyuBridgeValue], context: AyuBridgeAdapterContext) throws -> AyuBridgeProviderResult {
         if self.menus.capabilities.contains(operation) { return try self.menus.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments, context: context) }
-        if operation.hasPrefix("telegram.") || operation == AyuPluginTelegramBridge.Operation.hooksURLOpen { return try self.telegram.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments, context: context) }
+        if operation.hasPrefix("telegram.") || AyuPluginTelegramBridge.Operation.hookPoints.contains(operation) { return try self.telegram.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments, context: context) }
         // A token of `telegram.hooks.send_message` is removed here; any other goes to the three-field hook's owner.
         if operation.hasPrefix("speech.") { return try self.speech.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
+        if operation.hasPrefix("media.player.") { return try self.players.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments, context: context) }
+        if operation.hasPrefix("media.tone.") { return try self.tones.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
+        if operation.hasPrefix("media.pool.") { return try self.pools.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
+        if operation == "media.describe" { return try self.extractors.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
+        if operation.hasPrefix("haptics.") { return try self.haptics.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
         if operation == "hooks.unregister", let result = try self.telegram.prepareUnregister(pluginID: pluginID, arguments: arguments) { return result }
         return try self.application.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments, context: context)
     }
-    public func detach(pluginID: String) { self.menus.detach(pluginID: pluginID); self.application.detach(pluginID: pluginID); self.telegram.detach(pluginID: pluginID); self.speech.detach(pluginID: pluginID) }
+    public func detach(pluginID: String) { self.menus.detach(pluginID: pluginID); self.application.detach(pluginID: pluginID); self.telegram.detach(pluginID: pluginID); self.speech.detach(pluginID: pluginID); self.players.detach(pluginID: pluginID); self.pools.detach(pluginID: pluginID); self.haptics.detach(pluginID: pluginID); self.tones.detach(pluginID: pluginID) }
     public func sendHooks() -> [AyuPluginSendHook] { self.application.sendHooks() }
     public func reserveDialogToken(_ token: String, pluginID: String) throws { try self.application.reserveDialogToken(token, pluginID: pluginID) }
     @MainActor public func presentBridgeDialog(_ controller: UIViewController, token: String, pluginID: String) throws { try self.application.presentBridgeDialog(controller, token: token, pluginID: pluginID) }
     public func dismissBridgeDialog(token: String, pluginID: String) { self.application.dismissBridgeDialog(token: token, pluginID: pluginID) }
+}
+
+extension AyuPluginMenuHostProvider: AyuPluginOverlayHost {
+    @MainActor public func bridgeOverlayParent(pluginID: String) -> UIView? { self.application.bridgeOverlayParent(pluginID: pluginID) }
 }

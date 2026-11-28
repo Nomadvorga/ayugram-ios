@@ -27,13 +27,15 @@ _hook_account = contextvars.ContextVar("ayu_hook_account", default=None)
 
 
 def _account(account):
+    account = _ayu_javalib.unbox(account)
     if account is not None and (type(account) is not int or not 0 <= account < 2**63):
         raise ValueError("Account must be a nonnegative signed 64-bit integer")
     return account
 
 
 def _int64(value, name):
-    """Validate an Android ``long`` argument without accepting Python bools."""
+    """Validate an Android ``long`` argument without accepting Python bools; a ``Long``/``Integer`` box is its number."""
+    value = _ayu_javalib.unbox(value)
     if type(value) is not int:
         raise TypeError(f"{name} must be an integer")
     if not -(2**63) <= value < 2**63:
@@ -329,6 +331,7 @@ def _send_file(helper, kind, peer, file_path, caption, account, parse_mode, kwar
 
 def send_photo(peer: int, file_path: str, caption: str = "", high_quality: bool = False,
                *, account=None, parse_mode=None, **kwargs):
+    high_quality = _ayu_javalib.unbox(high_quality)
     if type(high_quality) is not bool:
         raise TypeError("high_quality must be a bool")
     return _send_file("send_photo", "photo", peer, file_path, caption, account, parse_mode, kwargs,
@@ -409,6 +412,11 @@ class _ClientCallbackProxy(DynamicProxy):
         self._ayu_interfaces = proxy._ayu_interfaces
         self._ayu_interfaces_methods = proxy._ayu_interfaces_methods
         self._ayu_local = False
+
+    def __call__(self, *arguments):
+        """Every SDK delegate is a functional interface, which Chaquopy lets Python call like a function:
+        plugins pass ``RequestCallback(fn)`` where a plain callback is expected."""
+        return getattr(self, self._ayu_interfaces_methods[0])(*arguments)
 
     def _export_callback(self, function, *, once=False):
         scope = runtime.require(self._ayu_scope)
@@ -513,6 +521,7 @@ def send_tl_request(request, deliver, account, flags=0):
     tl = _tl()
     if not isinstance(request, tl.TLObject) or not tl.is_function(type(request)):
         raise TypeError("A TL function object is required")
+    flags = _ayu_javalib.unbox(flags)
     if type(flags) is not int or not 0 <= flags < 2**31:
         raise ValueError("Invalid request flags")
 
@@ -553,7 +562,13 @@ def send_request(request, fn, *, account=None):
     if scope.state == "unloading":
         raise BridgeError("PLUGIN_UNLOADING", "Cannot send requests during unload")
     if not callable(fn):
-        raise TypeError("send_request requires a response callback")
+        # Android binds whatever it is given and sends the request. The response then skips a delegate
+        # that is None and logs the failure of calling anything else (``RequestCallback.run``).
+        absent = fn is None
+
+        def fn(response, error):
+            if not absent:
+                log("RequestDelegate callback failed")
     if _ayu_operations.declared("telegram.request"):
         resolved = _resolve_account(account, "send_request")
 

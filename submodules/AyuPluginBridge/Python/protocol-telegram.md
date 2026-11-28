@@ -71,6 +71,14 @@ A function response that is a bare TL vector (`Vector<int>`, `Vector<User>`, ...
 serialization (`0x1cb5c415`, count, items). A `Bool` is `boolTrue`/`boolFalse`. An RPC error is the TL object
 `error#c4b9f9bb code:int text:string`.
 
+A TL `bytes` field is Python `bytes`, except the eight that Android declares as `NativeByteBuffer`:
+`upload.file.bytes`, `upload.webFile.bytes`, `upload.cdnFile.bytes`, `upload.saveFilePart.bytes`,
+`upload.saveBigFilePart.bytes` and `data` of `messages.sendEncrypted`, `sendEncryptedFile` and
+`sendEncryptedService`. The SDK decodes those into its `NativeByteBuffer` at position 0 with the limit at the
+length, and writes one from its start to its limit (`bytes` are still accepted when a plugin sets the field).
+`NativeByteBuffer.buffer` is Android's public field: a direct little-endian `java.nio.ByteBuffer` over the same
+bytes that shares the position and limit, so `buffer.rewind()`, `remaining()` and `get()` work as on Android.
+
 ### Other value shapes
 
 - A **message reference** (the wire form of an SDK `MessageObject`): `{"dialog_id": int64, "id": int32,
@@ -86,6 +94,8 @@ serialization (`0x1cb5c415`, count, items). A `Bool` is `boolTrue`/`boolFalse`. 
 ### `telegram.request`
 
 Backs `client_utils.send_request`, `AccountClient.send_request`, `ConnectionsManager.sendRequest`.
+`send_request(request, fn)` sends whatever `fn` is, as Android does (it binds the value and calls it when the
+response arrives): a `None` delegate is skipped, any other value that is not callable is logged as a failed delegate.
 
 | | |
 |---|---|
@@ -117,7 +127,8 @@ for network, 3 connected, 4 connecting to proxy, 5 updating) and the main datace
 
 Hook callbacks return a JSON object that the host must wait for before continuing with the request, update or
 message. The wait is asynchronous (the network or state queue continues with other work) and bounded: after
-2 seconds, or when the callback fails, the host continues as if the plugin had returned strategy 0. Strategies are
+2 seconds (30 seconds for `on_send_message_hook`, see `telegram.hooks.send_message`), or when the callback fails,
+the host continues as if the plugin had returned strategy 0. Strategies are
 Android's: `0` DEFAULT (no change), `1` CANCEL, `2` MODIFY (use the returned object, continue with the next plugin),
 `3` MODIFY_FINAL (use it and call no further plugin). A MODIFY result whose object is `null`, or is not a valid
 value for the hook, changes nothing; MODIFY_FINAL still ends the chain. An answer that is not an object of the
@@ -189,27 +200,102 @@ When it is not declared the SDK uses the existing `hooks.register` kind `send_me
 `replyToMsg` and `replyToTopMsg` (`{tl Message}` of the replied message and of the thread's top message), `path`
 (local file being sent), `document`/`photo` (`{tl}` when the media already is a Telegram document or photo),
 `notify` (bool, false = silent), `scheduleDate`, `scheduleRepeatPeriod`, `searchLinks`, `invert_media`, `effect_id`,
-`hasMediaSpoilers`, `monoForumPeer`, `quick_reply_shortcut_id`, `payStars`. A key the host omits has Android's Java
-default in the plugin's object (`notify` true).
+`hasMediaSpoilers`, `monoForumPeer`, `quick_reply_shortcut_id`, `payStars`, `webPage`, `mediaWebPage` and
+`replyQuote`. A key the host omits has Android's Java default in the plugin's object (`notify` true).
+
+Link preview. When the text goes out with a preview the composer has loaded, the host sends both of Android's
+fields: `webPage` (`{tl WebPage}`, a `webPage` with the page's id, URLs, type, site name, title, description,
+embed, duration, author and its photo or document when those are the server's; the instant-view page and the page
+attributes are not rebuilt) and `mediaWebPage` (`{tl messageMediaWebPage}` around the same page, whose
+`force_large_media`/`force_small_media`/`manual`/`safe` flags are the preview options chosen in the composer; no
+size flag means the server decides). A message without a loaded preview (none found, still pending, switched off)
+has neither key, and a hook reads `None`, as on Android. `webPage` is read-only. A hook may answer `mediaWebPage`:
+a `messageMediaWebPage` around the delivered page with another size flag (set in place or as a new object), or
+`null` to leave the size to the server. The page is sent either way (the app sends `inputMediaWebPage` with the
+page's URL, as Android does). Another page, a preview for a message that has none, both size flags, or changed
+`manual`/`safe` is refused in the SDK (`UNSUPPORTED_API`, the hook fails and the message goes out unchanged).
+
+Reply quote. When the reply quotes a part of the replied message and `replyToMsg` describes that message, the host
+sends `replyQuote`: `{text:string, offset:int|null, entities:[{tl MessageEntity}]}`, the quoted text, where it
+starts in the replied message's text and its entities with offsets into `text` (all in UTF-16 units; `offset` is
+`null` when the application did not record it, and the SDK then takes the first occurrence, as the server does). The
+plugin reads Android's `ChatActivity.ReplyQuote` (`Python/_ayu_javalib/telegram_quote.py`): `message` is the
+`replyToMsg` object, `start`/`end`/`offset`/`length`, `text` and `entities`. A reply without a quote, and one
+whose quote the host cannot describe (a part of a rich message; a to-do item or a poll option, which Android
+also carries in this object), has no key and a hook reads `None`. A hook may answer `replyQuote` when it changed
+it: the same three keys (`text` not empty and at most 4,096 units, `offset` an int from 0 or `null`), or `null`
+to reply without a quote. The quote must be a part of `replyToMsg` as the hook leaves it (the SDK refuses a
+`ReplyQuote` of another message with `UNSUPPORTED_API`; Android would move the reply to that message), and the
+host refuses a quote for a message that is not a reply, or for a reply to a to-do item, a poll option or a part
+of a rich message. A hook that changes `replyToMsg` and not the quote loses the quote. The server checks the
+text against the replied message and rejects the message when it is not there (`QUOTE_TEXT_INVALID`), as it does
+for Android. `ReplyQuote.from(message)` quotes the whole text up to Android's default `quoteLengthMax` of 1024
+units, trimmed, with the bold, italic, underline, strike, spoiler and custom-emoji entities inside it; the
+`from(message, start, end)` and `from(message, text, offset)` forms are Android's too. To-do, poll-option and
+rich quotes (`from(message, taskId)`, `fromPollOption`, `fromRich`) and `checkEdit` are not provided.
+
+Replaced file. `path` is delivered for a document sent from a local file (a photo or video sent "as file"), and
+Android uploads whatever `path` names when the hook returns, so a hook swaps it for a copy it processed (stripped
+metadata, a re-encoded image). A hook may answer `path` when it changed it: an absolute path of a readable,
+nonempty regular file. The app queues the same document (name, type, attributes, thumbnails) with that file and
+its size; the plugin's file is not deleted after the upload. Android sends the object the hook was handed, so
+the write counts whatever the hook returns: `DEFAULT`, or an exception after the write, is answered as `MODIFY`
+of that object. The original file is never sent in place of a replacement: when the new path cannot be sent (no
+such file, an empty or relative one, a message that has no local file, a backend whose
+`sendHookMutableFields` lacks `path`, a file the app cannot read when it queues the message), when the hook
+replaced `document`, `photo`, `videoEditedInfo` or `cover` (which no host applies), or when the callback fails
+after such a write (`EXECUTION_TIMEOUT` of the CPU budget included), the SDK answers `CANCEL` and logs why, and
+the host cancels an answer naming `path` that it cannot apply. A hook that cancels on its own, or changes
+nothing, is unaffected.
 
 `complete: true` (never `false`) says that these keys are all there is to the message: no attachment, reply quote,
 story reply, chosen link-preview option or other part the keys cannot carry (the default link preview of a text
 counts as described: the server builds it again). A host that declares this operation MUST send it for every such
 message. The plugin's object then has the Java default in every other Android field, and
 `SendMessagesHelper.sendMessage(params)` on it (Android's cancel, change, send again) queues a NEW message through
-`telegram.send_message` with the fields as the plugin left them. Without `complete` the fields the keys do not
+`telegram.send_message` with the fields as the plugin left them (an untouched `webPage`/`mediaWebPage` is left out
+of that request: the server builds the default preview of the new message). Without `complete` the fields the keys do not
 name are unreadable (`UNSUPPORTED_API`) and sending the object again is refused, because the new message would
 silently lose what was not described; a hook that cancelled such a message has then dropped it.
 
 `params` from the plugin (MODIFY/MODIFY_FINAL): `peer`, `message`, `caption`, `entities` (`[{tl}]` or `null` for
 none), `replyToMsg`, `replyToTopMsg` (message id or `null`), `notify`, `scheduleDate`, `scheduleRepeatPeriod`,
-`searchLinks`, `invert_media`, `effect_id`, `hasMediaSpoilers`. The host applies text, caption and entities as given
+`searchLinks`, `invert_media`, `effect_id`, `hasMediaSpoilers`, and `mediaWebPage`, `replyQuote` and `path` only
+when the hook changed them (see *Link preview*, *Reply quote* and *Replaced file*). The host applies text, caption and entities as given
 (it does not remap its own entities), and validates everything: an invalid result, or a changed `peer`, reply
-target or other field the host cannot honour, discards that plugin's modification as a whole. Text can be rewritten
+target or other field the host cannot honour, discards that plugin's modification as a whole (and cancels the
+message when the answer names `path`). Text can be rewritten
 but not removed, emptied or moved between `message` and `caption`. CANCEL suppresses the send.
 
 Hooks registered here and three-field hooks registered through `hooks.register` run as one chain in the order
 above; a plugin that registered both ways is called through this hook only.
+
+Time. Android calls `on_send_message_hook` synchronously on the thread that sends, and the send waits for it
+however long it takes; plugins rely on that and make a blocking HTTPS request in the hook before they rewrite the
+text. Here the app never blocks: the message is held, off the main thread, until the chain has answered, and each
+plugin has 30 seconds (`Limits.sendHookAnswerTimeout`) instead of the 2 seconds of the other hooks. The two ways a
+hook can run long end differently:
+
+- Waiting (a socket, `time.sleep`, a `join`) costs no CPU. The plugin gets the whole 30 seconds, and the message
+  is then sent as it decided. When the time is up the host stops waiting for that plugin, treats it as strategy 0
+  and goes on with the next one; an answer that arrives later is ignored, including a CANCEL.
+- Computing is bounded by the callback budget of the interpreter, 250 ms of interpreter-thread CPU time
+  (`Runtime.budget` in `ayu_bridge.py`; time blocked in I/O does not count, the TLS handshake and parsing do). A
+  hook that spins fails with `EXECUTION_TIMEOUT`, which reaches the host as a failed callback: the wait ends at
+  once and the message is sent unchanged. A hook that returns after using more than the budget fails the same
+  way and its result is discarded.
+
+Either way the message is never dropped by a slow or failing hook: the worst case is the text as the user typed
+it (a command such as `.usd 5`), 30 seconds late per stuck plugin. That is a deliberate difference from Android,
+where a hook that never returns freezes the app and the message with it. A plugin that later cancels and sends
+its own message after the host stopped waiting produces both messages.
+
+Order. The messages of one chat (account and dialog id) complete `interceptSendMessage` in the order of the calls:
+a message whose hooks answered waits for an earlier one that is still with a plugin, and is handed over right
+after it. Messages of other chats are independent. The composer is cleared when the user sends, so further
+messages can be typed while one waits; they queue behind it. Messages the app does not show to hooks at all
+(forwards) are outside this order and can overtake a waiting message. A plugin that blocks in its hook also
+blocks the one interpreter thread: every other callback of every plugin waits behind it, exactly as long.
 
 ### `hooks.url_open`
 
@@ -239,6 +325,120 @@ opening outside the app). Not routed: a Telegram link a chat resolves to a chat,
 destination, and a URL a plugin opens itself: `startActivity(ACTION_VIEW)` never enters `Browser.openUrl` on Android,
 and a hook that cancels a link and opens another must not be asked about its own URL. A plugin's own call of
 `Browser.openUrl` shares that route, so unlike on Android it does not run the hooks either.
+
+### `hooks.reaction_send`
+
+Backs Xposed hooks on `org.telegram.messenger.SendMessagesHelper.sendReaction` (hook point `reaction.send`).
+Declared only by a host that asks before it applies a reaction the user set or removed.
+
+| | |
+|---|---|
+| Arguments | `{priority:int32, callback:$callback}` |
+| Result | null. One dispatcher per generation, replaced by a second call, as for `hooks.url_open` |
+| Callback | `(account:int, message:{tl}, reactions:[reaction], added:reaction|null, big:bool, add_to_recent:bool)` → `{big:bool}`, called before the reaction is stored and queued |
+
+A `reaction` is `{emoticon:string}`, `{document_id:int64}` (a custom emoji) or `{star:true}`. `reactions` are the
+reactions the message will have chosen, `added` the one being set (null when one is removed).
+
+The SDK runs the generation's hooks in Xposed order with Android's seven arguments: `MessageObject` (over the
+`Message`), `ArrayList<VisibleReaction>`, the added `VisibleReaction` or null, `big`, `addToRecent`, the visible
+fragment (null when the host cannot describe the screen) and a `Runnable` that does nothing (the app redraws a
+message when its stored reactions change); `thisObject` is the account's `SendMessagesHelper`. It answers with
+`args[3]` as the hooks left it. The host asks the plugins in descending `priority` (ties in ascending plugin id),
+hands each the flag the previous one answered and applies the reaction with the last one. No answer within the hook
+timeout or an answer of another shape changes nothing.
+
+Only `big` can be rewritten. The app shows a reaction the moment the user picks it, so a hook cannot stop one: a
+callback that sets a result or a throwable, replaces the method, writes another argument or hands its `param` to
+code static inspection cannot follow keeps the hook a `hooks.java_method` blocker (`<target>: <what it does>`),
+and at run time such a write is logged and dropped.
+
+What the iOS app routes: every change of the account's reactions on one message (the reaction picker of the message
+menu, a tap on a reaction under a message, the double-tap quick reaction, reactions and tags set from other
+screens), at the one function that stores and queues it. Not routed: a call that sets the reactions of several
+selected messages at once (Android has no such call), a paid star reaction's count (Android sends it through
+`StarsController`), and a message that is not stored as a server message.
+
+`SendMessagesHelper.sendReaction` called by a plugin runs that plugin's own hooks, then sends Android's
+`messages.sendReaction` through `telegram.request` and hands the answer to `telegram.action.process_updates`; it
+does not pass the hooks of other plugins and does not touch Android's local list of recent reactions.
+
+### `hooks.message_copy`
+
+Backs Xposed hooks on `org.telegram.ui.ChatActivity.getMessageContent` (hook point `message.copy`). Declared only
+by a host that asks before the message menu copies a message's text.
+
+| | |
+|---|---|
+| Arguments | `{priority:int32, callback:$callback}` |
+| Result | null. One dispatcher per generation, replaced by a second call, as for `hooks.url_open` |
+| Callback | `(account:int, message:{tl}, text:string)` → `{text:string}`, called before the text reaches the clipboard |
+
+`text` is what the app is about to copy. The SDK runs the generation's hooks in Xposed order with
+`args = [MessageObject, 0, false]` (Android's call for one message of the menu; the method is static, so there is
+no `thisObject`), `text` as the result of the original method (a `SpannableStringBuilder`) for the after hooks, and
+answers with the result they leave as plain text. A before hook or a replacement that sets a result supplies the
+text without the original. A null result or a throwable leaves `text`: Android fails there. A message with a
+caption is answered unchanged without running a hook, because Android's menu copies a caption through
+`getMessageCaption` and never calls this method for it. The host asks the plugins in descending `priority`, hands
+each the text the previous one answered and copies the last one as plain text (the formatting entities describe the
+text that was replaced). No answer within the hook timeout, an answer of another shape or a text above 65,536
+UTF-8 bytes changes nothing.
+
+The arguments are read-only: a callback that assigns one, sets a throwable or hands its `param` to code static
+inspection cannot follow keeps the hook a `hooks.java_method` blocker.
+
+What the iOS app routes: the "Copy" action of a message's menu in a chat, for the message text, its translation,
+its summary, a voice transcription or the restriction text, whichever the app copies. Not routed: Android's
+`getMessageContent(message, previousUid, name)` calls of the multi-selection copy (iOS has no such action, so the
+sender-name form is never raised), a rich message's structured copy, a dice, a copied image, the copy of a
+sponsored or ephemeral message and of a quick-reply or greeting message, and text selected inside a message.
+
+`ChatActivity.getMessageContent` called by a plugin runs that plugin's own hooks around the caption or the message
+text; the sender-name line (`name` true) and a restricted message are refused.
+
+### `hooks.override.admin_rank_tap`, `hooks.override.boost_counter_tap`
+
+Static overrides: each backs Xposed hooks on one Android method whose callback only sets a constant, and stands for
+one behaviour the host switches. The host is told that a plugin holds the override and never calls the plugin.
+
+| Operation | Android target and constant | What the host does while a plugin holds it |
+|---|---|---|
+| `hooks.override.admin_rank_tap` | `org.telegram.ui.Cells.ChatMessageCell.checkAdminTouchEvent` → `false` | A tap on a member's rank badge next to the sender's name in a chat does nothing |
+| `hooks.override.boost_counter_tap` | `ChatMessageCell.checkAdminMotionEvent` → `false` | A tap on the boost badge next to the sender's name does nothing |
+
+| | |
+|---|---|
+| Arguments | `{enabled:bool}` |
+| Result | null. The flag belongs to the generation and is dropped when it is deactivated |
+
+The SDK calls the operation with `true` when the generation's first hook on the target is added and with `false`
+when its last one is removed. A hook is accepted only when every phase of its callback, run once at that moment
+with a `param` that has no call to describe (`args`, `thisObject` and `method` raise `UNSUPPORTED_API`), sets
+exactly the target's constant (same type) before the method: a before hook, or a replacement that returns it. An
+after hook is refused for these two targets, whose originals have side effects. Hook filters are refused. The
+callback is not run again, so anything else it did would happen once instead of per call; static preflight
+therefore admits only a callback that is `param.setResult(<literal>)` (or `return <literal>` in a replacement),
+optionally inside a `try` whose handlers do not touch the param, and reports every other shape, and a literal of
+another value, as `hooks.java_method (<api>(): <target>: <reason>)`.
+
+`ChatMessageCell` itself is a name for hook targets only: it cannot be constructed and has no members.
+
+Two static overrides have no operation, because the iOS app already behaves like their constant. The SDK accepts
+such a hook under the same rule (the callback must set exactly the constant; a before, after or replacing phase
+all do, the methods being pure getters) and asks nothing of the host:
+
+| Android target and constant | Why it holds on iOS |
+|---|---|
+| `org.telegram.ui.ActionBar.BaseFragment.isSupportEdgeToEdge` → `true` | Every screen lays out under the status bar and the home indicator. The fragment facade's own `isSupportEdgeToEdge()` answers `true` |
+| `com.exteragram.messenger.feed.ads.FeedAdController.isEnabled` → `false` | The news feed inserts no promotional posts (pinned on the feed's sources in `Tests/Python/test_hook_point_wiring.py`). The class is a name for the hook only |
+
+The opposite constant, or a callback that computes its answer, stays a `hooks.java_method` blocker.
+
+`hook_utils.find_class` answers `None`, as on Android, for the classes in `_ayu_hook_map.ABSENT_CLASSES`: classes
+exteraGram 13.2.2 does not have (AyuGram-Android handlers, a class another plugin's DEX would define). A plugin
+then takes its own "class not found" branch, and static preflight counts a hook whose class is certainly such a
+lookup as registering nothing. A class Android has and this bridge does not provide is still refused.
 
 ## Sending and editing
 
@@ -326,6 +526,20 @@ is only a preflight warning (`DYNAMIC_MENU_CONDITIONS`). Deviation: where a cond
 cannot answer (`MessageObject.messageText` of a media or service message, which is a localized label on
 Android), that operand is unknown; `&&` and `||` still answer when the other operand decides, and otherwise the
 item is hidden and the fact is logged once per item. Without `menus.add` a string condition stays unsupported.
+
+### Hook filter conditions
+
+`HookFilter.Condition(expression, object)` on a method hook is the same language, evaluated by the SDK before the
+callback as exteraGram's `HookFilter.execute` does: the variables are `param` (the `MethodHookParam`), `result`
+(null in the before phase) and `object`; the hooked object is MVEL's context, so `this` names it and a name that is
+not a variable is read as its property. Here `a[n]` indexes an array or a list (an index out of range fails).
+The filter passes only on `true`: a failed evaluation, `null`, a filter without a string expression or with a
+blank one do not pass, as on Android. An expression outside the subset raises `UNSUPPORTED_API` when the hook is
+added, and a literal one is a preflight blocker (`sdk.unprovided_member (HookFilter condition, …)`), as is a class
+the host lacks (`CLASS`) or a static member its model lacks (`MEMBER`); a computed expression is a warning
+(`DYNAMIC_HOOK_CONDITIONS`). Deviations: where the expression reads something the SDK cannot answer (a member the
+model of the hooked object lacks, a Python list or dict passed as `object`), or yields a value that is neither a
+boolean nor null (MVEL converts it), the hook does not run and the fact is logged once per expression.
 
 ## State
 
@@ -430,13 +644,14 @@ message?:{tl Message}, progress?:number, position_ms?:int, duration_ms?:int}`; `
 absent when nothing is loaded in the shared audio player, and `account` is then the selected account. The state
 is read once the player shows the action, or after one second; nothing is reported as loaded while the player
 switches items, or while it plays something that is not a cloud message (the actions still apply to it). The
-SDK also derives `getProgressMs` and `getDuration` from this state. The playlist (`getPlaylist`, `setPlaylist`,
-`getPlayingMessageObjectNum`), starting a message that is not loaded, playback speed and waveforms are not
-part of the operation.
+SDK also derives `getProgressMs` and `getDuration` from this state. Reading the playlist (`getPlaylist`,
+`getPlayingMessageObjectNum`), `playMessage` of a message that is not loaded, playback speed and waveforms are
+not part of the operation; `setPlaylist` is the state change `telegram.action.set_playlist`.
 
 ## State changes
 
-Backs the `MessagesController` members that change state. Each action is its own operation, so a host declares
+Backs the `MessagesController` members that change state, and two of `MediaDataController` and
+`MediaController`. Each action is its own operation, so a host declares
 exactly the ones it carries out; there is no generic "call a controller method". Every action takes `account`,
 returns `null` (`add_dialogs_to_folder`: its result) once the change is applied locally or queued for the server
 (delivery is asynchronous, as on Android), and goes through the same code as the app's own user action, so the app's rules apply (ghost mode,
@@ -444,19 +659,37 @@ what a deletion removes for whom, how cached peers are merged).
 
 | Operation | Arguments | Backs | Effect |
 |---|---|---|---|
-| `telegram.action.delete_messages` | `{account, dialog_id:int64, ids:[int], revoke:bool}`; 1 to 100 distinct positive ids | `deleteMessages` (every overload) | Deletes the cloud messages `ids` of the dialog, for this account only or, with `revoke` (Android's `forAll`), for everyone; in a channel always for everyone. Ids that are not stored are ignored |
+| `telegram.action.delete_messages` | `{account, dialog_id:int64, ids:[int], revoke:bool}`; 1 to 100 distinct positive ids; `dialog_id` 0 for no dialog | `deleteMessages` (every overload) | Deletes the cloud messages `ids` of the dialog, for this account only or, with `revoke` (Android's `forAll`), for everyone; in a channel always for everyone. With `dialog_id` 0 (Android's `dialogId == 0`) the ids are account-wide ids of messages outside channels (private chats, basic groups, Saved Messages): each stored one is removed from its own chat, and every id is sent to the server in `messages.deleteMessages`, which names no chat. An id that is not stored is removed on the server only |
 | `telegram.action.read_dialog` | `{account, dialog_id:int64, max_id:int}` | `markDialogAsRead` | Marks incoming messages up to the stored message `max_id` as read; `invalid_arguments` when that message is not stored |
 | `telegram.action.read_all_dialogs` | `{account, folder_id:int32}` | `MessagesStorage.readAllDialogs` | Marks every dialog that has unread messages as read, forum topics included: the main list (`folder_id` 0), the archive (1), both (negative); any other folder holds nothing. A dialog with no unread message that is only marked unread keeps its mark |
 | `telegram.action.process_updates` | `{account, updates:{tl Updates}}` | `processUpdates` | Processes the container as if the server had sent it, update hooks included |
 | `telegram.action.store_peers` | `{account, users:[{tl User}], chats:[{tl Chat}]}`; at most 200 each, not both empty | `putUser`, `putUsers`, `putChat`, `putChats` | Merges the objects into the peer cache as the users and chats of a response are merged (a `min` object does not replace a full one); `fromCache` has no meaning here |
 | `telegram.action.load_full_peer` | `{account, kind:"user"|"chat", id:int64}` | `loadFullUser`, `loadFullChat` | Starts the request that refreshes the cached `UserFull`/`ChatFull`, which `telegram.peer` then returns; `invalid_arguments` for a peer the account does not know |
 | `telegram.action.add_dialogs_to_folder` | `{account, dialog_ids:[int64], folder_id:int}`; 1 to 100 distinct dialog ids, `folder_id` 0 (main list) or 1 (archive) | `addDialogToFolder` (both overloads) | Moves the dialogs into the folder as the chat list's Archive and Unarchive do, which unpins them. Skipped, as on Android: a dialog that is not in the chat list, and for the archive Saved Messages, the service notifications chat (777000) and a promoted chat. Returns Android's integer: 0 when no dialog was accepted, 2 when the archive held no chat before the move, otherwise 1 (also for a dialog that already is in the folder) |
+| `telegram.action.load_stickers` | `{account, type:int}`; `type` 0 (`TYPE_IMAGE`), 1 (`TYPE_MASK`) or 5 (`TYPE_EMOJIPACKS`) | `MediaDataController.loadStickers` | Queues the synchronization of the account's installed sets of that kind with the server, the one the app runs when the server says the sets changed. It compares hashes, so current sets stay as they are. Android's `cache` and `force` do not cross: Android reloads its own cache and asks the server only when that is over an hour old, and the app has no second cache to reload |
+| `telegram.action.set_playlist` | `{account, messages:[{tl Message}], index:int}`; 1 to 100 distinct cloud messages whose document the player plays as music (a non-voice audio attribute, else an `audio/` MIME type or a `.wav`/`.opus` name), `index` a position in the list | `MediaController.setPlaylist` | Replaces the shared player's playlist with `messages` and starts `messages[index]` from its beginning. The list is in the player's order: in its default order the track after `messages[i]` is `messages[i+1]`. A message need not be stored (a search result plays); its file is fetched with the reference the object carries. The app's shuffle and repeat settings apply, as Android's do. Declared only while the app's player is bound |
 
 `invalid_arguments` also answers a `dialog_id` the account does not know and bytes that are not an object of the
 named type. The SDK splits longer lists into several calls, and raises `UNSUPPORTED_API` for what no action
 covers: a secret chat, scheduled or quick-reply messages, a cache-only deletion, reading a thread, a
 `loadFullUser` callback, `addDialogToFolder` with a pinned position (`pinnedNum` above zero) or a pending task
-(`taskId`). `deleteDialog`, `pinMessage`, `forwardMessages`, `sendTyping`,
+(`taskId`), `loadStickers` of another type or with a completion callback, `setPlaylist` with global search
+parameters, with `loadMusic` false (a list that always loops), with a current message that is not music, with
+unsent messages, with messages of several accounts or with more than 100 tracks.
+
+`setPlaylist` builds Android's playlist in the SDK: the music messages of the list ordered by id, or the current
+message alone when it is not among them (also when the list is empty); one message named twice is one track. It
+then sends that list reversed, because Android's default order moves towards lower ids. It returns true once the
+host started the track and false for a null current message. Android also appends the other music its database
+holds for the current message's dialog (`loadMusic`, `mergeDialogId`, `topicId`); here the playlist is exactly
+the given messages. A message that already plays restarts (Android keeps playing when the very same object is
+passed).
+
+`MediaDataController.putStickerSet` and `getStickerSetByName` need no operation: the SDK keeps the
+`TL_messages_stickerSet` objects plugins store, by account and lowercased short name (the 64 newest, shared by
+all plugins until the process ends). Android's cache also holds the installed sets once they are loaded; this one
+does not, so a set no plugin stored is null and the caller asks the server, as it must on Android before the
+sets are loaded. The app does not read this cache, `notify` posts nothing, and nothing is written to disk. `deleteDialog`, `pinMessage`, `forwardMessages`, `sendTyping`,
 `blockPeer` and `markReactionsAsRead` have no operation.
 
 ## Plugins and layout
@@ -501,7 +734,7 @@ only; this operation builds the params in one call.
 
 Arguments `{kind:"frame"|"linear", width:number, height:number, weight?:number, gravity?:int, margins?:[4 numbers],
 relative?:true, margins_in_pixels?:true}`. `width`/`height` are `-1` (MATCH_PARENT), `-2` (WRAP_CONTENT) or dp;
-`margins` are left, top, right, bottom in dp (physical pixels with `margins_in_pixels`); with `relative` the first
+`margins` are left, top, right, bottom in dp (pixels with `margins_in_pixels`, which are points: "Units" in `protocol.md`); with `relative` the first
 and third margins are start and end and `gravity` may use `Gravity.START`/`END`, resolved for the interface
 direction. Result: an owned reference of class `android.widget.FrameLayout$LayoutParams` or
 `android.widget.LinearLayout$LayoutParams` that `ViewGroup.addView` and `View.setLayoutParams` accept.
@@ -509,7 +742,7 @@ direction. Result: an owned reference of class `android.widget.FrameLayout$Layou
 - Bounds: sizes are `-1`, `-2` or 0…100000; `weight` is 0…100000 and belongs to `linear` only; margins are within
   ±100000; the two flags are `true` or absent. Anything else is `invalid_arguments`.
 - Units: the host stores native points. A dp value is rounded up, as `AndroidUtilities.dp` rounds at this host's
-  density of 1; pixel margins are divided by the screen scale and not rounded.
+  density of 1; pixel margins are taken as they are (a pixel is a point) and not rounded.
 - `gravity` is `-1` (Android's unspecified value, nothing is stored) or `Gravity` flags within `0x00800077` whose
   horizontal part is none, left, right, center or fill and whose vertical part is none, top, bottom, center or
   fill (`invalid_arguments` otherwise). The clip flags are valid Android gravity the layout does not apply:
@@ -601,11 +834,20 @@ bytes; 256 draw commands a call; 16,384 bytes of text; 4,096 path segments. Exce
 | `image.chop` | `image`, `kind` (`difference`, `multiply`, `add`, `subtract`, `offset`), `source?`, `scale?`, `offset?`, `dx?`, `dy?` | Pillow's `ImageChops`; the result has the common size |
 | `image.filter` | `image`, `kind` (`gaussian_blur`, `box_blur` with `radius`; `kernel` with `size` 3 or 5, `kernel`, `scale`, `offset?`; `rank` with odd `size` up to 15 and `rank`; `unsharp` with `radius`, `percent`, `threshold`) | New image; every band is filtered on its own with Pillow's kernels and borders |
 | `image.draw` | `image`, `commands` | In place; the whole list is validated before the first pixel changes. A command has `op`: `rect`, `round_rect`, `ellipse` (`box`, `radius` or `radii`, `ring?`), `arc` (`box`, `start`, `sweep`, `center?`), `line` (`points`), `path` (`segments` of `M`, `L`, `Q`, `C`, `Z`), `fill` (the whole image), `text` (`text`, `origin` on the baseline, `font` handle or `size`, `stroke_width?`, `stroke_ink?`) or `image` (`source`, `dst`, `src?`, `alpha?`, `filter?`). Shared keys: `fill` and `stroke` inks, `width`, `cap`, `join`, `antialias`, `blend` (`replace`, Pillow's default, or `over`, source-over), `matrix` (six numbers) and `clips` (at most 32 of `{matrix, rect}`). `paint` and `path` may instead be references to an `android.graphics.Paint` and `Path` the plugin owns in the host; the paint then supplies color, style, stroke, text size and filtering and the command blends `over` |
-| `image.font.load` | `size` (1...2048), `path?`, `index?` | `{font, size, ascent, descent, family, style}`: a font file, or the system font without `path` |
+| `image.font.load` | `size` (1...2048), `path?`, `index?` | `{font, size, ascent, descent, family, style, variations}`: a font file, or the system font without `path`. A variable font is one face (`index` 0) loaded at the default of every axis; `variations` lists the names of its instances in the file's order and is empty for any other font |
+| `image.font.vary` | `font`, `name` | A new font, described as by `image.font.load`: the instance `name` (one of `variations`, at most 256 UTF-8 bytes) of a variable font at the same size, with the axes the instance does not name at their defaults. It counts against the font quota; the source font stays valid. `invalid_arguments` for a name the font does not have |
 | `image.font.measure` | `font`, `text`, `stroke_width?` | `{advance, ink, ascent, descent}`; `ink` is the outline box relative to the pen on the baseline |
 
 An image reaches a view only through `ImageView.setImageBitmap`/`setImageDrawable` with `{image}`: the host copies
 the pixels for that view, and the copy counts against the plugin's decoded-image quota.
+
+Single-pixel access of the `PIL` facade (`load()`, `getpixel`, `putpixel`) does not cost a host call per pixel. The
+image keeps the rows it has touched in strips of at most one pixel transfer (`image.pixels.get`), changes them
+locally, and sends the changed strips (`image.pixels.put`) before the next operation that names the image; an
+operation that changes the image in the host drops the kept strips. So the host never works on pixels older than
+the plugin's writes, and a read never returns pixels older than the host's. At most 256 strips (32 MiB) are kept
+per image; beyond that the oldest half is sent and dropped. `ImageFont.getbbox` and `ImageDraw.textbbox` follow
+Pillow: the box holds the pen line from the origin to the advance as well as the ink, so a space has its width.
 
 ## Reserved names
 
@@ -613,9 +855,9 @@ The SDK names these operations in preflight blockers. They have no contract and 
 
 | Operation | Android feature | Status |
 |---|---|---|
-| `hooks.java_method` | `hook_method`, `hook_all_methods`, `hook_all_constructors` (Xposed) | Patching arbitrary Java methods has no iOS counterpart. The corpus hooks 369 distinct methods, none in more than 7 plugins, so no target mapping is defined |
+| `hooks.java_method` | `hook_method`, `hook_all_methods`, `hook_all_constructors` (Xposed) | Patching arbitrary Java methods has no iOS counterpart. A hook is served only on a target `_ayu_xposed.TARGETS` lists, through that point's own operation (`intents.launch`, `hooks.url_open`, `hooks.reaction_send`, `hooks.message_copy`, `hooks.override.*`), and only while its callback stays inside the target's contract; every other hook is reported under this name |
 | `hooks.partial` | `hook_call_site`, `hook_field_read`/`write`, `hook_string_constant`, `hook_return_value` | Bytecode patching; the SDK always raises |
-| `telegram.stickers` | `get_media_data_controller` | not designed |
+| `telegram.stickers` | `get_media_data_controller` | not designed. `MediaDataController` itself is a Python-local class with `getInstance`, the `TYPE_*` constants, `loadStickers`, `putStickerSet` and `getStickerSetByName` (see *State changes*); the helper stays gated because preflight cannot name the members a plugin calls on its result, and everything else on the controller (the installed sets, recent and favourite stickers, reactions, `getStickerSet`, `setPlaceholderImageByIndex`) is unprovided |
 | `telegram.contacts`, `telegram.location`, `telegram.notifications`, `telegram.secret_chats`, `telegram.downloads` | the matching `client_utils.get_*` controller getters | not designed |
 | `resources.strings` | `R.string.<name>` (`LocaleController.getString(R.string.x)`) | Android string names have no iOS table; the corpus uses 59 names and the host has no `getString` member |
 | `resources.android` | `R.style`, `R.id`, `R.color`, `R.dimen`, `R.attr`, `R.layout` and the other Android-only kinds | No iOS counterpart |

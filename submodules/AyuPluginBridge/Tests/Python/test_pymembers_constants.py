@@ -29,8 +29,6 @@ EXPECTED = {
            "LAYER_TYPE_SOFTWARE": 1, "LAYER_TYPE_HARDWARE": 2, "IMPORTANT_FOR_ACCESSIBILITY_NO": 2,
            "SYSTEM_UI_FLAG_LIGHT_STATUS_BAR": 8192, "SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR": 16,
            "SCROLLBARS_INSIDE_INSET": 16777216, "LAYOUT_DIRECTION_RTL": 1, "FOCUS_DOWN": 130, "FOCUS_UP": 33},
-    "android.view.MotionEvent": {"ACTION_OUTSIDE": 4, "ACTION_POINTER_DOWN": 5, "ACTION_POINTER_UP": 6, "ACTION_MASK": 255,
-                                 "ACTION_POINTER_INDEX_MASK": 65280, "ACTION_POINTER_INDEX_SHIFT": 8},
     "android.view.HapticFeedbackConstants": {"VIRTUAL_KEY": 1, "KEYBOARD_TAP": 3, "CONTEXT_CLICK": 6, "SEGMENT_FREQUENT_TICK": 27,
                                              "FLAG_IGNORE_VIEW_SETTING": 1, "FLAG_IGNORE_GLOBAL_SETTING": 2},
     "android.view.Gravity": {"FILL": 119, "FILL_VERTICAL": 112, "FILL_HORIZONTAL": 7},
@@ -97,7 +95,8 @@ class TextUtilsTests(HostCase):
                              ("1, b", True, True, 0x2000))
             self.assertEqual(self.host_requests(), [])
             self.assertEqual(utils.isEmpty(""), "host")
-            self.assertEqual(self.host_requests(), [(TEXT_UTILS, "isEmpty")])
+            # The table already says it is a method, so the call is the only request.
+            self.assertEqual((self.host_requests(), self.host_requests("java.invoke")), ([], [(TEXT_UTILS, "isEmpty")]))
 
     def test_preflight_keeps_the_measuring_member_missing(self):
         self.declare(TEXT_UTILS, table=entry(static_methods=["isEmpty"]))
@@ -163,10 +162,10 @@ class ClassObjectTests(HostCase):
             self.assertIsInstance(found, bridge.RemoteObject)
             self.assertEqual((found._handle, found._class_name), ("class:" + VIEW, "java.lang.Class"))
             self.assertEqual(self.host_requests("java.invoke"), [("java.lang.Class", "forName")])
-            # On an object the member stays the host's own.
-            with self.assertRaises(bridge.MissingMember):
-                self.reference(VIEW).getClass
-            self.assertEqual(self.host_requests()[-1], (VIEW, "getClass"))
+            # On an object the member stays the host's own (this host lists it and then does not serve it).
+            with self.assertRaises(bridge.BridgeError):
+                self.reference(VIEW).getClass()
+            self.assertEqual(self.host_requests("java.invoke")[-1], (VIEW, "getClass"))
         # The host's Class object answers the static members of its class, reflection included.
         body = ("    def on_plugin_load(self):\n"
                 "        View.getClass().getName()\n"

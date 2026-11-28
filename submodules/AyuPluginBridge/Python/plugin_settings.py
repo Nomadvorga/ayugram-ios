@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 
+import _ayu_javalib
 from ayu_bridge import BridgeError, UnsupportedAPI, runtime
 
 _MISSING = object()
@@ -30,6 +31,7 @@ def _persistent(value, depth=0):
     # accepts native handles, neither of which belongs in persistent settings.
     if depth > 64:
         raise ValueError("Settings exceed the nesting limit")
+    value = _ayu_javalib.unbox(value)  # a java.lang box is stored as its plain value (the wire encoder does the same)
     if value is None or type(value) in (bool, str):
         return
     if type(value) is int:

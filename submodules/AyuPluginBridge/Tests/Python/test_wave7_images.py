@@ -162,7 +162,7 @@ class ExifInterfaceTests(unittest.TestCase):
         with self.assertRaises(UnsupportedAPI):
             exif.setAttribute("Make", "Nikon")
         with self.assertRaises(UnsupportedAPI):
-            exif.getAttribute("FNumber")
+            exif.getAttribute("WhiteBalance")
 
 
 if __name__ == "__main__":

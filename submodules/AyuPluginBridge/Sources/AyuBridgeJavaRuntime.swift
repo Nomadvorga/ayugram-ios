@@ -10,12 +10,12 @@ enum AyuBridgeJavaRuntime {
     /// Canvas, ScrollView and widget adapter models remain excluded when the
     /// native-host view registry owns those classes. Paint is a value-only model.
     static var integratedAdapters: [AyuBridgeClassAdapter] {
-        let enabled: Set<String> = ["android.os.Bundle", "android.os.SystemClock", "android.content.Intent", "android.net.Uri", "android.graphics.Color", "android.graphics.Matrix", "android.graphics.Paint", "android.graphics.Paint$Cap", "android.graphics.Paint$Join", "android.graphics.Paint$Style", "android.graphics.Path", "android.graphics.Rect", "android.graphics.RectF", "android.graphics.Typeface", "android.text.TextUtils$TruncateAt", "android.widget.ImageView$ScaleType", "java.util.Locale", "java.nio.ByteBuffer", "android.graphics.drawable.ColorDrawable", "android.graphics.drawable.GradientDrawable", "android.graphics.PorterDuff$Mode", "android.graphics.PorterDuffColorFilter", "android.view.MotionEvent", "android.view.View$MeasureSpec", "android.view.ViewConfiguration", "android.os.Handler", "android.view.animation.LinearInterpolator", "android.view.animation.DecelerateInterpolator", "android.view.animation.OvershootInterpolator", "android.view.animation.AccelerateDecelerateInterpolator", "android.view.animation.AccelerateInterpolator", "android.view.animation.AnticipateInterpolator", "android.view.animation.AnticipateOvershootInterpolator", "android.view.animation.BounceInterpolator", "android.animation.ValueAnimator"]
+        let enabled: Set<String> = ["android.os.Bundle", "android.os.SystemClock", "android.content.Intent", "android.net.Uri", "android.graphics.Color", "android.graphics.Matrix", "android.graphics.Paint", "android.graphics.Paint$Cap", "android.graphics.Paint$Join", "android.graphics.Paint$Style", "android.graphics.LinearGradient", "android.graphics.Shader$TileMode", "android.graphics.Path", "android.graphics.Rect", "android.graphics.RectF", "android.graphics.Typeface", "android.text.TextUtils$TruncateAt", "android.widget.ImageView$ScaleType", "java.util.Locale", "java.nio.ByteBuffer", "android.graphics.drawable.ColorDrawable", "android.graphics.drawable.GradientDrawable", "android.graphics.PorterDuff$Mode", "android.graphics.PorterDuffColorFilter", "android.view.MotionEvent", "android.view.View$MeasureSpec", "android.view.ViewConfiguration", "android.os.Handler", "android.view.animation.LinearInterpolator", "android.view.animation.DecelerateInterpolator", "android.view.animation.OvershootInterpolator", "android.view.animation.AccelerateDecelerateInterpolator", "android.view.animation.AccelerateInterpolator", "android.view.animation.AnticipateInterpolator", "android.view.animation.AnticipateOvershootInterpolator", "android.view.animation.BounceInterpolator", "android.animation.ValueAnimator"]
         return self.adapters.filter { enabled.contains($0.name) }
     }
 
     static var adapters: [AyuBridgeClassAdapter] {
-        [bundle, intent, uri, view, layoutConstraints, motionEvent, paint, paintCap, paintJoin, paintStyle, path, matrix, canvas, color, rect, rectF, typeface, truncateAt, imageScaleType, locale, byteBuffer, colorDrawable, gradientDrawable, porterDuffMode, porterDuffColorFilter, runnable, handler, measureSpec, viewConfiguration, systemClock, textView, editText, linearLayout, frameLayout, imageView, scrollView, checkBox, toast, linearInterpolator, decelerateInterpolator, overshootInterpolator, accelerateDecelerateInterpolator, accelerateInterpolator, anticipateInterpolator, anticipateOvershootInterpolator, bounceInterpolator, valueAnimator]
+        [bundle, intent, uri, view, layoutConstraints, motionEvent, paint, paintCap, paintJoin, paintStyle, linearGradient, shaderTileMode, path, matrix, canvas, color, rect, rectF, typeface, truncateAt, imageScaleType, locale, byteBuffer, colorDrawable, gradientDrawable, porterDuffMode, porterDuffColorFilter, runnable, handler, measureSpec, viewConfiguration, systemClock, textView, editText, linearLayout, frameLayout, imageView, scrollView, checkBox, toast, linearInterpolator, decelerateInterpolator, overshootInterpolator, accelerateDecelerateInterpolator, accelerateInterpolator, anticipateInterpolator, anticipateOvershootInterpolator, bounceInterpolator, valueAnimator]
     }
 
     private static let maximumByteBufferBytes = 4096
@@ -1291,7 +1291,9 @@ enum AyuBridgeJavaRuntime {
 
     private static func paintState(_ state: [String: AyuBridgeValue]) throws -> [String: AyuBridgeValue] {
         if let typeface = state["typeface"]?.object { _ = try AyuBridgeTypefaceValue(state: typeface) }
-        guard Set(state.keys).subtracting(state["typeface"]?.object == nil ? [] : ["typeface"]) == ["flags", "color", "stroke_width", "text_size", "style", "cap", "join", "anti_alias", "filter_bitmap", "dither"],
+        var optional: Set<String> = state["typeface"]?.object == nil ? [] : ["typeface"]
+        if let shader = state["shader"]?.object { try Self.linearGradientState(shader); optional.insert("shader") }
+        guard Set(state.keys).subtracting(optional) == ["flags", "color", "stroke_width", "text_size", "style", "cap", "join", "anti_alias", "filter_bitmap", "dither"],
               let flags = state["flags"]?.integer, flags >= 0, flags & ~Self.paintFlags == 0,
               let color = state["color"]?.integer, (Int64(Int32.min)...Int64(Int32.max)).contains(color),
               let strokeWidth = state["stroke_width"]?.number, strokeWidth.isFinite, (0...10_000).contains(strokeWidth),
@@ -1354,6 +1356,16 @@ enum AyuBridgeJavaRuntime {
                 return try Self.paintState(snapshot.state)
             }, methods: [
                 "set": copy,
+                "setShader": { state, args, context in
+                    try Self.arity(args, 1)
+                    if args[0] == .null { state["shader"] = nil; return .value(.null) }
+                    // Android returns its argument; the result here is an equal shader, not the same object.
+                    let snapshot = try context.snapshot(of: args[0])
+                    guard snapshot.className == Self.linearGradientName else { throw Self.unsupported("Paint.setShader with a shader other than LinearGradient") }
+                    try Self.linearGradientState(snapshot.state)
+                    state["shader"] = .object(snapshot.state)
+                    return .instance(className: Self.linearGradientName, state: snapshot.state)
+                },
             "reset": { state, args, _ in try Self.arity(args, 0); state = Self.paintDefaultState(); return .value(.null) },
                 "setColor": { state, args, _ in
                     try Self.arity(args, 1)
@@ -1436,9 +1448,62 @@ enum AyuBridgeJavaRuntime {
                     let typeface = try state["typeface"]?.object.map { try AyuBridgeTypefaceValue(state: $0) } ?? .default
                     return .value(.bool(AyuBridgeGlyphCoverage.hasGlyph(text, typeface: typeface)))
                 },
-            ], results: ["setTypeface": "android.graphics.Typeface", "getTypeface": "android.graphics.Typeface",
+            ], results: ["setShader": Self.linearGradientName, "setTypeface": "android.graphics.Typeface", "getTypeface": "android.graphics.Typeface",
                          "getStyle": Self.paintStyleName, "getStrokeCap": Self.paintCapName, "getStrokeJoin": Self.paintJoinName],
                validateState: { _ = try Self.paintState($0) })
+    }
+
+    private static let linearGradientName = "android.graphics.LinearGradient"
+    private static let shaderTileModeName = "android.graphics.Shader$TileMode"
+
+    /// A linear gradient shader is a value: two points, 2...16 colors and optional ascending stops.
+    private static func linearGradientState(_ state: [String: AyuBridgeValue]) throws {
+        guard Set(state.keys).subtracting(["positions"]) == ["points", "colors"],
+              let points = state["points"]?.array, points.count == 4, points.allSatisfy({ ($0.number ?? .nan).isFinite && abs($0.number ?? 0) <= 1e7 }),
+              let colors = state["colors"]?.array, (2...16).contains(colors.count),
+              colors.allSatisfy({ $0.integer.map { (Int64(Int32.min)...Int64(Int32.max)).contains($0) } ?? false }) else {
+            throw AyuBridgeFailure("invalid_arguments", "Invalid LinearGradient value state")
+        }
+        if let positions = state["positions"] {
+            let stops = (positions.array ?? []).compactMap { $0.number }
+            guard stops.count == colors.count, positions.array?.count == colors.count, stops.allSatisfy({ $0 >= 0 && $0 <= 1 }),
+                  zip(stops, stops.dropFirst()).allSatisfy({ $0 <= $1 }) else {
+                throw AyuBridgeFailure("invalid_arguments", "Invalid LinearGradient positions")
+            }
+        }
+    }
+
+    static var shaderTileMode: AyuBridgeClassAdapter { Self.paintEnum(Self.shaderTileModeName, values: ["CLAMP", "REPEAT", "MIRROR", "DECAL"]) }
+
+    /// `LinearGradient(x0, y0, x1, y1, color0, color1, tile)` and `(x0, y0, x1, y1, int[] colors, float[] positions, tile)`.
+    /// Only `CLAMP` is drawn; another tile mode is refused rather than flattened.
+    static var linearGradient: AyuBridgeClassAdapter {
+        AyuBridgeClassAdapter(name: Self.linearGradientName, constructor: { args, context in
+            guard args.count == 7 else { throw AyuBridgeFailure.unsupported("LinearGradient constructor overload") }
+            let points = try args[0..<4].map { value -> AyuBridgeValue in
+                guard let number = value.number, number.isFinite else { throw AyuBridgeFailure("invalid_arguments", "Invalid LinearGradient point") }
+                return .number(number)
+            }
+            _ = try Self.paintEnumValue(args[6], name: Self.shaderTileModeName, allowed: ["CLAMP"], context: context)
+            var state: [String: AyuBridgeValue] = ["points": .array(points)]
+            // A Python list or a Java `int[]`/`float[]` made with `jarray`.
+            let values: (AyuBridgeValue, Set<String>) -> [AyuBridgeValue]? = { value, classes in
+                if let list = value.array { return list }
+                guard let snapshot = try? context.snapshot(of: value), classes.contains(snapshot.className) else { return nil }
+                return snapshot.state["values"]?.array
+            }
+            if let colors = values(args[4], ["[I"]) {
+                state["colors"] = .array(colors)
+                if args[5] != .null {
+                    guard let stops = values(args[5], ["[F", "[D"]) else { throw AyuBridgeFailure.unsupported("LinearGradient constructor overload") }
+                    state["positions"] = .array(stops)
+                }
+            } else {
+                state["colors"] = .array([args[4], args[5]])
+            }
+            try Self.linearGradientState(state)
+            return state
+        }, validateState: { state in try Self.linearGradientState(state) })
     }
 
     static var paintStyle: AyuBridgeClassAdapter { Self.paintEnum(Self.paintStyleName, values: Self.paintStyles) }

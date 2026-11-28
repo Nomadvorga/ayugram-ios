@@ -35,7 +35,8 @@ class RegistryTests(unittest.TestCase):
     def test_only_composed_classes_need_host_operations(self):
         gated = {name for name, cls in javalib.local_classes().items() if javalib.requirements(cls)}
         mine = {name for provider in PROVIDERS for name in sys.modules["_ayu_javalib." + provider].CLASSES}
-        self.assertEqual(gated & mine, {"android.util.Log", "android.content.ClipboardManager"})
+        self.assertEqual(gated & mine, {"android.util.Log", "android.content.ClipboardManager", "android.os.Vibrator",
+                                        "android.os.VibrationEffect"})
         usable = javalib.local_class_names([])
         self.assertNotIn("android.util.Log", usable)
         self.assertIn("java.io.File", usable)
@@ -216,7 +217,7 @@ class SeamTests(unittest.TestCase):
             clip = java.jclass("android.content.ClipData").newPlainText("label", "copied text")
             manager.setPrimaryClip(clip)
             self.assertEqual(self.client_calls, [{"name": "copy_to_clipboard", "args": ["copied text"], "kwargs": {}}])
-            for call in (manager.getPrimaryClip, manager.hasPrimaryClip, lambda: manager.addPrimaryClipChangedListener(None),
+            for call in (manager.clearPrimaryClip, lambda: manager.addPrimaryClipChangedListener(None),
                          lambda: manager.setPrimaryClip(java.jclass("android.content.ClipData").newRawUri("l", "content://x")),
                          java.jclass("android.content.ClipboardManager")):
                 with self.assertRaises(bridge.UnsupportedAPI):

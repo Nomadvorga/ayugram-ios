@@ -277,6 +277,79 @@ class Method(AccessibleObject):
         return super().toString() + "()"
 
 
+class Constructor(_l.Object):
+    """The public no-argument constructor of a Python-local class, as ``Class.getConstructor()`` finds it.
+
+    Constructors with parameters are not modelled: one Python ``__init__`` stands for all of a class's
+    Java overloads, so which parameter types exist cannot be answered and asking for them is refused.
+    """
+
+    def __init__(self, *args):
+        raise _l.unsupported("java.lang.reflect.Constructor comes from Class.getConstructor()")
+
+    @classmethod
+    def _of(cls, owner, declared):
+        if not isinstance(owner, type):
+            raise _l.unsupported("The constructors of a host class are not known to Python-local reflection")
+        try:
+            inspect.signature(owner).bind()
+            callable_without_arguments = True
+        except TypeError:
+            callable_without_arguments = False
+        except ValueError:
+            callable_without_arguments = True
+        if not callable_without_arguments:
+            raise _l.NoSuchMethodException(_owner_name(owner) + ".<init> []")
+        found = object.__new__(cls)
+        found._owner, found._accessible = owner, False
+        return found
+
+    def newInstance(self, *arguments):
+        if arguments:
+            raise _l.IllegalArgumentException("wrong number of arguments")
+        try:
+            return self._owner()
+        except _l.Throwable as error:
+            raise InvocationTargetException(error) from error
+
+    def setAccessible(self, flag):
+        self._accessible = bool(flag)
+
+    def isAccessible(self):
+        return self._accessible
+
+    def getDeclaringClass(self):
+        return _class_of(self._owner)
+
+    def getName(self):
+        return _owner_name(self._owner)
+
+    def getParameterCount(self):
+        return 0
+
+    def getParameterTypes(self):
+        return []
+
+    def getModifiers(self):
+        return _l.Modifier.PUBLIC
+
+    def __eq__(self, other):
+        return type(other) is Constructor and other._owner is self._owner
+
+    def __hash__(self):
+        return hash(_owner_name(self._owner))
+
+    def toString(self):
+        return "public " + _owner_name(self._owner) + "()"
+
+
+def constructor(owner, parameter_types, declared):
+    """``Class.getConstructor``/``getDeclaredConstructor`` for a Python-local class."""
+    if parameter_types:
+        raise _l.unsupported("Constructors with parameters are not known to Python-local reflection")
+    return Constructor._of(owner, declared)
+
+
 def _accepts(cls, name, static, count):
     """Whether a local method can be called with ``count`` arguments (what its parameter types can select)."""
     try:
@@ -319,5 +392,6 @@ CLASSES = _l.register({
     "java.lang.reflect.AccessibleObject": AccessibleObject,
     "java.lang.reflect.Field": Field,
     "java.lang.reflect.Method": Method,
+    "java.lang.reflect.Constructor": Constructor,
     "java.lang.reflect.InvocationTargetException": InvocationTargetException,
 })

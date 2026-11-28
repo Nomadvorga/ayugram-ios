@@ -110,9 +110,9 @@ class SettingsRowTests(Case):
             self.assertIn("$callback", wire["on_change"])
             self.assertNotIn("icon", wire)
             before = dict(scope.callbacks)
-            for row in (EditText("note", "Hint", "x", True, 40), EditText("note", "Hint", mask="##")):
-                with self.subTest(row=row), self.assertRaises(bridge.UnsupportedAPI):
-                    bridge.runtime.encode(row)
+            self.assertEqual(bridge.runtime.encode(EditText("note", "Hint", "x", True, 40))["max_length"], 40)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                bridge.runtime.encode(EditText("note", "Hint", mask="##"))
             # A row Android drops (no key) is dropped before its options are looked at.
             self.assertEqual(rows.android_rows([EditText(None, "Hint", mask="##")]), [])
             self.assertEqual(scope.callbacks, before)

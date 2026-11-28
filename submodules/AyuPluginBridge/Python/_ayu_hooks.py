@@ -75,6 +75,8 @@ def _strategy(result):
     value = getattr(result, "strategy", None)
     if isinstance(value, HookStrategy):
         return value
+    import _ayu_javalib
+    value = _ayu_javalib.unbox(value)
     if type(value) is int and 0 <= value <= 3:
         return HookStrategy(value)
     text = str(getattr(value, "name", value))
@@ -236,14 +238,41 @@ def add_send_hook(plugin, priority):
         return state.send
     params_class = runtime.jclass("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
 
+    current = []
+
+    def cancelled(replaced, reason):
+        # Never the original in place of what the plugin put there (a file it cleaned, cropped, re-encoded).
+        _log(f"on_send_message_hook replaced SendMessageParams.{replaced[0]} and the change cannot be sent ({reason}); "
+             "the message is cancelled, the original is not sent in its place")
+        return {"strategy": 1, "params": None}
+
     def callback(account, params):
         value = params_class._ayu_from_wire(params, account)
+        current[:] = [value]
         result = _invoke(plugin, "on_send_message_hook", account, (account, value))
         wire = _outcome(result, {"params": params_class})
+        if wire["strategy"] == 1:
+            return wire
+        replaced = value._ayu_media_replaced()
+        if replaced and wire["params"] is None:
+            # Android hands the hook the very object it then sends: a file the hook replaced stays replaced
+            # whatever the hook returns, or when it fails after the write.
+            wire["strategy"], wire["params"] = wire["strategy"] or 2, value
         if wire["params"] is not None:
-            wire["params"] = wire["params"]._ayu_to_wire()
+            try:
+                wire["params"] = wire["params"]._ayu_to_wire()
+            except Exception as error:
+                if not replaced:
+                    raise
+                return cancelled(replaced, f"{type(error).__name__}: {error}")
         return wire
 
+    def fallback(error):
+        """The answer when the callback failed (``EXECUTION_TIMEOUT`` included): cancel after a media replacement."""
+        replaced = current[0]._ayu_media_replaced() if current else ()
+        return cancelled(replaced, getattr(error, "code", type(error).__name__)) if replaced else None
+
+    callback.__ayu_fallback__ = fallback
     state.send = _register(SEND_HOOK, {"priority": priority, "callback": callback}, "hook")
     return state.send
 

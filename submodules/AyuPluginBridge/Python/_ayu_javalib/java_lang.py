@@ -1222,6 +1222,19 @@ class Class(Object):
     def getMethod(self, name, *parameterTypes):
         return self._reflect("getMethod", (name,) + parameterTypes)
 
+    def _constructor(self, parameterTypes, declared):
+        if isinstance(self._target, str):
+            # A primitive, or a name nothing implements: no constructor to find.
+            raise NoSuchMethodException(self._target + ".<init> []")
+        from . import java_reflect
+        return java_reflect.constructor(self._target, parameterTypes, declared)
+
+    def getConstructor(self, *parameterTypes):
+        return self._constructor(parameterTypes, False)
+
+    def getDeclaredConstructor(self, *parameterTypes):
+        return self._constructor(parameterTypes, True)
+
     def getDeclaredMethods(self):
         return self._reflect("getDeclaredMethods", ())
 
@@ -2871,6 +2884,12 @@ class SoftReference(Reference):
         Reference.__init__(self, None, queue)
         self._strong = referent
 
+
+# What ``_ayu_javalib.unbox`` turns each box into (``int.__int__`` and friends return the exact base type).
+from . import register_boxes as _register_boxes, unbox  # noqa: E402 (``unbox`` is shared with the providers)
+_register_boxes({Integer: int.__int__, Long: int.__int__, Short: int.__int__, Byte: int.__int__,
+                 Float: float.__float__, Double: float.__float__, Boolean: Boolean.booleanValue,
+                 String: str.__str__, Character: str.__str__})
 
 CLASSES = register({
     "java.lang.Object": Object,

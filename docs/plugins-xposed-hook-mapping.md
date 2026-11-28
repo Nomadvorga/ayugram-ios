@@ -1,6 +1,6 @@
 # Xposed method hooks: mapping Android hook targets to iOS host hook points
 
-Research and design for the reserved operation `hooks.java_method` (round 4, 2026-11-26). Nothing here is implemented. All numbers come from static analysis of the 485 `.plugin` files in `plugins/` (parsed with `ast`, never executed) and from the bridge's own preflight under a what-if host that declares all 19 operations of `submodules/AyuPluginBridge/Python/protocol-telegram.md`. The scripts are in `/Users/toby/work/_refs/plugin-bridge-scratch/xposed/` (see [Reproducing](#reproducing)); `targets.json` there lists every target with its plugins, category and proposed host hook point.
+Research and design for the reserved operation `hooks.java_method` (round 4, 2026-11-26). The proposal is not implemented as written; what exists is listed under [Implemented](#implemented). All numbers come from static analysis of the 485 `.plugin` files in `plugins/` (parsed with `ast`, never executed) and from the bridge's own preflight under a what-if host that declares all 19 operations of `submodules/AyuPluginBridge/Python/protocol-telegram.md`. The scripts are in `/Users/toby/work/_refs/plugin-bridge-scratch/xposed/` (see [Reproducing](#reproducing)); `targets.json` there lists every target with its plugins, category and proposed host hook point.
 
 A preflight pass is the absence of static blockers, never evidence that a plugin works. "Hook-complete" below means only that every hook call of a plugin has a host hook point able to serve what its callback does.
 
@@ -312,7 +312,7 @@ Per kind:
 
 `param` is a Python class with Android's members: `thisObject`, `args` (a list whose writes are tracked), `method` (the descriptor), `getResult`, `setResult`, `getThrowable`, `hasThrowable`, `setThrowable`, `getResultOrThrowable`. The point's adapter builds `thisObject` and `args` from the payload with the existing Python-local classes: TL values through `telegram_tl.from_bridge`, messages as `MessageObject(account, message, ...)`, send parameters through `SendMessageParams._ayu_from_wire`, screens as the fragment classes over the `telegram.screen` snapshot, intents and URIs as local `Intent`/`Uri` objects. The host includes a stable instance id for objects with identity (a screen, the player); the SDK keeps one facade per id, because callbacks compare and cache hooked objects by identity. A member the facade lacks raises `UnsupportedAPI` (also `AttributeError`), which is already the rule for Python-local classes.
 
-Filters: argument and result filters and `Or` are evaluated in Python before the callback, on the synthesized `param`. `HookFilter.Condition` needs an MVEL interpreter and stays unsupported, as MVEL menu conditions are. Argument filters on an `override` point are refused.
+Filters: argument and result filters and `Or` are evaluated in Python before the callback, on the synthesized `param`. `HookFilter.Condition` is evaluated by the SDK's MVEL subset (`_ayu_mvel.py`, "Hook filter conditions" in `protocol-telegram.md`) over `param`, `result`, `object` and the hooked object; an expression outside the subset is refused when the hook is added. Argument filters on an `override` point are refused.
 
 Not reproduced on any point: running on the caller's thread, `XposedBridge.invokeOriginalMethod` and `param.method.invoke`, private fields beyond a facade's declared ones, hooks installed on the class of a live object, and any hook the table does not list.
 
@@ -328,7 +328,7 @@ Static inspection resolves each hook call the way `inventory.py` does, and follo
 | Target not resolvable (computed name, class of a live object) | `OPERATION hooks.java_method (unresolved target)` |
 | Callback sets a result or writes arguments on an `event` point, reads the call on an `override` point, or uses a phase the point lacks | `OPERATION hooks.java_method (Class.method: <phase or member>)` |
 | Callback uses a `thisObject`/argument member outside the facade, or passes the object to code inspection cannot follow | `OPERATION hooks.java_method (Class.method: <member>)` |
-| `HookFilter.Condition` | `OPERATION hooks.java_method (MVEL filter)` |
+| Literal `HookFilter.Condition` outside the MVEL subset | `OPERATION sdk.unprovided_member (HookFilter condition, <reason>: <expression>)` |
 
 A hook that inspection cannot prove is a blocker. Packages (`.elyx`, `.eaf`) get the strict result, as for the send hook.
 
@@ -346,6 +346,31 @@ Counts are plugins whose every hook call is served (hook-complete), then those w
 Stage 0 by itself changes no pass count but replaces the single `hooks.java_method (hook_method())` blocker by one blocker per target, which is what makes the remaining work measurable in the meter.
 
 The 12 plugins of stage 1 still have between 5 and 35 other blockers each (classes such as `android.app.Activity`, `BitmapFactory`, `MediaPlayer`, `WebView`, and unprovided members). The 4 plugins that pass after stage 2 are the ones served by `flag.premium` (2), `reaction.send` (1) and `player.event` (1); they have no other blocker today.
+
+## Implemented
+
+What exists today, which is less than the proposal above: the table is `TARGETS` in `submodules/AyuPluginBridge/Python/_ayu_xposed.py`, the SDK keeps a served hook itself and runs it with a synthesized `MethodHookParam` when the host raises the point, and each point has one host operation (contracts in `Python/protocol-telegram.md`). There is no generic `hooks.point.<name>` operation and no event kind.
+
+| Point | Host operation | Android targets | Raised by | Callback contract |
+|---|---|---|---|---|
+| `activity.result` | `intents.launch` | `LaunchActivity.onActivityResult` | The bridge, with the result of a picker the plugin started | Any |
+| `url.open` | `hooks.url_open` | `Browser.openUrl`, `openUrlInSystemBrowser` | `SharedAccountContextImpl.openExternalUrl` (`submodules/TelegramUI/Sources/SharedAccountContext.swift`) | Any; `args[1]` and a skipped call are read back |
+| `reaction.send` | `hooks.reaction_send` | `SendMessagesHelper.sendReaction` | `updateMessageReactionsInteractively` (`submodules/TelegramCore/Sources/State/MessageReactions.swift`) through `ayuPluginHookedReactionSend` (`submodules/TelegramCore/Sources/AyuPlugins/AyuPluginReactionHook.swift`) | May assign `args[3]` (`big`) only |
+| `message.copy` | `hooks.message_copy` | `ChatActivity.getMessageContent` | The "Copy" action of the message menu (`submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift`) through `ayuPluginStoreCopiedMessageText` (`submodules/TelegramUI/Sources/Chat/AyuPluginMessageCopy.swift`) | May set the result (any phase); arguments read-only |
+| `chat.admin_rank.tap` | `hooks.override.admin_rank_tap` | `ChatMessageCell.checkAdminTouchEvent` | Never raised: `openRankInfo` in `submodules/TelegramUI/Sources/ChatController.swift` reads the flag | Static override: must set `false` before the method |
+| `chat.boost_counter.tap` | `hooks.override.boost_counter_tap` | `ChatMessageCell.checkAdminMotionEvent` | Never raised: `openGroupBoostInfo` in `ChatController.swift` reads the flag for a tap that names a user | Static override: must set `false` before the method |
+| `layout.edge_to_edge` | none | `BaseFragment.isSupportEdgeToEdge` | Never raised, no gate: every iOS screen is edge to edge | Static override: must set `true` |
+| `feed.ads` | none | `FeedAdController.isEnabled` | Never raised, no gate: the iOS feed has no promotional posts (pinned in `Tests/Python/test_hook_point_wiring.py`) | Static override: must set `false` |
+
+Callback contracts. A target may carry a `Contract`: the argument indices a callback may assign, whether it may set a result (and so skip the original) and whether an after phase can be served. Static preflight resolves the callback of every hook call on such a target (a `MethodHook`/`MethodReplacement` subclass defined in the source, `self.method`, a module function or a lambda passed as `before=`/`after=`) and follows its `param`: it may be used only through `MethodHookParam`'s members, and `param.args` (also under a name it was assigned to) may be indexed, measured, iterated and assigned at the writable indices. Anything else, or a callback that cannot be read, is reported as `OPERATION hooks.java_method (<api>(): <Class.method>: <what the callback does>)`. The point never accepts a write it would drop.
+
+Static overrides. A target whose contract names a `constant` is served without any call into Python: the SDK runs the callback once when the hook is added, with a `param` that raises on `args`, `thisObject` and `method`, accepts it only if it set exactly that constant, and tells the host `{enabled: true}` on the point's operation (`false` when the plugin's last hook on the point goes; the host also drops the flag with the generation). The app reads the flag where the user action begins. Static preflight admits only a callback whose body is `param.setResult(<literal>)` or, in a replacement, `return <literal>` (optionally inside a `try` whose handlers do not touch the param); a conditional, a computed value, a read of the call or a different literal stays a `hooks.java_method` blocker. This differs from the `override` kind proposed above: nothing is re-evaluated on settings changes, so a callback that consults a setting is refused.
+
+Classes Android lacks. `hook_utils.find_class` returns `None` for the names in `_ayu_hook_map.ABSENT_CLASSES` (checked against the exteraGram 13.2.2 tree), as Android's does for a class it cannot load; preflight treats a hook on such a lookup as registering nothing. This is what lets a plugin that only patches another client's classes load and do nothing, as it does on exteraGram.
+
+Not served, with the reason, from the plugins whose only blocker is a hook: `UserConfig.hasPremiumOnAccounts` as hooked by an account-limit plugin (its callback decides from the Java stack trace of the caller, which is neither a constant nor anything iOS has); `NotificationCenter.postNotificationName` for `didReceiveNewMessages` (an auto-responder: the update hooks cannot supply the messages the account sends from this device, which the plugin also answers, so the point would need its own gate where the app stores outgoing messages, and it would show every incoming message to the plugin); `ChatObject.areTabsEnabled` (a replacement that answers from its argument, `chat.forum`, and logs every call: not a constant, and iOS reads `displayForumAsTabs` at 17 places outside TelegramCore); `LocaleController.formatDateChat` (an after hook that appends a weekday computed from the date and a setting: the iOS date header formats synchronously while the chat lays out, so serving it needs a cache filled asynchronously and a re-layout, not a gate).
+
+Gates in the app follow one rule: a point nobody hooks costs one lock and one comparison on the caller's thread and changes nothing; a hooked point suspends that one user action, asks the plugins on the bridge's queue with the 2-second bound of the TL hooks and continues. No gate calls Python synchronously.
 
 ## Ceiling and what else blocks
 

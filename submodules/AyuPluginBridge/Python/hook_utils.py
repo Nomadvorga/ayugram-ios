@@ -27,6 +27,16 @@ def _local_field(obj, field_name, fields):
 
 
 def find_class(class_name):
+    """``jclass`` by name; None for a class the emulated Android client lacks, as Android's ``find_class`` answers there.
+
+    Any other class this bridge does not provide is refused: None would send the plugin down its
+    "this client has no such class" branch for a class Android does have.
+    """
+    import _ayu_hook_map
+    if isinstance(class_name, str) and class_name in _ayu_hook_map.ABSENT_CLASSES:
+        from android_utils import log
+        log(f"Error finding class '{class_name}': java.lang.ClassNotFoundException")
+        return None
     return jclass(class_name)
 
 

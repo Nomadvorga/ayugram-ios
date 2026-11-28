@@ -114,8 +114,15 @@ class NativePluginRouteTests(unittest.TestCase):
         app = (INTEGRATION / "AyuPluginApplicationBridge.swift").read_text() + (INTEGRATION / "AyuPluginTheme.swift").read_text()
         for text in ['"get_messages_controller":', "org.telegram.messenger.MessagesController",
                      "org.telegram.tgnet.TLRPC$Chat", "org.telegram.ui.ActionBar.Theme",
-                     "android.util.TypedValue", "org.telegram.ui.Components.BulletinFactory"]:
+                     "org.telegram.ui.Components.BulletinFactory"]:
             self.assertIn(text, app)
+        # TypedValue and DisplayMetrics are the SDK's own classes, fed by the one unit model (``window.metrics``):
+        # the application bridge must not declare a second, pixel-based pair again.
+        for text in ["android.util.TypedValue", "android.util.DisplayMetrics", '"getDisplayMetrics":']:
+            self.assertNotIn(text, app)
+        util = (BRIDGE / "Python/_ayu_javalib/android_util.py").read_text()
+        for text in ['"android.util.TypedValue": TypedValue', '"android.util.DisplayMetrics": DisplayMetrics']:
+            self.assertIn(text, util)
         # Original send hook is dispatched; the native Group Mentions rewrite is not.
         controller = (ROOT / "submodules/TelegramUI/Sources/ChatController.swift").read_text()
         self.assertIn("AyuPluginTelegramAdapter.shared.hasSendMessageHooks", controller)

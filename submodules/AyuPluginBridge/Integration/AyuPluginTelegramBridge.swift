@@ -24,7 +24,15 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         public var hookConstructors = 4096
         public var sendHooksPerGeneration = 16
         public var pendingHookEvents = 256
+        /// How long one plugin may take to answer a request, update, link, reaction or copy hook.
         public var hookAnswerTimeout: TimeInterval = 2
+        /// How long one plugin's `on_send_message_hook` may take. Android runs that hook
+        /// synchronously and the send waits for it, so plugins fetch a rate or a page inside
+        /// it and then rewrite the text; the message is held that long here too. Blocking I/O
+        /// is what fills this time: Python code that spins instead fails its CPU budget in a
+        /// quarter of a second (`Runtime.budget`), which ends the wait at once. When the time
+        /// is up the message goes out as the earlier plugins left it, never dropped.
+        public var sendHookAnswerTimeout: TimeInterval = 30
         public var stateReadTimeout: TimeInterval = 5
         public init() {}
     }
@@ -50,6 +58,8 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let hooksSet = "telegram.hooks.set"
         static let hooksSendMessage = "telegram.hooks.send_message"
         static let hooksURLOpen = "hooks.url_open"
+        static let hooksReactionSend = "hooks.reaction_send"
+        static let hooksMessageCopy = "hooks.message_copy"
         static let sendMessage = "telegram.send_message"
         static let editMessage = "telegram.edit_message"
         static let peer = "telegram.peer"
@@ -60,8 +70,10 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let filesPath = "telegram.files.path"
         static let filesLoad = "telegram.files.load"
         static let player = "telegram.player"
-        static let served: Set<String> = [request, requestCancel, connection, hooksSet, hooksSendMessage, hooksURLOpen, sendMessage,
-            editMessage, peer, messages, dialogs, screen, navigationOpen, filesPath, filesLoad, player]
+        /// Hook points of `Python/_ayu_xposed.py`: outside the `telegram.` namespace, routed here by name.
+        static let hookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union([hooksURLOpen, hooksReactionSend, hooksMessageCopy])
+        static let served: Set<String> = hookPoints.union([request, requestCancel, connection, hooksSet, hooksSendMessage, sendMessage,
+            editMessage, peer, messages, dialogs, screen, navigationOpen, filesPath, filesLoad, player])
     }
 
     struct Request {
@@ -87,7 +99,8 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         var committed: Bool
     }
 
-    struct URLHook {
+    /// A generation's one dispatcher for a hook point the app raises.
+    struct PointHook {
         let priority: Int32
         let callbackID: String
     }
@@ -98,8 +111,26 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         var nextRequestID: Int32 = 1
         var hooks: HookSet?
         var sendHooks: [String: SendHook] = [:]
-        var urlHook: URLHook?
+        var urlHook: PointHook?
+        var reactionHook: PointHook?
+        var copyHook: PointHook?
+        var overrides: Set<AyuPluginStaticOverride> = []
     }
+
+    /// The chat an outgoing message belongs to; its messages leave in the order they came.
+    struct SendLane: Hashable {
+        let account: Int64
+        let peer: Int64
+    }
+
+    /// An outgoing message between `interceptSendMessage` and its completion. `release` is
+    /// set, under `lock`, once its hooks are done and it waits for the messages before it.
+    final class SendTicket: @unchecked Sendable {
+        var release: (@Sendable () -> Void)?
+    }
+
+    /// Runs `work` after `delay` seconds. Tests replace it to move hook deadlines by hand.
+    typealias HookTimer = @Sendable (_ delay: TimeInterval, _ work: @escaping @Sendable () -> Void) -> Void
 
     final class AnswerBox: @unchecked Sendable {
         let owner: String
@@ -137,6 +168,8 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
     let queue = DispatchQueue(label: "AyuPluginBridge.telegram")
     var owners: [String: Owner] = [:]
     var pendingAnswers: [UUID: AnswerBox] = [:]
+    var sendLanes: [SendLane: [SendTicket]] = [:]
+    var hookTimer: HookTimer?
     var activeChains = 0
     var sendHookOrder: UInt64 = 0
     var publishedFilter = AyuPluginTelegramHookFilter()
@@ -165,6 +198,11 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
 
     public func setAnswerInvoker(_ invoker: AnswerInvoker?) {
         self.lock.lock(); self.invoker = invoker; self.lock.unlock()
+    }
+
+    /// Tests only: nil restores the bridge's own clock.
+    func setHookTimer(_ timer: HookTimer?) {
+        self.lock.lock(); self.hookTimer = timer; self.lock.unlock()
     }
 
     func setEnvironment(_ environment: Environment?) {
@@ -221,7 +259,13 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         case Operation.hooksSendMessage:
             return try self.prepareSendHook(owner: pluginID, arguments: arguments, context: context)
         case Operation.hooksURLOpen:
-            return try self.prepareURLOpenHook(owner: pluginID, arguments: arguments, context: context)
+            return try self.preparePointHook(\.urlHook, owner: pluginID, arguments: arguments, context: context)
+        case Operation.hooksReactionSend:
+            return try self.preparePointHook(\.reactionHook, owner: pluginID, arguments: arguments, context: context)
+        case Operation.hooksMessageCopy:
+            return try self.preparePointHook(\.copyHook, owner: pluginID, arguments: arguments, context: context)
+        case _ where AyuPluginStaticOverride(rawValue: operation) != nil:
+            return try self.prepareOverride(AyuPluginStaticOverride(rawValue: operation)!, owner: pluginID, arguments: arguments)
         case Operation.sendMessage:
             try Self.closed(arguments, required: ["account", "params"])
             let account = try Self.account(arguments["account"], environment: environment)
@@ -267,6 +311,10 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         case Operation.navigationOpen:
             let target = try Self.navigationTarget(arguments)
             let account = try Self.account(arguments["account"], environment: environment)
+            // The chat or profile is pushed in Telegram's own navigation, below the plugin manager's modal screens.
+            // Android pushes the new fragment over a plugin's settings; here the settings close, so that it is seen.
+            // Queued, never waited for: main may itself be waiting for this worker.
+            DispatchQueue.main.async { _ = AyuPluginScreenNavigationController.closeAll(animated: true) }
             let _: Void = try self.wait(operation) { backend.navigate(account: account, target: target, completion: $0) }
             return AyuBridgeProviderResult(.value(.null))
         case Operation.filesPath:

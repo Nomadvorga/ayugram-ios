@@ -1043,4 +1043,254 @@ final class AyuPluginEndToEndTelegramTests: XCTestCase {
         let after = await open("https://music.example/track/1")
         XCTAssertEqual(after, "https://music.example/track/1")
     }
+
+    func testSendReactionHooksSeeAndroidsArgumentsAndRewriteTheBigFlag() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = self.bind(stack)
+        defer { self.unbind(stack) }
+        // The shape of a "big reactions" plugin: one hook object on every overload, the flag forced when a reaction is added.
+        let source = AyuEndToEnd.source(id: "e2e_tg_reaction_send", """
+        from base_plugin import BasePlugin, MethodHook
+        from hook_utils import find_class
+        \(AyuEndToEnd.recorder)
+
+
+        class ForceBig(MethodHook):
+            def __init__(self, plugin):
+                self.plugin = plugin
+
+            def before_hooked_method(self, param):
+                args = param.args
+                self.plugin.note(len(args), args[0], args[1], args[2], args[3], args[4], args[5])
+                if len(args) >= 5 and args[2] is not None:
+                    args[3] = True
+
+
+        class ReactionPlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                self.seen = 0
+                helper = find_class("org.telegram.messenger.SendMessagesHelper")
+                self.unhooks = self.hook_all_methods(helper, "sendReaction", ForceBig(self)) or []
+                self.record("hooks", lambda: len(self.unhooks))
+
+            def note(self, count, message, chosen, added, big, recent, fragment):
+                self.seen += 1
+                self.record("seen:%d" % self.seen, lambda: "%d|%d|%d|%s|%s|%s|%s|%s" % (
+                    count, message.getId(), message.getDialogId(),
+                    ",".join(item.emojicon or str(item.documentId) for item in chosen),
+                    None if added is None else added.toTLReaction().emoticon, big, recent, type(fragment).__name__))
+        """)
+        let preview = try await stack.preview(source)
+        XCTAssertEqual(preview.plugin.blockers, [], "the path has no static blocker")
+        let bridge = AyuPluginTelegramBridge.shared
+        // messages.message#7600b9d3 id 7 in the chat with user 42, "hello" (layer 233).
+        let message = Data([0xd3, 0xb9, 0x00, 0x76, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0x22, 0x17, 0x51, 0x59, 0x2a, 0, 0, 0, 0, 0, 0, 0,
+                            0x00, 0xf1, 0x53, 0x65, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0, 0])
+        func send(added: AyuPluginTelegramHookedReaction.Reaction?, big: Bool) async -> Bool {
+            let reaction = AyuPluginTelegramHookedReaction(message: message, reactions: [.emoji("👍"), .customEmoji(5)], added: added, isBig: big, addToRecent: true)
+            return await withCheckedContinuation { continuation in
+                bridge.interceptSendReaction(account: 0, reaction: reaction) { continuation.resume(returning: $0) }
+            }
+        }
+        XCTAssertFalse(bridge.hasReactionSendHooks)
+        let id = try await stack.start(source)
+        let hooks = await stack.waitForStored(id, "hooks")
+        XCTAssertEqual(hooks, .integer(1), "\(hooks)")
+        XCTAssertTrue(bridge.hasReactionSendHooks)
+
+        let forced = await send(added: .emoji("👍"), big: false)
+        XCTAssertTrue(forced, "an added reaction is sent big")
+        let first = await stack.waitForStored(id, "seen:1")
+        XCTAssertEqual(first, .string("7|7|42|👍,5|👍|False|True|ChatActivity"), "\(first)")
+        let removal = await send(added: nil, big: false)
+        XCTAssertFalse(removal, "a removal keeps the flag the app chose")
+        let second = await stack.waitForStored(id, "seen:2")
+        XCTAssertEqual(second, .string("7|7|42|👍,5|None|False|True|ChatActivity"), "\(second)")
+
+        await stack.remove(id)
+        XCTAssertFalse(bridge.hasReactionSendHooks, "A removed plugin is no longer asked")
+        let after = await send(added: .emoji("👍"), big: false)
+        XCTAssertFalse(after)
+    }
+
+    func testGetMessageContentHooksRewriteTheTextTheAppCopies() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = self.bind(stack)
+        defer { self.unbind(stack) }
+        // The shape of a "copy with the date" plugin: an after hook that reads the message and prefixes the result.
+        let source = AyuEndToEnd.source(id: "e2e_tg_message_copy", """
+        from datetime import datetime, timezone
+        from base_plugin import BasePlugin, MethodHook
+        from hook_utils import find_class
+        \(AyuEndToEnd.recorder)
+
+
+        class StampHook(MethodHook):
+            def __init__(self, plugin):
+                self.plugin = plugin
+
+            def after_hooked_method(self, param):
+                try:
+                    message = param.args[0]
+                    result = param.getResult()
+                    if result is None:
+                        return
+                    owner = getattr(message, "messageOwner", None)
+                    date = getattr(owner, "date", None) if owner else None
+                    if date is None:
+                        return
+                    stamp = datetime.fromtimestamp(int(date), timezone.utc).strftime("%d/%m/%Y %H:%M")
+                    param.setResult(f"[{stamp}] {str(result)}")
+                except Exception as error:
+                    self.plugin.log(f"copy hook failed: {error}")
+
+
+        class CopyPlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                try:
+                    chat = find_class("org.telegram.ui.ChatActivity")
+                    self.record("hooks", lambda: len(self.hook_all_methods(chat, "getMessageContent", StampHook(self)) or []))
+                except Exception as error:
+                    self.record("hooks", lambda: str(error))
+        """)
+        let preview = try await stack.preview(source)
+        XCTAssertEqual(preview.plugin.blockers, [], "the path has no static blocker")
+        let bridge = AyuPluginTelegramBridge.shared
+        // messages.message#7600b9d3 id 7 in the chat with user 42, date 1700000000, "hello" (layer 233).
+        let message = Data([0xd3, 0xb9, 0x00, 0x76, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0x22, 0x17, 0x51, 0x59, 0x2a, 0, 0, 0, 0, 0, 0, 0,
+                            0x00, 0xf1, 0x53, 0x65, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0, 0])
+        func copy(_ text: String) async -> String {
+            await withCheckedContinuation { continuation in
+                bridge.interceptCopyMessage(account: 0, message: message, text: text) { continuation.resume(returning: $0) }
+            }
+        }
+        XCTAssertFalse(bridge.hasMessageCopyHooks)
+        let id = try await stack.start(source)
+        let hooks = await stack.waitForStored(id, "hooks")
+        XCTAssertEqual(hooks, .integer(1), "\(hooks)")
+        XCTAssertTrue(bridge.hasMessageCopyHooks)
+
+        let stamped = await copy("hello")
+        XCTAssertEqual(stamped, "[14/11/2023 22:13] hello")
+        let translated = await copy("привет")
+        XCTAssertEqual(translated, "[14/11/2023 22:13] привет", "the hook sees the text the app is about to copy")
+
+        await stack.remove(id)
+        XCTAssertFalse(bridge.hasMessageCopyHooks, "A removed plugin is no longer asked")
+        let after = await copy("hello")
+        XCTAssertEqual(after, "hello")
+    }
+
+    func testAHookThatOnlySetsAConstantBecomesAHostFlag() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = self.bind(stack)
+        defer { self.unbind(stack) }
+        // The shape of a "switch this tap off" plugin: names through constants, one constant hook on each touch method.
+        let source = AyuEndToEnd.source(id: "e2e_tg_static_override", """
+        from typing import Any, List
+        from base_plugin import BasePlugin, MethodHook
+        from hook_utils import find_class
+        \(AyuEndToEnd.recorder)
+
+        TARGET_CLASS = "org.telegram.ui.Cells.ChatMessageCell"
+        TOUCH_METHODS = ("checkAdminMotionEvent", "checkAdminTouchEvent")
+
+
+        class ForceFalse(MethodHook):
+            def __init__(self, plugin):
+                self.plugin = plugin
+
+            def before_hooked_method(self, param: Any):
+                try:
+                    param.setResult(False)
+                except Exception as error:
+                    self.plugin.log(f"override failed: {error}")
+
+
+        class OverridePlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                self.on_plugin_unload()
+                cell = find_class(TARGET_CLASS)
+                if cell is None:
+                    self.record("hooks", lambda: "missing class")
+                    return
+                for name in TOUCH_METHODS:
+                    unhooks = self.hook_all_methods(cell, name, ForceFalse(self), priority=10000)
+                    if unhooks:
+                        self.unhook_objects.extend(unhooks)
+                self.record("hooks", lambda: len(self.unhook_objects))
+
+            def on_plugin_unload(self):
+                for unhook in list(getattr(self, "unhook_objects", [])):
+                    try:
+                        self.unhook_method(unhook)
+                    except Exception:
+                        pass
+                self.unhook_objects: List[Any] = []
+        """)
+        let preview = try await stack.preview(source)
+        XCTAssertEqual(preview.plugin.blockers, [], "the path has no static blocker")
+        let bridge = AyuPluginTelegramBridge.shared
+        XCTAssertFalse(bridge.hasOverride(.adminRankTap))
+        let id = try await stack.start(source)
+        let hooks = await stack.waitForStored(id, "hooks")
+        XCTAssertEqual(hooks, .integer(2), "\(hooks)")
+        XCTAssertTrue(bridge.hasOverride(.adminRankTap))
+        XCTAssertTrue(bridge.hasOverride(.boostCounterTap))
+
+        await stack.remove(id)
+        XCTAssertFalse(bridge.hasOverride(.adminRankTap), "A removed plugin holds nothing")
+        XCTAssertFalse(bridge.hasOverride(.boostCounterTap))
+    }
+
+    func testConstantHooksIOSAlreadyBehavesLikeAndClassesAndroidLacksLoadWithoutTheHost() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = self.bind(stack)
+        defer { self.unbind(stack) }
+        // Three shapes at once: a reflected method replaced by a constant, a controller switched off by name,
+        // and handlers of a client the emulated Android build is not.
+        let source = AyuEndToEnd.source(id: "e2e_tg_held_on_ios", """
+        from base_plugin import BasePlugin, MethodReplacement
+        from hook_utils import find_class
+        \(AyuEndToEnd.recorder)
+
+        FEED_AD_CONTROLLER_CLASS = "com.exteragram.messenger.feed.ads.FeedAdController"
+        HANDLER_CLASSES = ("com.radolyn.ayugram.AyuInAppHandlers", "com.radolyn.ayugram.utils.AyuInAppHandlers")
+
+
+        class Disable(MethodReplacement):
+            def replace_hooked_method(self, param):
+                return False
+
+
+        class NoOp(MethodReplacement):
+            def replace_hooked_method(self, param):
+                return None
+
+
+        class HeldPlugin(Recorder, BasePlugin):
+            class Edge(MethodReplacement):
+                def replace_hooked_method(self, param):
+                    return True
+
+            def on_plugin_load(self):
+                fragment = find_class("org.telegram.ui.ActionBar.BaseFragment")
+                edge = self.hook_method(fragment.getClass().getMethod("isSupportEdgeToEdge"), self.Edge())
+                ads = self.hook_all_methods(find_class(FEED_AD_CONTROLLER_CLASS), "isEnabled", Disable()) or []
+                handlers = []
+                for name in HANDLER_CLASSES:
+                    clazz = find_class(name)
+                    if clazz is None:
+                        continue
+                    handlers.extend(self.hook_all_methods(clazz, "handleAyu", NoOp(), priority=10000) or [])
+                self.record("hooks", lambda: "%s|%d|%d" % (edge.getHookedMethod().getName(), len(ads), len(handlers)))
+        """)
+        let preview = try await stack.preview(source)
+        XCTAssertEqual(preview.plugin.blockers, [], "the path has no static blocker")
+        let id = try await stack.start(source)
+        let hooks = await stack.waitForStored(id, "hooks")
+        XCTAssertEqual(hooks, .string("isSupportEdgeToEdge|1|0"), "\(hooks)")
+        XCTAssertTrue(AyuPluginStaticOverride.allCases.allSatisfy { !AyuPluginTelegramBridge.shared.hasOverride($0) }, "nothing was asked of the host")
+        await stack.remove(id)
+    }
 }

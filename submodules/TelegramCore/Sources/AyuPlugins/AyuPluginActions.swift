@@ -14,7 +14,27 @@ private func ayuPluginUnknownDialog<T>() -> Signal<T, AyuPluginCoreError> {
 /// Deletes stored cloud messages of a dialog the way the chat screen does. `forEveryone` is
 /// Android's `forAll`; a channel has one copy of each message, so there it is always true.
 /// Completes once the deletion is recorded locally and queued for the server.
+///
+/// `dialogId` 0 is Android's `deleteMessages(..., dialogId = 0, ...)`: `ids` are the account-wide ids of
+/// messages outside channels (private chats, basic groups, Saved Messages), which Android deletes with
+/// `messages.deleteMessages`, a request that names no chat. A stored message is removed from its own chat.
+/// An id that is not stored still reaches the server, as on Android: its removal is queued with the
+/// account's own chat, whose queue sends the same chat-less request.
 public func ayuPluginDeleteMessages(account: Account, dialogId: Int64, ids: [Int32], forEveryone: Bool) -> Signal<Never, AyuPluginCoreError> {
+    if dialogId == 0 {
+        let ownPeerId = account.peerId
+        return account.postbox.transaction { transaction -> [MessageId] in
+            let stored = transaction.messageIdsForGlobalIds(ids)
+            let known = Set(stored.map { $0.id })
+            return stored + ids.filter { !known.contains($0) }.map { MessageId(peerId: ownPeerId, namespace: Namespaces.Message.Cloud, id: $0) }
+        }
+        |> castError(AyuPluginCoreError.self)
+        |> mapToSignal { messageIds -> Signal<Never, AyuPluginCoreError> in
+            return TelegramEngine(account: account).messages.deleteMessagesInteractively(messageIds: messageIds, type: forEveryone ? .forEveryone : .forLocalPeer)
+            |> castError(AyuPluginCoreError.self)
+            |> ignoreValues
+        }
+    }
     return account.postbox.transaction { transaction -> PeerId? in
         return ayuPluginCachedPeer(transaction: transaction, dialogId: dialogId)?.id
     }
@@ -173,5 +193,86 @@ public func ayuPluginLoadFullPeer(account: Account, isUser: Bool, id: Int64) -> 
         }
         let _ = _internal_fetchAndUpdateCachedPeerData(accountPeerId: accountPeerId, peerId: peerId, network: network, postbox: postbox).start()
         return .complete()
+    }
+}
+
+/// Brings the account's installed sticker sets of one kind (Android's `TYPE_IMAGE` 0,
+/// `TYPE_MASK` 1 or `TYPE_EMOJIPACKS` 5) up to date with the server: the synchronization the
+/// app queues when the server says the sets changed. It compares hashes, so it changes nothing
+/// when the stored sets are current. Completes once the synchronization is queued.
+public func ayuPluginSynchronizeStickerSets(account: Account, type: Int32) -> Signal<Never, AyuPluginCoreError> {
+    let namespace: SynchronizeInstalledStickerPacksOperationNamespace
+    switch type {
+    case 0: namespace = .stickers
+    case 1: namespace = .masks
+    case 5: namespace = .emoji
+    default: return .fail(.invalidArguments("type must be 0, 1 or 5"))
+    }
+    return account.postbox.transaction { transaction -> Void in
+        addSynchronizeInstalledStickerPacksOperation(transaction: transaction, namespace: namespace, content: .sync, noDelay: false)
+    }
+    |> castError(AyuPluginCoreError.self)
+    |> ignoreValues
+}
+
+/// Whether the shared media player plays the file as music; the rule of its playlist item
+/// (`MessageMediaPlaylistItem.playbackData`): the first audio or video attribute decides, then
+/// an `audio/` MIME type, then a `.wav` or `.opus` name.
+private func ayuPluginPlaysAsMusic(_ file: TelegramMediaFile) -> Bool {
+    for attribute in file.attributes {
+        switch attribute {
+        case let .Audio(isVoice, _, _, _, _):
+            return !isVoice
+        case .Video:
+            return false
+        default:
+            break
+        }
+    }
+    if file.mimeType.hasPrefix("audio/") {
+        return true
+    }
+    if let fileName = file.fileName {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        return ext == "wav" || ext == "opus"
+    }
+    return false
+}
+
+/// The messages of a plugin's playlist as the shared media player takes them, in the order
+/// given. Each is a boxed cloud `Message` whose file the player plays as music; it is rendered
+/// from the object itself (a search result need not be stored), with the peers the account has
+/// cached.
+public func ayuPluginPlaylistMessages(account: Account, messages: [Data]) -> Signal<[Message], AyuPluginCoreError> {
+    var parsed: [(MessageId, StoreMessage)] = []
+    for data in messages {
+        guard ayuPluginConstructorId(data) != nil, let object = Api.parse(Buffer(data: data)) as? Api.Message,
+              let message = StoreMessage(apiMessage: object, accountPeerId: account.peerId, peerIsForum: false),
+              case let .Id(id) = message.id, id.namespace == Namespaces.Message.Cloud else {
+            return .fail(.invalidArguments("messages must hold Message objects of layer \(ayuPluginApiLayer)"))
+        }
+        guard let file = message.media.first(where: { $0 is TelegramMediaFile }) as? TelegramMediaFile, ayuPluginPlaysAsMusic(file) else {
+            return .fail(.invalidArguments("messages must hold music messages"))
+        }
+        parsed.append((id, message))
+    }
+    guard Set(parsed.map { $0.0 }).count == parsed.count else {
+        return .fail(.invalidArguments("messages must not repeat a message"))
+    }
+    return account.postbox.transaction { transaction -> [Message] in
+        var peers: [PeerId: Peer] = [:]
+        for (id, message) in parsed {
+            for peerId in [id.peerId, message.authorId].compactMap({ $0 }) where peers[peerId] == nil {
+                peers[peerId] = transaction.getPeer(peerId)
+            }
+        }
+        return parsed.compactMap { locallyRenderedMessage(message: $0.1, peers: peers) }
+    }
+    |> castError(AyuPluginCoreError.self)
+    |> mapToSignal { rendered -> Signal<[Message], AyuPluginCoreError> in
+        guard rendered.count == parsed.count else {
+            return .fail(.invalidArguments("messages could not be read"))
+        }
+        return .single(rendered)
     }
 }

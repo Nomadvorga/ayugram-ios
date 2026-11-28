@@ -485,6 +485,7 @@ def analyze(package):
     # method name counts as its own when any of its modules defines a function of that name.
     references, called, defined, fields = set(), set(), set(), set()
     conditions, dynamic_conditions = set(), False
+    filter_conditions, dynamic_filters = set(), False
     environment = {"settings", "refmap", "metainfo", "import_module"}
     if package.assets:
         environment.add("assets")
@@ -529,6 +530,9 @@ def analyze(package):
         found, computed = _ayu_mvel.static_conditions(tree)
         conditions.update(found)
         dynamic_conditions = dynamic_conditions or bool(computed)
+        found, computed = _ayu_mvel.static_filter_conditions(tree)
+        filter_conditions.update(found)
+        dynamic_filters = dynamic_filters or bool(computed)
         defined.update(node.name for node in ast.walk(tree)
                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
     if package.main.endswith(".pyc") or package.bytecode_files():
@@ -543,6 +547,8 @@ def analyze(package):
         warnings.append("DYNAMIC_CLASSES: computed native classes are checked only at runtime")
     if dynamic_conditions:
         warnings.append("DYNAMIC_MENU_CONDITIONS: computed menu conditions are checked only at runtime")
+    if dynamic_filters:
+        warnings.append("DYNAMIC_HOOK_CONDITIONS: computed hook filter conditions are checked only at runtime")
     if any(name.rsplit(".", 1)[-1] in ("dex", "dexan", "so", "jar", "apk") or name.endswith(".dex.gz")
            for name in package.files):
         warnings.append("NATIVE_PAYLOAD: Android binaries in the package cannot be loaded")
@@ -560,6 +566,7 @@ def analyze(package):
         "sdk_requirements": _ayu_operations.requirements(sorted(references), sorted(called - defined),
                                                          field_reads=sorted(fields)),
         "package_findings": findings, "menu_conditions": sorted(conditions),
+        "hook_filter_conditions": sorted(filter_conditions),
     }
     try:
         json.dumps(report, allow_nan=False)
@@ -597,6 +604,9 @@ def _blockers(runtime, report, capabilities):
     for finding in _ayu_operations.missing(report["sdk_requirements"], capabilities["operations"]):
         block("OPERATION", finding)
     for code, detail in _ayu_mvel.preflight(report["menu_conditions"], capabilities):
+        if {"code": code, "detail": detail} not in blockers:
+            block(code, detail)
+    for code, detail in _ayu_mvel.preflight_filters(report["hook_filter_conditions"], capabilities):
         if {"code": code, "detail": detail} not in blockers:
             block(code, detail)
     for finding in report["package_findings"]:

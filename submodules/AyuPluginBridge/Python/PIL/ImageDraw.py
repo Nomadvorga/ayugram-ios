@@ -260,7 +260,7 @@ class ImageDraw:
         ink = self._getink(fill)[0]
         if ink is None or text == "":
             return None
-        dx, dy = font._anchor(text, anchor, stroke_width)
+        dx, dy = font._anchor(text, anchor)
         command = {"op": "text", "text": text, "font": font._id(), "origin": [float(xy[0] + dx), float(xy[1] + dy)], "fill": ink}
         if stroke_width:
             command["stroke_width"] = float(stroke_width)

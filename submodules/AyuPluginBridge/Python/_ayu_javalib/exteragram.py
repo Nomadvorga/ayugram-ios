@@ -233,7 +233,19 @@ class PluginSettingsActivity(_Java):
         PluginsController.openPluginSettings(self._plugin, self._target)
 
 
+class FeedAdController(messenger._l.Object):
+    """``feed.ads.FeedAdController``: a name for hook targets only (``_ayu_xposed``); the iOS feed has no promotional posts."""
+
+    def __init__(self, *args):
+        raise _unsupported("FeedAdController is not modelled: the iOS feed inserts no promotional posts")
+
+    @staticmethod
+    def __ayu_constructs__(arguments):
+        return False
+
+
 CLASSES = {
+    "com.exteragram.messenger.feed.ads.FeedAdController": FeedAdController,
     PACKAGE + "PluginsConstants": PluginsConstants,
     PACKAGE + "Plugin": Plugin,
     PACKAGE + "PluginsController": PluginsController,

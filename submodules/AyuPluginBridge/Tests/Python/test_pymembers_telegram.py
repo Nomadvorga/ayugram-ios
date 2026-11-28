@@ -66,18 +66,18 @@ class AndroidUtilitiesTests(HostCase):
         with bridge.runtime.context(scope):
             self.assertEqual(utilities.density, 2.75)
 
-    def test_display_size_is_the_screen_in_the_unit_of_dp(self):
-        scope, utilities = self.utilities(scale=3.0, pixels=(1206, 2622))
+    def test_display_size_is_the_window_in_the_unit_of_views(self):
+        # Points at a density of 1, whatever the physical scale of the screen is: the host never states it.
+        scope, utilities = self.utilities(window=(402, 874), insets=(0, 62, 0, 34))
         with bridge.runtime.context(scope):
             size = utilities.displaySize
             self.assertIs(type(size), android_graphics.Point)
-            self.assertEqual((size.x, size.y), (402, 874))
+            # Without the home indicator's strip, as ``Display.getSize``.
+            self.assertEqual((size.x, size.y), (402, 840))
             self.assertIsNot(size, utilities.displaySize)
-        bridge.unload_plugin("sample")
-        scope, utilities = self.utilities(scale=2.0, pixels=(750, 1335), density=2.0)
-        with bridge.runtime.context(scope):
-            # ceil(screenWidthDp * density), as Android keeps it.
-            self.assertEqual((utilities.displaySize.x, utilities.displaySize.y), (750, 1335))
+            metrics = utilities.displayMetrics
+            self.assertIs(type(metrics), javalib.local_class(METRICS))
+            self.assertEqual((metrics.widthPixels, metrics.heightPixels, metrics.density, metrics.densityDpi), (402, 840, 1.0, 160))
 
     def test_invalid_host_answers_are_protocol_errors(self):
         scope, utilities = self.utilities()
@@ -87,23 +87,32 @@ class AndroidUtilitiesTests(HostCase):
                 with self.subTest(value=value), self.assertRaises(bridge.ProtocolError):
                     utilities.density
             self.script[UTILITIES]["dpf2"] = lambda target, args: args[0]
-            for field, value in (("density", 0), ("widthPixels", 0), ("heightPixels", 1.5), ("density", "3")):
-                saved = self.script[METRICS][field]
-                self.script[METRICS][field] = value
+            for field, value in (("density", 0), ("width", -1), ("height", 1.5), ("density", "3"), ("font_scale", 0),
+                                 ("font_scale", None), ("insets", [0, 0, 0])):
+                saved = self.window[field]
+                self.window[field] = value
                 with self.subTest(field=field, value=value), self.assertRaises(bridge.ProtocolError):
                     utilities.displaySize
-                self.script[METRICS][field] = saved
+                self.window[field] = saved
+            del self.window["density"]
+            with self.assertRaises(bridge.ProtocolError):
+                utilities.displayMetrics
 
     def test_display_size_fails_when_the_host_has_no_screen(self):
         scope, utilities = self.utilities()
+        self.window = None
+        with bridge.runtime.context(scope):
+            for name in ("displaySize", "displayMetrics"):
+                with self.subTest(name), self.assertRaises(bridge.BridgeError) as caught:
+                    getattr(utilities, name)
+                self.assertEqual(caught.exception.code, "screen_unavailable")
 
-        def unavailable(target, args):
-            raise bridge.BridgeError("screen_unavailable", "No visible display context")
-
-        self.script[CONTEXT]["getResources"] = unavailable
-        with bridge.runtime.context(scope), self.assertRaises(bridge.BridgeError) as caught:
-            utilities.displaySize
-        self.assertEqual(caught.exception.code, "screen_unavailable")
+    def test_a_host_without_window_metrics_does_not_get_the_display_fields(self):
+        scope, utilities = self.utilities()
+        self.operations(remove=["window.metrics"])
+        body = ("    def on_plugin_load(self):\n"
+                "        width = AndroidUtilities.displaySize.x\n")
+        self.assertEqual(self.blockers(self.IMPORTS, body), [("MEMBER", "org.telegram.messenger.AndroidUtilities.displaySize")])
 
     def test_typeface_names_and_cache_directory(self):
         scope, utilities = self.utilities()

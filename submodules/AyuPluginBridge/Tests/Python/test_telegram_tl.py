@@ -246,6 +246,57 @@ class WireTests(unittest.TestCase):
         with self.assertRaises(tl.TLParseException):
             tl.SerializedData(b"").readInt32(True)
 
+    def test_file_bytes_are_a_native_byte_buffer_as_on_android(self):
+        """Android declares these eight TL ``bytes`` fields as ``NativeByteBuffer``, not ``byte[]``."""
+        payload = bytes(range(250, 256)) + bytes(range(300 % 256, 60))
+        file = R.TL_upload_file()
+        self.assertIsNone(file.bytes)
+        file.type, file.mtime, file.bytes = R.TL_storage_fileJpeg(), 7, payload
+        received = tl.decode(tl.encode(file))
+        self.assertIsInstance(received.bytes, tl.NativeByteBuffer)
+        self.assertEqual((received.bytes.position(), received.bytes.limit(), received.bytes.capacity()), (0, len(payload), len(payload)))
+        buffer = received.bytes.buffer
+        self.assertIs(buffer, received.bytes.buffer)
+        self.assertIsInstance(buffer, _ayu_javalib.local_classes()["java.nio.ByteBuffer"])
+        self.assertTrue(buffer.isDirect())
+        self.assertFalse(buffer.hasArray())
+        self.assertEqual(buffer.order().toString(), "LITTLE_ENDIAN")
+        # The loop a plugin runs over Android's buffer: signed bytes, one at a time.
+        buffer.rewind()
+        length = buffer.remaining()
+        first = buffer.get()
+        self.assertEqual((length, first), (len(payload), -6))
+        self.assertEqual(bytes([first & 0xFF] + [buffer.get() & 0xFF for _ in range(length - 1)]), payload)
+        # One position and limit, as on Android where NativeByteBuffer delegates to its buffer.
+        self.assertEqual((received.bytes.position(), received.bytes.remaining(), buffer.hasRemaining()), (length, 0, False))
+        with self.assertRaises(Exception) as raised:
+            buffer.get()
+        self.assertEqual(type(raised.exception).__name__, "BufferUnderflowException")
+        self.assertEqual((buffer.get(0), buffer.get(1), buffer.position()), (-6, -5, length), "an absolute read moves nothing")
+        received.bytes.position(2)
+        self.assertEqual((buffer.position(), buffer.get(), received.bytes.position()), (2, -4, 3))
+        buffer.limit(4)
+        self.assertEqual((received.bytes.limit(), received.bytes.remaining()), (4, 1))
+        buffer.clear()
+        self.assertEqual(buffer.getInt(), int.from_bytes(payload[:4], "little", signed=True))
+        self.assertEqual(received.bytes.readInt32(True), int.from_bytes(payload[4:8], "little", signed=True))
+        with self.assertRaises(Exception) as raised:
+            buffer.array()
+        self.assertEqual(type(raised.exception).__name__, "UnsupportedOperationException")
+        # Written back whole, from the start to the limit, whatever the position was.
+        self.assertEqual(tl.encode(received), tl.encode(file))
+        self.assertEqual(received.bytes.position(), len(payload))
+        self.assertIsNone(tl.NativeByteBuffer(True).buffer)
+        for name, field in (("TL_upload_webFile", "bytes"), ("TL_upload_cdnFile", "bytes"), ("TL_upload_saveFilePart", "bytes"),
+                            ("TL_upload_saveBigFilePart", "bytes"), ("TL_messages_sendEncrypted", "data"),
+                            ("TL_messages_sendEncryptedFile", "data"), ("TL_messages_sendEncryptedService", "data")):
+            self.assertIn(field, tl._plan(getattr(R, name)).buffers, name)
+        # A byte[] field stays bytes.
+        self.assertEqual(tl._plan(R.TL_document).buffers, frozenset())
+        photo = R.TL_photo()
+        photo.file_reference = b"\x01\x02"
+        self.assertEqual(photo.file_reference, b"\x01\x02")
+
     def test_byte_fields_accept_java_style_arrays(self):
         document = R.TL_document()
         document.file_reference, document.mime_type = [-1, 0, 127], "a/b"

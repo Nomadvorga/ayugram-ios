@@ -72,7 +72,7 @@ class ValueTests(DirectCase):
             "java.lang.Thread", "java.util.Timer", "java.util.concurrent.ThreadPoolExecutor",
             "java.util.concurrent.ScheduledThreadPoolExecutor", "java.util.concurrent.Executors",
             "android.os.Looper", "android.os.Handler", "android.os.HandlerThread", "android.os.CountDownTimer",
-            "android.os.AsyncTask", "org.telegram.messenger.DispatchQueue"})
+            "android.os.AsyncTask", "org.telegram.messenger.DispatchQueue", "android.animation.ObjectAnimator"})
         self.assertEqual(_ayu_javalib.local_class_names([]) & gated, set())
 
     def test_unimplemented_members_are_explicit_and_look_missing(self):

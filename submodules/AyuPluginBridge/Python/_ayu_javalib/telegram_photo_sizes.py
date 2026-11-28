@@ -111,5 +111,8 @@ def generate(tlrpc, path, directory, current_time):
     if not sizes:
         return None
     photo = tlrpc.TL_photo()
-    photo.date, photo.sizes, photo.file_reference = current_time(), sizes, b""
+    photo.date, photo.file_reference = current_time(), b""
+    # ``sizes`` stays the ArrayList the photo was constructed with, as on Android (``sizes.size()``, ``get(0)``).
+    for size in sizes:
+        photo.sizes.add(size)
     return photo

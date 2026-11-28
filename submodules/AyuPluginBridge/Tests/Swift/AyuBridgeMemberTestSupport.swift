@@ -11,10 +11,12 @@ final class AyuMemberTestHost {
     let callbacks = AyuTestBox<[(id: String, arguments: [AyuBridgeValue])]>([])
     private var container: UIView?
 
-    init(provider: AyuPluginHostProvider = AyuUnsupportedPluginHostProvider(), registry: AyuBridgeClassRegistry = .standard) async throws {
+    /// `delivery` takes the callbacks instead of `callbacks`, for a test that decides when each one completes.
+    init(provider: AyuPluginHostProvider = AyuUnsupportedPluginHostProvider(), registry: AyuBridgeClassRegistry = .standard,
+         delivery: AyuPluginNativeHost.DeliverySink? = nil) async throws {
         let callbacks = self.callbacks
         self.host = AyuPluginNativeHost(defaults: UserDefaults(suiteName: "AyuBridgeMemberTests." + UUID().uuidString)!, provider: provider,
-            classRegistry: registry, trustedOwner: { "alpha" }, callback: { _, id, arguments in callbacks.update { $0.append((id, arguments)) } })
+            classRegistry: registry, trustedOwner: { "alpha" }, callback: { _, id, arguments in callbacks.update { $0.append((id, arguments)) } }, delivery: delivery)
         ayuExpect(try await self.call("plugin.authorize", ["metadata": .object(["id": .string("alpha")]), "classes": .array([]),
                                                                "requirements": .array([]), "imports": .array([])]), .bool(true))
         ayuExpect(try await self.call("plugin.activate", ["metadata": .object(["id": .string("alpha")]), "generation": .string("g1")]), .null)

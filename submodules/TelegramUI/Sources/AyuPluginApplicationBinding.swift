@@ -35,8 +35,12 @@ import UIKit
         self.sharedContext = sharedContext; self.bridge = bridge; self.root = root
         AyuTelegramPluginApplicationBinding.current = self
         AyuPluginTelegramAdapter.shared.bind(describesScreen: true, routesSendHook: true, routesURLOpen: true)
+        // Hook points gated in this module: the message menu's Copy (`ayuPluginStoreCopiedMessageText`) and the
+        // taps on a sender's rank and boost badges (`ChatControllerImpl`'s `openRankInfo` and `openGroupBoostInfo`).
+        AyuPluginTelegramAdapter.shared.setRoutedHookPoints(["hooks.message_copy", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap"])
         self.installPluginNavigator()
         self.installPluginPlayer()
+        self.installPluginPlaylist()
         bridge.bindScreen(screen: { [weak self] in self?.screen() }, presenter: { [weak self] in self?.visibleController()?.1 }, presentAlert: { [weak sharedContext] alert in
             sharedContext?.mainWindow?.presentNative(alert)
         }, openURL: { [weak self] screen, url in
@@ -105,7 +109,8 @@ import UIKit
                 let id = info.account.id
                 guard let slot = self.slots[id], let identity = self.identities[id], case let .user(user) = info.peer else { continue }
                 self.accountSnapshots[id] = AyuPluginAccountSnapshot(index: slot, identity: identity,
-                    userID: user.id.id._internalGetInt64Value(), firstName: user.firstName ?? "", lastName: user.lastName, username: user.username)
+                    userID: user.id.id._internalGetInt64Value(), firstName: user.firstName ?? "", lastName: user.lastName, username: user.username,
+                    isPremium: user.isPremium)
             }
             self.publishAccounts()
         }))
@@ -177,6 +182,29 @@ import UIKit
                         return
                     }
                     self.performPluginPlayerAction(action, mediaManager: mediaManager, completion: completion)
+                }
+            }
+        }
+    }
+
+    /// `telegram.action.set_playlist`: the shared media player starts `messages[index]` with the
+    /// messages as its playlist, the way a list of found files plays one of its tracks. The
+    /// player walks the list forwards for "next" in its default order.
+    private func installPluginPlaylist() {
+        AyuPluginTelegramAdapter.shared.setPlaylistStarter { [weak self] account, messages, index, completion in
+            let accountID = account.id
+            Queue.mainQueue().async {
+                MainActor.assumeIsolated {
+                    guard let self, let mediaManager = self.sharedContext?.mediaManager, let context = self.accountContexts[accountID],
+                          messages.indices.contains(index) else {
+                        completion(.failure(.accountUnavailable))
+                        return
+                    }
+                    let location: PeerMessagesPlaylistLocation = .custom(messages: .single((messages, Int32(messages.count), false)), canReorder: false,
+                                                                         at: messages[index].id, loadMore: nil, hidePanel: false)
+                    mediaManager.setPlaylist((context, PeerMessagesMediaPlaylist(context: context, location: location, chatLocationContextHolder: nil)),
+                                             type: .music, control: .playback(.play))
+                    completion(.success(()))
                 }
             }
         }
@@ -393,7 +421,10 @@ import UIKit
         var controller: UIViewController? = root
         if let navigation = controller as? NavigationController { controller = navigation.topViewController }
         if let tab = controller as? TabBarControllerImpl { controller = tab.currentController }
-        guard let controller, controller.viewIfLoaded?.window != nil, controller.presentedViewController == nil else { return nil }
+        // A dialog a plugin shows through the bridge does not take the screen away from plugins: as on
+        // Android, the activity below a plugin's Dialog is still the plugin's activity.
+        guard let controller, controller.viewIfLoaded?.window != nil,
+              controller.presentedViewController == nil || AyuPluginApplicationBridge.isBridgeDialog(controller.presentedViewController) else { return nil }
         if let chat = controller as? ChatControllerImpl, chat.context.account.id != id { return nil }
         return (slot, controller)
     }

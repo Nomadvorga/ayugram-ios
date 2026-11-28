@@ -212,7 +212,19 @@ public struct AyuPluginBridgeLimits: Sendable {
     /// Arguments of a callback sent with an overflow substitute (a request response): a 4 MiB TL
     /// value as base64. With its envelope it stays inside the 6,000,000 characters the SDK reads.
     public var guaranteedCallbackBytes = 5_900_000
-    public var objectsPerPlugin = 256
+    /// Host objects of one plugin that are alive: held by its Python side or by something the host shows or
+    /// will call. What the plugin dropped and nothing else holds is freed (`objects.sync`), so this bounds a
+    /// plugin's working set, not what it ever created. An object without a view is a table entry of well under
+    /// 1 KiB (adapter state has its own byte quota, `adapterStateBytesPerPlugin`); 8,192 holds a 32x32 grid of
+    /// cells with their layout parameters and listeners (about 3,300 objects) twice over.
+    public var objectsPerPlugin = 8192
+    /// Of those, views: each is a UIKit view on main, and a layout pass visits all that are on screen. A `Button`
+    /// with its label, table entry and listener takes about 14 KiB of heap (`AyuBridgeLifetimeTests` prints it),
+    /// a plain view a fraction of that. 2,048 is a 32x32 grid (1,100 views) or a list of a few hundred rows, and
+    /// at most about 30 MiB.
+    public var viewsPerPlugin: Int { min(self.objectsPerPlugin, 2048) }
+    /// Direct children of one view group.
+    public var childrenPerView: Int { min(self.objectsPerPlugin, 1024) }
     public var adapterStateBytesPerPlugin = 1_048_576
     public var commandsPerTransaction = 256
     public var arrayElementsPerPlugin = 65_536
@@ -220,7 +232,11 @@ public struct AyuPluginBridgeLimits: Sendable {
     public var pendingUICommands = 1024
     public var pendingUIBytes = 1_048_576
     public var decodedImageBytesPerPlugin = 8_388_608
-    public var callbacksPerPlugin = 128
+    /// Callback ids one plugin has registered: a table entry here and a function kept alive in Python. One per
+    /// listener of a live view, so it follows the view limit; ids of objects that died are forgotten.
+    public var callbacksPerPlugin = 2048
+    /// Callbacks handed over and not yet finished, and timers that have not fired: what waits, not what exists.
+    public var pendingCallbacksPerPlugin: Int { min(self.callbacksPerPlugin, 128) }
     public var settingsBytesPerPlugin = 65_536
     public var plugins = 32
     public init() {}

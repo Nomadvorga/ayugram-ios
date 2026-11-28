@@ -2047,7 +2047,11 @@ final class AyuPluginNativeHostTests: XCTestCase {
         let rejected = try await self.invoke(host, textView["result"], "setEllipsize", [wrongEnum["result"]])
         XCTAssertEqual(rejected["error"]["code"], .string("UNSUPPORTED_API"))
         let editText = try await self.construct(host, "android.widget.EditText")
-        let editLines = try await self.invoke(host, editText["result"], "setMaxLines", [.integer(2)])
+        // A single-line field shows one line whatever its maximum is, and cannot be taller than one.
+        _ = try await self.invoke(host, editText["result"], "setSingleLine", [.bool(true)])
+        let editMaximum = try await self.invoke(host, editText["result"], "setMaxLines", [.integer(2)])
+        XCTAssertEqual(editMaximum["error"], .null)
+        let editLines = try await self.invoke(host, editText["result"], "setMinLines", [.integer(2)])
         XCTAssertEqual(editLines["error"]["code"], .string("UNSUPPORTED_API"))
     }
 
@@ -2098,15 +2102,28 @@ final class AyuPluginNativeHostTests: XCTestCase {
         _ = try await self.call(host, "ui.mount", arguments: ["target": textView["result"]])
         _ = try await self.invoke(host, textView["result"], "getWidth")
         let label = try XCTUnwrap(container.subviews.first?.subviews.first as? UILabel)
-        XCTAssertEqual(label.font.pointSize, UIFontMetrics.default.scaledValue(for: 19, compatibleWith: label.traitCollection), accuracy: 0.001)
+        XCTAssertEqual(label.font.pointSize, 19 * AyuBridgeDisplayUnits.fontScale(label.traitCollection), accuracy: 0.001)
 
+        // A pixel is a point at the bridge's density of 1, never a physical pixel of this screen
+        // (the size was divided by the screen scale once: 12 points on a 3x phone).
         let setPixels = try await self.invoke(host, textView["result"], "setTextSize", [.integer(0), .number(36)])
         XCTAssertEqual(setPixels["result"], .null)
         _ = try await self.invoke(host, textView["result"], "getWidth")
-        let scale = max(UIScreen.main.scale, 1)
-        XCTAssertEqual(label.font.pointSize, 36 / scale, accuracy: 0.001)
+        XCTAssertEqual(label.font.pointSize, 36, accuracy: 0.001)
+        let pixels = try await self.invoke(host, textView["result"], "getTextSize")
+        XCTAssertEqual(pixels["result"].number, 36)
+        // pt, in and mm follow TypedValue.applyDimension at 160 dpi.
+        _ = try await self.invoke(host, textView["result"], "setTextSize", [.integer(3), .number(9)])
+        let points = try await self.invoke(host, textView["result"], "getTextSize")
+        XCTAssertEqual(points["result"].number ?? 0, 20, accuracy: 0.001)
+        _ = try await self.invoke(host, textView["result"], "setTextSize", [.integer(4), .number(0.25)])
+        let inches = try await self.invoke(host, textView["result"], "getTextSize")
+        XCTAssertEqual(inches["result"].number ?? 0, 40, accuracy: 0.001)
+        _ = try await self.invoke(host, textView["result"], "setTextSize", [.integer(5), .number(2.54)])
+        let millimetres = try await self.invoke(host, textView["result"], "getTextSize")
+        XCTAssertEqual(millimetres["result"].number ?? 0, 16, accuracy: 0.001)
 
-        let unsupportedUnit = try await self.invoke(host, textView["result"], "setTextSize", [.integer(3), .number(12)])
+        let unsupportedUnit = try await self.invoke(host, textView["result"], "setTextSize", [.integer(6), .number(12)])
         XCTAssertEqual(unsupportedUnit["error"]["code"], .string("UNSUPPORTED_API"))
         let wrongSize = try await self.invoke(host, textView["result"], "setTextSize", [.integer(1), .number(0)])
         XCTAssertEqual(wrongSize["error"]["code"], .string("INVALID_ARGUMENTS"))
@@ -2131,7 +2148,7 @@ final class AyuPluginNativeHostTests: XCTestCase {
         let editText = try await self.construct(host, "android.widget.EditText")
         let password = try await self.invoke(host, editText["result"], "setInputType", [.integer(0x81)])
         XCTAssertEqual(password["result"], .null)
-        let multiline = try await self.invoke(host, editText["result"], "setInputType", [.integer(0x2_0001)])
+        let multiline = try await self.invoke(host, editText["result"], "setInputType", [.integer(0x2_0081)])
         XCTAssertEqual(multiline["error"]["code"], .string("UNSUPPORTED_API"))
         let textView = try await self.construct(host, "android.widget.TextView")
         let wrongClass = try await self.invoke(host, textView["result"], "setInputType", [.integer(1)])

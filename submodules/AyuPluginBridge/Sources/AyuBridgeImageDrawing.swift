@@ -5,8 +5,16 @@ import Foundation
 /// A font of the image service: a file loaded through CoreText (never registered with the
 /// system) or the system font. Text is laid out on one line and drawn as glyph outlines.
 struct AyuBridgeImageFont {
+    /// A named instance of a variable font: a style name and the axis values it stands for.
+    struct Instance {
+        let name: String
+        let values: [NSNumber: NSNumber]
+    }
+
     let font: CTFont
     let size: Double
+    /// Empty unless the file is a variable font.
+    var instances: [Instance] = []
 
     static func system(size: Double, kind: CTFontUIFontType = .system) -> AyuBridgeImageFont {
         let font = CTFontCreateUIFontForLanguage(kind, CGFloat(size), nil) ?? CTFontCreateWithName("Helvetica" as CFString, CGFloat(size), nil)
@@ -18,14 +26,50 @@ struct AyuBridgeImageFont {
         guard let descriptors = CTFontManagerCreateFontDescriptorsFromData(data as CFData) as? [CTFontDescriptor], !descriptors.isEmpty else {
             throw AyuBridgeFailure("image_format", "Cannot read the font file")
         }
+        // CoreText lists a variable font as one descriptor per named instance, the first of which is
+        // rarely the default one. The file is one face: it loads at the default of every axis, as
+        // FreeType loads it, and the instances are kept for `varied`.
+        let first = CTFontCreateWithFontDescriptor(descriptors[0], CGFloat(size), nil)
+        if !Self.axes(first).isEmpty {
+            guard index == 0 else { throw AyuBridgeFailure("invalid_arguments", "Font index out of range") }
+            let instances = descriptors.compactMap { descriptor -> Instance? in
+                guard let name = CTFontDescriptorCopyAttribute(descriptor, kCTFontStyleNameAttribute) as? String else { return nil }
+                return Instance(name: name, values: (CTFontDescriptorCopyAttribute(descriptor, kCTFontVariationAttribute) as? [NSNumber: NSNumber]) ?? [:])
+            }
+            return AyuBridgeImageFont(font: Self.instance(of: first, values: [:], size: size), size: size, instances: instances)
+        }
         guard descriptors.indices.contains(index) else { throw AyuBridgeFailure("invalid_arguments", "Font index out of range") }
         return AyuBridgeImageFont(font: CTFontCreateWithFontDescriptor(descriptors[index], CGFloat(size), nil), size: size)
+    }
+
+    /// The variation axes of a font: identifier and default value.
+    private static func axes(_ font: CTFont) -> [(identifier: NSNumber, standard: NSNumber)] {
+        ((CTFontCopyVariationAxes(font) as? [[CFString: Any]]) ?? []).compactMap { axis in
+            guard let identifier = axis[kCTFontVariationAxisIdentifierKey] as? NSNumber, let standard = axis[kCTFontVariationAxisDefaultValueKey] as? NSNumber else { return nil }
+            return (identifier, standard)
+        }
+    }
+
+    /// The font with every axis set: to the given value, or to its default.
+    private static func instance(of font: CTFont, values: [NSNumber: NSNumber], size: Double) -> CTFont {
+        var descriptor = CTFontCopyFontDescriptor(font)
+        for axis in Self.axes(font) {
+            descriptor = CTFontDescriptorCreateCopyWithVariation(descriptor, axis.identifier, CGFloat(truncating: values[axis.identifier] ?? axis.standard))
+        }
+        return CTFontCreateWithFontDescriptor(descriptor, CGFloat(size), nil)
+    }
+
+    /// The named instance of a variable font, at the same size.
+    func varied(_ name: String) throws -> AyuBridgeImageFont {
+        guard let instance = self.instances.first(where: { $0.name == name }) else { throw AyuBridgeFailure("invalid_arguments", "The font has no such variation") }
+        return AyuBridgeImageFont(font: Self.instance(of: self.font, values: instance.values, size: self.size), size: self.size, instances: self.instances)
     }
 
     var description: [String: AyuBridgeValue] {
         ["size": .number(self.size), "ascent": .number(Double(CTFontGetAscent(self.font))), "descent": .number(Double(CTFontGetDescent(self.font))),
          "family": .string(CTFontCopyFamilyName(self.font) as String),
-         "style": .string((CTFontCopyAttribute(self.font, kCTFontStyleNameAttribute) as? String) ?? "Regular")]
+         "style": .string((CTFontCopyAttribute(self.font, kCTFontStyleNameAttribute) as? String) ?? "Regular"),
+         "variations": .array(self.instances.map { .string($0.name) })]
     }
 
     private func line(_ text: String) -> CTLine {
@@ -88,6 +132,15 @@ struct AyuBridgeImageRenderer {
         let filter: Bool
     }
 
+    /// A clamped linear gradient in the coordinates of `matrix`; `alpha` is the paint's.
+    struct Gradient {
+        let gradient: CGGradient
+        let start: CGPoint
+        let end: CGPoint
+        let alpha: Int
+        let matrix: CGAffineTransform
+    }
+
     struct Command {
         var path: CGPath = CGMutablePath()
         var fill: Ink?
@@ -102,6 +155,8 @@ struct AyuBridgeImageRenderer {
         var antialias = false
         var over = false
         var matrix: CGAffineTransform = .identity
+        /// The paint's shader: it colors every covered pixel instead of the ink.
+        var gradient: Gradient?
         var clips: [(matrix: CGAffineTransform, rect: CGRect)] = []
         var bitmap: Bitmap?
     }
@@ -167,6 +222,7 @@ struct AyuBridgeImageRenderer {
             textSize = size
             filter = paint["filter_bitmap"]?.bool ?? false
             alpha = Int(bits >> 24)
+            if let shader = paint["shader"]?.object { command.gradient = try Self.gradient(shader, alpha: alpha, matrix: command.matrix) }
         }
         guard command.lineWidth >= 0, command.lineWidth <= 10_000 else { throw AyuBridgeFailure("invalid_arguments", "Invalid stroke width") }
         let path = CGMutablePath()
@@ -391,8 +447,58 @@ struct AyuBridgeImageRenderer {
                 context.setFillColor(gray: 1, alpha: 1)
                 context.fillPath(using: command.evenOdd ? .evenOdd : .winding)
             }
+            if let gradient = command.gradient {
+                self.shade(memory.assumingMemoryBound(to: UInt8.self), rowBytes: context.bytesPerRow, area: area, gradient: gradient, command: command, into: &image)
+                continue
+            }
             Self.composite(memory.assumingMemoryBound(to: UInt8.self), rowBytes: context.bytesPerRow, area: area, ink: ink, over: command.over,
                            threshold: !command.antialias, into: &image)
+        }
+    }
+
+    private static func gradient(_ shader: [String: AyuBridgeValue], alpha: Int, matrix: CGAffineTransform) throws -> Gradient {
+        guard let points = shader["points"]?.array?.compactMap({ $0.number }), points.count == 4,
+              let colors = shader["colors"]?.array?.compactMap({ $0.integer }), (2...16).contains(colors.count),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { throw AyuBridgeFailure("invalid_arguments", "Invalid shader") }
+        var components: [CGFloat] = []
+        for color in colors {
+            let bits = UInt32(truncatingIfNeeded: color)
+            components += [CGFloat(bits >> 16 & 255) / 255, CGFloat(bits >> 8 & 255) / 255, CGFloat(bits & 255) / 255, CGFloat(bits >> 24) / 255]
+        }
+        var stops: [CGFloat]?
+        if let positions = shader["positions"]?.array {
+            stops = positions.compactMap { $0.number.map { CGFloat($0) } }
+            guard stops?.count == colors.count else { throw AyuBridgeFailure("invalid_arguments", "Invalid shader") }
+        }
+        guard let gradient = CGGradient(colorSpace: space, colorComponents: components, locations: stops, count: colors.count) else {
+            throw AyuBridgeFailure("invalid_arguments", "Invalid shader")
+        }
+        return Gradient(gradient: gradient, start: CGPoint(x: points[0], y: points[1]), end: CGPoint(x: points[2], y: points[3]), alpha: alpha, matrix: matrix)
+    }
+
+    /// Mixes the gradient's color at each covered pixel in with that pixel's coverage.
+    private func shade(_ mask: UnsafePointer<UInt8>, rowBytes: Int, area: (x: Int, y: Int, width: Int, height: Int), gradient: Gradient, command: Command,
+                       into image: inout AyuBridgePixelImage) {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: area.width, height: area.height, bitsPerComponent: 8, bytesPerRow: area.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue), let memory = context.data else { return }
+        context.clear(CGRect(x: 0, y: 0, width: area.width, height: area.height))
+        // The shader follows the canvas matrix even where the shape does not (drawPaint).
+        var placed = command
+        placed.matrix = gradient.matrix
+        self.enter(context, placed, area)
+        context.drawLinearGradient(gradient.gradient, start: gradient.start, end: gradient.end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        let colors = memory.assumingMemoryBound(to: UInt8.self), colorRow = context.bytesPerRow
+        for row in 0..<area.height {
+            for column in 0..<area.width where mask[row * rowBytes + column] != 0 {
+                let pixel = colors + row * colorRow + column * 4
+                let alpha = Int(pixel[3])
+                guard alpha > 0 else { continue }
+                var argb = (0..<3).map { UInt8(min(255, (Int(pixel[$0]) * 255 + alpha / 2) / alpha)) }
+                argb.append(UInt8(AyuBridgeImageOps.mulDiv255(alpha, gradient.alpha)))
+                Self.composite(mask + row * rowBytes + column, rowBytes: rowBytes, area: (x: area.x + column, y: area.y + row, width: 1, height: 1),
+                               ink: Self.ink(argb: argb, target: image), over: command.over, threshold: !command.antialias, into: &image)
+            }
         }
     }
 

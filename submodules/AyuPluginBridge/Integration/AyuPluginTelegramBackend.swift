@@ -72,6 +72,18 @@ public struct AyuPluginTelegramMessageReference: Sendable, Equatable {
     }
 }
 
+/// A quoted part of a replied message, as the reply sends it to the server.
+public struct AyuPluginTelegramReplyQuote: Sendable, Equatable {
+    public var text: String
+    /// Where `text` starts in the replied message, in UTF-16 units; nil when the application did not record it.
+    public var offset: Int32?
+    /// Boxed `MessageEntity` values with UTF-16 offsets into `text`.
+    public var entities: [Data]
+    public init(text: String, offset: Int32?, entities: [Data]) {
+        self.text = text; self.offset = offset; self.entities = entities
+    }
+}
+
 public enum AyuPluginTelegramAttachmentKind: String, Sendable, CaseIterable { case photo, document, video, audio }
 
 /// `telegram.send_message` after bridge validation. `keys` lists the `params`
@@ -207,6 +219,14 @@ public struct AyuPluginTelegramHookedMessage: Sendable, Equatable {
     public var path: String?
     public var document: Data?
     public var photo: Data?
+    /// The loaded link preview a text message carries: the boxed `WebPage`, and Android's `mediaWebPage`
+    /// around it, a boxed `messageMediaWebPage` whose size flags are the composer's choice. A hook may
+    /// replace `mediaWebPage` (another size for the same page) or clear it; `webPage` is read-only.
+    public var webPage: Data?
+    public var mediaWebPage: Data?
+    /// The part of the replied message the reply quotes (Android's `ChatActivity.ReplyQuote`), when the
+    /// reply carries one and `replyTo` describes the message. A hook may replace it, set one or clear it.
+    public var replyQuote: AyuPluginTelegramReplyQuote?
     public var notify = true
     public var scheduleDate: Int32 = 0
     public var scheduleRepeatPeriod: Int32 = 0
@@ -222,6 +242,46 @@ public struct AyuPluginTelegramHookedMessage: Sendable, Equatable {
     /// new message (Android's cancel, change, `sendMessage(params)`); otherwise the SDK refuses that.
     public var isComplete = false
     public init(peer: Int64) { self.peer = peer }
+}
+
+/// A reaction the user is setting or removing, as a hook on Android's
+/// `SendMessagesHelper.sendReaction` sees it (`hooks.reaction_send`).
+public struct AyuPluginTelegramHookedReaction: Sendable, Equatable {
+    public enum Reaction: Sendable, Equatable {
+        case emoji(String)
+        case customEmoji(Int64)
+        case star
+
+        var wire: AyuBridgeValue {
+            switch self {
+            case let .emoji(value): return .object(["emoticon": .string(value)])
+            case let .customEmoji(id): return .object(["document_id": .integer(id)])
+            case .star: return .object(["star": .bool(true)])
+            }
+        }
+    }
+
+    /// The boxed `Message` the reaction goes to.
+    public var message: Data
+    /// The reactions the message will have chosen once this is applied.
+    public var reactions: [Reaction]
+    /// The reaction being set; nil when one is removed.
+    public var added: Reaction?
+    public var isBig: Bool
+    public var addToRecent: Bool
+    public init(message: Data, reactions: [Reaction], added: Reaction?, isBig: Bool, addToRecent: Bool) {
+        self.message = message; self.reactions = reactions; self.added = added; self.isBig = isBig; self.addToRecent = addToRecent
+    }
+}
+
+/// A behaviour of the app a plugin switches by hooking an Android method with a callback that
+/// only sets a constant (`Python/_ayu_xposed.py`, static overrides). The raw value is the host
+/// operation; the app reads `AyuPluginTelegramBridge.hasOverride` and never calls the plugin.
+public enum AyuPluginStaticOverride: String, Sendable, CaseIterable {
+    /// `ChatMessageCell.checkAdminTouchEvent` -> false: a tap on a member's rank badge does nothing.
+    case adminRankTap = "hooks.override.admin_rank_tap"
+    /// `ChatMessageCell.checkAdminMotionEvent` -> false: a tap on the boost badge under a name does nothing.
+    case boostCounterTap = "hooks.override.boost_counter_tap"
 }
 
 public enum AyuPluginTelegramSendDecision: Sendable, Equatable {

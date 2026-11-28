@@ -23,12 +23,22 @@ FILES = (("telegram.files.path", "telegram.files.load"),)
 CONNECTION = (("telegram.request", "telegram.request.cancel", "telegram.connection"),)
 UNPROVIDED = (("sdk.unprovided_member",),)
 DIALOGS = (("telegram.dialogs",),)
+HAPTICS = (("haptics.capabilities", "haptics.vibrate", "haptics.effect", "haptics.cancel"),)
+# The application's window and its decor view, the window service's display and overlays, the audio service.
+WINDOW = (("window.decor", "window.metrics", "window.keep_screen_on"),)
+OVERLAYS = (("window.metrics", "window.overlay.add", "window.overlay.update", "window.overlay.remove"),)
+AUDIO = (("audio.volume", "audio.focus"),)
+# ``Context.getSystemService`` requests the host's operations answer, as ``static_window_services`` labels them.
+SERVICES = {"getSystemService(vibrator)": HAPTICS, "getSystemService(window)": OVERLAYS, "getSystemService(audio)": AUDIO}
+# The other ways to a window it labels (``android_window.static_window_uses``).
+WINDOW_USES = {"getWindowManager()": OVERLAYS, "getWindow()": WINDOW, "getDecorView()": WINDOW}
 # Fields the ``hooks.register`` send hook carries; a hook that touches any other needs the typed one,
 # which carries these. No host can tell a hook the remaining Android fields.
 FALLBACK_SEND_FIELDS = frozenset({"peer", "message", "caption"})
 SEND_HOOK_FIELDS = ("peer", "message", "caption", "entities", "path", "replyToMsg", "replyToTopMsg", "notify",
                     "scheduleDate", "scheduleRepeatPeriod", "searchLinks", "invert_media", "effect_id",
-                    "hasMediaSpoilers", "document", "photo", "monoForumPeer", "quick_reply_shortcut_id", "payStars")
+                    "hasMediaSpoilers", "document", "photo", "monoForumPeer", "quick_reply_shortcut_id", "payStars",
+                    "webPage", "mediaWebPage", "replyQuote")
 SEND_HOOK = "add_on_send_message_hook()"
 
 # Dotted SDK references (``module.symbol`` or deeper) as static inspection resolves them.
@@ -146,9 +156,16 @@ METHODS = {
     "loadFullUser": (("telegram.action.load_full_peer",),),
     "loadFullChat": (("telegram.action.load_full_peer",),),
     "addDialogToFolder": (("telegram.action.add_dialogs_to_folder",),),
+    # ``MediaDataController.loadStickers`` and ``MediaController.setPlaylist``.
+    "loadStickers": (("telegram.action.load_stickers",),),
+    "setPlaylist": (("telegram.action.set_playlist",),),
+    # ``SendMessagesHelper.sendReaction``: the request and the updates of its answer.
+    "sendReaction": (("telegram.request", "telegram.action.process_updates"),),
     # ``MessagesController``: the chat list.
     "getAllDialogs": DIALOGS,
     "getDialogs": DIALOGS,
+    # ``PIL.ImageFont.FreeTypeFont``: a named instance of a variable font.
+    "set_variation_by_name": (("image.font.vary",),),
     "getDialog": DIALOGS,
 }
 # Fields whose read reaches the host, by name on any receiver like ``METHODS``: a field is read,
@@ -164,10 +181,11 @@ UNPROVIDED_MEMBERS = (
     "applyNewText",                                                        # MessageObject (needs its text layout)
     "prepareSendingPhoto", "prepareSendingDocument",                       # SendMessagesHelper
     "findMessageCell",                                                      # ChatActivity
-    "getWindow", "getDecorView",                                            # Activity
+    "getCurrentFocus", "findFocus",                                         # the app's own focused view (Activity, View)
+    "hideSoftInputFromWindow", "restartInput",                              # InputMethodManager
     "smoothScrollBy",                                                       # views
     "getDeclaredField", "queryFinalized",                                   # reflection, SQLiteDatabase
-    "quantize", "getpalette", "putpalette", "getexif", "getmask", "set_variation_by_name",  # Pillow outside the PIL subset
+    "quantize", "getpalette", "putpalette", "getexif", "getmask", "set_variation_by_axes",  # Pillow outside the PIL subset
 )
 # Of those, the members something does provide for the classes it models. The entry stays as the net
 # for receivers static inspection cannot name, where plugins reach Android internals nothing models:
@@ -209,11 +227,12 @@ def requirements(references, method_calls, send_hook_fields=None, hook_targets=N
         if labels is not None and api + "()" in found:
             import _ayu_xposed
             del found[api + "()"]
-            found.update({f"{api}(): {label}": _ayu_xposed.requirement(label) for label in labels})
+            # A target that holds on iOS as it is needs no operation at all.
+            found.update({f"{api}(): {label}": needed for label in labels for needed in (_ayu_xposed.requirement(label),) if needed})
     # Reserved: an Android-only intent action; no host declares it.
     found.update({"Intent " + action: (("intents.android_only",),) for action in intent_actions})
-    # ``_ayu_javalib.android_view.static_window_services``: the window service is not provided.
-    found.update(dict.fromkeys(window_services, UNPROVIDED))
+    # ``_ayu_javalib.android_view.static_window_services``: a system service nothing provides, or one of ``SERVICES``.
+    found.update({label: SERVICES.get(label) or WINDOW_USES.get(label, UNPROVIDED) for label in window_services})
     if send_hook_resend:
         # ``_ayu_inspection.send_hook_resend``: a delivered object is sent again as a new message, which
         # takes the typed hook (it says when its description is complete) and the send route.

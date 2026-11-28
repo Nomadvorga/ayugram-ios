@@ -27,6 +27,7 @@ enum AyuBridgeViewMembers {
         "setShadowLayer": [textView, button], "getShadowRadius": [textView, button], "getShadowDx": [textView, button], "getShadowDy": [textView, button], "getShadowColor": [textView, button],
         "setSelectAllOnFocus": [editText, boldCursorEditText], "setCursorVisible": [editText, boldCursorEditText], "isCursorVisible": [editText, boldCursorEditText],
         "setOnFocusChangeListener": [editText, boldCursorEditText],
+        "setBackgroundTintList": [editText, boldCursorEditText],
         "setCursorColor": [boldCursorEditText], "getCursorColor": [boldCursorEditText], "setCursorSize": [boldCursorEditText],
         "setCursorWidth": [boldCursorEditText], "setLineColors": [boldCursorEditText],
         "setWeightSum": [linearLayout], "getWeightSum": [linearLayout],
@@ -35,6 +36,7 @@ enum AyuBridgeViewMembers {
         "setIndeterminate": [progressBar], "isIndeterminate": [progressBar],
         "setIndeterminateTintList": [progressBar], "setProgressBackgroundTintList": [progressBar],
         "setAllCaps": [textView, button], "isAllCaps": [textView, button],
+        "requestDisallowInterceptTouchEvent": ["android.widget.FrameLayout", linearLayout, "android.widget.ScrollView", "android.widget.HorizontalScrollView", gridLayout],
     ]
 
     /// Members of this file that `className` does not have.
@@ -145,6 +147,8 @@ enum AyuBridgeViewMembers {
                 throw AyuBridgeFailure("invalid_arguments", "Invalid weight sum")
             }
             return Prepared(method: method, arguments: [.number(max(0, sum))], fields: ["m_weight_sum": .number(max(0, sum))])
+        case "requestDisallowInterceptTouchEvent":
+            return Prepared(method: method, arguments: [.bool(try self.flag(args, method))])
         case "setAllCaps":
             let caps = try self.flag(args, method)
             return Prepared(method: method, arguments: [.bool(caps)], fields: ["m_all_caps": .bool(caps)])
@@ -163,6 +167,22 @@ enum AyuBridgeViewMembers {
             return Prepared(method: method, arguments: [.bool(indeterminate)], fields: ["m_indeterminate": .bool(indeterminate)])
         case "setIndeterminateTintList", "setProgressBackgroundTintList":
             return Prepared(method: method, arguments: [try self.tint(args[0], "ProgressBar." + method, resolve: resolve)])
+        case "setBackgroundTintList":
+            // Android tints the EditText's default background, an underline the bridge does not draw.
+            // A transparent tint hides that line, which is what is on screen here; a visible one would colour it.
+            let tint = try self.tint(args[0], "EditText." + method, resolve: resolve)
+            if let color = tint.integer, UInt32(truncatingIfNeeded: color) >> 24 != 0 {
+                throw AyuBridgeFailure.unsupported("EditText.setBackgroundTintList with a visible colour")
+            }
+            if tint != .null, fields["background_drawable"] != nil || fields["background_snapshot"] != nil {
+                // A background that is itself transparent stays what Android shows under the tint: nothing.
+                let background = fields["background_snapshot"]?.object
+                guard background?["class_name"]?.string == AyuBridgeDrawables.colorName,
+                      let color = background?["fields"]?.object?["color"]?.integer, UInt32(truncatingIfNeeded: color) >> 24 == 0 else {
+                    throw AyuBridgeFailure.unsupported("EditText.setBackgroundTintList over a background the plugin set")
+                }
+            }
+            return Prepared(method: method, arguments: [], fields: [:])
         default:
             return nil
         }
@@ -202,7 +222,7 @@ enum AyuBridgeViewMembers {
 
     // MARK: Main thread
 
-    private static let textCommands: Set<String> = ["setText", "setTextSize", "setTextSizeSP", "setTextSizePixels", "setTypefaceStyle", "setTextColor",
+    private static let textCommands: Set<String> = ["setText", "setTextSize", "setTextSizeSP", "setTypefaceStyle", "setTextColor",
                                                     "setGravity", "setTextAlignment", "setEllipsize", "setMaxLines", "setSingleLine"]
 
     private static func color(_ raw: Int64) -> UIColor {
@@ -252,6 +272,7 @@ enum AyuBridgeViewMembers {
             } else {
                 // The caret takes the tint color; nil restores the inherited one.
                 view.textField?.tintColor = args[0].bool == false ? .clear : nil
+                view.textView?.tintColor = view.textField?.tintColor
             }
         case "setCursorColor":
             (view.textField as? AyuBridgeBoldCursorField)?.cursorColor = self.color(args[0].integer ?? 0)
@@ -273,6 +294,9 @@ enum AyuBridgeViewMembers {
             members.longClickable = args[0].bool ?? false; members.updateLongPress(view)
         case "setWeightSum":
             members.weightSum = CGFloat(args[0].number ?? 0); view.invalidateBridgeLayout()
+        case "requestDisallowInterceptTouchEvent":
+            // `false` asks for nothing: the recognizers come back by themselves with the next gesture.
+            if args[0].bool == true { AyuBridgeTouch.disallowIntercept(from: view) }
         case "setAllCaps":
             view.setBridgeAllCaps(args[0].bool ?? false); members.restyleText(view)
         case "setColumnCount":
@@ -283,6 +307,8 @@ enum AyuBridgeViewMembers {
             members.gridAlignment = AyuBridgeGridLayout.AlignmentMode(rawValue: Int(args[0].integer ?? 1)) ?? .margins; view.invalidateBridgeLayout()
         case "setIndeterminate":
             members.setIndeterminate(args[0].bool ?? false, view: view)
+        case "setBackgroundTintList":
+            break
         case "setIndeterminateTintList":
             members.indeterminateTint = args[0].integer.map(self.color)
             if let indicator = view.indeterminateProgressBar {
@@ -352,7 +378,7 @@ enum AyuBridgeViewMembers {
     private var longPress: UILongPressGestureRecognizer?
     var focusCallback: String?
     var selectAllOnFocus = false
-    private var observesEditing = false
+    private(set) var observesEditing = false
     private var selectableText: UITextView?
     var pendingBackground: AyuBridgeDrawableStyle?
     private(set) var drawable: AyuBridgeDrawableRenderer?
@@ -582,7 +608,7 @@ extension AyuBridgeView {
     }
 
     @objc func membersEditingBegan() {
-        if self.members.selectAllOnFocus, let field = self.textField {
+        if self.members.selectAllOnFocus, let field = self.textInput {
             // The selection set while becoming first responder is replaced by UIKit; set it afterwards.
             DispatchQueue.main.async { [weak field] in
                 guard let field, field.isFirstResponder else { return }

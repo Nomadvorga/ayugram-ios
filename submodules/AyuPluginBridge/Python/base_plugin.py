@@ -7,6 +7,7 @@ from functools import wraps
 
 import _ayu_hook_map
 import _ayu_hooks
+import _ayu_javalib
 import _ayu_xposed
 from ayu_bridge import BridgeError, Registration, UnsupportedAPI, runtime
 
@@ -431,21 +432,6 @@ def _lifecycle():
 
 
 class BasePlugin:
-    def __init_subclass__(cls, **kwargs):
-        super().__init_subclass__(**kwargs)
-        # Android's lifecycle owns cleanup independently of a plugin's unload
-        # override. Keep that guarantee even when it omits super() or raises.
-        unload = cls.__dict__.get("on_plugin_unload")
-        if unload is not None:
-            @wraps(unload)
-            def cleanup_and_unload(self, *args, **kw):
-                # Android stops the lifecycle scope, which runs the registered
-                # cleanups, before it calls on_plugin_unload.
-                self._run_cleanups()
-                with _lifecycle().cleanup_context(self._lifecycle):
-                    return unload(self, *args, **kw)
-            cls.on_plugin_unload = cleanup_and_unload
-
     def __new__(cls, *args, **kwargs):
         # Android's host fills a plugin in after construction, so an __init__
         # override that never calls super() must still yield a usable plugin.
@@ -573,10 +559,21 @@ class BasePlugin:
         pass
 
     def _invoke_plugin_unload(self):
-        return self.on_plugin_unload()
+        """The host's unload, as Android runs it: the lifecycle scope is stopped first (its registered
+        cleanups run, even when the plugin's override omits ``super()`` or raises), then ``on_plugin_unload``
+        runs inside the cleanup context.
+
+        Only this entry point closes the scope. ``on_plugin_unload`` is the plugin's own method: a plugin
+        that calls ``self.on_plugin_unload()`` itself (to reset its state while loading) keeps a live scope.
+        """
+        try:
+            self._run_cleanups()
+        finally:
+            with _lifecycle().cleanup_context(self._lifecycle):
+                self.on_plugin_unload()
 
     def on_plugin_unload(self):
-        self._run_cleanups()
+        pass
 
     def _run_cleanups(self):
         self._lifecycle.close()
@@ -717,6 +714,7 @@ class BasePlugin:
         self._scope()
         if not isinstance(name, str) or not name:
             raise ValueError("Request hook name is required")
+        match_substring = _ayu_javalib.unbox(match_substring)
         if type(match_substring) is not bool:
             raise TypeError("match_substring must be bool")
         if name == _ayu_hooks.SEND_MESSAGE_HOOK and not match_substring:

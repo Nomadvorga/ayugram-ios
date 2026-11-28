@@ -194,6 +194,8 @@ final class AyuPluginEndToEndMembersTests: XCTestCase {
                 self.record("edit", lambda: [edit.setSelectAllOnFocus(True), edit.isCursorVisible(), edit.setCursorVisible(False), edit.isCursorVisible(),
                                              edit.setOnFocusChangeListener(FocusListener()), edit.setOnFocusChangeListener(None),
                                              edit.setMinHeight(40), edit.getMinHeight(), edit.setLetterSpacing(0.1)])
+                keyboard = context.getSystemService("input_method")
+                self.record("keyboard", lambda: [keyboard.getClass().getName(), keyboard.showSoftInput(edit, 0), keyboard.showSoftInput(text, 0)])
                 spinner = ProgressBar(context)
                 bar = ProgressBar(context, None, 0x01010078)
                 self.record("progress", lambda: [
@@ -226,6 +228,8 @@ final class AyuPluginEndToEndMembersTests: XCTestCase {
         XCTAssertEqual(stored("long_click"), .array([.bool(false), .null, .bool(true), .null, .null, .null, .bool(false), .null]))
         XCTAssertEqual(stored("weight_sum"), .array([.number(0), .null, .number(3)]))
         XCTAssertEqual(stored("edit"), .array([.null, .bool(true), .null, .bool(false), .null, .null, .null, .integer(40), .null]))
+        // Neither view has the focus: a field that is not on screen, and a view that takes no text.
+        XCTAssertEqual(stored("keyboard"), .array([.string("android.view.inputmethod.InputMethodManager"), .bool(false), .bool(false)]))
         // The default ProgressBar style is indeterminate only; the horizontal one switches.
         XCTAssertEqual(stored("progress"), .array([.null, .bool(true), .bool(false), .null, .bool(true), .null, .null, .null]))
         let gradient = AyuBridgeValue.string("android.graphics.drawable.GradientDrawable")
