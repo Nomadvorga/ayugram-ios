@@ -23,6 +23,48 @@ def _photo():
     return photo, size
 
 
+def _one_size(target):
+    assert isinstance(target, TLRPC.TL_photo)
+    return target.id, target.access_hash, target.dc_id, bytes(target.file_reference), list(target.sizes)
+
+
+class PhotoSizeFileTests(unittest.TestCase):
+    """``FileLoader.getPathToAttach(size)`` and ``loadFile(size)``: a size read from a photo names that photo's file."""
+
+    def setUp(self):
+        self.loader = messenger.FileLoader.__new__(messenger.FileLoader)
+
+    def test_a_size_decoded_in_a_photo_is_asked_for_as_that_photo(self):
+        photo, size = _photo()
+        small = TLRPC.TL_photoSize()
+        small.type, small.w, small.h, small.size = "m", 320, 180, 900
+        photo.sizes.add(small)
+        photo.sizes.add(size)
+        media = TLRPC.TL_messageMediaPhoto()
+        media.photo, media.flags = photo, 1
+        message = TLRPC.TL_message()
+        message.id, message.message, message.media, message.peer_id = 9, "", media, TLRPC.TL_peerUser()
+        message.flags |= 512
+        decoded = messenger.tl.from_bridge(message.to_bridge(), TLRPC.Message)
+        sizes = decoded.media.photo.sizes
+        for index, expected in ((0, "m"), (1, "y")):
+            target = self.loader._target(sizes.get(index))
+            self.assertEqual((target.id, target.access_hash, target.dc_id, bytes(target.file_reference), target.sizes.size(),
+                              target.sizes.get(0).type), (77, 99, 4, b"ref", 1, expected))
+            # What crosses is a photo the host can parse, and the plugin's photo keeps both sizes.
+            self.assertEqual(messenger.tl.from_bridge(target.to_bridge(), TLRPC.Photo).sizes.size(), 1)
+        self.assertEqual(sizes.size(), 2)
+        self.assertIs(self.loader._target(decoded.media.photo), decoded.media.photo)
+
+    def test_a_size_of_no_photo_stays_a_size(self):
+        photo, size = _photo()
+        photo.sizes.add(size)
+        self.assertIs(self.loader._target(size), size)
+        empty = TLRPC.TL_photoSizeEmpty()
+        empty.type = "y"
+        self.assertIsNone(messenger.tl.photo_of_size(empty, photo))
+
+
 class ImageLocationTests(unittest.TestCase):
     def test_registered_under_the_java_name(self):
         self.assertIs(javalib.local_classes()["org.telegram.messenger.ImageLocation"], ImageLocation)
@@ -55,7 +97,7 @@ class ImageLocationTests(unittest.TestCase):
                           location.thumbSize, location.currentSize, location.photoPeerType, location.imageType),
                          (4, 77, 99, b"ref", "y", 5000, ImageLocation.TYPE_SMALL, 0))
         self.assertIs(location.photo, photo)
-        self.assertIs(location._ayu_file_target(), size)
+        self.assertEqual(_one_size(location._ayu_file_target()), (77, 99, 4, b"ref", [size]))
         self.assertIsNone(ImageLocation.getForPhoto(None, photo))
         self.assertIsNone(ImageLocation.getForPhoto(size, None))
         self.assertIs(ImageLocation.getForObject(size, photo).photo, photo)
@@ -128,7 +170,8 @@ class ImageLocationTests(unittest.TestCase):
     def test_file_loader_unwraps_the_location(self):
         photo, size = _photo()
         loader = messenger.FileLoader.__new__(messenger.FileLoader)
-        self.assertIs(loader._target(ImageLocation.getForPhoto(size, photo)), size)
+        # The host names a photo's file by the photo: one size is asked for as the photo with that size only.
+        self.assertEqual(_one_size(loader._target(ImageLocation.getForPhoto(size, photo))), (77, 99, 4, b"ref", [size]))
         with self.assertRaises(Exception) as caught:
             loader._target(ImageLocation.getForPath("/tmp/a.jpg"))
         self.assertNotIsInstance(caught.exception, TypeError)

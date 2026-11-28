@@ -612,7 +612,28 @@ def _read_object(stream, constructor, depth, expected=None):
         raise TLParseException(f"can't parse magic {constructor & 0xFFFFFFFF:x} in {owner}")
     instance = cls()
     instance._read(stream, depth)
+    if cls.__name__ == "TL_photo":
+        # A size alone names no file; a decoded one remembers its photo (``photo_of_size``).
+        for size in instance.__dict__.get("sizes") or ():
+            if isinstance(size, TLObject):
+                size.__dict__["_ayu_photo"] = instance
     return instance
+
+
+def photo_of_size(size, photo=None):
+    """``photo`` (or the photo ``size`` was decoded in) with ``size`` as its only size, else None.
+
+    The host names a photo's file by the photo and takes its largest size, so this is how one size is asked for.
+    """
+    if photo is None:
+        photo = size.__dict__.get("_ayu_photo")
+    if type(photo).__name__ != "TL_photo" or type(size).__name__ not in ("TL_photoSize", "TL_photoSizeProgressive", "TL_photoCachedSize"):
+        return None
+    single = type(photo)()
+    for name in ("has_stickers", "id", "access_hash", "file_reference", "date", "dc_id"):
+        setattr(single, name, getattr(photo, name))
+    single.sizes.add(size)
+    return single
 
 
 class _TLMeta(type):

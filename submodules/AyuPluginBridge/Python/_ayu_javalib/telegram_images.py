@@ -123,7 +123,7 @@ class ImageLocation(_m._Java):
         result = ImageLocation._for_photo(location, size.size, photo, None, None, ImageLocation.TYPE_SMALL,
                                           photo.dc_id if photo.dc_id != 0 else location.dc_id, None, size.type)
         if result is not None:
-            result._source = size
+            result._source = _m.tl.photo_of_size(size, photo) or size
         return result
 
     @staticmethod

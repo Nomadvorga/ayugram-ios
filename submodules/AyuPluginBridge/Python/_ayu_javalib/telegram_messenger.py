@@ -840,6 +840,8 @@ class FileLoader(_Java):
     def _target(self, value):
         if isinstance(value, MessageObject):
             value = value.messageOwner
+        if isinstance(value, TLRPC.PhotoSize):
+            value = tl.photo_of_size(value) or value
         locate = vars(type(value)).get("_ayu_file_target")
         if locate is not None:
             value = locate(value)
@@ -863,6 +865,9 @@ class FileLoader(_Java):
         """``getPathToAttach(attach[, ext][, forceCache])``; the extension does not select another file."""
         if len(args) > 3:
             raise TypeError("getPathToAttach(attach[, size][, ext], forceCache)")
+        if isinstance(attach, (TLRPC.TL_photoStrippedSize, TLRPC.TL_photoPathSize)):
+            # Inline bytes, not a file: Android answers ``new File("")``.
+            return _runtime().jclass("java.io.File")("")
         return self._path(attach, bool(args and args[-1] is True))
 
     def loadFile(self, *args):
