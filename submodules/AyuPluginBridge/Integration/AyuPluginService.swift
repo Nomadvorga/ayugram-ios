@@ -885,6 +885,14 @@ public struct AyuPluginImportPreview: Sendable {
         if let callback = row.descriptor["on_click"]["$callback"].string { self.relay.deliver(pluginID, callback, [.null]) }
         completion()
     }
+    /// Android's long click on a settings row: runs the row's `on_long_click`. False when the row has
+    /// none, so the caller can leave the gesture to the table.
+    @discardableResult public func longPress(_ row: AyuPluginSetting, pluginID: String) -> Bool {
+        guard self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }),
+              let callback = row.descriptor["on_long_click"]["$callback"].string else { return false }
+        self.relay.deliver(pluginID, callback, [.null])
+        return true
+    }
 
     /// Nil unless the enabled source-verified adapter contributes a full-screen
     /// or host-owned surface. The plugin manager uses this for its action row.

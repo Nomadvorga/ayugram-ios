@@ -924,6 +924,7 @@ import UniformTypeIdentifiers
         super.viewDidLoad()
         self.tableView.rowHeight = UITableView.automaticDimension
         self.tableView.estimatedRowHeight = 64
+        self.tableView.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.longPressed(_:))))
         NotificationCenter.default.addObserver(self, selector: #selector(self.settingsChanged(_:)), name: AyuPluginNativeHost.settingsDidChange, object: self.service.host)
         // A plugin can open this screen on its own, without the manager below it.
         if self.navigationController?.viewControllers.first === self {
@@ -931,6 +932,14 @@ import UniformTypeIdentifiers
         }
     }
     @objc private func closePressed() { self.dismiss(animated: true) }
+    @objc private func longPressed(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began, !self.loading,
+              let indexPath = self.tableView.indexPathForRow(at: recognizer.location(in: self.tableView)), self.rows.indices.contains(indexPath.row) else { return }
+        let row = self.rows[indexPath.row]
+        guard row.descriptor["enabled"] != .bool(false), self.service.longPress(row, pluginID: self.plugin.id) else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        self.reload()
+    }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         self.reload()

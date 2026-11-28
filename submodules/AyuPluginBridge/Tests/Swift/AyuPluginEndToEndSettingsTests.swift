@@ -19,16 +19,19 @@ final class AyuPluginEndToEndSettingsTests: XCTestCase {
             def clicked(self, view):
                 self.set_setting("clicked", self.get_setting("clicked", 0) + 1)
 
+            def held(self, view):
+                self.set_setting("held", self.get_setting("held", 0) + 1)
+
             def create_settings(self):
                 return [
                     Header(text="General"),
-                    Switch(key="flag", text="Flag", default=True, subtext="Sub", icon="msg_settings", on_change=self.changed("flag")),
+                    Switch(key="flag", text="Flag", default=True, subtext="Sub", icon="msg_settings", on_change=self.changed("flag"), on_long_click=self.held),
                     Selector(key="choice", text="Choice", default=1, items=["a", "b", "c"], on_change=self.changed("choice")),
                     Input(key="name", text="Name", default="anon", subtext="Shown name", on_change=self.changed("name")),
                     EditText(key="note", hint="Note", on_change=self.changed("note")),
                     Divider(text="About"),
                     Divider(),
-                    Text(text="Run", accent=True, on_click=self.clicked),
+                    Text(text="Run", accent=True, on_click=self.clicked, on_long_click=self.held),
                     Text(text="More", red=True, create_sub_fragment=self.page),
                     Switch(key="dropped", text=None, default=False),
                 ]
@@ -75,6 +78,13 @@ final class AyuPluginEndToEndSettingsTests: XCTestCase {
         stack.service.activate(rows[7], pluginID: id)
         let clicks = await stack.waitForStored(id, "clicked") { $0 == .integer(2) }
         XCTAssertEqual(clicks, .integer(2))
+
+        XCTAssertTrue(stack.service.longPress(rows[7], pluginID: id))
+        XCTAssertTrue(stack.service.longPress(rows[1], pluginID: id))
+        XCTAssertFalse(stack.service.longPress(rows[2], pluginID: id), "A row without on_long_click leaves the gesture alone")
+        let holds = await stack.waitForStored(id, "held") { $0 == .integer(2) }
+        XCTAssertEqual(holds, .integer(2))
+        XCTAssertEqual(stack.stored(id, "clicked"), .integer(2), "A long click is not a click")
 
         let page = try XCTUnwrap(rows[8].descriptor["create_sub_fragment"]["$callback"].string)
         let nested = try await stack.service.subpage(pluginID: id, callbackID: page)
