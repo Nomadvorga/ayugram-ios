@@ -40,11 +40,18 @@ def find_class(class_name):
     return jclass(class_name)
 
 
+# Private fields of host classes that a public getter of the same object answers.
+_GETTER_FIELDS = {("org.telegram.messenger.LocaleController", "currentLocale"): "getCurrentLocale"}
+
+
 def get_private_field(obj, field_name):
     runtime.require()
     fields = _local_fields(obj)
     if fields is not None:
         return getattr(obj, _local_field(obj, field_name, fields))
+    getter = _GETTER_FIELDS.get((getattr(obj, "_class_name", None), field_name)) if isinstance(field_name, str) else None
+    if getter is not None:
+        return getattr(obj, getter)()
     return runtime.call("java.get_private_field", {"target": obj, "name": field_name})
 
 

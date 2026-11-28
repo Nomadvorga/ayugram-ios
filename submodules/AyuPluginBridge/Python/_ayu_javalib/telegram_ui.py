@@ -9,7 +9,7 @@ Views, cells and everything a plugin would patch with a method hook are not mode
 """
 from __future__ import annotations
 
-from . import returns, unbox
+from . import requires, returns, unbox
 from . import telegram_messenger as messenger
 from . import telegram_tl as tl
 
@@ -364,6 +364,13 @@ class ProfileActivity(_Navigable):
 class DialogsActivity(BaseFragment):
     """``DialogsActivity``: the chat list as a fragment type; the dialog picker cannot be presented."""
     _ayu_kind = "dialogs"
+
+
+@requires("client.call", "telegram.screen")
+def _activity_present_fragment(fragment, *options):
+    """``LaunchActivity.presentFragment(fragment, ...)`` on the activity context: the screen on top presents it."""
+    last = _client().get_last_fragment()
+    return False if last is None else bool(last.presentFragment(fragment, *options))
 
 
 def _mult_alpha(*args):
@@ -848,7 +855,8 @@ AlertDialog.Builder = _AlertDialogBuilder
 AlertDialog.OnButtonClickListener = _OnButtonClickListener
 
 # Pure functions of host classes.
-HOST_MEMBERS = {PACKAGE + "ActionBar.Theme": {"multAlpha": _mult_alpha}}
+HOST_MEMBERS = {PACKAGE + "ActionBar.Theme": {"multAlpha": _mult_alpha},
+                "android.content.Context": {"presentFragment": _activity_present_fragment}}
 
 CLASSES = {
     PACKAGE + "Components.LayoutHelper": LayoutHelper,

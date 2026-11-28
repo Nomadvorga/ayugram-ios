@@ -625,6 +625,9 @@ class ControllerTests(TelegramCase):
             self.assertEqual(self.host.last("telegram.navigation.open"), {"account": 1, "dialog_id": -9, "screen": "chat", "message_id": 3})
             with self.assertRaises(bridge.UnsupportedAPI):
                 bridge.runtime.encode(chat.of(1))
+            # Android's LaunchActivity presents fragments too: ``LaunchActivity.instance.presentFragment(...)``.
+            self.assertTrue(ui.LaunchActivity.instance.presentFragment(chat.of(42, 8)))
+            self.assertEqual(self.host.last("telegram.navigation.open"), {"account": 1, "dialog_id": 42, "screen": "chat", "message_id": 8})
             self.host.results["telegram.screen"] = None
             self.assertIsNone(client.get_last_fragment())
             layout = runtime_class("org.telegram.ui.Components.LayoutHelper")

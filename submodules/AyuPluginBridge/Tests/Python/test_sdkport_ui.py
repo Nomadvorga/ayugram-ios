@@ -338,7 +338,7 @@ class StorageTests(Case):
             with self.assertRaisesRegex(bridge.BridgeError, "LOAD_REJECTED"):
                 bridge.load_plugin(text, "sample.plugin", "sample")
             self.host.reject_authorization = False
-            # Neither a rejected nor an accepted load creates storage; only the plugin does.
+            # A rejected load creates nothing.
             self.assertEqual(os.listdir(home), [])
             with warnings.catch_warnings():
                 # Formatting a traceback looks for the source through a loader the plugin module lacks.
@@ -347,7 +347,8 @@ class StorageTests(Case):
             scope = bridge.runtime.scopes["sample"]
             plugin, path = scope.instance, os.path.join(plugins, "sample.plugin")
             self.assertEqual((scope.module.__file__, plugin.frame, scope.source_filename), (path, path, path))
-            self.assertEqual(os.listdir(plugins), ["sample_data"])
+            # The loaded plugin's source is a file there, as on Android (``test_plugin_source_file``).
+            self.assertEqual(sorted(os.listdir(plugins)), ["sample.plugin", "sample_data"])
             self.assertEqual(plugin.made, os.path.join(os.path.realpath(plugins), "sample_data"))
             with bridge.runtime.context(scope):
                 self.assertEqual(os.path.realpath(file_utils.get_plugins_dir()), plugin.here)

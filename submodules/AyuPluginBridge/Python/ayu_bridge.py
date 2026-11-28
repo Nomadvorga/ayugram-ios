@@ -136,6 +136,8 @@ class Scope:
     module: Any = None
     module_key: str = ""
     source_filename: str = ""
+    # The copy of the source kept at ``source_filename`` while the plugin is loaded, or None.
+    source_copy: Any = None
     metadata: dict = field(default_factory=dict)
     settings_callbacks: set = field(default_factory=set)
     instance: Any = None
@@ -937,8 +939,8 @@ class Runtime:
     def _source_path(filename):
         """A plugin file's path below the SDK's plugins directory, computed without creating anything.
 
-        The plugin's storage is real, so directories it makes next to ``__file__`` are writable; the
-        source itself is not stored there. Without an application container the name stays as given.
+        The plugin's storage is real, so directories it makes next to ``__file__`` are writable.
+        Without an application container the name stays as given.
         """
         if os.path.isabs(filename):
             return filename
@@ -947,6 +949,22 @@ class Runtime:
             return file_utils._plugin_file(filename)
         except UnsupportedAPI:
             return filename
+
+    @staticmethod
+    def _store_source(path, source):
+        """Keep a copy of the source at the plugin's ``__file__`` while it is loaded; the path, or None.
+
+        On Android the file is there: plugins read their own source and list the directory to find the other
+        plugins. The host does not load this copy, so writing to it changes nothing.
+        """
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".loading", "w", encoding="utf-8", newline="") as stream:
+                stream.write(source)
+            os.replace(path + ".loading", path)
+        except (OSError, ValueError):
+            return None
+        return path
 
     def load_plugin(self, source, filename="plugin.plugin", expected_id=None):
         self.check_queue()
@@ -1001,8 +1019,10 @@ class Runtime:
         if approval is not True:
             raise BridgeError("LOAD_REJECTED", "Host did not explicitly authorize execution")
         # Plugin code sees the path its file has on Android, as ``__file__`` and in its frames.
-        filename = self._source_path(filename)
+        given, filename = filename, self._source_path(filename)
         scope = Scope(plugin_id, metadata=metadata, source_filename=filename)
+        if filename != given and isinstance(source, str):
+            scope.source_copy = self._store_source(filename, source)
         self.scopes[plugin_id] = scope
         module_name = "_ayu_plugin_" + scope.generation
         module = types.ModuleType(module_name)
@@ -1064,6 +1084,12 @@ class Runtime:
             scope.instance = None
             scope.module = None
             self.scopes.pop(scope.plugin_id, None)
+            if scope.source_copy is not None:
+                try:
+                    os.remove(scope.source_copy)
+                except OSError:
+                    pass
+                scope.source_copy = None
 
     def unload_plugin(self, plugin_id):
         self.check_queue()
