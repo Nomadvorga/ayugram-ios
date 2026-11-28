@@ -106,8 +106,11 @@ thread rather than by display frames. `ObjectAnimator.ofFloat(view, name, float.
 animator calling the view's own setter after each frame for `alpha`, `translationX/Y`, `scaleX/Y`
 and `rotation`; one value starts from the view's getter, read when the animation begins. Any other
 property name, a setter the host does not serve, `reverse`, pause, `AnimatorListener`
-(`addListener`), `AnimatorSet`, `PropertyValuesHolder`, `Property` constants (`View.ALPHA`) and
-`ObjectAnimator.ofInt`/`ofArgb` are not defined and refuse. `ValueAnimator.areAnimatorsEnabled()` is
+(`addListener`), `AnimatorSet`, `Property` constants (`View.ALPHA`) and
+`ObjectAnimator.ofInt`/`ofArgb` are not defined and refuse. `ObjectAnimator.ofPropertyValuesHolder`
+takes `PropertyValuesHolder.ofFloat(name, float...)` holders of the same six properties, and
+`android.view.animation.PathInterpolator(x1, y1, x2, y2)` is a Python-local cubic Bezier easing
+(solved for x by bisection) that these animators accept and a host `ViewPropertyAnimator` does not. `ValueAnimator.areAnimatorsEnabled()` is
 provided only as a read-only capability for plugins that gate an already-native
 animation path.
 

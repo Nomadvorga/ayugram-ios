@@ -354,11 +354,45 @@ final class AyuPluginEndToEndImageTests: XCTestCase {
         paint.setColor(0xFF112233 - (1 << 32))
         Canvas(stops).drawRect(0.0, 0.0, 8.0, 8.0, paint)
         record("gradient_cleared", pixels(stops, ((4, 2),)))
+        # The draw kinds the corpus uses with a shader paint: paths, stroked lines and text.
+        from android.graphics import Path
+        ramp = LinearGradient(0.0, 0.0, 64.0, 0.0, 0xFFFF0000 - (1 << 32), 0xFF0000FF - (1 << 32), Shader.TileMode.CLAMP)
+        three = ((0, 4), (32, 4), (63, 4))
+        filled = Paint()
+        filled.setShader(ramp)
+        outline = Path()
+        outline.moveTo(0.0, 0.0)
+        outline.lineTo(64.0, 0.0)
+        outline.lineTo(64.0, 8.0)
+        outline.lineTo(0.0, 8.0)
+        outline.close()
+        target = Bitmap.createBitmap(64, 8, Bitmap.Config.ARGB_8888)
+        Canvas(target).drawPath(outline, filled)
+        record("gradient_pixels_path", pixels(target, three))
+        stroked = Paint()
+        stroked.setShader(ramp)
+        stroked.setStyle(Paint.Style.STROKE)
+        stroked.setStrokeWidth(8.0)
+        target = Bitmap.createBitmap(64, 8, Bitmap.Config.ARGB_8888)
+        Canvas(target).drawLine(0.0, 4.0, 64.0, 4.0, stroked)
+        record("gradient_pixels_line", pixels(target, three))
+        lettered = Paint(Paint.ANTI_ALIAS_FLAG)
+        lettered.setShader(ramp)
+        lettered.setTextSize(16.0)
+        target = Bitmap.createBitmap(64, 16, Bitmap.Config.ARGB_8888)
+        Canvas(target).drawText("MMMMMMMM", 0.0, 14.0, lettered)
+        left, right = [], []
+        for y in (5, 8, 11):
+            for x in list(range(0, 12)) + list(range(52, 64)):
+                alpha, red, green, blue = pixels(target, ((x, y),))[0]
+                if alpha >= 128:
+                    (left if x < 12 else right).append((red > 180 and blue < 75) if x < 12 else (blue > 180 and red < 75))
+        record("gradient_text", [bool(left), bool(right), left.count(False), right.count(False)])
         try:
             LinearGradient(0.0, 0.0, 1.0, 0.0, 0, -1, Shader.TileMode.REPEAT)
             record("gradient_repeat", "built")
         except Exception as error:
-            record("gradient_repeat", type(error).__name__)
+            record("gradient_repeat", [type(error).__name__, getattr(error, "code", None)])
     """#
 
     static let bitmapExpected = #"""
@@ -371,7 +405,10 @@ final class AyuPluginEndToEndImageTests: XCTestCase {
      "gradient_pixels":[[255,253,0,2],[255,126,0,129],[255,2,0,253]],
      "gradient_pixels_jarray":[[255,253,0,2],[255,126,0,129],[255,2,0,253]],
      "gradient_stops":[[255,0,0,0],[255,247,255,247],[255,0,255,0]],
-     "gradient_cleared":[[255,17,34,51]],"gradient_repeat":"BridgeError"}
+     "gradient_cleared":[[255,17,34,51]],"gradient_repeat":["BridgeError","UNSUPPORTED_API"],
+     "gradient_pixels_path":[[255,253,0,2],[255,126,0,129],[255,2,0,253]],
+     "gradient_pixels_line":[[255,253,0,2],[255,126,0,129],[255,2,0,253]],
+     "gradient_text":[true,true,0,0]}
     """#
 
     /// Android's results, by hand: premultiplied storage read back, PNG keeping alpha, JPEG over black.

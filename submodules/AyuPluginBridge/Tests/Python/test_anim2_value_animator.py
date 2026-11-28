@@ -218,9 +218,85 @@ class ValueAnimatorTests(model.ThreadCase):
             self.enter(scope, build, None, "alpha", 1.0)
         with self.assertRaises(TypeError):
             self.enter(scope, build, target, "alpha")
-        for missing in ("ofInt", "ofArgb", "ofPropertyValuesHolder"):
+        for missing in ("ofInt", "ofArgb", "ofObject"):
             with self.assertRaises(bridge.UnsupportedAPI, msg=missing):
                 getattr(jc.ObjectAnimator, missing)
+
+
+    def test_path_interpolator_is_a_cubic_bezier_solved_for_x(self):
+        scope = self.load(BODY)
+
+        def build():
+            from android.animation import ValueAnimator
+            from android.view.animation import PathInterpolator
+            return PathInterpolator, PathInterpolator(0.4, 0.0, 0.2, 1.0), ValueAnimator.ofFloat(0.0, 100.0)
+
+        cls, standard, animator = self.enter(scope, build)
+        self.assertIs(cls, jc.CLASSES["android.view.animation.PathInterpolator"])
+        self.assertEqual((standard.getInterpolation(0.0), standard.getInterpolation(1.0)), (0.0, 1.0))
+        self.assertEqual((standard.getInterpolation(-1), standard.getInterpolation(2)), (0.0, 1.0))
+        # x(t) = 0.5 at t = 0.693..., where y = 3(1-t)t^2 + t^3 = 0.7756 (worked by hand)
+        self.assertAlmostEqual(standard.getInterpolation(0.5), 0.7756, places=3)
+        values = [standard.getInterpolation(step / 20) for step in range(21)]
+        self.assertEqual(values, sorted(values))
+        linear = cls(0.25, 0.25, 0.75, 0.75)
+        for step in range(11):
+            self.assertAlmostEqual(linear.getInterpolation(step / 10), step / 10, places=9)
+        self.assertAlmostEqual(cls(0.3, 1.6, 0.6, 1.0).getInterpolation(0.5), 1.108, places=3)  # y may overshoot
+        animator.setInterpolator(standard)
+        animator._apply(0.5)
+        self.assertAlmostEqual(animator.getAnimatedValue(), 77.56, places=1)
+        with self.assertRaises(ValueError):
+            cls(1.5, 0.0, 0.2, 1.0)
+        for arguments in ((), (0.5, 0.5), (object(),), (0.1, 0.2, 0.3, "x")):
+            with self.assertRaises(bridge.UnsupportedAPI, msg=arguments):
+                cls(*arguments)
+        with self.assertRaises(bridge.UnsupportedAPI):
+            standard.getPath
+
+
+    def test_property_values_holders_set_every_property_each_frame(self):
+        scope = self.load(BODY)
+
+        class Target:
+            def __init__(self):
+                self.x, self.y, self.calls = 1.0, 3.0, []
+
+            def setScaleX(self, value):
+                self.calls.append(("x", round(value, 4)))
+
+            def setScaleY(self, value):
+                self.calls.append(("y", round(value, 4)))
+
+            def getScaleY(self):
+                return self.y
+
+        def build(target):
+            from android.animation import ObjectAnimator, PropertyValuesHolder
+            holders = [PropertyValuesHolder.ofFloat("scaleX", 1.0, 2.0), PropertyValuesHolder.ofFloat("scaleY", 5.0)]
+            return ObjectAnimator.ofPropertyValuesHolder(target, holders), PropertyValuesHolder, ObjectAnimator
+
+        target = Target()
+        animator, holder, facade = self.enter(scope, build, target)
+        self.assertIs(holder, jc.CLASSES["android.animation.PropertyValuesHolder"])
+        animator.setDuration(100)
+        animator.setInterpolator(None)
+        self.enter(scope, animator.start)
+        self.assertEqual(self.frame(0.05), 1)
+        self.assertEqual(target.calls, [("x", 1.0), ("y", 3.0), ("x", 1.5), ("y", 4.0)])
+        self.assertAlmostEqual(animator.getAnimatedValue(), 1.5)
+        self.enter(scope, animator.cancel)
+        self.assertEqual(holder.ofFloat("alpha", 0.0, 1.0).getPropertyName(), "alpha")
+        with self.assertRaises(bridge.UnsupportedAPI):
+            holder.ofFloat("elevation", 1.0)
+        with self.assertRaises(bridge.UnsupportedAPI):
+            holder.ofInt
+        with self.assertRaises(TypeError):
+            facade.ofPropertyValuesHolder(target)
+        with self.assertRaises(TypeError):
+            facade.ofPropertyValuesHolder(target, "scaleX")
+        with self.assertRaises(AttributeError):  # the target has no setAlpha
+            facade.ofPropertyValuesHolder(target, holder.ofFloat("alpha", 0.0, 1.0))
 
 
 if __name__ == "__main__":

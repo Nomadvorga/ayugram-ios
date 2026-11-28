@@ -2438,6 +2438,43 @@ class CountDownTimer(_Java):
             self._handler.postDelayed(self._step, delay)
 
 
+class PathInterpolator(_Java):
+    """``PathInterpolator(x1, y1, x2, y2)``: the cubic Bezier from (0, 0) to (1, 1), solved for x by bisection.
+
+    Android samples the same curve to 0.002 and interpolates the samples. The ``Path`` and the
+    two-argument quadratic constructors are not defined. It is a Python-local object: the animators
+    of this module take it, a host ``ViewPropertyAnimator`` cannot.
+    """
+
+    def __init__(self, *controls):
+        controls = [unbox(value) for value in controls]
+        if len(controls) != 4 or any(type(value) not in (int, float) for value in controls):
+            raise _unsupported("PathInterpolator takes (controlX1, controlY1, controlX2, controlY2)")
+        self._x1, self._y1, self._x2, self._y2 = (float(value) for value in controls)
+        if not (0.0 <= self._x1 <= 1.0 and 0.0 <= self._x2 <= 1.0):
+            # Android: "The Path cannot loop back on itself."
+            raise ValueError("The Path cannot loop back on itself.")
+
+    @staticmethod
+    def _bezier(first, second, t):
+        return 3 * (1 - t) * (1 - t) * t * first + 3 * (1 - t) * t * t * second + t * t * t
+
+    def getInterpolation(self, fraction):
+        fraction = unbox(fraction)
+        if fraction <= 0:
+            return 0.0
+        if fraction >= 1:
+            return 1.0
+        low, high = 0.0, 1.0
+        for _ in range(40):  # x(t) is monotonic for control x in [0, 1]
+            middle = (low + high) / 2
+            if self._bezier(self._x1, self._x2, middle) < fraction:
+                low = middle
+            else:
+                high = middle
+        return self._bezier(self._y1, self._y2, (low + high) / 2)
+
+
 def _accelerate_decelerate(fraction):
     """``AccelerateDecelerateInterpolator.getInterpolation``: the interpolator an animator starts with."""
     return math.cos((fraction + 1) * math.pi) / 2.0 + 0.5
@@ -2637,11 +2674,28 @@ _ANIMATED = {"alpha": ("setAlpha", "getAlpha"), "translationX": ("setTranslation
              "scaleY": ("setScaleY", "getScaleY"), "rotation": ("setRotation", "getRotation")}
 
 
+class PropertyValuesHolder(_Java):
+    """``PropertyValuesHolder.ofFloat(name, float...)`` for the properties ``ObjectAnimator.ofFloat`` serves."""
+
+    def __init__(self, name, values):
+        self._name, self._values = name, values
+
+    @staticmethod
+    def ofFloat(propertyName, *values):
+        name = unbox(propertyName)
+        if type(name) is not str or name not in _ANIMATED:
+            raise _unsupported(f"PropertyValuesHolder.ofFloat does not animate {name!r}; served: {', '.join(_ANIMATED)}")
+        return PropertyValuesHolder(name, _keyframes(values, "PropertyValuesHolder.ofFloat"))
+
+    def getPropertyName(self):
+        return self._name
+
+
 class ObjectAnimator(_FloatAnimator):
     """``ObjectAnimator.ofFloat(view, name, float...)`` over the view's own setter, one call per frame.
 
     Android only logs an unknown property and animates nothing; here every name outside ``_ANIMATED``
-    refuses. ``ofInt``, ``ofArgb``, ``ofPropertyValuesHolder`` and ``Property`` objects are not defined.
+    refuses. ``ofInt``, ``ofArgb`` and ``Property`` objects are not defined.
     """
 
     def __init__(self, target, name, values):
@@ -2661,12 +2715,32 @@ class ObjectAnimator(_FloatAnimator):
             raise TypeError("ObjectAnimator.ofFloat needs a target")
         return ObjectAnimator(target, name, _keyframes(values, "ObjectAnimator.ofFloat"))
 
+    # The other properties of ofPropertyValuesHolder: animators used only for their values and setter.
+    _others = ()
+
+    @staticmethod
+    def ofPropertyValuesHolder(target, *holders):
+        if len(holders) == 1 and not isinstance(holders[0], PropertyValuesHolder):
+            holders = tuple(holders[0])
+        if target is None or not holders or any(not isinstance(holder, PropertyValuesHolder) for holder in holders):
+            raise TypeError("ObjectAnimator.ofPropertyValuesHolder needs a target and PropertyValuesHolder.ofFloat holders")
+        animator = ObjectAnimator(target, holders[0]._name, holders[0]._values)
+        animator._others = [ObjectAnimator(target, holder._name, holder._values) for holder in holders[1:]]
+        return animator
+
     def _prepare(self):
         if self._getter is not None:
             self._values = [float(self._getter()), self._values[-1]]
+        for other in self._others:
+            other._prepare()
 
     def _set(self, value):
         self._setter(value)
+        for other in self._others:
+            values = other._values
+            last = len(values) - 1
+            index = min(max(int(math.floor(self._fraction * last)), 0), last - 1)
+            other._setter(values[index] + (values[index + 1] - values[index]) * (self._fraction * last - index))
 
 
 class _ScopedExecutor(Executor):
@@ -2906,6 +2980,8 @@ CLASSES = {
     "android.os.CountDownTimer": CountDownTimer,
     "android.animation.ValueAnimator$AnimatorUpdateListener": AnimatorUpdateListener,
     "android.animation.ObjectAnimator": ObjectAnimator,
+    "android.animation.PropertyValuesHolder": PropertyValuesHolder,
+    "android.view.animation.PathInterpolator": PathInterpolator,
     "android.os.AsyncTask": AsyncTask,
     "android.os.AsyncTask$Status": AsyncTask.Status,
     "org.telegram.messenger.DispatchQueue": DispatchQueue,
