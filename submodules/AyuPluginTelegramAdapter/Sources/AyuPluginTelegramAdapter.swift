@@ -94,6 +94,8 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         }
         bridge.bind(backend: self)
         self.installReactionSendHook(bridge)
+        // Read by the message's buttons (`ayuPluginBotButtonColor`), which are laid out below this module.
+        ayuPluginSetBotButtonColorsDisabled({ [weak self] in self?.disablesBotButtonColors ?? false })
     }
 
     /// Hook-point operations whose gate lives in app UI code and that the caller wired
@@ -102,12 +104,14 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         self.write { $0.routedHookPoints = operations.intersection(Self.uiHookPoints) }
     }
 
-    private static let uiHookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union(["hooks.message_copy"])
+    private static let uiHookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union(["hooks.message_copy", "hooks.call_start"])
 
     /// Whether a plugin switched off the tap on a member's rank badge in a chat; cheap, read where the tap is handled.
     public var disablesAdminRankTap: Bool { self.holds(.adminRankTap) }
     /// Whether a plugin switched off the tap on the boost badge under a sender's name.
     public var disablesBoostCounterTap: Bool { self.holds(.boostCounterTap) }
+    /// Whether a plugin switched off the colours of the buttons bots send under messages.
+    public var disablesBotButtonColors: Bool { self.holds(.botButtonColor) }
 
     private func holds(_ point: AyuPluginStaticOverride) -> Bool {
         guard let bridge = self.read({ $0.routedHookPoints.contains(point.rawValue) ? $0.bridge : nil }) else { return false }
@@ -327,6 +331,20 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         do { try ayuPluginCancelFileLoad(account: resolved, target: target); completion(.success(())) } catch { completion(.failure(Self.backendError(error))) }
     }
 
+    public func fileLoadState(account: AyuPluginTelegramAccount, target: Data,
+                              completion: @escaping @Sendable (Result<AyuPluginTelegramFileLoadState, AyuPluginTelegramBackendError>) -> Void) {
+        guard let resolved = self.account(account) else { completion(.failure(.accountUnavailable)); return }
+        let _ = (ayuPluginFileLoadState(account: resolved, target: target) |> take(1)).start(next: { state in
+            switch state {
+            case .idle: completion(.success(.idle))
+            case let .loading(progress): completion(.success(.loading(progress: Double(progress))))
+            case .failed: completion(.success(.failed))
+            }
+        }, error: { error in
+            completion(.failure(Self.backendError(error)))
+        })
+    }
+
     public func player(action: AyuPluginTelegramPlayerAction,
                        completion: @escaping @Sendable (Result<AyuPluginTelegramPlayerState, AyuPluginTelegramBackendError>) -> Void) {
         guard let player = self.read({ $0.player }) else { completion(.failure(.unsupported("telegram.player"))); return }
@@ -448,6 +466,24 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         let completion = AyuPluginURLOpenCompletion(completion)
         bridge.interceptOpenURL(url, systemBrowser: systemBrowser) { opened in
             Queue.mainQueue().async { completion.body(opened) }
+        }
+    }
+
+    // MARK: Call hook (called where the user starts a call)
+
+    /// Shows a call to a user that is about to start to the plugins that hook Android's
+    /// `VoIPHelper.startCall` (`confirmed`: the app will not ask first). `completion` gets
+    /// `confirmed` as the plugins left it, or nil when one skipped the call: at once on the
+    /// caller's thread while no plugin hooks (or the peer is not a user), on main otherwise.
+    public func applyCallStartHooks(account: Account, peerId: EnginePeer.Id, isVideo: Bool, confirmed: Bool, completion: @escaping (Bool?) -> Void) {
+        guard let bridge = self.read({ $0.routedHookPoints.contains("hooks.call_start") ? $0.bridge : nil }), bridge.hasCallStartHooks,
+              peerId.namespace == Namespaces.Peer.CloudUser, let index = self.slotIndex(where: { $0 === account }) else {
+            completion(confirmed)
+            return
+        }
+        let completion = AyuPluginUncheckedBox(completion)
+        bridge.interceptStartCall(account: index, userID: peerId.id._internalGetInt64Value(), isVideo: isVideo, confirmed: confirmed) { decided in
+            Queue.mainQueue().async { completion.value(decided) }
         }
     }
 

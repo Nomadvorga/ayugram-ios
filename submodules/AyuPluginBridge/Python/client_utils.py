@@ -179,8 +179,9 @@ def get_notification_center(account=None):
     _account(account)
     if account is not None:
         raise UnsupportedAPI("Account-specific notification centers require a native adapter")
-    # The existing adapter is explicitly a global notification center.
-    return _call("get_notification_center")
+    # The host adapts the global centre only; the account ids are served by the SDK's account centre.
+    from _ayu_javalib import telegram_events
+    return telegram_events.SelectedNotificationCenter(get_selected_account(), _call("get_notification_center"))
 
 
 def get_account_instance(account=None):

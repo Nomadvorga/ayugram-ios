@@ -29,9 +29,12 @@ WINDOW = (("window.decor", "window.metrics", "window.keep_screen_on"),)
 OVERLAYS = (("window.metrics", "window.overlay.add", "window.overlay.update", "window.overlay.remove"),)
 AUDIO = (("audio.volume", "audio.focus"),)
 # ``Context.getSystemService`` requests the host's operations answer, as ``static_window_services`` labels them.
-SERVICES = {"getSystemService(vibrator)": HAPTICS, "getSystemService(window)": OVERLAYS, "getSystemService(audio)": AUDIO}
+NOTIFICATIONS = (("notifications.enabled", "notifications.post", "notifications.cancel", "notifications.cancel_all"),)
+SERVICES = {"getSystemService(vibrator)": HAPTICS, "getSystemService(window)": OVERLAYS, "getSystemService(audio)": AUDIO,
+            "getSystemService(notification)": NOTIFICATIONS, "getSystemService(power)": (("window.keep_screen_on",),)}
 # The other ways to a window it labels (``android_window.static_window_uses``).
-WINDOW_USES = {"getWindowManager()": OVERLAYS, "getWindow()": WINDOW, "getDecorView()": WINDOW}
+WINDOW_USES = {"getWindowManager()": OVERLAYS, "getWindow()": WINDOW, "getDecorView()": WINDOW,
+               "hideSoftInputFromWindow()": (("window.keyboard.hide",),)}
 # Fields the ``hooks.register`` send hook carries; a hook that touches any other needs the typed one,
 # which carries these. No host can tell a hook the remaining Android fields.
 FALLBACK_SEND_FIELDS = frozenset({"peer", "message", "caption"})
@@ -156,6 +159,8 @@ METHODS = {
     "loadFullUser": (("telegram.action.load_full_peer",),),
     "loadFullChat": (("telegram.action.load_full_peer",),),
     "addDialogToFolder": (("telegram.action.add_dialogs_to_folder",),),
+    # ``MessagesController.sendTyping``: ``messages.setTyping`` as a raw request, the server time for its online rule.
+    "sendTyping": (("telegram.request", "telegram.connection"),),
     # ``MediaDataController.loadStickers`` and ``MediaController.setPlaylist``.
     "loadStickers": (("telegram.action.load_stickers",),),
     "setPlaylist": (("telegram.action.set_playlist",),),
@@ -182,7 +187,7 @@ UNPROVIDED_MEMBERS = (
     "prepareSendingPhoto", "prepareSendingDocument",                       # SendMessagesHelper
     "findMessageCell",                                                      # ChatActivity
     "getCurrentFocus", "findFocus",                                         # the app's own focused view (Activity, View)
-    "hideSoftInputFromWindow", "restartInput",                              # InputMethodManager
+    "restartInput",                                                         # InputMethodManager
     "smoothScrollBy",                                                       # views
     "getDeclaredField", "queryFinalized",                                   # reflection, SQLiteDatabase
     "quantize", "getpalette", "putpalette", "getexif", "getmask", "set_variation_by_axes",  # Pillow outside the PIL subset

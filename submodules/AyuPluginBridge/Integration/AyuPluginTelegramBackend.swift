@@ -27,6 +27,16 @@ public enum AyuPluginTelegramBackendError: Error, Sendable, Equatable {
     case resourceLimit(String)
 }
 
+/// The download a plugin started with `telegram.files.load`, as `{status:true}` reports it.
+public enum AyuPluginTelegramFileLoadState: Sendable, Equatable {
+    /// Not in flight: never started, or ended without an error.
+    case idle
+    /// In flight; `progress` is the downloaded part, 0...1.
+    case loading(progress: Double)
+    /// Ended in an error. Reported once.
+    case failed
+}
+
 public struct AyuPluginTelegramRPCError: Sendable, Equatable {
     public var code: Int32
     public var text: String
@@ -282,6 +292,8 @@ public enum AyuPluginStaticOverride: String, Sendable, CaseIterable {
     case adminRankTap = "hooks.override.admin_rank_tap"
     /// `ChatMessageCell.checkAdminMotionEvent` -> false: a tap on the boost badge under a name does nothing.
     case boostCounterTap = "hooks.override.boost_counter_tap"
+    /// `BotInlineKeyboard.ButtonBot.getColor` -> `NONE`: a bot's buttons under a message are drawn without their colour.
+    case botButtonColor = "hooks.override.bot_button_color"
 }
 
 public enum AyuPluginTelegramSendDecision: Sendable, Equatable {
@@ -344,6 +356,10 @@ public protocol AyuPluginTelegramBackend: AnyObject, Sendable {
                   completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void)
     func cancelFileLoad(account: AyuPluginTelegramAccount, target: Data,
                         completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void)
+    /// What became of the download `loadFile` started for `target`; the default refuses, so that a
+    /// backend which cannot tell is never read as "no failure".
+    func fileLoadState(account: AyuPluginTelegramAccount, target: Data,
+                       completion: @escaping @Sendable (Result<AyuPluginTelegramFileLoadState, AyuPluginTelegramBackendError>) -> Void)
     /// The state of the shared audio player after `action`.
     func player(action: AyuPluginTelegramPlayerAction,
                 completion: @escaping @Sendable (Result<AyuPluginTelegramPlayerState, AyuPluginTelegramBackendError>) -> Void)
@@ -374,6 +390,11 @@ public extension AyuPluginTelegramBackend {
     func dialogs(account: AyuPluginTelegramAccount,
                  completion: @escaping @Sendable (Result<[AyuPluginTelegramDialogEntry], AyuPluginTelegramBackendError>) -> Void) {
         completion(.failure(.unsupported("telegram.dialogs")))
+    }
+
+    func fileLoadState(account: AyuPluginTelegramAccount, target: Data,
+                       completion: @escaping @Sendable (Result<AyuPluginTelegramFileLoadState, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.failure(.unsupported("telegram.files.load status")))
     }
 }
 

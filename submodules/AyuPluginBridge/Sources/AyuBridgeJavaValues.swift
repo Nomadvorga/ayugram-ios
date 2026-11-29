@@ -10,7 +10,7 @@ enum AyuBridgeJavaValues {
                       integer("java.lang.Long", minimum: Int64.min, maximum: Int64.max, primitive: "long", parseMethod: "parseLong"),
                       self.boolean, self.float, self.object, self.weakReference, self.colorStateList, self.charSequence, self.spanned,
                       self.spannableString, self.spannableStringBuilder, self.styleSpan, self.underlineSpan, self.strikethroughSpan,
-                      self.typefaceSpan, self.foregroundColorSpan, self.characterStyle, self.metricAffectingSpan,
+                      self.typefaceSpan, self.foregroundColorSpan, self.backgroundColorSpan, self.characterStyle, self.metricAffectingSpan,
                       self.updateAppearance, self.updateLayout, self.string, self.url, self.urlEncoder, self.scanner,
                       self.byteArrayOutputStream, self.collectionsSingletonList, self.collections,
                       self.arrayList, self.hashMap, self.atomicLong, self.atomicBoolean, self.system]
@@ -59,10 +59,10 @@ enum AyuBridgeJavaValues {
                     case "android.text.style.TypefaceSpan":
                         guard Set(state.keys) == ["family"], let family = state["family"]?.string,
                               family.utf8.count <= 256 else { throw AyuBridgeFailure("invalid_arguments", "Invalid TypefaceSpan state") }
-                    case "android.text.style.ForegroundColorSpan":
+                    case "android.text.style.ForegroundColorSpan", "android.text.style.BackgroundColorSpan":
                         guard Set(state.keys) == ["color"], let color = state["color"]?.integer,
                               (Int64(Int32.min)...Int64(Int32.max)).contains(color) else {
-                            throw AyuBridgeFailure("invalid_arguments", "Invalid ForegroundColorSpan state")
+                            throw AyuBridgeFailure("invalid_arguments", "Invalid color span state")
                         }
                     case "android.text.style.UnderlineSpan", "android.text.style.StrikethroughSpan":
                         guard state.isEmpty else { throw AyuBridgeFailure("invalid_arguments", "Invalid marker span state") }
@@ -304,6 +304,19 @@ enum AyuBridgeJavaValues {
         }])
     }
 
+    static var backgroundColorSpan: AyuBridgeClassAdapter {
+        AyuBridgeClassAdapter(name: "android.text.style.BackgroundColorSpan", constructor: { args, _ in
+            try Self.arity(args, 1)
+            guard let color = args[0].integer, (Int64(Int32.min)...Int64(Int32.max)).contains(color) else {
+                throw AyuBridgeFailure("invalid_arguments", "BackgroundColorSpan requires a signed 32-bit color")
+            }
+            return ["color": .integer(color)]
+        }, methods: ["getBackgroundColor": { state, args, _ in
+            try Self.arity(args, 0)
+            return .value(state["color"] ?? .null)
+        }])
+    }
+
     static var characterStyle: AyuBridgeClassAdapter {
         AyuBridgeClassAdapter(name: "android.text.style.CharacterStyle")
     }
@@ -323,7 +336,7 @@ enum AyuBridgeJavaValues {
     private static let spanStateKeys: Set<String> = ["span", "start", "end", "flags"]
     private static let supportedSpanClasses: Set<String> = [
         "android.text.style.StyleSpan", "android.text.style.UnderlineSpan", "android.text.style.StrikethroughSpan",
-        "android.text.style.TypefaceSpan", "android.text.style.ForegroundColorSpan",
+        "android.text.style.TypefaceSpan", "android.text.style.ForegroundColorSpan", "android.text.style.BackgroundColorSpan",
     ]
     private static let metricAffectingSpanClasses: Set<String> = ["android.text.style.StyleSpan", "android.text.style.TypefaceSpan"]
 

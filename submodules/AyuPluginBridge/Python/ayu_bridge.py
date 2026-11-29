@@ -298,6 +298,9 @@ class DynamicProxy:
                 method = getattr(self, name, None)
                 if not callable(method):
                     raise UnsupportedAPI(f"Proxy listener has no implementation: {name}")
+                if "android.text.TextWatcher" in self._ayu_interfaces:
+                    from _ayu_javalib.android_text import watcher_method
+                    method = watcher_method(name, method)
                 callbacks[name] = runtime.callback(method, auto=True)
             self._ayu_native = runtime.call("java.proxy", {"interfaces": list(self._ayu_interfaces),
                                                             "callbacks": callbacks})

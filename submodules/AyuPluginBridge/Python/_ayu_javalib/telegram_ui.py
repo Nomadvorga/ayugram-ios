@@ -840,6 +840,17 @@ class ReactionsLayoutInBubble(messenger._l.Object):
         return False
 
 
+class VoIPHelper(messenger._l.Object):
+    """``Components.voip.VoIPHelper``: a name for hook targets only (``_ayu_xposed``); a plugin cannot place a call."""
+
+    def __init__(self, *args):
+        raise _unsupported("VoIPHelper has no instances")
+
+    @staticmethod
+    def __ayu_constructs__(arguments):
+        return False
+
+
 class ChatMessageCell(messenger._l.Object):
     """``ChatMessageCell``: a name for hook targets only (``_ayu_xposed``); the view that draws a message is not modelled."""
 
@@ -849,6 +860,115 @@ class ChatMessageCell(messenger._l.Object):
     @staticmethod
     def __ayu_constructs__(arguments):
         return False
+
+
+class RadioColorCell(messenger._l.Object):
+    """``RadioColorCell``: a 50-high row with a radio mark and one line of text, composed of host views.
+
+    Laid out as Android's cell (mark 22 from the start edge 18 and top 14, text at 51/13, 21 to the end,
+    mirrored for a right-to-left language). The object stands for its host ``FrameLayout`` wherever a
+    view is passed, so a parent's ``getChildAt`` and a click listener give that frame. The check is not
+    animated and the second text line (``setTextAndText2AndValue``) is not built.
+    """
+    __ayu_requires__ = ("ui.layout_params",)
+    heightDp = 50
+
+    def __init__(self, context, resourcesProvider=None):
+        if resourcesProvider is not None:
+            raise _unsupported("RadioColorCell with a Theme.ResourcesProvider")
+        runtime = _runtime()
+        view, text_view = runtime.jclass("android.view.View"), runtime.jclass("android.widget.TextView")
+        start = 5 if _is_rtl() else 3
+        colors = self._theme()
+        self._context, self._start, self._checked = context, start, False
+        self._colors = [colors.get("ring", 0xFFB3B3B3 - (1 << 32)), colors.get("checked", 0xFF3A95D5 - (1 << 32))]
+        self._frame = runtime.jclass("android.widget.FrameLayout")(context)
+        self._frame.setMinimumHeight(self.heightDp)
+        self._ring, self._dot = view(context), view(context)
+        self._frame.addView(self._ring)
+        self._frame.addView(self._dot, self._at(10, 10, 24, 20))
+        self._text = text_view(context)
+        self._text.setTextSize(1, 16)
+        self._text.setSingleLine(True)
+        self._text.setGravity(start | 16)
+        if "text" in colors:
+            self._text.setTextColor(colors["text"])
+        self._frame.addView(self._text, LayoutHelper.createFrame(-2, -2, start | 48, *((21, 13, 51, 0) if start == 5 else (51, 13, 21, 0))))
+        self._draw()
+
+    @staticmethod
+    def _theme():
+        from ayu_bridge import BridgeError
+        found = {}
+        try:
+            theme = _runtime().jclass(PACKAGE + "ActionBar.Theme")
+            for name, key in (("ring", "key_dialogRadioBackground"), ("checked", "key_dialogRadioBackgroundChecked"),
+                              ("text", "key_dialogTextBlack")):
+                color = theme.getColor(getattr(theme, key))
+                if messenger._l.is_int(color):
+                    found[name] = messenger._l.i32(color)
+        except (BridgeError, AttributeError):
+            pass
+        return found
+
+    def _at(self, width, height, start, top):
+        margins = (0, top, start, 0) if self._start == 5 else (start, top, 0, 0)
+        return LayoutHelper.createFrame(width, height, self._start | 48, *margins)
+
+    def _oval(self, fill, stroke=None):
+        drawable = _runtime().jclass("android.graphics.drawable.GradientDrawable")()
+        drawable.setShape(1)
+        drawable.setColor(fill)
+        if stroke is not None:
+            drawable.setStroke(2, stroke)
+        return drawable
+
+    def _draw(self):
+        # Android's RadioButton of size 20: a ring of radius 9 (8 when checked) two wide, and a dot of radius 5.
+        size = 18 if self._checked else 20
+        inset = (22 - size) // 2
+        self._ring.setLayoutParams(self._at(size, size, 18 + inset, 14 + inset))
+        self._ring.setBackground(self._oval(0, self._colors[1 if self._checked else 0]))
+        self._dot.setBackground(self._oval(self._colors[1]))
+        self._dot.setVisibility(0 if self._checked else 4)
+
+    def to_bridge(self):
+        return self._frame
+
+    def setCheckColor(self, color1, color2):
+        color1, color2 = unbox(color1), unbox(color2)
+        if not messenger._l.is_int(color1) or not messenger._l.is_int(color2):
+            raise TypeError("setCheckColor takes two colours")
+        self._colors = [messenger._l.i32(color1), messenger._l.i32(color2)]
+        self._draw()
+
+    def setTextAndValue(self, text, checked):
+        self._text.setText(text)
+        self.setChecked(checked, False)
+
+    def setChecked(self, checked, animated=False):
+        checked = bool(unbox(checked))
+        if checked != self._checked:
+            self._checked = checked
+            self._draw()
+
+    def isChecked(self):
+        return self._checked
+
+
+def _cell_view_member(name):
+    def member(self, *arguments):
+        return getattr(self._frame, name)(*arguments)
+    member.__name__ = name
+    return member
+
+
+for _name in ("setPadding", "setBackground", "setBackgroundColor", "setBackgroundDrawable", "setOnClickListener",
+              "setOnLongClickListener", "setTag", "getTag", "setLayoutParams", "getLayoutParams", "setVisibility",
+              "getVisibility", "setEnabled", "isEnabled", "setAlpha", "setClickable", "getContext", "getParent",
+              "requestLayout", "invalidate", "setId", "getId", "setMinimumHeight"):
+    setattr(RadioColorCell, _name, _cell_view_member(_name))
+del _name
 
 
 AlertDialog.Builder = _AlertDialogBuilder
@@ -869,6 +989,8 @@ CLASSES = {
     PACKAGE + "ActionBar.AlertDialog$Builder": _AlertDialogBuilder,
     PACKAGE + "ActionBar.AlertDialog$OnButtonClickListener": _OnButtonClickListener,
     PACKAGE + "Cells.ChatMessageCell": ChatMessageCell,
+    PACKAGE + "Cells.RadioColorCell": RadioColorCell,
+    PACKAGE + "Components.voip.VoIPHelper": VoIPHelper,
     PACKAGE + "Components.Reactions.ReactionsLayoutInBubble": ReactionsLayoutInBubble,
     PACKAGE + "Components.Reactions.ReactionsLayoutInBubble$VisibleReaction": VisibleReaction,
     "android.app.ProgressDialog": ProgressDialog,

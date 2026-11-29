@@ -323,6 +323,26 @@ extension AyuPluginTelegramBridge {
 
     static let maximumURLBytes = 8192
 
+    /// Whether any plugin hooks the calls the user starts. Cheap: the app checks it before it asks.
+    public var hasCallStartHooks: Bool {
+        self.lock.lock(); defer { self.lock.unlock() }
+        return self.owners.values.contains { $0.callHook != nil }
+    }
+
+    /// Before the app calls a user (`confirmed`: without asking first). Each hooking plugin is asked
+    /// once, in priority order, and may rewrite `confirmed`; `completion` gets the flag to go on
+    /// with, or nil when a plugin skipped the call. No answer or one of another shape changes nothing.
+    public func interceptStartCall(account: Int64, userID: Int64, isVideo: Bool, confirmed: Bool, completion: @escaping @Sendable (Bool?) -> Void) {
+        let participants = self.participants { $0.callHook.map { ($0.priority, $0.callbackID) } }
+        self.runChain(participants, state: confirmed, arguments: { current, _ in
+            [.integer(account), .integer(userID), .bool(isVideo), .bool(current)]
+        }, apply: { current, _, answer in
+            guard let fields = answer.object, Set(fields.keys) == ["confirmed"], let value = fields["confirmed"] else { return .next(current) }
+            if value == .null { return .cancel }
+            return .next(value.bool ?? current)
+        }, completion: completion)
+    }
+
     /// Whether any plugin hooks the reactions the user sets. Cheap: the app checks it before it
     /// describes a reaction.
     public var hasReactionSendHooks: Bool {

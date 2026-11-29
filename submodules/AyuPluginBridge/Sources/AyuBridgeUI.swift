@@ -131,8 +131,8 @@ final class AyuBridgeUI: @unchecked Sendable {
             callback(owner, generation, callbackID, [.object(["$handle": .string(handle), "$class": .string(className)])] + arguments)
         }
         view.textWatcherCallback = { [callback = self.callback] callbackID, arguments in
-            // TextWatcher methods do not receive the EditText as an argument.
-            callback(owner, generation, callbackID, arguments)
+            // The watched view closes the arguments: the SDK binds the watcher's `Editable` to it and does not pass it on.
+            callback(owner, generation, callbackID, arguments + [.object(["$handle": .string(handle), "$class": .string(className)])])
         }
         if let tracked = self.trackedCallback {
             view.trackedCallback = { callbackID, arguments, completed in
@@ -368,6 +368,32 @@ final class AyuBridgeUI: @unchecked Sendable {
             throw AyuBridgeFailure("invalid_handle", "Text field is unavailable")
         }
         return view.inputText
+    }
+
+    @MainActor func replaceText(owner: String, handle: String, start: Int?, end: Int?, text: String, depth: Int) throws {
+        dispatchPrecondition(condition: .onQueue(.main))
+        self.flush()
+        guard let view = self.views[handle], view.owner == owner, view.textInput != nil else {
+            throw AyuBridgeFailure("invalid_handle", "Text field is unavailable")
+        }
+        try view.replaceInputText(start: start, end: end, with: text, depth: depth)
+    }
+
+    @MainActor private func field(owner: String, handle: String) throws -> AyuBridgeView {
+        dispatchPrecondition(condition: .onQueue(.main))
+        self.flush()
+        guard let view = self.views[handle], view.owner == owner, view.textInput != nil else {
+            throw AyuBridgeFailure("invalid_handle", "Text field is unavailable")
+        }
+        return view
+    }
+
+    @MainActor func setEditFilter(owner: String, handle: String, callback: String?) throws {
+        try self.field(owner: owner, handle: handle).setEditFilter(callback: callback)
+    }
+
+    @MainActor func commitEdit(owner: String, handle: String, sequence: Int, text: String?) throws -> Bool {
+        try self.field(owner: owner, handle: handle).commitHeldEdit(sequence: sequence, text: text)
     }
 
     @MainActor func requestFocus(owner: String, handle: String) -> Bool {
@@ -699,9 +725,17 @@ final class AyuBridgeUI: @unchecked Sendable {
             view.invalidateBridgeLayout()
         case "setInputType":
             guard let field = view.textField, let flags = args[0].integer else { break }
-            field.isSecureTextEntry = flags & 0x80 != 0
-            field.autocorrectionType = flags & 0x8_0000 != 0 ? .no : .default
-            field.spellCheckingType = flags & 0x8_0000 != 0 ? .no : .default
+            // `TextView.isPasswordInputType`: a text or web password and a number password hide their text;
+            // a visible password (0x90) shows it.
+            let kind = flags & 0xF, variation = flags & 0xFF0
+            field.isSecureTextEntry = (kind == 1 && (variation == 0x80 || variation == 0xE0)) || (kind == 2 && variation == 0x10)
+            // Android offers no suggestions for a visible password.
+            // `TYPE_CLASS_NUMBER`: Android's `DigitsKeyListener` shows a number pad and takes digits alone.
+            view.takesDigitsOnly = kind == 2
+            field.keyboardType = kind == 2 ? .numberPad : .default
+            let uncorrected = flags & 0x8_0000 != 0 || (kind == 1 && variation == 0x90) || kind == 2 || view.editFilterCallback != nil
+            field.autocorrectionType = uncorrected ? .no : .default
+            field.spellCheckingType = uncorrected ? .no : .default
             view.updateInputLineMode(command.method, args)
             view.textView?.autocorrectionType = field.autocorrectionType
             view.textView?.spellCheckingType = field.spellCheckingType
@@ -1130,6 +1164,14 @@ extension UIButton: AyuBridgeLegacyButtonInsets {
     }
 }
 
+/// The field of a plain `EditText`.
+final class AyuBridgePlainField: UITextField {
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        if AyuBridgeView.holdsMarkedText(markedText, in: self) { return }
+        super.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+}
+
 final class AyuBridgeTextLabel: UILabel {
     var bridgeGravity = AyuBridgeViewGravity.defaultValue {
         didSet { self.setNeedsDisplay() }
@@ -1251,7 +1293,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.owner = owner; self.className = className
         self.label = ["android.widget.TextView", "android.widget.CheckBox", AyuBridgeButtonDefaults.className].contains(className) ? AyuBridgeTextLabel() : nil
         self.checkBoxButton = className == "android.widget.CheckBox" ? UIButton(type: .system) : nil
-        self.textField = className == AyuBridgeBoldCursorField.className ? AyuBridgeBoldCursorField() : AyuBridgeView.isEditTextClass(className) ? UITextField() : nil
+        self.textField = className == AyuBridgeBoldCursorField.className ? AyuBridgeBoldCursorField() : AyuBridgeView.isEditTextClass(className) ? AyuBridgePlainField() : nil
         self.image = ["android.widget.ImageView", "android.widget.ImageButton"].contains(className) ? UIImageView() : nil
         self.scrollingView = AyuBridgeUI.isScrollViewClass(className) ? UIScrollView() : nil
         self.progressBar = className == "android.widget.ProgressBar" && !isIndeterminateProgressBar ? UIProgressView(progressViewStyle: .bar) : nil
@@ -1442,7 +1484,34 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.bridgeAllCaps ? text.uppercased(with: Locale.current) : text
     }
 
-    @MainActor func setTextValue(_ text: String, notifyTextWatchers: Bool) {
+    /// `Editable.replace(start, end, text)` on the text of a field, in UTF-16 offsets (nil is the end of the text).
+    /// The selection moves as Android's does and the watchers hear the edit; `depth` counts the edits made
+    /// from inside a watcher that led to this one.
+    @MainActor func replaceInputText(start: Int?, end: Int?, with text: String, depth: Int) throws {
+        guard let field = self.textInput else { throw AyuBridgeFailure.unsupported("Editable of a view that takes no text") }
+        let current = self.inputText as NSString
+        let from = start ?? current.length, to = end ?? current.length
+        guard from >= 0, from <= to, to <= current.length else {
+            throw AyuBridgeFailure("invalid_arguments", "Text range is outside the text")
+        }
+        let result = current.replacingCharacters(in: NSRange(location: from, length: to - from), with: text)
+        guard result.utf8.count <= 65_536 else { throw AyuBridgeFailure("resource_limit", "EditText text is too long") }
+        let inserted = (text as NSString).length
+        func moved(_ offset: Int) -> Int {
+            if offset < from || (offset == from && from < to) { return offset }
+            return offset >= to ? offset + inserted - (to - from) : from + inserted
+        }
+        let selection = field.selectedTextRange.map {
+            (field.offset(from: field.beginningOfDocument, to: $0.start), field.offset(from: field.beginningOfDocument, to: $0.end))
+        }
+        self.setTextValue(result, notifyTextWatchers: true, depth: depth)
+        if let selection, let first = field.position(from: field.beginningOfDocument, offset: moved(selection.0)),
+           let last = field.position(from: field.beginningOfDocument, offset: moved(selection.1)) {
+            field.selectedTextRange = field.textRange(from: first, to: last)
+        }
+    }
+
+    @MainActor func setTextValue(_ text: String, notifyTextWatchers: Bool, depth: Int = 0) {
         let previous = self.lastTextValue
         self.lastTextValue = text
         self.label?.text = self.displayedText(text)
@@ -1451,7 +1520,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         if self.textView != nil { self.invalidateBridgeLayout() }
         self.checkBoxButton?.setTitle(text, for: .normal)
         self.checkBoxButton?.accessibilityLabel = text
-        if notifyTextWatchers { self.notifyTextWatchers(from: previous, to: text) }
+        if notifyTextWatchers { self.notifyTextWatchers(from: previous, to: text, depth: depth) }
     }
 
     @MainActor func setBridgeImage(_ image: UIImage?) {
@@ -1506,7 +1575,93 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.checkBoxButton?.accessibilityLabel = description ?? self.label?.text
     }
 
+    // MARK: Input filters
+
+    /// The callback of the SDK's filter chain while the field has `InputFilter`s. A filter is Python and main
+    /// never waits for Python, so a typed edit is held back, sent there, and applied as the filters leave it.
+    private(set) var editFilterCallback: String?
+    private var heldEdits: [(source: String, offset: Int, length: Int)] = []
+    private var awaitedEdit: (sequence: Int, start: Int, end: Int, since: Date)?
+    private var editSequence = 0
+
+    @MainActor func setEditFilter(callback: String?) {
+        self.editFilterCallback = callback
+        self.heldEdits.removeAll()
+        self.awaitedEdit = nil
+        guard callback != nil else { return }
+        // Filters see whole insertions: nothing corrects the text behind them.
+        self.textField?.autocorrectionType = .no
+        self.textField?.spellCheckingType = .no
+        self.textView?.autocorrectionType = .no
+        self.textView?.spellCheckingType = .no
+    }
+
+    @MainActor private func caretOffset(_ field: UIView & UITextInput) -> Int {
+        field.selectedTextRange.map { field.offset(from: field.beginningOfDocument, to: $0.start) } ?? (self.inputText as NSString).length
+    }
+
+    /// Holds a typed edit back for the filters. An edit typed while another is with them is kept relative
+    /// to the caret, where it lands once that one is applied.
+    @MainActor func holdEdit(_ range: NSRange, _ source: String) {
+        guard let field = self.textInput else { return }
+        if let awaited = self.awaitedEdit, Date().timeIntervalSince(awaited.since) > 2 {
+            // The filters never answered (their callback is gone or ran out of time): that edit is lost, the field is not.
+            self.awaitedEdit = nil
+            if !self.heldEdits.isEmpty { self.heldEdits.removeFirst() }
+        }
+        guard self.heldEdits.count < 64 else { return }
+        self.heldEdits.append((source, range.location - self.caretOffset(field), range.length))
+        self.sendHeldEdit()
+    }
+
+    @MainActor private func sendHeldEdit() {
+        guard self.awaitedEdit == nil, let edit = self.heldEdits.first, let callback = self.editFilterCallback,
+              let field = self.textInput else { return }
+        let text = self.inputText, length = (text as NSString).length
+        let start = min(max(self.caretOffset(field) + edit.offset, 0), length), end = min(start + edit.length, length)
+        self.editSequence += 1
+        self.awaitedEdit = (self.editSequence, start, end, Date())
+        self.callback?(callback, [.integer(Int64(self.editSequence)), .string(text), .string(edit.source), .integer(Int64(start)), .integer(Int64(end))])
+    }
+
+    /// The filters' answer for the edit `sequence`: the text that replaces its range, or nil to drop it.
+    /// False for an edit that is no longer awaited.
+    @MainActor func commitHeldEdit(sequence: Int, text: String?) throws -> Bool {
+        guard let awaited = self.awaitedEdit, awaited.sequence == sequence else { return false }
+        self.awaitedEdit = nil
+        if !self.heldEdits.isEmpty { self.heldEdits.removeFirst() }
+        defer { self.sendHeldEdit() }
+        guard let text, let field = self.textInput else { return true }
+        try self.replaceInputText(start: awaited.start, end: awaited.end, with: text, depth: 0)
+        if let caret = field.position(from: field.beginningOfDocument, offset: awaited.start + (text as NSString).length) {
+            field.selectedTextRange = field.textRange(from: caret, to: caret)
+        }
+        return true
+    }
+
+    /// A field with filters gives composition up: marked text goes to the filters as an ordinary insertion.
+    @MainActor static func holdsMarkedText(_ text: String?, in input: UIView & UITextInput) -> Bool {
+        guard let owner = input.superview as? AyuBridgeView, owner.editFilterCallback != nil else { return false }
+        let range = input.selectedTextRange.map { selected in
+            NSRange(location: input.offset(from: input.beginningOfDocument, to: selected.start), length: input.offset(from: selected.start, to: selected.end))
+        } ?? NSRange(location: (owner.inputText as NSString).length, length: 0)
+        if let text, !text.isEmpty { owner.holdEdit(range, text) }
+        return true
+    }
+
+    /// A number field keeps the digits of what is typed or pasted, as `DigitsKeyListener` filters it.
+    var takesDigitsOnly = false
+
     func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
+        if self.editFilterCallback != nil { self.holdEdit(range, string); return false }
+        if self.takesDigitsOnly, !string.unicodeScalars.allSatisfy({ (48...57).contains($0.value) }) {
+            let digits = String(string.unicodeScalars.filter { (48...57).contains($0.value) })
+            if !digits.isEmpty, (try? self.replaceInputText(start: range.location, end: range.location + range.length, with: digits, depth: 0)) != nil,
+               let caret = textField.position(from: textField.beginningOfDocument, offset: range.location + digits.utf16.count) {
+                textField.selectedTextRange = textField.textRange(from: caret, to: caret)
+            }
+            return false
+        }
         guard let swiftRange = Range(range, in: textField.text ?? "") else { return false }
         let candidate = (textField.text ?? "").replacingCharacters(in: swiftRange, with: string)
         return candidate.utf8.count <= 65_536
@@ -1558,6 +1713,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        if self.editFilterCallback != nil { self.holdEdit(range, text); return false }
         guard let swiftRange = Range(range, in: textView.text ?? "") else { return false }
         return (textView.text ?? "").replacingCharacters(in: swiftRange, with: text).utf8.count <= 65_536
     }
@@ -1580,7 +1736,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         if self.members.observesEditing { self.membersEditingEnded() }
     }
 
-    @MainActor private func notifyTextWatchers(from oldText: String, to newText: String) {
+    @MainActor private func notifyTextWatchers(from oldText: String, to newText: String, depth: Int = 0) {
         guard oldText != newText, oldText.utf8.count <= 65_536, newText.utf8.count <= 65_536 else { return }
         // Compare Unicode scalars, then report Java's UTF-16 offsets. Comparing
         // raw UTF-16 units could put the edit boundary between a surrogate pair
@@ -1605,12 +1761,12 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         let newUnitCount = newText.utf16.count
         let removed = oldUnitCount - prefixUnits - oldSuffixUnits
         let inserted = newUnitCount - prefixUnits - newSuffixUnits
-        let beforeArguments: [AyuBridgeValue] = [.string(oldText), .integer(Int64(prefixUnits)), .integer(Int64(removed)), .integer(Int64(inserted))]
-        let changedArguments: [AyuBridgeValue] = [.string(newText), .integer(Int64(prefixUnits)), .integer(Int64(removed)), .integer(Int64(inserted))]
+        let beforeArguments: [AyuBridgeValue] = [.string(oldText), .integer(Int64(prefixUnits)), .integer(Int64(removed)), .integer(Int64(inserted)), .integer(Int64(depth))]
+        let changedArguments: [AyuBridgeValue] = [.string(newText), .integer(Int64(prefixUnits)), .integer(Int64(removed)), .integer(Int64(inserted)), .integer(Int64(depth))]
         let watchers = self.textWatchers
         // Android dispatches each phase to every registered watcher before it
         // advances to the next phase.
-        for (method, arguments) in [("beforeTextChanged", beforeArguments), ("onTextChanged", changedArguments), ("afterTextChanged", [.string(newText)])] {
+        for (method, arguments) in [("beforeTextChanged", beforeArguments), ("onTextChanged", changedArguments), ("afterTextChanged", [.string(newText), .integer(Int64(depth))])] {
             for watcher in watchers {
                 if let callback = watcher.callbacks[method] { self.textWatcherCallback?(callback, arguments) }
             }

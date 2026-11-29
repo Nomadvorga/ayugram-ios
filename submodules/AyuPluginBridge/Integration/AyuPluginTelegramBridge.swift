@@ -60,6 +60,7 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let hooksURLOpen = "hooks.url_open"
         static let hooksReactionSend = "hooks.reaction_send"
         static let hooksMessageCopy = "hooks.message_copy"
+        static let hooksCallStart = "hooks.call_start"
         static let sendMessage = "telegram.send_message"
         static let editMessage = "telegram.edit_message"
         static let peer = "telegram.peer"
@@ -71,7 +72,7 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let filesLoad = "telegram.files.load"
         static let player = "telegram.player"
         /// Hook points of `Python/_ayu_xposed.py`: outside the `telegram.` namespace, routed here by name.
-        static let hookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union([hooksURLOpen, hooksReactionSend, hooksMessageCopy])
+        static let hookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union([hooksURLOpen, hooksReactionSend, hooksMessageCopy, hooksCallStart])
         static let served: Set<String> = hookPoints.union([request, requestCancel, connection, hooksSet, hooksSendMessage, sendMessage,
             editMessage, peer, messages, dialogs, screen, navigationOpen, filesPath, filesLoad, player])
     }
@@ -114,6 +115,7 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         var urlHook: PointHook?
         var reactionHook: PointHook?
         var copyHook: PointHook?
+        var callHook: PointHook?
         var overrides: Set<AyuPluginStaticOverride> = []
     }
 
@@ -264,6 +266,8 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
             return try self.preparePointHook(\.reactionHook, owner: pluginID, arguments: arguments, context: context)
         case Operation.hooksMessageCopy:
             return try self.preparePointHook(\.copyHook, owner: pluginID, arguments: arguments, context: context)
+        case Operation.hooksCallStart:
+            return try self.preparePointHook(\.callHook, owner: pluginID, arguments: arguments, context: context)
         case _ where AyuPluginStaticOverride(rawValue: operation) != nil:
             return try self.prepareOverride(AyuPluginStaticOverride(rawValue: operation)!, owner: pluginID, arguments: arguments)
         case Operation.sendMessage:
@@ -586,6 +590,22 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
             let target = try self.inbound(arguments["target"], "target")
             let _: Void = try self.wait(Operation.filesLoad) { backend.cancelFileLoad(account: account, target: target, completion: $0) }
             return AyuBridgeProviderResult(.value(.null))
+        }
+        if arguments["status"] != nil {
+            try Self.closed(arguments, required: ["account", "target", "status"])
+            guard arguments["status"] == .bool(true) else { throw Self.invalid("status must be true") }
+            let account = try Self.account(arguments["account"], environment: environment)
+            let target = try self.inbound(arguments["target"], "target")
+            let state: AyuPluginTelegramFileLoadState = try self.wait(Operation.filesLoad) { backend.fileLoadState(account: account, target: target, completion: $0) }
+            switch state {
+            case .idle:
+                return AyuBridgeProviderResult(.value(.object(["state": .string("idle")])))
+            case .failed:
+                return AyuBridgeProviderResult(.value(.object(["state": .string("failed")])))
+            case let .loading(progress):
+                guard progress.isFinite, (0...1).contains(progress) else { throw AyuBridgeFailure("invalid_state", "Telegram backend returned an invalid download progress") }
+                return AyuBridgeProviderResult(.value(.object(["state": .string("loading"), "progress": .number(progress)])))
+            }
         }
         try Self.closed(arguments, required: ["account", "target", "priority", "cache_type"], optional: ["parent"])
         let account = try Self.account(arguments["account"], environment: environment)

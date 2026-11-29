@@ -516,6 +516,50 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         case "ui.animate":
             var args = arguments; args["method"] = .string("animate"); args["args"] = .array([arguments["properties"] ?? .object([:])])
             try self.ui.enqueue([try self.uiCommand(owner: owner, arguments: args, generation: session.generation)]); return .null
+        case "ui.text_read", "ui.text_replace":
+            // The live `Editable` of an EditText (`getText()`, the argument of its watchers): one read or one edit per call.
+            let reading = operation == "ui.text_read"
+            guard Set(arguments.keys) == (reading ? ["view"] : ["view", "start", "end", "text", "depth"]) else {
+                throw AyuBridgeFailure("invalid_arguments", "Unexpected " + operation + " arguments")
+            }
+            let target = try self.handle(arguments["view"] ?? .null)
+            guard Self.isEditTextClass(try self.remote(target, owner: owner).className) else { throw AyuBridgeFailure.unsupported("Editable of a view that is not an EditText") }
+            if reading { return .string(try DispatchQueue.main.sync { try self.ui.readText(owner: owner, handle: target) }) }
+            func offset(_ key: String) throws -> Int? {
+                if arguments[key] == .null { return nil }
+                guard let raw = arguments[key]?.integer, let value = Int(exactly: raw), value >= 0 else {
+                    throw AyuBridgeFailure("invalid_arguments", "ui.text_replace takes UTF-16 offsets")
+                }
+                return value
+            }
+            let start = try offset("start"), end = try offset("end")
+            guard let text = arguments["text"]?.string, let rawDepth = arguments["depth"]?.integer, let depth = Int(exactly: rawDepth), (0...64).contains(depth) else {
+                throw AyuBridgeFailure("invalid_arguments", "ui.text_replace takes a text and a depth")
+            }
+            try DispatchQueue.main.sync { try self.ui.replaceText(owner: owner, handle: target, start: start, end: end, text: text, depth: depth) }
+            return .null
+        case "ui.text_filters", "ui.text_commit":
+            // `InputFilter`s of an EditText: the callback the held edits go to, and the filters' answer for one of them.
+            let filtering = operation == "ui.text_filters"
+            guard Set(arguments.keys) == (filtering ? ["view", "callback"] : ["view", "seq", "text"]) else {
+                throw AyuBridgeFailure("invalid_arguments", "Unexpected " + operation + " arguments")
+            }
+            let target = try self.handle(arguments["view"] ?? .null)
+            guard Self.isEditTextClass(try self.remote(target, owner: owner).className) else { throw AyuBridgeFailure.unsupported("Input filters of a view that is not an EditText") }
+            if filtering {
+                let callback = arguments["callback"] == .null ? nil : try self.callbackID(arguments["callback"] ?? .null, owner: owner, method: "")
+                try DispatchQueue.main.sync { try self.ui.setEditFilter(owner: owner, handle: target, callback: callback) }
+                return .null
+            }
+            guard let raw = arguments["seq"]?.integer, let sequence = Int(exactly: raw), arguments["text"] == .null || arguments["text"]?.string != nil else {
+                throw AyuBridgeFailure("invalid_arguments", "ui.text_commit takes a sequence number and a text or null")
+            }
+            return .bool(try DispatchQueue.main.sync { try self.ui.commitEdit(owner: owner, handle: target, sequence: sequence, text: arguments["text"]?.string) })
+        case "ui.text_layout":
+            guard Set(arguments.keys) == ["view"] else { throw AyuBridgeFailure("invalid_arguments", "ui.text_layout takes one view") }
+            let target = try self.handle(arguments["view"] ?? .null)
+            guard try self.remote(target, owner: owner).kind == "view" else { throw AyuBridgeFailure("invalid_arguments", "ui.text_layout takes one view") }
+            return try DispatchQueue.main.sync { try AyuBridgeTextLayout.snapshot(of: try self.ui.currentView(owner: owner, handle: target)) }
         case "ui.layout_params":
             let request = try AyuBridgeLayoutParams.request(arguments) {
                 DispatchQueue.main.sync {
@@ -538,13 +582,14 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 return (remote.className, remote.fields)
             }
         case "client.call", "hooks.register", "hooks.unregister", "menus.register", "menus.unregister", "menus.add", "resources.resolve", "ui.present",
-             "plugins.list", "plugins.settings", "intents.launch", "hooks.url_open", "hooks.reaction_send", "hooks.message_copy", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap",
+             "plugins.list", "plugins.settings", "intents.launch", "hooks.url_open", "hooks.reaction_send", "hooks.message_copy", "hooks.call_start", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.override.bot_button_color",
              "speech.speak", "speech.stop", "speech.language", "speech.speaking",
              "media.player.prepare", "media.player.start", "media.player.pause", "media.player.seek", "media.player.configure", "media.player.position", "media.player.release",
              "media.pool.load", "media.pool.play", "media.pool.stream", "media.pool.configure", "media.pool.unload", "media.pool.release",
              "media.describe",
              "media.tone.start", "media.tone.stop", "media.tone.release",
              "haptics.capabilities", "haptics.vibrate", "haptics.effect", "haptics.cancel",
+             "notifications.enabled", "notifications.post", "notifications.cancel", "notifications.cancel_all",
              _ where operation.hasPrefix("telegram."):
             if operation == "ui.present", let kind = arguments["kind"]?.string, let config = arguments["config"]?.object {
                 if kind == "alert", config["view"] != nil {
@@ -1892,7 +1937,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         } else if method == "setOnCheckedChangeListener" {
             // The host passes only the declared, revocable listener callback ID to UIKit.
         } else if method == "setText" {
-            args[0] = .string(try self.textValue(args[0], owner: owner))
+            // A label draws the spans of a Spannable; a field and a check box show its plain text.
+            let spans = ["android.widget.TextView", "android.widget.Button"].contains(remote.className) ? try self.textSpans(args[0], owner: owner) : []
+            args = [.string(try self.textValue(args[0], owner: owner))] + (spans.isEmpty ? [] : [.array(spans)])
         } else if method == "setHint" {
             args[0] = .string(try self.textValue(args[0], owner: owner))
         } else if method == "setContentDescription" {
@@ -1900,7 +1947,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         } else if method == "setInputType" {
             guard let inputType = args[0].integer else { throw AyuBridgeFailure("invalid_arguments", "Expected EditText input type") }
             let multiline = inputType & AyuBridgeInputLineMode.multilineFlag != 0
-            guard [1, 0x8_0001, 0x81, 0x8_0081].contains(inputType & ~AyuBridgeInputLineMode.multilineFlag) else {
+            // Plain text, a password (0x80) and a visible password (0x90), each with or without NO_SUGGESTIONS;
+            // an unsigned whole number (TYPE_CLASS_NUMBER).
+            guard [1, 0x8_0001, 0x81, 0x8_0081, 0x91, 0x8_0091].contains(inputType & ~AyuBridgeInputLineMode.multilineFlag) || inputType == 2 else {
                 throw AyuBridgeFailure.unsupported("EditText input type flags")
             }
             // The masked editor is the single-line field.
@@ -2752,6 +2801,19 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         guard text.utf8.count <= 65_536 else { throw AyuBridgeFailure("resource_limit", "Text input exceeds quota") }
         return text
     }
+    /// The non-empty spans of an owned Spannable as `{start, end, kind, value}` in attachment order.
+    private func textSpans(_ value: AyuBridgeValue, owner: String) throws -> [AyuBridgeValue] {
+        guard let handle = value.object?["$handle"]?.string else { return [] }
+        let text = try self.remote(handle, owner: owner)
+        guard text.kind == "adapter", let records = text.fields["spans"]?.array else { return [] }
+        return try records.compactMap { record in
+            guard let span = record.object?["span"], let start = record.object?["start"]?.integer,
+                  let end = record.object?["end"]?.integer else { throw AyuBridgeFailure("invalid_arguments", "Invalid Spannable span") }
+            let style = try self.remote(self.handle(span), owner: owner)
+            let wire = try AyuBridgeTextSpans.wire(className: style.className, state: style.fields, start: start, end: end)
+            return end > start ? wire : nil
+        }
+    }
     private func number(_ value: AyuBridgeValue) throws -> Double {
         guard let number = value.number, number.isFinite, abs(number) <= 4_294_967_295 else { throw AyuBridgeFailure("invalid_arguments", "Expected finite bounded number") }; return number
     }
@@ -3172,7 +3234,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         return width.intValue * height.intValue * 4
     }
 
-    private let operations = ["runtime.capabilities", "plugin.authorize", "plugin.activate", "plugin.deactivate", "settings.get", "settings.set", "settings.all", "settings.replace", "state.get", "state.set", "log.write", "java.member", "java.construct", "java.invoke", "java.get_field", "java.set_field", "java.get_private_field", "java.set_private_field", "java.array", "java.length", "java.get_item", "java.set_item", "java.cast", "java.proxy", "java.release", "objects.sync", "scheduler.schedule", "scheduler.cancel", "ui.mount", "ui.transaction", "ui.animate", "ui.layout_params", "host.metrics"]
+    private let operations = ["runtime.capabilities", "plugin.authorize", "plugin.activate", "plugin.deactivate", "settings.get", "settings.set", "settings.all", "settings.replace", "state.get", "state.set", "log.write", "java.member", "java.construct", "java.invoke", "java.get_field", "java.set_field", "java.get_private_field", "java.set_private_field", "java.array", "java.length", "java.get_item", "java.set_item", "java.cast", "java.proxy", "java.release", "objects.sync", "scheduler.schedule", "scheduler.cancel", "ui.mount", "ui.transaction", "ui.animate", "ui.layout_params", "ui.text_layout", "ui.text_read", "ui.text_replace", "ui.text_filters", "ui.text_commit", "host.metrics"]
     private static let modules = [
         "base_plugin", "client_utils", "android_utils", "hook_utils", "java", "java.chaquopy", "jarray", "tlrpc",
         "ui", "ui.settings", "ui.alert", "ui.bulletin", "plugin_settings", "requests", "requests.exceptions", "zwylib",
@@ -3192,7 +3254,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private static let arrayComponentNames = ["[B": "byte", "[S": "short", "[C": "char", "[I": "int",
         "[J": "long", "[F": "float", "[D": "double", "[Z": "boolean"]
     private static let characterSpanClassNames: Set<String> = ["android.text.style.StyleSpan", "android.text.style.UnderlineSpan",
-        "android.text.style.StrikethroughSpan", "android.text.style.TypefaceSpan", "android.text.style.ForegroundColorSpan"]
+        "android.text.style.StrikethroughSpan", "android.text.style.TypefaceSpan", "android.text.style.ForegroundColorSpan",
+        "android.text.style.BackgroundColorSpan"]
     private static let metricAffectingSpanClassNames: Set<String> = ["android.text.style.StyleSpan", "android.text.style.TypefaceSpan"]
     private static let primitiveClassNames: Set<String> = ["byte", "short", "char", "int", "long", "float", "double", "boolean", "void"]
     private static let interfaceClassNames: Set<String> = Set(AyuPluginNativeHost.proxyInterfaces.keys).union([

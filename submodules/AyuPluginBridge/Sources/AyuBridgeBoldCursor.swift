@@ -10,6 +10,11 @@ import UIKit
     static let lineAnimationDuration: CFTimeInterval = 0.15
 
     var cursorWidth: CGFloat = 2 { didSet { self.caretChanged() } }
+
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        if AyuBridgeView.holdsMarkedText(markedText, in: self) { return }
+        super.setMarkedText(markedText, selectedRange: selectedRange)
+    }
     var cursorSize: CGFloat = 24 { didSet { self.caretChanged() } }
     var cursorColor: UIColor = AyuBridgeBoldCursorField.defaultCursorColor { didSet { self.updateTint() } }
     /// `setCursorVisible(false)` hides the caret without forgetting its colour.

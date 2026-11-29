@@ -20,8 +20,9 @@ import UIKit
     let bar = UIProgressView(progressViewStyle: .default)
     let percent = UILabel()
     let box = UIView()
-    private let titleText: String?
+    private var titleText: String?
     private var messageText: String?
+    let titleLabel = UILabel()
     let messageLabel = UILabel()
     private let buttons: [Button]
 
@@ -38,6 +39,15 @@ import UIKit
     func setMessage(_ text: String?) {
         self.messageText = text
         self.messageLabel.text = text
+        // Android's loading dialog hides an absent message; `ProgressDialog` keeps its row.
+        if !self.isIndeterminate { self.messageLabel.isHidden = text == nil }
+    }
+
+    /// Android's `AlertDialog.setTitle` on a dialog that is on screen.
+    func setTitle(_ text: String?) {
+        self.titleText = text
+        self.titleLabel.text = text
+        self.titleLabel.isHidden = text == nil
     }
 
     func setProgress(_ value: Int) {
@@ -73,11 +83,9 @@ import UIKit
             let stack = UIStackView()
             stack.axis = .vertical; stack.spacing = 12; stack.alignment = .fill
             stack.translatesAutoresizingMaskIntoConstraints = false
-            if let text = self.titleText {
-                let label = UILabel()
-                label.text = text; label.font = .boldSystemFont(ofSize: 20); label.numberOfLines = 0; label.textColor = .label
-                stack.addArrangedSubview(label)
-            }
+            self.titleLabel.text = self.titleText; self.titleLabel.isHidden = self.titleText == nil
+            self.titleLabel.font = .boldSystemFont(ofSize: 20); self.titleLabel.numberOfLines = 0; self.titleLabel.textColor = .label
+            stack.addArrangedSubview(self.titleLabel)
             self.messageLabel.text = self.messageText
             self.messageLabel.font = .systemFont(ofSize: 16); self.messageLabel.numberOfLines = 0; self.messageLabel.textColor = .label
             if self.isIndeterminate {
@@ -87,7 +95,8 @@ import UIKit
                 self.indicator.startAnimating()
                 stack.addArrangedSubview(row)
             } else {
-                if self.messageText != nil { stack.addArrangedSubview(self.messageLabel) }
+                self.messageLabel.isHidden = self.messageText == nil
+                stack.addArrangedSubview(self.messageLabel)
                 self.percent.font = .boldSystemFont(ofSize: 14); self.percent.textColor = .secondaryLabel
                 stack.addArrangedSubview(self.bar); stack.addArrangedSubview(self.percent)
             }

@@ -167,7 +167,7 @@ class ClientCompatTests(unittest.TestCase):
 
     def test_global_notification_center_uses_existing_native_signature(self):
         with bridge.runtime.context(self.scope):
-            self.assertEqual(client.get_notification_center(), {"global": True})
+            self.assertEqual(client.get_notification_center()._host, {"global": True})
             before = len(self.host.client_requests)
             for function in (lambda: client.get_notification_center(3), client.get_client(3).get_notification_center):
                 with self.assertRaises(bridge.UnsupportedAPI):

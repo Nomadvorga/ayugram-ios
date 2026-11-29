@@ -87,12 +87,14 @@ private final class AyuPluginFileLoads {
 
     private let lock = NSLock()
     private var disposables: [Key: MetaDisposable] = [:]
+    /// Downloads that ended in an error and have not been reported yet.
+    private var failed: Set<Key> = []
     private let limit = 64
 
     /// False when the per-process bound is reached; a download of the same file is replaced.
-    /// `start` receives the closure to call when the download ends by itself, which may be
-    /// before `start` returns.
-    func begin(account: AccountRecordId, resource: MediaResourceId, start: (@escaping () -> Void) -> Disposable) -> Bool {
+    /// `start` receives the closure to call when the download ends by itself (with whether it
+    /// failed), which may be before `start` returns.
+    func begin(account: AccountRecordId, resource: MediaResourceId, start: (@escaping (Bool) -> Void) -> Disposable) -> Bool {
         let key = Key(account: account, resource: resource)
         let holder = MetaDisposable()
         self.lock.lock()
@@ -101,12 +103,20 @@ private final class AyuPluginFileLoads {
             return false
         }
         let previous = self.disposables.updateValue(holder, forKey: key)
+        self.failed.remove(key)
         self.lock.unlock()
         previous?.dispose()
-        holder.set(start({
+        holder.set(start({ didFail in
             self.lock.lock()
             if self.disposables[key] === holder {
                 self.disposables.removeValue(forKey: key)
+                if didFail {
+                    // Unreported failures are bounded like the downloads themselves.
+                    if self.failed.count >= self.limit {
+                        self.failed.removeAll()
+                    }
+                    self.failed.insert(key)
+                }
             }
             self.lock.unlock()
         }))
@@ -114,10 +124,20 @@ private final class AyuPluginFileLoads {
     }
 
     func cancel(account: AccountRecordId, resource: MediaResourceId) {
+        let key = Key(account: account, resource: resource)
         self.lock.lock()
-        let disposable = self.disposables.removeValue(forKey: Key(account: account, resource: resource))
+        let disposable = self.disposables.removeValue(forKey: key)
+        self.failed.remove(key)
         self.lock.unlock()
         disposable?.dispose()
+    }
+
+    /// Whether a download is in flight, and whether the last one failed; a failure is told once.
+    func state(account: AccountRecordId, resource: MediaResourceId) -> (loading: Bool, failed: Bool) {
+        let key = Key(account: account, resource: resource)
+        self.lock.lock()
+        defer { self.lock.unlock() }
+        return (self.disposables[key] != nil, self.failed.remove(key) != nil)
     }
 }
 
@@ -163,12 +183,53 @@ public func ayuPluginLoadFile(account: Account, target: Data, parent: Data?) -> 
         let resourceId = file.resource.id
         let started = ayuPluginFileLoads.begin(account: accountId, resource: resourceId, start: { finished in
             return fetchedMediaResource(mediaBox: postbox.mediaBox, userLocation: location, userContentType: file.contentType, reference: reference).start(error: { _ in
-                finished()
+                finished(true)
             }, completed: {
-                finished()
+                finished(false)
             })
         })
         return started ? .complete() : .fail(.unsupported("more than 64 plugin downloads at once"))
+    }
+}
+
+/// What became of the download `ayuPluginLoadFile` started for a target.
+public enum AyuPluginFileLoadState: Equatable {
+    /// No plugin download of the file is in flight: none was started, or it ended without an error.
+    case idle
+    /// In flight, with the part of the file the media store has (0...1).
+    case loading(progress: Float)
+    /// Ended in an error; reported once, then `idle`.
+    case failed
+}
+
+/// The state of the download a plugin started for `target` (a download the app itself started
+/// for the file is not one).
+public func ayuPluginFileLoadState(account: Account, target: Data) -> Signal<AyuPluginFileLoadState, AyuPluginCoreError> {
+    let file: AyuPluginFileTarget
+    do {
+        file = try ayuPluginFileTarget(target, operation: "telegram.files.load")
+    } catch let error as AyuPluginCoreError {
+        return .fail(error)
+    } catch {
+        return .fail(.invalidArguments("target could not be read"))
+    }
+    let state = ayuPluginFileLoads.state(account: account.id, resource: file.resource.id)
+    if state.failed {
+        return .single(.failed)
+    }
+    if !state.loading {
+        return .single(.idle)
+    }
+    return account.postbox.mediaBox.resourceStatus(file.resource)
+    |> take(1)
+    |> castError(AyuPluginCoreError.self)
+    |> map { status -> AyuPluginFileLoadState in
+        switch status {
+        case let .Fetching(_, progress), let .Remote(progress), let .Paused(progress):
+            return .loading(progress: progress)
+        case .Local:
+            return .loading(progress: 1.0)
+        }
     }
 }
 

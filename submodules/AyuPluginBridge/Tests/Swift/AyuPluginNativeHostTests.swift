@@ -1225,9 +1225,11 @@ final class AyuPluginNativeHostTests: XCTestCase {
 
         let deliveredResult = await XCTWaiter.fulfillment(of: [delivered], timeout: 1)
         XCTAssertEqual(deliveredResult, .completed)
-        XCTAssertEqual(recorded.arguments(for: "watcher-before"), [.string("A😀B"), .integer(1), .integer(2), .integer(2)])
-        XCTAssertEqual(recorded.arguments(for: "watcher-changed"), [.string("A😺B"), .integer(1), .integer(2), .integer(2)])
-        XCTAssertEqual(recorded.arguments(for: "watcher-after"), [.string("A😺B")])
+        // Every delivery ends with the edit's depth and the watched view, which the SDK takes off.
+        let closing: [AyuBridgeValue] = [.integer(0), editText["result"]]
+        XCTAssertEqual(recorded.arguments(for: "watcher-before"), [.string("A😀B"), .integer(1), .integer(2), .integer(2)] + closing)
+        XCTAssertEqual(recorded.arguments(for: "watcher-changed"), [.string("A😺B"), .integer(1), .integer(2), .integer(2)] + closing)
+        XCTAssertEqual(recorded.arguments(for: "watcher-after"), [.string("A😺B")] + closing)
         XCTAssertEqual(recorded.callbackIDs, [
             "watcher-before", "second-before", "watcher-changed", "second-changed", "watcher-after", "second-after",
         ])

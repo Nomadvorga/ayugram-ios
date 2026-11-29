@@ -261,10 +261,11 @@ a plugin works.
   `SpannableStringBuilder` store bounded UTF-16 text plus owner-checked ranges;
   the builder's supported append/replace/delete subset updates or drops affected
   span records deterministically. Value-only style spans are limited to
-  `StyleSpan`, `UnderlineSpan`, `StrikethroughSpan`, `TypefaceSpan` and
-  `ForegroundColorSpan`, with only their explicitly modeled span-base checks.
-  `TextView.setText`/`setHint` flatten owned Java String/Spannable values to plain
-  text; span metadata is not rendered. Telegram-specific spans, Android
+  `StyleSpan`, `UnderlineSpan`, `StrikethroughSpan`, `TypefaceSpan`,
+  `ForegroundColorSpan` and `BackgroundColorSpan`, with only their explicitly
+  modeled span-base checks. `setText` on a `TextView` or `Button` draws these
+  spans in the label; `setHint` and every other text use flatten owned Java
+  String/Spannable values to plain text. Telegram-specific spans, Android
   layout/measurement and graphics are unsupported. Typed object arrays and casts
   check exact ownership and the bounded `View`/`ViewGroup`, `CharSequence`/`Spanned`
   and style-span relationships; arbitrary object arrays and Java covariance remain

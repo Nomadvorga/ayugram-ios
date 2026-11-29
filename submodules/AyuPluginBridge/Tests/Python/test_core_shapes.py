@@ -299,7 +299,7 @@ class HostMemberTests(BridgeCase):
                 manager.showSoftInput(Field(True), 0, object())
             with self.assertRaises(bridge.UnsupportedAPI):
                 module.InputMethodManager()
-            for name in ("hideSoftInputFromWindow", "restartInput", "toggleSoftInput"):
+            for name in ("restartInput", "toggleSoftInput"):
                 self.assertFalse(hasattr(manager, name), name)
 
     def test_clipboard_service_needs_the_host_clipboard_route(self):

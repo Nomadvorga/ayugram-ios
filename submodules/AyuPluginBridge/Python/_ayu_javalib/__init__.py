@@ -25,7 +25,7 @@ PROVIDER_MODULES = (
     "java_lang", "java_reflect", "java_util", "java_io", "java_nio", "java_net", "java_text", "java_time", "org_json",
     "android_os", "android_text", "android_util", "android_content", "android_graphics", "android_bitmap", "android_compose",
     "android_intents", "android_media", "android_speech", "android_exif", "android_view", "android_window", "android_webkit",
-    "android_provider", "android_tone", "android_decoder",
+    "android_provider", "android_tone", "android_decoder", "android_notifications",
     "concurrency", "telegram_tl", "telegram_messenger", "telegram_images", "telegram_events", "telegram_ui", "telegram_sheets",
     "telegram_quote",
     "exteragram",
@@ -275,9 +275,14 @@ def served_member(capabilities, class_name, name, static):
         return None
     if static and (class_name, name) == ("java.lang.Class", "forName") and class_name in capabilities["classes"]:
         return ("forName", None)
-    if _host_declares(capabilities, class_name, name, static):
-        return None
     found = host_member(class_name, name)
+    if _host_declares(capabilities, class_name, name, static):
+        # The host's own member stands, unless the SDK's is marked to replace it (``__ayu_overrides_host__``,
+        # as a local class is) and the host has the operations it needs.
+        if found is None or getattr(found[0], "__ayu_overrides_host__", False) is not True:
+            return None
+        needed = getattr(found[0], "__ayu_requires__", ())
+        return ("member", found[0]) if all(item in capabilities["operations"] for item in needed) else None
     if found is not None:
         needed = getattr(found[0], "__ayu_requires__", ())
         return ("member", found[0]) if all(item in capabilities["operations"] for item in needed) else None

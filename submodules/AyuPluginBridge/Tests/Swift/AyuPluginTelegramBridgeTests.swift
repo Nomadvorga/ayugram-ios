@@ -788,6 +788,48 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         XCTAssertEqual(self.code(try self.call(bridge, "hooks.message_copy", ["priority": .integer(1), "callback": callback("x")])), "UNSUPPORTED_API")
     }
 
+    func testCallStartHooksDecideTheConfirmationOrSkipTheCall() throws {
+        let backend = FakeTelegramBackend()
+        let bridge = self.makeBridge(backend)
+        func start(_ answers: [String: AyuBridgeValue?], confirmed: Bool = false) throws -> (Bool?, [(String, [AyuBridgeValue])]) {
+            let asked = self.script(bridge, answers)
+            let decided: Bool? = try self.await { bridge.interceptStartCall(account: 3, userID: 42, isVideo: true, confirmed: confirmed, completion: $0) }
+            return (decided, asked.value)
+        }
+        func answer(_ confirmed: AyuBridgeValue) -> AyuBridgeValue { .object(["confirmed": confirmed]) }
+        XCTAssertFalse(bridge.hasCallStartHooks)
+        var result = try start([:])
+        XCTAssertEqual(result.0, false)
+        XCTAssertTrue(result.1.isEmpty, "Nobody hooks: nobody is asked")
+
+        _ = try self.call(bridge, "hooks.call_start", ["priority": .integer(10), "callback": callback("low:call")], owner: "low")
+        _ = try self.call(bridge, "hooks.call_start", ["priority": .integer(90), "callback": callback("high:call")], owner: "high")
+        XCTAssertTrue(bridge.hasCallStartHooks)
+        XCTAssertFalse(bridge.hasMessageCopyHooks)
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.call_start", ["priority": .integer(1)])), "INVALID_ARGUMENTS")
+
+        result = try start(["high": answer(.bool(true)), "low": answer(.bool(true))])
+        XCTAssertEqual(result.0, true)
+        XCTAssertEqual(result.1.map { $0.0 }, ["high:call", "low:call"])
+        XCTAssertEqual(result.1[0].1, [.integer(3), .integer(42), .bool(true), .bool(false)])
+        XCTAssertEqual(result.1[1].1[3], AyuBridgeValue.bool(true), "The next plugin sees the flag as the first left it")
+
+        // A skipped call ends the chain: no call is placed and the next plugin is not asked.
+        result = try start(["high": answer(.null), "low": answer(.bool(true))], confirmed: true)
+        XCTAssertNil(result.0)
+        XCTAssertEqual(result.1.map { $0.0 }, ["high:call"])
+
+        // No answer and an answer of another shape change nothing.
+        result = try start(["low": .object(["confirmed": .bool(true), "extra": .null]), "high": answer(.string("yes"))])
+        XCTAssertEqual(result.0, false)
+
+        bridge.detach(pluginID: "high")
+        bridge.detach(pluginID: "low")
+        XCTAssertFalse(bridge.hasCallStartHooks)
+        backend.state.update { $0.operations.remove("hooks.call_start") }
+        XCTAssertEqual(self.code(try self.call(bridge, "hooks.call_start", ["priority": .integer(1), "callback": callback("x")])), "UNSUPPORTED_API")
+    }
+
     func testStaticOverridesAreFlagsHeldPerGeneration() throws {
         let backend = FakeTelegramBackend()
         let bridge = self.makeBridge(backend)
@@ -795,7 +837,7 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         func set(_ point: AyuPluginStaticOverride, _ enabled: Bool, owner: String) throws {
             XCTAssertEqual(try self.call(bridge, point.rawValue, ["enabled": .bool(enabled)], owner: owner), .null)
         }
-        XCTAssertEqual(Set(AyuPluginStaticOverride.allCases.map(\.rawValue)), ["hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap"])
+        XCTAssertEqual(Set(AyuPluginStaticOverride.allCases.map(\.rawValue)), ["hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.override.bot_button_color"])
         XCTAssertTrue(AyuPluginStaticOverride.allCases.allSatisfy { AyuPluginTelegramBridge.Operation.hookPoints.contains($0.rawValue) && !bridge.hasOverride($0) })
 
         try set(.adminRankTap, true, owner: "alpha")

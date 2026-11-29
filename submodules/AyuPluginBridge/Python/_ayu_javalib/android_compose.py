@@ -164,7 +164,8 @@ class ClipboardManager(Object):
 class InputMethodManager(Object):
     """The keyboard of a field. On iOS the keyboard belongs to the focused field: it is up exactly
     while a field has the focus, so ``showSoftInput`` answers whether the view has it and there is
-    nothing more to do. Hiding, restarting and toggling are not defined and stay blockers.
+    nothing more to do, and hiding it makes the focused field of the window give the focus up (Android
+    keeps the focus and only takes the keyboard away). Restarting and toggling are not defined.
     """
     SHOW_IMPLICIT, SHOW_FORCED = 1, 2
     HIDE_IMPLICIT_ONLY, HIDE_NOT_ALWAYS = 1, 2
@@ -190,6 +191,21 @@ class InputMethodManager(Object):
             # A view that takes no text never has the keyboard.
             return False
 
+    def hideSoftInputFromWindow(self, windowToken, flags, resultReceiver=None):
+        """True when a keyboard was up in the token's window and went away; false for a null token."""
+        from .android_window import _WindowToken, hide_keyboard
+        flags = _l.unbox(flags)
+        if type(flags) is not int:
+            raise TypeError("hideSoftInputFromWindow(IBinder, int)")
+        if resultReceiver is not None:
+            raise _l.unsupported("InputMethodManager.hideSoftInputFromWindow reports to no ResultReceiver")
+        if windowToken is None:
+            return False
+        if not isinstance(windowToken, _WindowToken):
+            raise TypeError("hideSoftInputFromWindow takes the token of View.getWindowToken()")
+        # A token whose view left the window names no window any more.
+        return windowToken._view.isAttachedToWindow() is True and hide_keyboard(windowToken._view)
+
 
 def _show_keyboard(*args):
     """``AndroidUtilities.showKeyboard(view)``: Android asks the input method to show for the view
@@ -206,10 +222,10 @@ def _show_keyboard(*args):
 
 
 # The services ``Context.getSystemService`` answers; ``android_view.static_window_services`` reports any other.
-PROVIDED_SERVICES = frozenset(("clipboard", "input_method"))
+PROVIDED_SERVICES = frozenset(("clipboard", "input_method", "wifi"))
 # Services answered only on a host with the operations behind them: reported like any other, and
 # ``_ayu_operations.SERVICES`` turns the report into those operations.
-GATED_SERVICES = frozenset(("vibrator", "window", "audio"))
+GATED_SERVICES = frozenset(("vibrator", "window", "audio", "notification", "power"))
 
 
 def _system_service(*args):
@@ -223,6 +239,12 @@ def _system_service(*args):
     if args[0] == "vibrator":
         from .android_os import Vibrator
         return Vibrator._ayu_service()
+    if args[0] in ("power", "wifi"):
+        from .android_os import PowerManager, WifiManager
+        return (PowerManager if args[0] == "power" else WifiManager)._ayu_service()
+    if args[0] == "notification":
+        from .android_notifications import NotificationManager
+        return NotificationManager._ayu_service()
     if args[0] in ("window", "audio"):
         from .android_window import system_service
         return system_service(args[0])

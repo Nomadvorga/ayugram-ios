@@ -36,7 +36,8 @@ class RegistryTests(unittest.TestCase):
         gated = {name for name, cls in javalib.local_classes().items() if javalib.requirements(cls)}
         mine = {name for provider in PROVIDERS for name in sys.modules["_ayu_javalib." + provider].CLASSES}
         self.assertEqual(gated & mine, {"android.util.Log", "android.content.ClipboardManager", "android.os.Vibrator",
-                                        "android.os.VibrationEffect"})
+                                        "android.os.VibrationEffect", "android.os.PowerManager",
+                                        "android.os.PowerManager$WakeLock"})
         usable = javalib.local_class_names([])
         self.assertNotIn("android.util.Log", usable)
         self.assertIn("java.io.File", usable)

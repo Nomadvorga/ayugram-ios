@@ -107,6 +107,10 @@ def has_member(owner, kind, name, capabilities=None):
         found = name in model(owner, False, capabilities)[kind]
     except UnsupportedAPI:
         return None
+    if not found and kind == 1 and isinstance(owner, type):
+        # A method only a hook point stands for can be looked up, though not called.
+        import _ayu_xposed
+        found = _ayu_xposed.mapped(_l.java_name(owner), name) is not None
     if not found and isinstance(owner, type) and _members().local(owner).open_instance:
         return None
     return found
@@ -383,6 +387,13 @@ def reflect(owner, member, arguments):
     types = arguments[1:]
     if len(types) == 1 and isinstance(types[0], (list, tuple)):
         types = tuple(types[0])
+    if name not in methods and isinstance(owner, type):
+        # A method only a hook point stands for (``_ayu_xposed``): it can be named and hooked, not called.
+        import _ayu_xposed
+        if any(len(target.parameters) == len(types) for target in _ayu_xposed.mapped(_l.java_name(owner), name) or ()):
+            method = Method._of(owner, name, True)
+            method._ayu_arity = len(types)
+            return method
     if name not in methods or isinstance(owner, type) and not _accepts(owner, name, methods[name], len(types)):
         raise _l.NoSuchMethodException(f"{_owner_name(owner)}.{name} [{', '.join(map(_type_text, types))}]")
     return Method._of(owner, name, methods[name])

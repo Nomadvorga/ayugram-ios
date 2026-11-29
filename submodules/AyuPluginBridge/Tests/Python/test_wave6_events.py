@@ -54,7 +54,8 @@ class AccountCenterTests(unittest.TestCase):
         self.assertIs(type(reload), int)
         self.assertIs(type(interfaces), int)
         self.assertEqual(len({reload, interfaces, 1}), 3)
-        self.assertEqual(set(events.HOST_MEMBERS[CENTER]), {"getInstance", "dialogsNeedReload", "updateInterfaces"})
+        self.assertEqual(set(events.HOST_MEMBERS[CENTER]), {"getInstance", "dialogsNeedReload", "updateInterfaces", "fileLoaded", "fileLoadProgressChanged",
+                          "fileLoadFailed"})
 
     def test_instance_is_per_account(self):
         first = self.center_class.getInstance(0)

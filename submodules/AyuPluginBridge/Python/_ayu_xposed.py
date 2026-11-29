@@ -49,11 +49,16 @@ class Contract:
     its callback sets exactly that value without reading the call, so the host needs a flag set
     when the hook is added and never calls Python. ``after`` then says whether replacing the
     result after the method ran is the same thing (true only for a method without side effects).
+    ``spellings`` are the source texts that name a constant no literal can (an enum constant).
+    ``neutral_conditions`` are MVEL filter conditions under which the method answers the constant
+    by itself: a callback filtered by one of them is the same override, any other filter is not.
     """
     writable: tuple = ()
     result: bool = False
     after: bool = True
     constant: tuple = None
+    spellings: tuple = ()
+    neutral_conditions: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -125,9 +130,49 @@ EDGE_TO_EDGE = Target("org.telegram.ui.ActionBar.BaseFragment", "isSupportEdgeTo
 FEED_ADS = Target("com.exteragram.messenger.feed.ads.FeedAdController", "isEnabled", (), "boolean",
                   HookPoint("feed.ads", None), contract=Contract(constant=(False,)))
 
+CALL_START_POINT = HookPoint("call.start", "hooks.call_start")
+# The overload every call to a user that the person starts ends in. Without ``confirmed`` (``args[6]``) Android
+# asks first and calls again with it set; a callback may set it, and may skip the call, which places none.
+CALL_START = Target("org.telegram.ui.Components.voip.VoIPHelper", "startCall",
+                    ("org.telegram.tgnet.TLRPC$User", "boolean", "boolean", "android.app.Activity",
+                     "org.telegram.tgnet.TLRPC$UserFull", "org.telegram.messenger.AccountInstance", "boolean"), "void",
+                    CALL_START_POINT, contract=Contract(writable=(6,), result=True))
+
+_KEYBOARD = "org.telegram.messenger.BotInlineKeyboard"
+
+
+def _no_color():
+    from _ayu_javalib import telegram_messenger
+    return telegram_messenger.BotInlineKeyboard.BackgroundColor.NONE
+
+
+# The colour the chat screen draws a bot's button under a message with. A before hook that answers ``NONE``
+# leaves those buttons plain. A button without a style answers ``NONE`` by itself, so a hook filtered to
+# styled buttons is the same override. The keyboard under the input field does not ask this method.
+BOT_BUTTON_COLOR = Target(_KEYBOARD + "$ButtonBot", "getColor", (), _KEYBOARD + "$BackgroundColor",
+                          HookPoint("chat.bot_button.color", "hooks.override.bot_button_color"),
+                          contract=Contract(constant=(_no_color,), spellings=("BotInlineKeyboard.BackgroundColor.NONE",),
+                                            neutral_conditions=("this.button.style != null",)))
+
 TARGETS = {(target.class_name, target.method): (target,)
            for target in (ACTIVITY_RESULT, URL_OPEN, URL_OPEN_SYSTEM, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
-                          BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS)}
+                          BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS, CALL_START, BOT_BUTTON_COLOR)}
+# Names of which Android has overloads no point serves (``startCall`` for a group's voice chat): a hook on the
+# one reflected overload is served, a hook on all methods of the name is not.
+PARTIAL = frozenset({(CALL_START.class_name, CALL_START.method)})
+# Every method name Android declares on a class the SDK knows whole. ``XposedBridge.hookAllMethods`` finds no
+# method under another name: the SDK registers nothing and returns None, and so does the bridge.
+DECLARED = {CALL_START.class_name: frozenset({
+    "canRateCall", "doInitiateCall", "getDataSavingDefault", "getLogFile", "getLogFilePath", "getLogsDir",
+    "initiateCall", "joinConference", "permissionDenied", "sendCallRating", "showCallDebugSettings",
+    "showGroupCallAlert", "showRateAlert", "startCall"})}
+
+
+def declares(class_name, method_name):
+    """False only when Android's class is known to declare no method of that name."""
+    return method_name in DECLARED.get(HOST_CLASSES.get(class_name, class_name), (method_name,))
+
+
 # A host class whose objects are, for naming a hook target, instances of an Android class.
 HOST_CLASSES = {"android.content.Context": "org.telegram.ui.LaunchActivity"}
 _LIVE_RECEIVER = {target.method: target for overloads in TARGETS.values() for target in overloads if target.live_receiver}
@@ -175,7 +220,12 @@ def _reflected(member):
     if reflected is None or not isinstance(member, reflected):
         return None
     class_name = android_class(member.getDeclaringClass())
-    return None if class_name is None else mapped(class_name, member.getName())
+    targets = None if class_name is None else mapped(class_name, member.getName())
+    arity = getattr(member, "_ayu_arity", None)
+    if targets is not None and arity is not None:
+        # A method that exists only as a hook target was found by its parameter count.
+        targets = tuple(target for target in targets if len(target.parameters) == arity) or None
+    return targets
 
 
 def method_of(target):
@@ -473,6 +523,18 @@ class _ProbeParam(MethodHookParam):
         raise AttributeError(name)
 
 
+def _expected(contract):
+    """The constant of a static override; one that lives in a provider is named by a function."""
+    value = contract.constant[0]
+    return value() if callable(value) else value
+
+
+def _neutral(filters, contract):
+    """Whether every filter is a condition under which the method answers the constant by itself."""
+    return all(item.filter_type == "condition" and isinstance(item.mvel_expression, str)
+               and " ".join(item.mvel_expression.split()) in contract.neutral_conditions for item in filters)
+
+
 def _require_constant(target, phases):
     """Refuse a hook on a static-override target unless every phase of it sets the target's constant.
 
@@ -482,8 +544,9 @@ def _require_constant(target, phases):
     """
     from ayu_bridge import BridgeError, UnsupportedAPI
     _, before, after, before_filters, after_filters = phases
-    contract, expected = target.contract, target.contract.constant[0]
-    served = not before_filters and not after_filters and (before is not None or after is not None)
+    contract, expected = target.contract, _expected(target.contract)
+    served = (_neutral(before_filters, contract) and _neutral(after_filters, contract)
+              and (before is not None or after is not None))
     for function, allowed in ((before, True), (after, contract.after)):
         if function is None or not served:
             continue
@@ -530,8 +593,14 @@ def _deliver_copy(account, message, text):
     return {"text": copied_text(account, message, text)}
 
 
+def _deliver_call(account, user_id, video, confirmed):
+    """The host's ``hooks.call_start`` callback: ``{"confirmed": ...}``, None for a call a hook skipped."""
+    return {"confirmed": start_call(account, user_id, video, confirmed)}
+
+
 # The function the host calls for a point it raises itself: one per plugin generation.
-_DISPATCHERS = {URL_OPEN_POINT: _deliver_url, REACTION_SEND_POINT: _deliver_reaction, MESSAGE_COPY_POINT: _deliver_copy}
+_DISPATCHERS = {URL_OPEN_POINT: _deliver_url, REACTION_SEND_POINT: _deliver_reaction, MESSAGE_COPY_POINT: _deliver_copy,
+                CALL_START_POINT: _deliver_call}
 
 
 def _route(point, store):
@@ -573,8 +642,10 @@ def hook_all_methods(plugin, hook_class, method_name, xposed_hook=None, priority
                      before_filters=None, after_filters=None):
     """``BasePlugin.hook_all_methods`` for a mapped class and name: a list of ``Unhook``; else ``NotImplemented``."""
     class_name = android_class(hook_class)
+    if class_name is not None and not declares(class_name, method_name):
+        return None
     overloads = mapped(class_name, method_name) if class_name is not None else None
-    if overloads is None:
+    if overloads is None or (class_name, method_name) in PARTIAL:
         return NotImplemented
     return _install(plugin, list(overloads), xposed_hook, priority, before, after, before_filters, after_filters)
 
@@ -642,6 +713,43 @@ def open_url(url, context=None, system_browser=False):
     if param._call_skipped or len(param._call_args) < 2 or param._call_args[1] is None:
         return None
     return str(param._call_args[1])
+
+
+def start_call(account, user_id, video, confirmed):
+    """Raise ``call.start`` for a call to a user the person is starting: ``confirmed`` as the hooks left it, or None.
+
+    None is a call a before hook or a replacement skipped: the app places none and asks nothing.
+    False makes the app ask before it calls, as Android does without ``confirmed``; True places the call.
+    The arguments are Android's: the user, whether it is a video call, whether the user takes video
+    calls (false while the full user is not cached, as on Android), the activity, the cached full
+    user or None, the account and ``confirmed``.
+    """
+    from ayu_bridge import BridgeError, ProtocolError, runtime
+    if type(video) is not bool or type(confirmed) is not bool or type(user_id) is not int or type(account) is not int:
+        raise ProtocolError("Host sent an invalid call event")
+    if not hook_count(CALL_START):
+        return confirmed
+    from _ayu_javalib import telegram_messenger, telegram_tl
+    try:
+        user = telegram_messenger._peer(account, "user", user_id, telegram_tl.TLRPC.User)
+    except BridgeError:
+        user = None
+    if user is None:
+        _log("A call to a user the app cannot describe passes the hooks on " + CALL_START.label + " by")
+        return confirmed
+    try:
+        full = telegram_messenger._peer(account, "user_full", user_id, telegram_tl.TLRPC.UserFull)
+    except BridgeError:
+        full = None
+    args = [user, video, bool(full is not None and getattr(full, "video_calls_available", False)),
+            runtime.jclass("org.telegram.messenger.ApplicationLoader").applicationContext, full,
+            runtime.jclass("org.telegram.messenger.AccountInstance").getInstance(account), confirmed]
+    param = fire(CALL_START, None, args)
+    if param._call_skipped:
+        return None
+    value = _ayu_javalib.unbox(param._call_args[6]) if len(param._call_args) > 6 else confirmed
+    # Chaquopy turns a Python bool (or a ``Boolean`` box) into the Java ``boolean``; any other value fails the call on Android.
+    return value if type(value) is bool else confirmed
 
 
 class _Applied:
@@ -936,8 +1044,14 @@ class _Inspector:
                 found |= values
             return frozenset(found)
         if isinstance(node, ast.Attribute):
-            if node.attr == "instance" and self.value(node.value, depth + 1) == {("class", _ACTIVITY)}:
+            owners = self.value(node.value, depth + 1)
+            if node.attr == "instance" and owners == {("class", _ACTIVITY)}:
                 return frozenset({("instance", _ACTIVITY)})
+            if owners and all(item[0] == "class" and item[1] is not None for item in owners):
+                # A nested class is named only where a hook target is declared on it.
+                nested = {("class", item[1] + "$" + node.attr) for item in owners}
+                if all(any(key[0] == name for key in TARGETS) for _, name in nested):
+                    return frozenset(nested)
             return None
         if isinstance(node, (ast.List, ast.Tuple)):
             found = set()
@@ -1076,7 +1190,7 @@ class _Inspector:
             return node, 0
         if isinstance(node, ast.Name):
             found = self.functions.get(node.id, ())
-            return (found[0], 0) if len(found) == 1 and self._lookup(node) == [None] else None
+            return (found[0], 0) if len(found) == 1 and self._lookup(node) == [None] and not found[0].decorator_list else None
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
             owner = self._enclosing_class(node)
             found = [item for item in (owner.body if owner is not None else ()) if isinstance(item, ast.FunctionDef)
@@ -1130,6 +1244,27 @@ class _Inspector:
             found.append((phase,) + resolved)
         return found or None
 
+    @staticmethod
+    def _neutral_filters(node, contract):
+        """Whether a ``before_filters``/``after_filters`` value keeps a static override what it is.
+
+        No filters, or a literal list of ``HookFilter.Condition("<text>")`` whose texts are conditions
+        under which the method answers the constant by itself. The override is a flag: no filter is
+        evaluated for it.
+        """
+        if node is None or (isinstance(node, ast.Constant) and node.value is None):
+            return True
+        if not isinstance(node, (ast.List, ast.Tuple)):
+            return False
+        for item in node.elts:
+            if not (isinstance(item, ast.Call) and not item.keywords and len(item.args) == 1
+                    and isinstance(item.func, ast.Attribute) and item.func.attr == "Condition"
+                    and ast.unparse(item.func.value).rpartition(".")[2] == "HookFilter"
+                    and isinstance(item.args[0], ast.Constant) and isinstance(item.args[0].value, str)
+                    and " ".join(item.args[0].value.split()) in contract.neutral_conditions):
+                return False
+        return True
+
     def _constant_violation(self, phase, definition, index, contract):
         """Why a callback is not "set this constant and nothing else"; None when it is exactly that.
 
@@ -1147,7 +1282,11 @@ class _Inspector:
             body = definition.body
         else:
             body = [ast.Return(definition.body) if replace else ast.Expr(definition.body)]
-        values = []
+        values, expected = [], _expected(contract)
+
+        def spelled(node):
+            # An enum constant has no literal: the dotted name the import gives it stands for it.
+            return isinstance(node, ast.Attribute) and ast.unparse(node) in contract.spellings
 
         def walk(statements):
             for position, statement in enumerate(statements):
@@ -1164,6 +1303,9 @@ class _Inspector:
                     if isinstance(statement, ast.Return) and isinstance(statement.value, ast.Constant) and last:
                         values.append(statement.value.value)
                         continue
+                    if isinstance(statement, ast.Return) and statement.value is not None and last and spelled(statement.value):
+                        values.append(expected)
+                        continue
                     return False
                 if isinstance(statement, ast.Return) and last and (statement.value is None or (
                         isinstance(statement.value, ast.Constant) and statement.value.value is None)):
@@ -1171,15 +1313,14 @@ class _Inspector:
                 call = statement.value if isinstance(statement, ast.Expr) else None
                 if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "setResult"
                         and isinstance(call.func.value, ast.Name) and call.func.value.id == name and len(call.args) == 1
-                        and not call.keywords and isinstance(call.args[0], ast.Constant)):
-                    values.append(call.args[0].value)
+                        and not call.keywords and (isinstance(call.args[0], ast.Constant) or spelled(call.args[0]))):
+                    values.append(call.args[0].value if isinstance(call.args[0], ast.Constant) else expected)
                     continue
                 return False
             return True
 
         if not walk(body) or len(values) != 1:
             return "does more than set a constant"
-        expected = contract.constant[0]
         if type(values[0]) is not type(expected) or values[0] != expected:
             return "sets " + repr(values[0]) + " where the point holds " + repr(expected)
         return None
@@ -1284,6 +1425,9 @@ class _Inspector:
                     continue
                 reasons.update(filter(None, (self.violation(phase, definition, index, target.contract)
                                              for phase, definition, index in callbacks)))
+                if target.contract.constant is not None and not all(
+                        self._neutral_filters(arguments.get(name), target.contract) for name in ("before_filters", "after_filters")):
+                    reasons.add("filters its calls")
             checked.add(label + ": " + sorted(reasons)[0] if reasons else label)
         return checked
 
@@ -1323,8 +1467,11 @@ class _Inspector:
                 return None
             for item in owners:
                 for method_name in names:
+                    if item[1] is not None and not declares(item[1], method_name[1]):
+                        # Android's class has no method of that name: nothing is registered.
+                        continue
                     found = self._target(item[1], method_name[1])
-                    if found is None:
+                    if found is None or (HOST_CLASSES.get(item[1], item[1]), method_name[1]) in PARTIAL:
                         return None
                     labels |= found
             return labels

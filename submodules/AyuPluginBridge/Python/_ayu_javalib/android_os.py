@@ -729,7 +729,181 @@ class Vibrator(Object):
         runtime.call("haptics.cancel", {})
 
 
+# --- wake locks -------------------------------------------------------------------------------
+
+POWER_OPERATIONS = ("window.keep_screen_on",)
+
+
+def _unbox(value):
+    from . import unbox
+    return unbox(value)
+_MAX_TIMER_MS = 86_400_000
+
+
+class _Lock(Object):
+    """Android's counted lock (``PowerManager.WakeLock``, ``WifiManager.WifiLock``): the counting is theirs."""
+    _KIND = ""
+
+    def __init__(self, *args):
+        raise _l.unsupported(f"{self._KIND} is made by its system service")
+
+    @classmethod
+    def _make(cls, tag):
+        lock = Object.__new__(cls)
+        lock._tag, lock._counted, lock._count, lock._external, lock._held, lock._epoch = tag, True, 0, 0, False, 0
+        lock._timers = []
+        return lock
+
+    def _forget_timers(self):
+        """Android's ``removeCallbacks(mReleaser)``."""
+        self._epoch += 1
+        timers, self._timers = self._timers, []
+        for timer in timers:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _hold(self, on):
+        pass
+
+    def setReferenceCounted(self, value):
+        self._counted = bool(value)
+
+    def acquire(self, *timeout):
+        if len(timeout) > 1:
+            raise TypeError("acquire takes at most a timeout")
+        milliseconds = _unbox(timeout[0]) if timeout else None
+        if timeout and not _l.is_int(milliseconds):
+            raise TypeError("The timeout is a long")
+        self._count += 1
+        self._external += 1
+        if not self._counted or self._count == 1:
+            self._forget_timers()
+            if not self._held:
+                self._hold(True)
+                self._held = True
+        if timeout:
+            self._release_after(max(milliseconds, 0), self._epoch)
+
+    def _release_after(self, milliseconds, epoch):
+        from ayu_bridge import runtime
+        step = min(milliseconds, _MAX_TIMER_MS)
+
+        def fire():
+            if self._epoch != epoch:
+                return
+            if milliseconds > step:
+                self._release_after(milliseconds - step, epoch)
+            else:
+                self._release(True)
+
+        self._timers.append(runtime.schedule(fire, queue="main", delay=step))
+
+    def release(self, flags=0):
+        self._release(False)
+
+    def _release(self, timed_out):
+        self._count -= 1
+        if not timed_out:
+            self._external -= 1
+        if not self._counted or self._count == 0:
+            self._forget_timers()
+            if self._held:
+                self._held = False
+                self._hold(False)
+        if self._counted and self._external < 0:
+            raise _l.RuntimeException(f"{self._KIND} under-locked {self._tag}")
+
+    def isHeld(self):
+        return self._held
+
+    def toString(self):
+        return f"{self._KIND}{{held={str(self._held).lower()}, refCount={self._count}}}"
+
+
+class WakeLock(_Lock):
+    """``PowerManager.WakeLock``. While one is held the host keeps the idle timer off, so the screen stays on
+    and the application keeps running; iOS has no way to run it with the screen off or in the background."""
+    _KIND = "WakeLock"
+    __ayu_requires__ = POWER_OPERATIONS
+
+    def _hold(self, on):
+        from .android_window import keep_screen
+        keep_screen(("wake", id(self)), on)
+
+
+class PowerManager(Object):
+    """The service ``Context.getSystemService("power")`` answers: wake locks, and a screen that is on while code runs."""
+    __ayu_requires__ = POWER_OPERATIONS
+    PARTIAL_WAKE_LOCK, SCREEN_DIM_WAKE_LOCK, SCREEN_BRIGHT_WAKE_LOCK, FULL_WAKE_LOCK = 1, 6, 10, 26
+    ACQUIRE_CAUSES_WAKEUP, ON_AFTER_RELEASE = 0x10000000, 0x20000000
+    RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY = 1
+    WakeLock = WakeLock
+
+    def __init__(self):
+        raise _l.unsupported("PowerManager is a system service; ask Context.getSystemService for it")
+
+    @staticmethod
+    def _ayu_service():
+        import _ayu_operations
+        for operation in POWER_OPERATIONS:
+            _ayu_operations.require(operation, "Context.getSystemService(power)")
+        store = _l.scoped_store("power")
+        if "service" not in store:
+            store["service"] = Object.__new__(PowerManager)
+        return store["service"]
+
+    def newWakeLock(self, levelAndFlags, tag):
+        level = _unbox(levelAndFlags)
+        if not _l.is_int(level) or level & 0xFFFF not in (1, 6, 10, 26):
+            raise IllegalArgumentException("Must specify a valid wake lock level.")
+        if tag is None:
+            raise IllegalArgumentException("The tag must not be null.")
+        return WakeLock._make(str(tag))
+
+    def isInteractive(self):
+        return True
+
+    def isScreenOn(self):
+        return True
+
+
+class WifiLock(_Lock):
+    """``WifiManager.WifiLock``: state only. iOS keeps Wi-Fi associated for as long as the application runs."""
+    _KIND = "WifiLock"
+
+
+class WifiManager(Object):
+    """The Wi-Fi service as far as its locks go."""
+    WIFI_MODE_FULL, WIFI_MODE_SCAN_ONLY, WIFI_MODE_FULL_HIGH_PERF, WIFI_MODE_FULL_LOW_LATENCY = 1, 2, 3, 4
+    WifiLock = WifiLock
+
+    def __init__(self):
+        raise _l.unsupported("WifiManager is a system service; ask Context.getSystemService for it")
+
+    @staticmethod
+    def _ayu_service():
+        from ayu_bridge import runtime
+        runtime.require()
+        store = _l.scoped_store("wifi")
+        if "service" not in store:
+            store["service"] = Object.__new__(WifiManager)
+        return store["service"]
+
+    def createWifiLock(self, *args):
+        if len(args) not in (1, 2) or args[-1] is None:
+            raise IllegalArgumentException("createWifiLock([lockType,] tag)")
+        if len(args) == 2 and _unbox(args[0]) not in (1, 2, 3, 4):
+            raise IllegalArgumentException("lockType=" + str(args[0]))
+        return WifiLock._make(str(args[-1]))
+
+
 CLASSES = _l.register({
+    "android.os.PowerManager": PowerManager,
+    "android.os.PowerManager$WakeLock": WakeLock,
+    "android.net.wifi.WifiManager": WifiManager,
+    "android.net.wifi.WifiManager$WifiLock": WifiLock,
     "android.os.Vibrator": Vibrator,
     "android.os.VibrationEffect": VibrationEffect,
     "android.os.Build": Build,

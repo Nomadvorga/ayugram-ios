@@ -709,7 +709,19 @@ struct AyuBridgeWindowAccess {
 
 enum AyuBridgeWindowOperations {
     static let operations = ["window.decor", "window.metrics", "window.keep_screen_on", "window.overlay.add", "window.overlay.update",
-                             "window.overlay.remove", "window.dialog.update"]
+                             "window.overlay.remove", "window.dialog.update", "window.keyboard.hide"]
+
+    /// `InputMethodManager.hideSoftInputFromWindow`: the keyboard is up exactly while a text input of the
+    /// window is first responder, so hiding it is that input resigning. False when no keyboard was up.
+    @MainActor static func hideKeyboard(in window: UIWindow?) -> Bool {
+        func focused(_ view: UIView) -> UIView? {
+            if view.isFirstResponder { return view }
+            for child in view.subviews { if let found = focused(child) { return found } }
+            return nil
+        }
+        guard let window, let input = focused(window), input is UIKeyInput else { return false }
+        return input.resignFirstResponder()
+    }
 
     private static func keys(_ arguments: [String: AyuBridgeValue], _ expected: Set<String>) throws {
         guard Set(arguments.keys) == expected else { throw AyuBridgeFailure("invalid_arguments", "Unexpected window operation arguments") }
@@ -750,6 +762,12 @@ enum AyuBridgeWindowOperations {
                 AyuBridgeKeyboard.shared.start()
                 // One unit model for every length a plugin sees: `AyuBridgeDisplayUnits`.
                 return AyuBridgeDisplayUnits.Window(of: parent, keyboard: AyuBridgeKeyboard.shared.overlap(in: parent)).wire
+            }
+        case "window.keyboard.hide":
+            try self.keys(arguments, ["view"])
+            let target = try access.view(arguments["view"] ?? .null)
+            return try DispatchQueue.main.sync {
+                .bool(self.hideKeyboard(in: try access.ui.currentView(owner: owner, handle: target.handle, generation: generation).window))
             }
         case "window.keep_screen_on":
             try self.keys(arguments, ["on"])

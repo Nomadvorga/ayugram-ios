@@ -277,7 +277,7 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
         
         let isEnabled = customInfo?.isEnabled ?? true
         let glassTint: StaticGlassTint
-        switch button.style?.color {
+        switch ayuPluginBotButtonColor(button, isBotButton: customInfo == nil) {
         case .primary:
             glassTint = .color(theme.theme.list.itemAccentColor.withMultipliedAlpha(chatMessageBubblelessGlassTintAlpha))
         case .danger:
@@ -314,7 +314,7 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
                 glassContentView.addSubview(iconView)
             }
             // On a styled capsule the type icon takes the title's colour.
-            if let iconTint = chatMessageBubblelessGlassIconTint(isStyled: button.style?.color != nil, iconTint: tintColor, titleColor: titleColor) {
+            if let iconTint = chatMessageBubblelessGlassIconTint(isStyled: ayuPluginBotButtonColor(button, isBotButton: customInfo == nil) != nil, iconTint: tintColor, titleColor: titleColor) {
                 iconView.image = iconImage.withRenderingMode(.alwaysTemplate)
                 iconView.tintColor = iconTint
             } else {
@@ -446,7 +446,7 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
             let isGlass = !bubbleCorners.bubbleMode
             
             var titleColor = bubbleVariableColor(variableColor: messageTheme.actionButtonsTextColor, wallpaper: theme.wallpaper)
-            if isGlass, let color = button.style?.color {
+            if isGlass, let color = ayuPluginBotButtonColor(button, isBotButton: customInfo == nil) {
                 // A styled capsule is tinted with its colour: on the night theme the accent is white, so a primary
                 // button takes the colour the theme pairs with its accent.
                 if case .primary = color {
@@ -681,7 +681,7 @@ private final class ChatMessageActionButtonNode: ASDisplayNode {
                         }
                     }
                     
-                    if let color = button.style?.color {
+                    if let color = ayuPluginBotButtonColor(button, isBotButton: customInfo == nil) {
                         let backgroundColorView: UIImageView
                         if let current = node.backgroundColorView {
                             backgroundColorView = current

@@ -1,6 +1,7 @@
 // MARK: AyuGram
 import SGStrings
 import SGSimpleSettings
+import AyuPluginTelegramAdapter
 //
 
 import PasscodeCore
@@ -1089,16 +1090,28 @@ public final class AccountContextImpl: AccountContext {
         }
         // MARK: AyuGram
         }
-        if SGSimpleSettings.shared.confirmCalls {
+        // Plugins that hook Android's `VoIPHelper.startCall` see the call first, and again once it was confirmed:
+        // one may skip it, or decide whether the confirmation is asked for.
+        let account = self.account
+        AyuPluginTelegramAdapter.shared.applyCallStartHooks(account: account, peerId: peerId, isVideo: isVideo, confirmed: !SGSimpleSettings.shared.confirmCalls) { [weak self] confirmed in
+        guard let self, let confirmed else {
+            return
+        }
+        if !confirmed {
             let presentationData = self.sharedContext.currentPresentationData.with { $0 }
             self.sharedContext.mainWindow?.present(textAlertController(context: self, title: nil, text: isVideo ? i18n("CallConfirmation.Video.Title", presentationData.strings.baseLanguageCode) : i18n("CallConfirmation.Audio.Title", presentationData.strings.baseLanguageCode), actions: [TextAlertAction(type: .genericAction, title: presentationData.strings.Common_No, action: {}), TextAlertAction(type: .destructiveAction, title: presentationData.strings.Common_Yes, action: { [weak self] in
                 guard let _ = self else {
                     return
                 }
-                makeCall()
+                AyuPluginTelegramAdapter.shared.applyCallStartHooks(account: account, peerId: peerId, isVideo: isVideo, confirmed: true) { confirmed in
+                    if confirmed != nil {
+                        makeCall()
+                    }
+                }
             })]), on: .root)
         } else {
             makeCall()
+        }
         }
         //
     }

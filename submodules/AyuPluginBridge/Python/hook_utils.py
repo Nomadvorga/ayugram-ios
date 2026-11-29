@@ -48,6 +48,9 @@ def get_private_field(obj, field_name):
     runtime.require()
     fields = _local_fields(obj)
     if fields is not None:
+        if field_name == "currentAccount" and "currentAccount" in getattr(obj, "__dict__", ()):
+            # ``BaseController.currentAccount``, which the SDK's controllers carry.
+            return obj.__dict__["currentAccount"]
         return getattr(obj, _local_field(obj, field_name, fields))
     getter = _GETTER_FIELDS.get((getattr(obj, "_class_name", None), field_name)) if isinstance(field_name, str) else None
     if getter is not None:

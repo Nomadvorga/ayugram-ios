@@ -279,6 +279,230 @@ class SpannableStringBuilder(_SpanText, Editable):
             raise _l.unsupported("Input filters on a SpannableStringBuilder are not supported")
 
 
+# --- the text of a field -------------------------------------------------------------------
+
+FIELD_OPERATIONS = ("ui.text_read", "ui.text_replace")
+# Android re-enters the watchers for an edit made inside one until its stack overflows; here the chain is cut.
+EDIT_DEPTH = 32
+
+
+class _FieldText(SpannableStringBuilder):
+    """The live ``Editable`` of an ``EditText``: what ``getText()`` answers and what its watchers are handed.
+
+    Every read is the field's text at that moment (one host call); inside a watcher it is the text of the
+    watched edit, as Android's watchers run before anything else can change it. An edit goes to the field
+    in one host call, moves its selection and reaches its watchers as on Android. The field shows plain
+    text, so spans cannot be set on it.
+    """
+
+    def __init__(self, *args):
+        raise _l.unsupported("The text of a field comes from EditText.getText()")
+
+    @classmethod
+    def _of(cls, view, event=None, depth=0, writable=True):
+        text = object.__new__(cls)
+        text._view, text._event, text._depth, text._writable, text._spans = view, event, depth, writable, []
+        return text
+
+    @property
+    def _chars(self):
+        if self._event is not None:
+            return self._event
+        from ayu_bridge import ProtocolError, runtime
+        found = runtime.call("ui.text_read", {"view": self._view})
+        if not isinstance(found, str):
+            raise ProtocolError("ui.text_read must return a string")
+        return _l.units(found)
+
+    def charAt(self, index):
+        chars = self._chars
+        if not 0 <= index < len(chars):
+            raise IndexOutOfBoundsException(f"charAt: {index} >= length {len(chars)}" if index >= 0 else f"charAt: {index} < 0")
+        return chars[index]
+
+    def subSequence(self, start, end):
+        chars = self._chars
+        if start < 0 or end > len(chars) or start > end:
+            raise IndexOutOfBoundsException(f"subSequence ({start} ... {end}) is outside length {len(chars)}")
+        return SpannableStringBuilder(_l.from_units(chars[start:end]))
+
+    def _write(self, start, end, text):
+        """Replace ``start..end`` (None is the end of the text) in the field."""
+        from ayu_bridge import BridgeError, runtime
+        if self._view is None or not self._writable:
+            # Android: "It is an error to attempt to make changes to s from this callback".
+            raise _l.unsupported("This text cannot be changed here: only afterTextChanged and getText() give the field's Editable")
+        filters = _filters_of(self._view)
+        if filters:
+            # ``Editable.replace`` runs the filters of the field before it changes anything.
+            length = len(self._chars) if start is None or end is None else None
+            text = _filtered(filters, text, self, length if start is None else start, length if end is None else end)
+        outer = _l.scoped_store("field_text").get("depth")
+        depth = 0 if outer is None else outer + 1
+        if depth > EDIT_DEPTH:
+            runtime.call("log.write", {"level": "error", "message":
+                         f"An edit made inside a TextWatcher led to {EDIT_DEPTH} more edits inside watchers; this one is dropped"})
+            return self
+        try:
+            runtime.call("ui.text_replace", {"view": self._view, "start": start, "end": end, "text": text, "depth": depth})
+        except BridgeError as error:
+            if error.code != "INVALID_ARGUMENTS":
+                raise
+            raise IndexOutOfBoundsException(f"replace ({start} ... {end}) is outside the text of the field") from None
+        if self._event is not None:
+            first = len(self._event) if start is None else start
+            last = len(self._event) if end is None else end
+            self._event = self._event[:first] + _l.units(text) + self._event[last:]
+        return self
+
+    def replace(self, start, end, text, text_start=None, text_end=None):
+        start, end = _l.unbox(start), _l.unbox(end)
+        if type(start) is not int or type(end) is not int:
+            raise TypeError("replace(int, int, CharSequence)")
+        source = _l.units(_l._text(text, "text"))
+        text_start = 0 if text_start is None else text_start
+        text_end = len(source) if text_end is None else text_end
+        if text_start < 0 or text_end > len(source) or text_start > text_end:
+            raise IndexOutOfBoundsException(f"start {text_start}, end {text_end}, length {len(source)}")
+        if start < 0 or end < start:
+            raise IndexOutOfBoundsException(f"replace ({start} ... {end}) has end before start" if end < start
+                                            else f"replace ({start} ... {end}) starts before 0")
+        return self._write(start, end, _l.from_units(source[text_start:text_end]))
+
+    def clear(self):
+        self._write(0, None, "")
+
+    def append(self, *args):
+        if len(args) == 3 and not _l.is_int(args[1]):
+            self.setSpan(args[1], 0, 0, args[2])
+        if len(args) not in (1, 3):
+            raise TypeError("append takes (text) or (text, start, end)")
+        source = _l.units(_l._text("null" if args[0] is None else args[0], "text"))
+        first, last = (0, len(source)) if len(args) == 1 else args[1:]
+        if first < 0 or last > len(source) or first > last:
+            raise IndexOutOfBoundsException(f"start {first}, end {last}, length {len(source)}")
+        return self._write(None, None, _l.from_units(source[first:last]))
+
+    def _plain(self, *args):
+        raise _l.unsupported("The text of a field is plain: it takes no spans")
+
+    setSpan = removeSpan = clearSpans = _plain
+
+
+def _field_text(view, *args):
+    """``EditText.getText()``: the field's ``Editable``. Asking for it reads nothing."""
+    from ayu_bridge import runtime
+    if args:
+        raise TypeError("getText takes no arguments")
+    runtime.require()
+    return _FieldText._of(view)
+
+
+_field_text.__ayu_receiver__, _field_text.__ayu_requires__, _field_text.__ayu_overrides_host__ = True, FIELD_OPERATIONS, True
+
+# --- input filters of a field ----------------------------------------------------------------
+# A filter is Python and the main thread never waits for Python, so the host holds a typed edit back, sends it
+# here, and applies what the filters leave (``ui.text_filters``, ``ui.text_commit`` in protocol.md).
+FILTER_OPERATIONS = FIELD_OPERATIONS + ("ui.text_filters", "ui.text_commit")
+
+
+def _filters_of(view):
+    entry = _l.scoped_store("field_filters").get(getattr(view, "_handle", None))
+    return entry["filters"] if entry else ()
+
+
+def _filtered(filters, source, dest, dstart, dend):
+    """Android's chain: every filter sees what the one before it left of ``source``, which replaces ``dstart..dend`` of ``dest``."""
+    for item in filters:
+        result = item.filter(source, 0, _l.utf16_length(source), dest, dstart, dend)
+        if result is not None:
+            source = _l._text(result, "filter result")
+    return source
+
+
+def _filter_edit(view, sequence, text, source, dstart, dend):
+    """A typed edit the host holds back: answer what the filters leave of it, or nothing when one fails."""
+    from ayu_bridge import runtime
+    replacement = None
+    try:
+        replacement = _filtered(_filters_of(view), source, SpannedString(text), dstart, dend)
+    except Exception as error:
+        runtime.call("log.write", {"level": "error", "message": f"InputFilter failed, the edit is dropped: {type(error).__name__}: {error}"[:1024]})
+    finally:
+        runtime.call("ui.text_commit", {"view": view, "seq": sequence, "text": replacement})
+
+
+def _set_filters(view, *args):
+    """``TextView.setFilters(InputFilter[])`` of a field: the filters see every edit before it happens."""
+    from ayu_bridge import runtime
+    if len(args) != 1:
+        raise TypeError("setFilters takes one InputFilter[]")
+    if args[0] is None:
+        raise IllegalArgumentException()
+    filters = list(args[0])
+    if any(item is None for item in filters):
+        raise NullPointerException("filter is null")
+    if not all(isinstance(item, InputFilter) for item in filters):
+        raise TypeError("setFilters takes InputFilter objects")
+    entry = _l.scoped_store("field_filters").setdefault(view._handle, {"filters": (), "callback": None})
+    if filters and entry["callback"] is None:
+        entry["callback"] = runtime.callback(_filter_edit)
+    runtime.call("ui.text_filters", {"view": view, "callback": entry["callback"] if filters else None})
+    entry["filters"] = tuple(filters)
+
+
+def _get_filters(view, *args):
+    if args:
+        raise TypeError("getFilters takes no arguments")
+    from ayu_bridge import runtime
+    runtime.require()
+    return list(_filters_of(view))
+
+
+def _field_set_text(view, *args):
+    """``EditText.setText``: Android runs the filters over the new text (replacing nothing of an empty text) first."""
+    from ayu_bridge import NativeMethod, WireTarget, runtime
+    filters = _filters_of(view)
+    if filters and args and isinstance(args[0], (str, CharSequence)):
+        args = (_filtered(filters, _l._text(args[0]), SpannedString(""), 0, 0),) + args[1:]
+    return NativeMethod(runtime, runtime.require(), WireTarget(view._target()), "setText")(*args)
+
+
+for _member in (_set_filters, _get_filters, _field_set_text):
+    _member.__ayu_receiver__, _member.__ayu_requires__ = True, FILTER_OPERATIONS
+_field_set_text.__ayu_overrides_host__ = True
+_WATCHER_ARITY = {"beforeTextChanged": 4, "onTextChanged": 4, "afterTextChanged": 1}
+
+
+def watcher_method(name, method):
+    """What the host calls for a ``TextWatcher`` method of a plugin.
+
+    The host sends the text of the edit as a string and closes the arguments with the edit's depth and the
+    watched view. The plugin's method gets what Android gives it: the ``Editable`` of the view, which answers
+    the text of this edit and, in ``afterTextChanged`` alone, takes changes.
+    """
+    arity = _WATCHER_ARITY.get(name)
+    if arity is None:
+        return method
+
+    def deliver(*args):
+        view, depth = None, 0
+        if len(args) == arity + 2:
+            *args, depth, view = args
+        if not args or not isinstance(args[0], str) or type(depth) is not int:
+            return method(*args)
+        text = _FieldText._of(view, _l.units(args[0]), depth, name == "afterTextChanged")
+        store = _l.scoped_store("field_text")
+        outer = store.get("depth")
+        store["depth"] = depth
+        try:
+            return method(text, *args[1:])
+        finally:
+            store["depth"] = outer
+
+    return deliver
+
+
 # --- spans ---------------------------------------------------------------------------------
 
 class UpdateAppearance(Object):
@@ -372,7 +596,9 @@ _l.enum_constants(_TruncateAt, "START", "MIDDLE", "END", "MARQUEE")
 
 
 class Layout(Object):
-    """Layout constants and the alignment enum; laying text out needs the host's text engine."""
+    """Layout constants, the alignment enum and the lines of a ``TextView`` (``getLayout()``): an immutable
+    record of where the host broke the text when it was asked, as a ``StaticLayout`` is. Laying other text
+    out needs the host's text engine."""
     Alignment = _Alignment
     DIR_LEFT_TO_RIGHT, DIR_RIGHT_TO_LEFT = 1, -1
     BREAK_STRATEGY_SIMPLE, BREAK_STRATEGY_HIGH_QUALITY, BREAK_STRATEGY_BALANCED = 0, 1, 2
@@ -382,6 +608,55 @@ class Layout(Object):
 
     def __init__(self, *args):
         raise _l.unsupported("android.text.Layout needs the host's text layout engine")
+
+    @classmethod
+    def _of(cls, wire):
+        """``{"width", "starts", "tops"}``: the first UTF-16 offset and the top of every line, each list
+        closed by the end of the text and the bottom of the last line."""
+        starts, tops = wire["starts"], wire["tops"]
+        if not (len(starts) == len(tops) >= 2 and all(type(item) is int for item in (wire["width"], *starts, *tops))
+                and list(starts) == sorted(starts) and list(tops) == sorted(tops)):
+            raise _l.unsupported("The host answered a malformed text layout")
+        layout = object.__new__(cls)
+        layout._width, layout._starts, layout._tops = wire["width"], tuple(starts), tuple(tops)
+        return layout
+
+    def _line(self, line, last):
+        line = _l.unbox(line)
+        if type(line) is not int:
+            raise TypeError("A line is an int")
+        if not 0 <= line <= len(self._starts) - (1 if last else 2):
+            raise IndexOutOfBoundsException(f"length={len(self._starts)}; index={line}")
+        return line
+
+    def getLineCount(self):
+        return len(self._starts) - 1
+
+    def getLineForOffset(self, offset):
+        """The line whose text holds the offset; an offset outside the text answers the first or the last line."""
+        import bisect
+        offset = _l.unbox(offset)
+        if type(offset) is not int:
+            raise TypeError("getLineForOffset(int)")
+        return max(0, bisect.bisect_right(self._starts, offset, 0, self.getLineCount()) - 1)
+
+    def getLineTop(self, line):
+        return self._tops[self._line(line, True)]
+
+    def getLineBottom(self, line):
+        return self._tops[self._line(line, False) + 1]
+
+    def getLineStart(self, line):
+        return self._starts[self._line(line, True)]
+
+    def getLineEnd(self, line):
+        return self._starts[self._line(line, False) + 1]
+
+    def getHeight(self):
+        return self._tops[-1]
+
+    def getWidth(self):
+        return self._width
 
     @staticmethod
     def getDesiredWidth(*args):
@@ -789,6 +1064,17 @@ CLASSES = _l.register({
     "android.text.style.QuoteSpan": QuoteSpan,
 })
 
+def _text_layout(view, *args):
+    """``TextView.getLayout()``: null until the text has been laid out at a width."""
+    from ayu_bridge import runtime
+    if args:
+        raise TypeError("getLayout takes no arguments")
+    found = runtime.call("ui.text_layout", {"view": view})
+    return None if found is None else Layout._of(found)
+
+
+_text_layout.__ayu_receiver__, _text_layout.__ayu_requires__, _text_layout.__ayu_returns__ = True, ("ui.text_layout",), Layout
+
 # The host's ``TextUtils`` answers ``isEmpty`` alone; the rest is pure text logic, served here.
 # ``ellipsize`` needs text measurement and stays missing.
 HOST_MEMBERS = {"android.text.TextUtils": {
@@ -796,3 +1082,6 @@ HOST_MEMBERS = {"android.text.TextUtils": {
         "CAP_MODE_CHARACTERS", "CAP_MODE_WORDS", "CAP_MODE_SENTENCES", "equals", "join", "split", "htmlEncode", "isDigitsOnly",
         "isGraphic", "getTrimmedLength", "substring", "indexOf", "lastIndexOf", "regionMatches", "stringOrSpannedString",
         "concat", "replace", "expandTemplate", "copySpansFrom")}}
+HOST_MEMBERS.update({name: {"getLayout": _text_layout} for name in ("android.widget.TextView", "android.widget.Button", "android.widget.CheckBox")})
+HOST_MEMBERS.update({name: {"getText": _field_text, "setText": _field_set_text, "setFilters": _set_filters, "getFilters": _get_filters}
+                     for name in ("android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor")})

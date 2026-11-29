@@ -732,8 +732,22 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 },
                 "createSuccessBulletin": { state, args, _ in
                     return try self.feedbackDescriptor(className: Self.bulletin, screenState: state, args: args, style: "success", duration: 3000)
+                },
+                // `createSimpleBulletin(int icon, CharSequence text[, CharSequence subtext])`; Android's durations.
+                "createSimpleBulletin": { state, args, _ in
+                    guard (2...3).contains(args.count), let title = args[1].string, args.count == 2 || args[2].string != nil else { throw Self.invalid() }
+                    let subtitle = args.count == 3 ? args[2].string ?? "" : ""
+                    var icon: AyuBridgeValue?
+                    if args[0] != .integer(0) {
+                        // A resource id the host has no icon for is refused, not shown blank.
+                        _ = try AyuPluginResources.icon(resource: args[0])
+                        icon = args[0]
+                    }
+                    let text = args.count == 3 ? title + "\n" + subtitle : title
+                    return try self.feedbackDescriptor(className: Self.bulletin, screenState: state, args: [.string(text)], style: "simple",
+                                                       duration: title.utf16.count + subtitle.utf16.count < 20 ? 1500 : 2750, icon: icon)
                 }
-            ], results: ["of": Self.bulletinFactory, "global": Self.bulletinFactory,
+            ], results: ["of": Self.bulletinFactory, "global": Self.bulletinFactory, "createSimpleBulletin": Self.bulletin,
                          "createErrorBulletin": Self.bulletin, "createSuccessBulletin": Self.bulletin], validateState: { state in try Self.validateIdentityState(state, identity: "screenIdentity") })
         let bulletinAdapter = AyuBridgeClassAdapter(name: Self.bulletin, methods: [
             "setDuration": { state, args, context in
@@ -857,15 +871,26 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                     }
                 }))
             },
-            // `android.app.ProgressDialog` (the "indeterminate" progress dialog) only.
+            // Progress dialogs that draw their texts: the loading dialog and `android.app.ProgressDialog`.
             "setMessage": { state, args, context in
                 guard args.count == 1, args[0] == .null || args[0].string != nil, let token = state["token"]?.string else { throw Self.invalid() }
                 let owner = context.pluginID, text = args[0].string
                 return .prepared(AyuBridgeProviderResult(.value(.null), commit: { _ in
                     DispatchQueue.main.async {
                         guard self.isCurrent(token, owner: owner),
-                              let dialog = self.dialogs[token] as? AyuPluginProgressDialogController, dialog.isIndeterminate else { return }
+                              let dialog = self.dialogs[token] as? AyuPluginProgressDialogController, !dialog.isSpinner else { return }
                         dialog.setMessage(text)
+                    }
+                }))
+            },
+            "setTitle": { state, args, context in
+                guard args.count == 1, args[0] == .null || args[0].string != nil, let token = state["token"]?.string else { throw Self.invalid() }
+                let owner = context.pluginID, text = args[0].string
+                return .prepared(AyuBridgeProviderResult(.value(.null), commit: { _ in
+                    DispatchQueue.main.async {
+                        guard self.isCurrent(token, owner: owner),
+                              let dialog = self.dialogs[token] as? AyuPluginProgressDialogController, !dialog.isSpinner else { return }
+                        dialog.setTitle(text)
                     }
                 }))
             },
@@ -1045,7 +1070,8 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         let isCancel: Bool
     }
     private static func validateFeedbackState(_ state: [String: AyuBridgeValue]) throws {
-        guard Set(state.keys) == ["accountIndex", "screenIdentity", "text", "style", "duration_ms", "token"],
+        guard Set(state.keys).subtracting(["icon"]) == ["accountIndex", "screenIdentity", "text", "style", "duration_ms", "token"],
+              try state["icon"].map({ _ = try AyuPluginResources.icon(resource: $0); return true }) ?? true,
               let text = state["text"]?.string, !text.isEmpty, text.utf8.count <= 4096,
               ["simple", "success", "error"].contains(state["style"]?.string ?? ""),
               let duration = state["duration_ms"]?.integer, (1...10_000).contains(duration),
@@ -1057,9 +1083,11 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         ["accountIndex": state["accountIndex"] ?? .null, "screenIdentity": state["screenIdentity"] ?? .null]
     }
 
-    private func feedbackDescriptor(className: String, screenState: [String: AyuBridgeValue], args: [AyuBridgeValue], style: String, duration: Int64) throws -> AyuBridgeAdapterResult {
+    private func feedbackDescriptor(className: String, screenState: [String: AyuBridgeValue], args: [AyuBridgeValue], style: String, duration: Int64,
+                                    icon: AyuBridgeValue? = nil) throws -> AyuBridgeAdapterResult {
         guard args.count == 1, let text = args[0].string, !text.isEmpty, text.utf8.count <= 4096 else { throw Self.invalid() }
         var state = try self.screen(state: screenState).state
+        state["icon"] = icon
         state["text"] = .string(text); state["style"] = .string(style)
         state["duration_ms"] = .integer(duration); state["token"] = .string(UUID().uuidString)
         return .instance(className: className, state: state)
@@ -1072,9 +1100,9 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             throw AyuBridgeFailure("invalid_state", "Feedback is already pending or visible")
         }
         let token = UUID().uuidString
-        let arguments: [String: AyuBridgeValue] = ["kind": .string("bulletin"), "config": .object([
-            "style": state["style"] ?? .null, "text": state["text"] ?? .null, "duration_ms": state["duration_ms"] ?? .null
-        ])]
+        var config: [String: AyuBridgeValue] = ["style": state["style"] ?? .null, "text": state["text"] ?? .null, "duration_ms": state["duration_ms"] ?? .null]
+        config["icon"] = state["icon"]
+        let arguments: [String: AyuBridgeValue] = ["kind": .string("bulletin"), "config": .object(config)]
         let prepared = try self.preparePresentation(arguments, context: context, expectedScreen: screen.identity, token: token)
         // Showing must not grow adapter state before the host validates it.
         // This mapping is removed by reservation rollback, expiry or unload.

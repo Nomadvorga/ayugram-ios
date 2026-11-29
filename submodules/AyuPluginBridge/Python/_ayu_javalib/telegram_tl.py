@@ -495,6 +495,9 @@ class _Plan:
                 else:
                     immutable[name] = default[1:-1] if kind == "s" and default else None
         self.immutable, self.factories, self.names = immutable, tuple(factories), frozenset(names)
+        # Java ``double`` fields: one a layout writes as int32 (``DocumentAttribute.duration`` of an audio
+        # attribute) is cast as Java's ``(int) duration`` and read back as a double.
+        self.doubles = frozenset(name for name, kind in kinds.items() if kind == "d")
         text = cls.__dict__.get("_ayu_wire")
         self.wire = None if text is None else _parse_wire(text)
         self.words = () if self.wire is None else tuple(item[0] for item in self.wire if item[1] == "#")
@@ -721,7 +724,11 @@ class TLObject(metaclass=_TLMeta):
         for name, code, word, bit, _ in plan.wire:
             if code == "t" or word is not None and not words[word] >> bit & 1:
                 continue
-            _write_value(stream, code, values[name], f"{type(self).__name__}.{name}", depth)
+            value = values[name]
+            if code == "i" and name in plan.doubles and type(unbox(value)) is float:
+                value = unbox(value)
+                value = 0 if value != value else int(max(-2.0**31, min(2.0**31 - 1, value)))
+            _write_value(stream, code, value, f"{type(self).__name__}.{name}", depth)
 
     def _read(self, stream, depth):
         plan = _plan(type(self))
@@ -736,6 +743,8 @@ class TLObject(metaclass=_TLMeta):
                 values[name] = bool(words[word] >> bit & 1)
             elif word is None or words[word] >> bit & 1:
                 values[name] = stream.readByteBuffer(True) if name in plan.buffers else _read_value(stream, code, depth)
+                if code == "i" and name in plan.doubles:
+                    values[name] = float(values[name])
 
     def serializeToStream(self, stream):
         if not isinstance(stream, AbstractSerializedData):
@@ -865,6 +874,12 @@ class Vector(TLObject):
 def _read_result(result, stream, constructor):
     if result == "o":
         return _read_object(stream, constructor, 0)
+    if result == "B":
+        # ``TLMethod<Bool>``: Android hands the delegate the ``TL_boolTrue``/``TL_boolFalse`` object.
+        value = _read_object(stream, constructor, 0)
+        if not isinstance(value, TLRPC.Bool):
+            raise TLParseException(f"can't parse magic {constructor & 0xFFFFFFFF:x} in Bool")
+        return value
     if constructor & 0xFFFFFFFF != VECTOR:
         raise TLParseException(f"can't parse magic {constructor & 0xFFFFFFFF:x} in Vector")
     vector = Vector()

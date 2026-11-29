@@ -297,6 +297,9 @@ enum AyuBridgeViewMembers {
         case "requestDisallowInterceptTouchEvent":
             // `false` asks for nothing: the recognizers come back by themselves with the next gesture.
             if args[0].bool == true { AyuBridgeTouch.disallowIntercept(from: view) }
+        case "setText":
+            members.textSpans = AyuBridgeTextSpans.parse(args.count > 1 ? args[1] : nil)
+            return false
         case "setAllCaps":
             view.setBridgeAllCaps(args[0].bool ?? false); members.restyleText(view)
         case "setColumnCount":
@@ -341,7 +344,7 @@ enum AyuBridgeViewMembers {
         case "setProgress", "setMax":
             if members.indeterminate { view.progressBar?.setProgress(0, animated: false) }
         default:
-            if self.textCommands.contains(command.method) { members.restyleText(view) }
+            if self.textCommands.contains(command.method) { members.restyleText(view, after: command.method) }
         }
     }
 
@@ -365,6 +368,9 @@ enum AyuBridgeViewMembers {
     var lineSpacingMultiplier: CGFloat = 1
     var letterSpacing: CGFloat = 0
     private var textIsStyled = false
+    var textSpans: [AyuBridgeTextSpan] = []
+    /// The label's own font and colour while its text has spans: UIKit then answers those of the first character.
+    private var spanBase: (font: UIFont, color: UIColor?)?
     /// `TextView.setMinHeight`: replaces the minimum in lines while set.
     var textMinimumHeight: CGFloat?
     var textMinimumWidth: CGFloat = 0
@@ -392,22 +398,31 @@ enum AyuBridgeViewMembers {
 
     /// Line and letter spacing need attributed text; any plain assignment by the base view drops
     /// it, so this runs again after every text command.
-    func restyleText(_ view: AyuBridgeView) {
+    func restyleText(_ view: AyuBridgeView, after command: String = "") {
         if let field = view.textField {
             let size = field.font?.pointSize ?? UIFont.systemFontSize
             if self.letterSpacing != 0 { field.defaultTextAttributes[.kern] = self.letterSpacing * size }
             else { field.defaultTextAttributes[.kern] = nil }
         }
         guard let label = view.label else { return }
-        let font: UIFont = label.font ?? .systemFont(ofSize: UIFont.labelFontSize)
+        var font: UIFont = label.font ?? .systemFont(ofSize: UIFont.labelFontSize)
+        var color = label.textColor
+        if let base = self.spanBase {
+            // A font or colour command has just set the whole text; anything else leaves the label's own as they were.
+            if !["setTextSize", "setTextSizeSP", "setTypefaceStyle"].contains(command) { font = base.font }
+            if command != "setTextColor" { color = base.color }
+        }
+        self.spanBase = self.textSpans.isEmpty ? nil : (font, color)
         // Android adds `lineHeight * (multiplier - 1) + extra` after every line but the last.
         let extra = font.lineHeight * (self.lineSpacingMultiplier - 1) + self.lineSpacingExtra
-        guard self.letterSpacing != 0 || extra != 0 else {
+        guard self.letterSpacing != 0 || extra != 0 || !self.textSpans.isEmpty else {
             if self.textIsStyled {
                 self.textIsStyled = false
                 let text = label.text
                 label.attributedText = nil
                 label.text = text
+                label.font = font
+                label.textColor = color
             }
             self.layoutSelectableText(view)
             return
@@ -423,11 +438,14 @@ enum AyuBridgeViewMembers {
             paragraph.maximumLineHeight = height
         }
         let alignment = label.textAlignment, lineBreakMode = label.lineBreakMode
-        var attributes: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: paragraph]
-        if let color = label.textColor { attributes[.foregroundColor] = color }
+        var attributes: [NSAttributedString.Key: Any] = [.font: font]
+        if extra != 0 { attributes[.paragraphStyle] = paragraph }
+        if let color { attributes[.foregroundColor] = color }
         // Android's letter spacing is in ems of the text size.
         if self.letterSpacing != 0 { attributes[.kern] = self.letterSpacing * font.pointSize }
-        label.attributedText = NSAttributedString(string: label.text ?? "", attributes: attributes)
+        let styled = NSMutableAttributedString(string: label.text ?? "", attributes: attributes)
+        AyuBridgeTextSpans.apply(self.textSpans, to: styled)
+        label.attributedText = styled
         label.textAlignment = alignment
         label.lineBreakMode = lineBreakMode
         self.textIsStyled = true

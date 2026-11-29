@@ -38,6 +38,11 @@ enum AyuBridgeInputLineMode: Equatable, Sendable {
     /// The `EditTextBoldCursor` settings of this editor, when it is one.
     weak var caretSource: AyuBridgeBoldCursorField?
 
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        if AyuBridgeView.holdsMarkedText(markedText, in: self) { return }
+        super.setMarkedText(markedText, selectedRange: selectedRange)
+    }
+
     init() {
         super.init(frame: .zero, textContainer: nil)
         self.backgroundColor = .clear

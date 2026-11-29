@@ -397,7 +397,49 @@ class _WindowToken(Object):
         store = _l.scoped_store("window_token")
         if "token" not in store:
             store["token"] = object.__new__(cls)
+        # The window is reached through a view in it: the one that asked last.
+        store["token"]._view = view
         return store["token"]
+
+
+KEYBOARD_OPERATIONS = ("window.keyboard.hide",)
+
+
+def hide_keyboard(view):
+    """Hide the keyboard of the window ``view`` is in: the field that has the focus there gives it up
+    (on iOS the keyboard is up exactly while a field has the focus). True when a keyboard was up."""
+    return _runtime().call("window.keyboard.hide", {"view": _remote(view, "The input method")}) is True
+
+
+@with_receiver
+def _view_window_token(view, *args):
+    """``View.getWindowToken()``: the token of the window the view is attached to, null while detached."""
+    if args:
+        raise TypeError("getWindowToken takes no arguments")
+    _runtime().require()
+    return _WindowToken._of(view)
+
+
+@requires(*KEYBOARD_OPERATIONS)
+def _hide_keyboard(*args):
+    """``AndroidUtilities.hideKeyboard(view)``: nothing for null, else
+    ``hideSoftInputFromWindow(view.getWindowToken(), 0)``."""
+    if len(args) != 1:
+        raise TypeError("AndroidUtilities.hideKeyboard takes one View")
+    _runtime().require()
+    if args[0] is not None and args[0].isAttachedToWindow():
+        hide_keyboard(args[0])
+
+
+# The view classes of the host (``viewClasses`` in ``AyuPluginNativeHost.swift``).
+_VIEW_CLASSES = (
+    "android.view.View", "android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.TextView",
+    "android.widget.ImageView", "android.widget.ImageButton", "android.widget.EditText",
+    "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.ScrollView",
+    "android.widget.HorizontalScrollView", "android.widget.ProgressBar", "android.widget.CheckBox",
+    "android.widget.GridLayout", "android.widget.Button", "android.widget.NumberPicker",
+    "org.telegram.ui.Components.NumberPicker", "android.webkit.WebView", "android.widget.RelativeLayout",
+)
 
 
 class Window(Object):
@@ -748,11 +790,7 @@ class Window(Object):
             if getattr(self._attributes, name) != value:
                 setattr(self._attributes, name, value)
                 raise _l.unsupported(f"The application lays its own window out: the attribute {name} cannot change")
-        keep = bool(flags & _P.FLAG_KEEP_SCREEN_ON)
-        store = _l.scoped_store("window")
-        if store.get("keep_screen_on", False) != keep:
-            runtime.call("window.keep_screen_on", {"on": keep})
-            store["keep_screen_on"] = keep
+        keep_screen("window", bool(flags & _P.FLAG_KEEP_SCREEN_ON))
 
     def _report_system_ui(self):
         """``OnSystemUiVisibilityChangeListener``: the low-profile, navigation and fullscreen bits once they change on screen."""
@@ -1387,6 +1425,20 @@ def _audio_service():
     return store["audio"]
 
 
+def keep_screen(reason, on):
+    """One of the plugin's reasons to hold the idle timer off (the window flag, a wake lock) begins or ends."""
+    from ayu_bridge import runtime
+    reasons = _l.scoped_store("window").setdefault("keep_screen", set())
+    held = bool(reasons)
+    (reasons.add if on else reasons.discard)(reason)
+    if bool(reasons) != held:
+        try:
+            runtime.call("window.keep_screen_on", {"on": not held})
+        except BaseException:
+            (reasons.discard if on else reasons.add)(reason)
+            raise
+
+
 def system_service(name):
     """The window and audio services, for ``Context.getSystemService``, on a host with the operations behind them."""
     import _ayu_operations
@@ -1638,6 +1690,10 @@ def static_window_uses(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("getWindow", "getDecorView"):
             if kind(node) in ("window", "decor"):
                 found.add(node.func.attr + "()")
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "hideSoftInputFromWindow" and node.func.attr not in functions):
+            # ``InputMethodManager``: the receiver is a service object static inspection rarely names.
+            found.add("hideSoftInputFromWindow()")
     return sorted(found)
 
 
@@ -1649,9 +1705,11 @@ HOST_MEMBERS = {
         "getVolumeControlStream": _get_volume_control_stream, "setVolumeControlStream": _set_volume_control_stream,
     },
     "org.telegram.messenger.AndroidUtilities": {"displayMetrics": HostField(_display_metrics),
-                                                "displaySize": HostField(_display_size)},
+                                                "displaySize": HostField(_display_size),
+                                                "hideKeyboard": _hide_keyboard},
     "android.content.res.Resources": {"getDisplayMetrics": _resources_display_metrics},
 }
+HOST_MEMBERS.update({name: {"getWindowToken": _view_window_token} for name in _VIEW_CLASSES})
 
 CLASSES = _l.register({
     "android.app.Dialog": Dialog,

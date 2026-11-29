@@ -263,6 +263,29 @@ class LongSparseArray(_Sparse):
     _BITS = 64
 
 
+class CollectionLongSparseArray(LongSparseArray):
+    """``androidx.collection.LongSparseArray``: the platform class and the members androidx adds."""
+
+    def isEmpty(self):
+        return not self._keys
+
+    def containsKey(self, key):
+        return self._find(key) >= 0
+
+    def containsValue(self, value):
+        return self.indexOfValue(value) >= 0
+
+    def putIfAbsent(self, key, value):
+        previous = self.get(key)
+        if previous is None:
+            self.put(key, value)
+        return previous
+
+    def putAll(self, other):
+        for index in range(other.size()):
+            self.put(other.keyAt(index), other.valueAt(index))
+
+
 def _typed_sparse(name, kind, default):
     def get(self, key, fallback=default):
         index = self._find(key)
@@ -365,6 +388,7 @@ CLASSES = _l.register({
     "android.util.SizeF": SizeF,
     "android.util.SparseArray": SparseArray,
     "android.util.LongSparseArray": LongSparseArray,
+    "androidx.collection.LongSparseArray": CollectionLongSparseArray,
     "android.util.SparseIntArray": SparseIntArray,
     "android.util.SparseLongArray": SparseLongArray,
     "android.util.SparseBooleanArray": SparseBooleanArray,

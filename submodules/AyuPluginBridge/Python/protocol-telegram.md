@@ -363,6 +363,31 @@ selected messages at once (Android has no such call), a paid star reaction's cou
 `messages.sendReaction` through `telegram.request` and hands the answer to `telegram.action.process_updates`; it
 does not pass the hooks of other plugins and does not touch Android's local list of recent reactions.
 
+### `hooks.call_start`
+
+Backs Xposed hooks on `org.telegram.ui.Components.voip.VoIPHelper.startCall(User, boolean, boolean, Activity,
+UserFull, AccountInstance, boolean)` (hook point `call.start`). Declared only by a host that asks where a call to
+a user starts.
+
+| | |
+|---|---|
+| Arguments | `{priority:int32, callback:$callback}` |
+| Result | null. One dispatcher per generation, replaced by a second call, as for `hooks.url_open` |
+| Callback | `(account:int, user_id:int, video:bool, confirmed:bool)` → `{confirmed:bool\|null}`, called before the call is placed or asked about |
+
+`confirmed` is whether the app goes on without asking: Android always asks first ("Call this user?") and calls the
+method again with `confirmed` set; this app asks only with its "Confirm calls" setting on, so the point is raised
+with `confirmed = true` otherwise, and a second time, with `true`, after the person agreed. The SDK runs the
+generation's hooks in Xposed order with Android's arguments: the `TLRPC.User`, `video`, whether the user takes
+video calls (false while the full user is not cached), the activity, the cached `TLRPC.UserFull` or `None`, the
+`AccountInstance` and `confirmed`. A callback may assign `args[6]` and may skip the call (a before hook that sets a
+result, or a replacement): `{confirmed: null}` places no call and asks nothing, `false` makes the app ask, `true`
+places the call. On the second raise only a skip is honoured. No answer within the hook timeout, or one of another
+shape, changes nothing. The point covers calls the person starts to a user (every screen goes through
+`AccountContext.requestCall`), not incoming calls, and not the voice chats of groups: `startCall(Chat, ...)`,
+`showGroupCallAlert` and a hook on all methods named `startCall` stay `hooks.java_method`. `VoIPHelper` itself is a
+name for hooks only: a plugin cannot place a call through it.
+
 ### `hooks.message_copy`
 
 Backs Xposed hooks on `org.telegram.ui.ChatActivity.getMessageContent` (hook point `message.copy`). Declared only
@@ -396,6 +421,19 @@ sponsored or ephemeral message and of a quick-reply or greeting message, and tex
 
 `ChatActivity.getMessageContent` called by a plugin runs that plugin's own hooks around the caption or the message
 text; the sender-name line (`name` true) and a restricted message are refused.
+
+### `hooks.override.bot_button_color`
+
+Backs an Xposed before hook (or replacement) on `org.telegram.messenger.BotInlineKeyboard$ButtonBot.getColor` that
+answers `BotInlineKeyboard.BackgroundColor.NONE`. Arguments `{enabled:bool}`, result null, as the overrides below:
+a flag per generation, never a call into Python. While a plugin holds it, the buttons a bot sent under a message
+are drawn without their style colour (`ayuPluginBotButtonColor` in TelegramCore, read by
+`ChatMessageActionButtonsNode` where a button is laid out; a message already on screen changes when it is laid out
+again). As on Android the keyboard under the input field keeps its colours (it does not ask `getColor`), and so do
+the buttons the app makes itself. The hook may carry the filter `HookFilter.Condition("this.button.style != null")`:
+a button without a style answers `NONE` by itself, so the filtered hook is the same override; any other filter,
+value or callback stays `hooks.java_method`. The SDK has the names only: `BotInlineKeyboard`, its `BackgroundColor`
+enum (`NONE`, `PRIMARY`, `SUCCESS`, `DANGER`) and `ButtonBot`, which cannot be constructed.
 
 ### `hooks.override.admin_rank_tap`, `hooks.override.boost_counter_tap`
 
@@ -629,8 +667,20 @@ no file identity in this layer's TL; a host that cannot resolve one fails with `
 
 Backs `FileLoader.loadFile` and `cancelLoadFile`. Arguments `{account:int, target:{tl}, priority:int, cache_type:int,
 parent?:{tl}}` to start a download (`priority` is Android's 0..3; `parent` is the message that owns the file and
-supplies the file reference), or `{account:int, target:{tl}, cancel:true}`. Result `null`. Completion is observed by
-polling `telegram.files.path`; no notification is delivered.
+supplies the file reference), or `{account:int, target:{tl}, cancel:true}`. Result `null`. No notification is
+delivered: completion is observed by polling `telegram.files.path`, and the fate of the download by the third form
+`{account:int, target:{tl}, status:true}`, whose result is `{state:"idle"}` (no plugin download of the file is in
+flight: none was started, or it ended without an error), `{state:"loading", progress:number}` (the downloaded part,
+0..1) or `{state:"failed"}` (it ended in an error; told once, then `idle`). A host that serves the operation must
+answer this form; one that cannot tell fails with `UNSUPPORTED_API` and never answers `idle` in its place.
+
+The SDK does that polling (every 250 ms on the host scheduler) for each `Document` a plugin loads with
+`FileLoader.loadFile`, keyed by `FileLoader.getAttachFileName(document)`. On that account's `NotificationCenter` it
+posts `fileLoadProgressChanged(name, loaded, total)` while the downloaded part grows (`total` is the document's
+`size`) and at completion, `fileLoaded(name, File)` once the file is complete (also when it already was),
+`fileLoadFailed(name, 0)` when the host reports a failure and `fileLoadFailed(name, 1)` after `cancelLoadFile`;
+`isLoadingFile(name)` is true in between. The ids are Android's (141, 142, 143). Limits: downloads the app or the
+user started raise nothing, and a host that refuses the status form reports no failure.
 
 ### `telegram.player`
 
@@ -689,8 +739,21 @@ passed).
 `TL_messages_stickerSet` objects plugins store, by account and lowercased short name (the 64 newest, shared by
 all plugins until the process ends). Android's cache also holds the installed sets once they are loaded; this one
 does not, so a set no plugin stored is null and the caller asks the server, as it must on Android before the
-sets are loaded. The app does not read this cache, `notify` posts nothing, and nothing is written to disk. `deleteDialog`, `pinMessage`, `forwardMessages`, `sendTyping`,
+sets are loaded. The app does not read this cache, `notify` posts nothing, and nothing is written to disk. `deleteDialog`, `pinMessage`, `forwardMessages`,
 `blockPeer` and `markReactionsAsRead` have no operation.
+
+`MessagesController.sendTyping(dialogId, threadMsgId, action[, emojicon], classGuid)` and `cancelTyping` need no
+operation of their own: the SDK applies Android's rules (nothing for the account itself, for a chat the account
+writes to under another name, for a broadcast channel, or for a user whose status is not online; one request per
+action, dialog and thread until its answer arrives) and sends `messages.setTyping` through `telegram.request` with
+`RequestFlagFailOnServerErrors`, actions 0..11 mapped to Android's constructors (1 is `sendMessageRecordAudioAction`).
+Android's `onlinePrivacy` (users with a hidden status who wrote in the last 30 s) is not known, so those users get no
+action; `classGuid` is not bound; secret chats (`messages.setEncryptedTyping`) are refused. The app's own typing
+manager is not involved, so the action is not repeated or cancelled by the host.
+
+A function whose result is `Bool` hands its delegate the `TL_boolTrue`/`TL_boolFalse` object, as Android's
+`TLMethod<Bool>` does. A Java `double` field that a layout writes as int32 (`TL_documentAttributeAudio.duration`)
+takes a float, is written as Java's `(int)` cast and is read back as a float.
 
 ## Plugins and layout
 
@@ -855,7 +918,7 @@ The SDK names these operations in preflight blockers. They have no contract and 
 
 | Operation | Android feature | Status |
 |---|---|---|
-| `hooks.java_method` | `hook_method`, `hook_all_methods`, `hook_all_constructors` (Xposed) | Patching arbitrary Java methods has no iOS counterpart. A hook is served only on a target `_ayu_xposed.TARGETS` lists, through that point's own operation (`intents.launch`, `hooks.url_open`, `hooks.reaction_send`, `hooks.message_copy`, `hooks.override.*`), and only while its callback stays inside the target's contract; every other hook is reported under this name |
+| `hooks.java_method` | `hook_method`, `hook_all_methods`, `hook_all_constructors` (Xposed) | Patching arbitrary Java methods has no iOS counterpart. A hook is served only on a target `_ayu_xposed.TARGETS` lists, through that point's own operation (`intents.launch`, `hooks.url_open`, `hooks.reaction_send`, `hooks.message_copy`, `hooks.call_start`, `hooks.override.*`), and only while its callback stays inside the target's contract; every other hook is reported under this name |
 | `hooks.partial` | `hook_call_site`, `hook_field_read`/`write`, `hook_string_constant`, `hook_return_value` | Bytecode patching; the SDK always raises |
 | `telegram.stickers` | `get_media_data_controller` | not designed. `MediaDataController` itself is a Python-local class with `getInstance`, the `TYPE_*` constants, `loadStickers`, `putStickerSet` and `getStickerSetByName` (see *State changes*); the helper stays gated because preflight cannot name the members a plugin calls on its result, and everything else on the controller (the installed sets, recent and favourite stickers, reactions, `getStickerSet`, `setPlaceholderImageByIndex`) is unprovided |
 | `telegram.contacts`, `telegram.location`, `telegram.notifications`, `telegram.secret_chats`, `telegram.downloads` | the matching `client_utils.get_*` controller getters | not designed |

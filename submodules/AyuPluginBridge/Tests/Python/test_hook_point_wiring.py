@@ -133,7 +133,7 @@ class StaticOverrideWiringTests(unittest.TestCase):
         cases = re.findall(r'"[^"]+"', function(host, 'case "client.call", "hooks.register"', '_ where operation.hasPrefix("telegram.")'))
         backend = (BRIDGE / "Integration/AyuPluginTelegramBackend.swift").read_text()
         declared = re.findall(r'case \w+ = "(hooks\.override\.[a-z_]+)"', backend)
-        self.assertEqual(sorted(declared), ["hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap"])
+        self.assertEqual(sorted(declared), ["hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.override.bot_button_color"])
         self.assertLessEqual(set(declared), set(item.strip('"') for item in cases))
 
 

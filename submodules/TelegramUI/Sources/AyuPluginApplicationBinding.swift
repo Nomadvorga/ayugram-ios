@@ -35,9 +35,11 @@ import UIKit
         self.sharedContext = sharedContext; self.bridge = bridge; self.root = root
         AyuTelegramPluginApplicationBinding.current = self
         AyuPluginTelegramAdapter.shared.bind(describesScreen: true, routesSendHook: true, routesURLOpen: true)
-        // Hook points gated in this module: the message menu's Copy (`ayuPluginStoreCopiedMessageText`) and the
-        // taps on a sender's rank and boost badges (`ChatControllerImpl`'s `openRankInfo` and `openGroupBoostInfo`).
-        AyuPluginTelegramAdapter.shared.setRoutedHookPoints(["hooks.message_copy", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap"])
+        // Hook points gated in this module: the message menu's Copy (`ayuPluginStoreCopiedMessageText`), the
+        // taps on a sender's rank and boost badges (`ChatControllerImpl`'s `openRankInfo` and `openGroupBoostInfo`)
+        // and a call to a user (`AccountContextImpl.requestCall`); the colour of a bot's button under a message is
+        // read in `ChatMessageActionButtonsNode` through TelegramCore's `ayuPluginBotButtonColor`.
+        AyuPluginTelegramAdapter.shared.setRoutedHookPoints(["hooks.message_copy", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.call_start", "hooks.override.bot_button_color"])
         self.installPluginNavigator()
         self.installPluginPlayer()
         self.installPluginPlaylist()

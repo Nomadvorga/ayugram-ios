@@ -235,6 +235,30 @@ for _kind in _RESOURCE_KINDS:
 
 # --- Static helpers over TL objects --------------------------------------------
 
+class BotInlineKeyboard(_l.Object):
+    """``BotInlineKeyboard``: names for a hook on the colour of a bot's button (``_ayu_xposed``); keyboards are not modelled."""
+    BackgroundColor = _l.enum_constants(
+        _l.JavaMeta("BackgroundColor", (_l.Enum,), {"__module__": __name__, "__qualname__": "BotInlineKeyboard$BackgroundColor"}),
+        "NONE", "PRIMARY", "SUCCESS", "DANGER")
+
+    class ButtonBot(_l.Object):
+        """A button a bot sent under a message: a name for hook targets only."""
+
+        def __init__(self, *args):
+            raise _l.unsupported("BotInlineKeyboard.ButtonBot is made by the chat screen")
+
+        @staticmethod
+        def __ayu_constructs__(arguments):
+            return False
+
+    def __init__(self, *args):
+        raise _l.unsupported("BotInlineKeyboard has no instances")
+
+    @staticmethod
+    def __ayu_constructs__(arguments):
+        return False
+
+
 @_local_arguments
 class DialogObject(_Java):
     @staticmethod
@@ -883,9 +907,25 @@ class FileLoader(_Java):
         if parent is not None:
             arguments["parent"] = self._target(parent)
         _call("telegram.files.load", arguments)
+        _events().file_load_started(self.currentAccount, self._load_name(args[0]), target, getattr(args[0], "size", 0))
 
     def cancelLoadFile(self, target, *args):
         _call("telegram.files.load", {"account": self.currentAccount, "target": self._target(target), "cancel": True})
+        _events().file_load_cancelled(self.currentAccount, self._load_name(target))
+
+    @staticmethod
+    def _load_name(value):
+        """Android's key of a load; only a document's is derived here exactly as Android derives it."""
+        return FileLoader.getAttachFileName(value) if isinstance(value, TLRPC.Document) else None
+
+    def isLoadingFile(self, fileName):
+        """True for a download this SDK started that has neither finished nor been cancelled."""
+        return isinstance(fileName, str) and _events().is_loading_file(self.currentAccount, fileName)
+
+
+def _events():
+    from . import telegram_events
+    return telegram_events
 
 
 def _runtime_error(message):
@@ -1582,6 +1622,95 @@ class MessagesController(_Java):
 
     def getUserOrChat(self, dialogId):
         return self.getUser(dialogId) if _int(dialogId, 64, "dialogId") > 0 else self.getChat(-dialogId)
+
+    _TYPING_ACTIONS = ("Typing", "RecordAudio", "Cancel", "UploadDocument", "UploadPhoto", "UploadVideo", "GamePlay",
+                       "RecordRound", "UploadRound", "UploadAudio", "ChooseSticker")
+
+    def _typings(self):
+        """Android's ``sendingTypings`` (action -> dialog -> threads with a request in flight), kept per plugin."""
+        return vars(_runtime().require()).setdefault("_ayu_sending_typings", {}).setdefault(self.currentAccount, {})
+
+    def cancelTyping(self, action, dialogId, threadMsgId):
+        dialogs = self._typings().get(_int(action, 32, "action"))
+        threads = dialogs.get(dialogId) if dialogs else None
+        if threads is not None:
+            threads.discard(threadMsgId)
+            if not threads:
+                dialogs.pop(dialogId, None)
+
+    def _send_as(self, chat, full):
+        """``ChatObject.getSendAsPeerId(chat, chatFull)``; the last case is the selected account's own id."""
+        if chat is not None and full is not None and full.default_send_as is not None:
+            return full.default_send_as.user_id or full.default_send_as.channel_id
+        if chat is not None and (chat.admin_rights is not None and chat.admin_rights.anonymous
+                                 or ChatObject.isChannelAndNotMegaGroup(chat) and not chat.signatures):
+            return chat.id
+        return _client().get_user_config().getClientUserId()
+
+    def sendTyping(self, dialogId, threadMsgId, action, *rest):
+        """``sendTyping(dialogId, threadMsgId, action[, emojicon], classGuid)`` -> whether Android would send.
+
+        Android's own rules, then ``messages.setTyping`` through ``telegram.request``: nothing for the
+        account itself, for a chat the account does not write to under its own name, for a broadcast channel
+        or for a user who is not online (``userStatusRecently`` counts as online unless ``by_me``); one
+        request per (action, dialog, thread) at a time, released when the answer arrives or by
+        ``cancelTyping``. Android's ``onlinePrivacy`` (users with a hidden status who wrote within the last
+        30 s) is not known here, so such a user gets no action. ``classGuid`` is accepted and not bound: the
+        request is not cancelled when a screen closes. Secret chats (``messages.setEncryptedTyping``) are
+        refused.
+        """
+        if len(rest) not in (1, 2):
+            raise TypeError("sendTyping(dialogId, threadMsgId, action[, emojicon], classGuid)")
+        action, dialogId, threadMsgId = _int(action, 32, "action"), _int(dialogId, 64, "dialogId"), _int(threadMsgId, 64, "threadMsgId")
+        _int(rest[-1], 32, "classGuid")
+        if not 0 <= action <= 11 or dialogId == 0:
+            return False
+        selected = self._send_as(None, None)
+        if dialogId == selected:
+            return False
+        if dialogId < 0:
+            if self._send_as(self.getChat(-dialogId), self.getChatFull(-dialogId)) != selected:
+                return False
+        else:
+            user = self.getUser(dialogId)
+            if user is not None:
+                if user.id == self._self_id():
+                    return False
+                status = user.status
+                if status is not None and not (isinstance(status, TLRPC.TL_userStatusRecently) and not status.by_me):
+                    online = isinstance(status, (TLRPC.TL_userStatusOnline, TLRPC.TL_userStatusOffline))
+                    if not online or status.expires <= ConnectionsManager(self.currentAccount).getCurrentTime() - 30:
+                        return False
+        threads = self._typings().setdefault(action, {}).setdefault(dialogId, set())
+        if threadMsgId in threads:
+            return False
+        if DialogObject.isEncryptedDialog(dialogId):
+            if action != 0:
+                return False
+            raise _unsupported("MessagesController.sendTyping cannot reach secret chats")
+        request = TLRPC.TL_messages_setTyping()
+        if threadMsgId != 0:
+            request.top_msg_id = (threadMsgId + 2**31) % 2**32 - 2**31  # Java's (int) cast
+            request.flags |= 1
+        request.peer = self.getInputPeer(dialogId)
+        if isinstance(request.peer, TLRPC.TL_inputPeerChannel):
+            chat = self.getChat(request.peer.channel_id)
+            if chat is None or not chat.megagroup:
+                return False
+        if action == 11:
+            request.action = TLRPC.TL_sendMessageEmojiInteractionSeen()
+            request.action.emoticon = rest[0] if len(rest) == 2 else None
+        else:
+            request.action = getattr(TLRPC, "TL_sendMessage" + self._TYPING_ACTIONS[action] + "Action")()
+        threads.add(threadMsgId)
+        try:
+            ConnectionsManager(self.currentAccount).sendRequest(
+                request, lambda response, error: self.cancelTyping(action, dialogId, threadMsgId),
+                ConnectionsManager.RequestFlagFailOnServerErrors)
+        except BaseException:
+            self.cancelTyping(action, dialogId, threadMsgId)
+            raise
+        return True
 
     def isForum(self, value):
         dialog_id = value.getDialogId() if isinstance(value, MessageObject) else _int(value, 64, "dialogId")
@@ -2879,6 +3008,17 @@ def _is_valid_account(*args):
         return False
 
 
+def _save_config(*args):
+    """``UserConfig.saveConfig(withFile)``: Android writes the account's configuration to its preferences.
+
+    The application stores the account as it changes and a plugin can write no field of a
+    ``UserConfig`` here, so nothing is unsaved when this is called.
+    """
+    if len(args) != 1 or type(args[0]) is not bool:
+        raise TypeError("UserConfig.saveConfig takes one boolean")
+    _runtime().require()
+
+
 def _client_user_id(config):
     """``UserConfig.clientUserId``: the field behind ``getClientUserId()``."""
     return config.getClientUserId()
@@ -2899,7 +3039,8 @@ HOST_MEMBERS = {
         "TYPEFACE_NUNITO_EXTRABOLD": "fonts/nunito_extrabold.ttf",
     },
     PACKAGE + "UserConfig": {"MAX_ACCOUNT_COUNT": 16, "MAX_ACCOUNT_DEFAULT_COUNT": 8,
-                             "clientUserId": HostField(_client_user_id), "isValidAccount": _is_valid_account},
+                             "clientUserId": HostField(_client_user_id), "isValidAccount": _is_valid_account,
+                             "saveConfig": _save_config},
     # The host adapter answers while ``telegram.peer`` is undeclared; its constants are the same data.
     PACKAGE + "MessagesController": dict(_CONTROLLER_CONSTANTS),
 }
@@ -2907,6 +3048,9 @@ HOST_MEMBERS = {
 CLASSES = {
     PACKAGE + "R": R,
     PACKAGE + "DialogObject": DialogObject,
+    PACKAGE + "BotInlineKeyboard": BotInlineKeyboard,
+    PACKAGE + "BotInlineKeyboard$BackgroundColor": BotInlineKeyboard.BackgroundColor,
+    PACKAGE + "BotInlineKeyboard$ButtonBot": BotInlineKeyboard.ButtonBot,
     PACKAGE + "UserObject": UserObject,
     PACKAGE + "ChatObject": ChatObject,
     PACKAGE + "FileLoader": FileLoader,

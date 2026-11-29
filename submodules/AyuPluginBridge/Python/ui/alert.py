@@ -96,6 +96,12 @@ class _AlertDialog:
     def setProgress(self, progress):
         self._builder.set_progress(progress)
 
+    def setTitle(self, title):
+        self._builder._live_text("title", title)
+
+    def setMessage(self, message):
+        self._builder._live_text("message", message)
+
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
@@ -170,6 +176,16 @@ class AlertDialogBuilder:
         # Android's spinner dialog draws none of its texts, buttons or views.
         if self._progress_style != self.ALERT_TYPE_SPINNER and self._on_screen():
             raise UnsupportedAPI("Changing a dialog that is on screen requires a native adapter")
+
+    def _live_text(self, key, value):
+        """``AlertDialog.setTitle``/``setMessage``: Android redraws the text of a dialog that is on screen."""
+        text = None if value is None else _text(value)
+        if self.config.get(key) != text:
+            if self._progress_style == self.ALERT_TYPE_LOADING and self._on_screen():
+                (self._native.setTitle if key == "title" else self._native.setMessage)(text)
+            else:
+                self._live_change()
+        self._set(key, text)
 
     def _on_screen(self):
         """Whether the dialog is on screen, noticing a dismissal the host did not call back for."""
