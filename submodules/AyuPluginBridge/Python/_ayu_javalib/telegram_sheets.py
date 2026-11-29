@@ -116,6 +116,45 @@ class _Shown:
         self.native, self.callback_ids, self.closing = None, [], False
 
 
+class _SheetDecor(_l.Object):
+    """The decor view of a sheet's window, as far as a sheet has one here: its visibility."""
+    VISIBLE, INVISIBLE, GONE = 0, 4, 8
+
+    def __init__(self, *args):
+        raise _unsupported("A decor view comes from Window.getDecorView()")
+
+    def setVisibility(self, visibility):
+        """``VISIBLE`` brings a hidden sheet back as ``show()`` does; ``INVISIBLE`` and ``GONE`` hide it as ``hide()`` does."""
+        visibility = unbox(visibility)
+        if type(visibility) is not int or visibility not in (self.VISIBLE, self.INVISIBLE, self.GONE):
+            raise TypeError("setVisibility takes View.VISIBLE, INVISIBLE or GONE")
+        sheet = self._sheet
+        if visibility != self.VISIBLE:
+            sheet.hide()
+        elif sheet._hidden:
+            sheet.show()
+
+    def getVisibility(self):
+        return self.GONE if self._sheet._hidden else self.VISIBLE
+
+
+class _SheetWindow(_l.Object):
+    """``BottomSheet.getWindow()``: the decor view only; the host lays the sheet out."""
+
+    def __init__(self, *args):
+        raise _unsupported("A window comes from getWindow()")
+
+    @classmethod
+    def _of(cls, sheet):
+        window = object.__new__(cls)
+        window._decor = object.__new__(_SheetDecor)
+        window._decor._sheet = sheet
+        return window
+
+    def getDecorView(self):
+        return self._decor
+
+
 class BottomSheet(_l.Object):
     """``org.telegram.ui.ActionBar.BottomSheet``."""
     __ayu_requires__ = ("ui.present",)
@@ -137,7 +176,8 @@ class BottomSheet(_l.Object):
         self._background = None
         self._on_dismiss = self._on_hide = None
         self._shown = None
-        self._dismissed = False
+        self._dismissed = self._hidden = False
+        self._window = None
 
     @staticmethod
     def __ayu_constructs__(arguments):
@@ -299,10 +339,37 @@ class BottomSheet(_l.Object):
         except BaseException:
             self._forget(shown)
             raise
-        self._shown, self._dismissed = shown, False
+        self._shown, self._dismissed, self._hidden = shown, False, False
+
+    def hide(self):
+        """``Dialog.hide()``: the sheet leaves the screen undismissed. No listener hears of it, its views keep
+        their state, ``isShowing()`` answers false and ``show()`` presents it again. The host takes the sheet
+        off the screen (sliding it away), so what is under it is used as on Android."""
+        _runtime().require(self._scope)
+        shown = self._shown
+        if shown is None or shown.closing:
+            return
+        self._shown, self._hidden = None, True
+        shown.native.dismiss()
+
+    def getWindow(self):
+        """The sheet's own window: its decor view, whose visibility is the sheet's."""
+        _runtime().require(self._scope)
+        if self._window is None:
+            self._window = _SheetWindow._of(self)
+        return self._window
 
     def dismiss(self):
         _runtime().require(self._scope)
+        if self._hidden:
+            # Nothing is on screen: Android removes the hidden window and posts the dismiss listener.
+            self._hidden, self._dismissed = False, True
+            from .android_window import _post
+            try:
+                _notify(self._on_hide, self)
+            finally:
+                _post(lambda: _notify(self._on_dismiss, self))
+            return
         shown = self._shown
         if shown is None or shown.closing:
             return

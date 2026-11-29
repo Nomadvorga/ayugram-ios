@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 @preconcurrency import PDFKit
 import XCTest
@@ -1283,5 +1284,204 @@ final class AyuWave9FileEventsTests: XCTestCase {
         XCTAssertEqual(AyuBridgeAnimatedImages.shared.usage(owner: id).running, 0)
         await stack.remove(id)
         XCTAssertEqual(AyuBridgeAnimatedImages.shared.usage(owner: id), .init(animations: 0, running: 0, sources: 0, decoderBytes: 0))
+    }
+}
+
+/// Android's system font files (`/system/fonts/Roboto-Bold.ttf`) do not exist on iOS: a path that
+/// names one loads the system font in that face's weight and slant, any other missing path raises.
+@MainActor final class AyuWave9AndroidSystemFontTests: XCTestCase {
+    private static let plugin = """
+    from base_plugin import BasePlugin
+    from PIL import Image, ImageDraw, ImageFont
+
+
+    class FontsPlugin(BasePlugin):
+        def on_plugin_load(self):
+            text = "Demotivator 123"
+            faces = {}
+            for name in ("Roboto-Regular", "Roboto-Bold", "Roboto-Italic", "Roboto-Light", "DroidSans-Bold"):
+                font = ImageFont.truetype("/system/fonts/" + name + ".ttf", 48)
+                faces[name] = [font.getlength(text), font.getmetrics()[0], font.size]
+            small = ImageFont.truetype("/system/fonts/Roboto-Bold.ttf", 24).getlength(text)
+            default = ImageFont.load_default(48).getlength(text)
+            refused = []
+            for path in ("/system/fonts/NoSuchFont.ttf", "/system/fonts/sub/Roboto-Bold.ttf", "/other/Roboto-Bold.ttf", "Roboto-Bold.ttf"):
+                try:
+                    ImageFont.truetype(path, 48)
+                    refused.append("loaded")
+                except OSError as error:
+                    refused.append(str(error))
+            canvas = Image.new("RGB", (600, 80), "black")
+            ImageDraw.Draw(canvas).text((4, 4), text, fill="white", font=ImageFont.truetype("/system/fonts/Roboto-Bold.ttf", 48))
+            lit = sum(1 for x in range(0, 600, 3) for y in range(0, 80, 3) if canvas.getpixel((x, y))[0] > 128)
+            self.set_setting("fonts", [faces, small, default, refused, lit])
+    """
+
+    func testAKnownAndroidFontFileIsTheSystemFontInThatWeightAndAnUnknownPathRaises() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication()
+        defer { stack.unbindApplication() }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_android_fonts", Self.plugin))
+        let fonts = await stack.waitForStored(id, "fonts")
+        // The stack is shared: a plugin left enabled fails the next class's start.
+        await stack.remove(id)
+        guard case let .array(stored) = fonts, stored.count == 5, case let .object(faces) = stored[0] else { return XCTFail("no fonts") }
+        func length(_ name: String) -> Double { faces[name]?.array?.first?.number ?? -1 }
+        let regular = length("Roboto-Regular"), bold = length("Roboto-Bold")
+        XCTAssertGreaterThan(regular, 200)
+        XCTAssertGreaterThan(bold, regular, "the bold face is wider than the regular one")
+        XCTAssertLessThan(length("Roboto-Light"), regular)
+        XCTAssertEqual(length("DroidSans-Bold"), bold)
+        XCTAssertNotEqual(length("Roboto-Italic"), -1)
+        XCTAssertEqual(faces["Roboto-Bold"]?.array?.last?.number, 48)
+        // The size scales the text, and the regular face is the plain system font.
+        XCTAssertEqual((stored[1].number ?? 0) * 2, bold, accuracy: bold * 0.05)
+        XCTAssertEqual(stored[2].number ?? 0, regular, accuracy: 0.01)
+        XCTAssertEqual(stored[3], .array(Array(repeating: .string("cannot open resource"), count: 4)))
+        XCTAssertGreaterThan(stored[4].number ?? 0, 50, "the text is drawn")
+    }
+
+    func testWeightAndSlantBelongToTheSystemFontOnly() {
+        XCTAssertEqual(AyuBridgeImageFont.weightTrait(400), 0)
+        XCTAssertEqual(AyuBridgeImageFont.weightTrait(700), 0.4)
+        let regular = AyuBridgeImageFont.system(size: 40), bold = AyuBridgeImageFont.system(size: 40, weight: 700, italic: false)
+        let italic = AyuBridgeImageFont.system(size: 40, weight: 400, italic: true)
+        XCTAssertTrue(CTFontGetSymbolicTraits(bold.font).contains(.traitBold))
+        XCTAssertFalse(CTFontGetSymbolicTraits(regular.font).contains(.traitBold))
+        XCTAssertTrue(CTFontGetSymbolicTraits(italic.font).contains(.traitItalic))
+        XCTAssertEqual(CTFontGetSize(bold.font), 40)
+    }
+}
+
+/// A backend that answers every request with `nearestDc` a moment later, from another queue.
+private final class AnsweringBackend: AyuPluginTelegramBackend, @unchecked Sendable {
+    let operations: Set<String> = AyuPluginTelegramBridge.Operation.served
+    let sendMessageParameters: Set<String> = AyuPluginTelegramBridge.sendMessageParameters
+    let sendHookMutableFields: Set<String> = ["message"]
+    let requests = AyuTestBox(0)
+
+    func sendRequest(account: AyuPluginTelegramAccount, function: Data, flags: Int32,
+                     completion: @escaping @Sendable (AyuPluginTelegramRequestResult) -> Void) throws -> AyuPluginTelegramCancellation {
+        self.requests.update { $0 += 1 }
+        // nearestDc#8e1a1775 country:string this_dc:int nearest_dc:int.
+        let answer = Data([0x75, 0x17, 0x1a, 0x8e, 2, 0x55, 0x53, 0, 2, 0, 0, 0, 4, 0, 0, 0])
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { completion(.response(answer)) }
+        return AyuPluginTelegramCancellation {}
+    }
+    func connectionState(account: AyuPluginTelegramAccount, completion: @escaping @Sendable (Result<AyuPluginTelegramConnectionState, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.failure(.unsupported("connection")))
+    }
+    func hookFilterDidChange(_ filter: AyuPluginTelegramHookFilter) {}
+    func sendMessage(account: AyuPluginTelegramAccount, message: AyuPluginTelegramOutgoingMessage, completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.failure(.unsupported("send")))
+    }
+    func editMessage(account: AyuPluginTelegramAccount, edit: AyuPluginTelegramMessageEdit, completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.failure(.unsupported("edit")))
+    }
+    func peer(account: AyuPluginTelegramAccount, kind: AyuPluginTelegramPeerKind, id: Int64, completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.success(nil))
+    }
+    func messages(account: AyuPluginTelegramAccount, dialogID: Int64, ids: [Int32], completion: @escaping @Sendable (Result<[Data?], AyuPluginTelegramBackendError>) -> Void) {
+        completion(.success(ids.map { _ in nil }))
+    }
+    func navigate(account: AyuPluginTelegramAccount, target: AyuPluginTelegramNavigationTarget, completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.failure(.unsupported("navigate")))
+    }
+    func filePath(account: AyuPluginTelegramAccount, target: Data, cache: Bool, completion: @escaping @Sendable (Result<String, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.success("/nonexistent/ayu-wave9-file"))
+    }
+    func loadFile(account: AyuPluginTelegramAccount, target: Data, parent: Data?, priority: Int32, cacheType: Int32, completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.success(()))
+    }
+    func cancelFileLoad(account: AyuPluginTelegramAccount, target: Data, completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.success(()))
+    }
+    func player(action: AyuPluginTelegramPlayerAction, completion: @escaping @Sendable (Result<AyuPluginTelegramPlayerState, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.failure(.unsupported("player")))
+    }
+}
+
+/// A send hook that waits on an `Event` for the answer of a request it sent (songlinker's shape). On Android the
+/// answer arrives on another thread; here it is a delivery queued behind the hook, and the wait takes it from the
+/// interpreter queue (`_ayu_host.deliver`). The real interpreter, runtime queue, delivery queue and Telegram bridge.
+@MainActor final class AyuWave9WaitingHookTests: XCTestCase {
+    private static let plugin = """
+    import queue
+    import threading
+    import time
+    from base_plugin import BasePlugin, HookResult, HookStrategy
+    from client_utils import run_on_ui_thread, send_request
+    from org.telegram.tgnet import TLRPC
+
+
+    class WaitingPlugin(BasePlugin):
+        def on_plugin_load(self):
+            self.add_on_send_message_hook()
+
+        def on_send_message_hook(self, account, params):
+            started = time.monotonic()
+            done = threading.Event()
+            answers = queue.Queue()
+            seen = []
+
+            def answered(response, error):
+                seen.append(None if response is None else response.country)
+                answers.put(len(seen))
+                done.set()
+            if params.message == "ui":
+                run_on_ui_thread(done.set)
+                arrived = done.wait(0.5)
+            elif params.message == "two":
+                send_request(TLRPC.TL_help_getNearestDc(), answered)
+                send_request(TLRPC.TL_help_getNearestDc(), answered)
+                try:
+                    arrived = [answers.get(timeout=8), answers.get(timeout=8)]
+                except queue.Empty:
+                    arrived = "empty"
+            else:
+                send_request(TLRPC.TL_help_getNearestDc(), answered)
+                arrived = done.wait(8)
+            params.message = "%s %s %s" % (arrived, seen, time.monotonic() - started < 4)
+            return HookResult(strategy=HookStrategy.MODIFY, params=params)
+    """
+
+    func testAHookWaitingForItsRequestAnswerGetsItAtOnceAndAUIRunnableStaysBehindIt() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication(dialogID: 77, telegram: AyuPluginTelegramScreen(kind: .chat, dialogID: 77))
+        let backend = AnsweringBackend()
+        let bridge = AyuPluginTelegramBridge.shared
+        bridge.bind(backend: backend)
+        defer {
+            bridge.bind(backend: nil)
+            stack.unbindApplication()
+        }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_waiting_hook", Self.plugin))
+        func send(_ text: String) async -> (String?, TimeInterval) {
+            var message = AyuPluginTelegramHookedMessage(peer: 77)
+            message.message = text
+            let started = Date()
+            let decision: AyuPluginTelegramSendDecision = await withCheckedContinuation { continuation in
+                bridge.interceptSendMessage(account: 0, message: message) { continuation.resume(returning: $0) }
+            }
+            guard case let .send(result, _) = decision else { return (nil, Date().timeIntervalSince(started)) }
+            return (result.message, Date().timeIntervalSince(started))
+        }
+        let (answer, elapsed) = await send("ask")
+        XCTAssertEqual(answer, "True ['US'] True")
+        XCTAssertLessThan(elapsed, 4, "The hook ends when the answer arrives, not at its 8 s timeout")
+        XCTAssertEqual(backend.requests.value, 1)
+
+        let (two, twoElapsed) = await send("two")
+        XCTAssertEqual(two, "[1, 2] ['US', 'US'] True")
+        XCTAssertLessThan(twoElapsed, 4)
+
+        // Android runs the hook on the UI thread: a runnable posted to that thread cannot run while the hook blocks it.
+        let (ui, _) = await send("ui")
+        XCTAssertEqual(ui, "False [] True")
+
+        // The queue is whole afterwards: the next hook call is delivered and answered as before.
+        let (again, _) = await send("ask")
+        XCTAssertEqual(again, "True ['US'] True")
+        await stack.remove(id)
     }
 }

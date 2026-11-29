@@ -408,6 +408,8 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         switch action {
         case let .deleteMessages(dialogID, ids, revoke):
             signal = ayuPluginDeleteMessages(account: target, dialogId: dialogID, ids: ids, forEveryone: revoke)
+        case let .deleteMessagesLocally(dialogID, ids):
+            signal = ayuPluginDeleteMessagesLocally(account: target, dialogId: dialogID, ids: ids)
         case let .readDialog(dialogID, maxID):
             signal = ayuPluginReadDialog(account: target, dialogId: dialogID, maxId: maxID)
         case let .readAllDialogs(folderID):

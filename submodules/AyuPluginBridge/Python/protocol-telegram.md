@@ -673,8 +673,16 @@ favourites" bulletin is not shown.
 
 Backs `MessagesStorage.getMessage`. Arguments `{account:int, dialog_id:int64, ids:[int]}` with 1 to 100 ids. Result:
 a list of the same length, each `{tl Message}` rebuilt from the local store or `null` when it is not stored.
-`null` is also the answer for a stored message the host cannot rebuild as a `message` (a service message): a
-wrong object is never returned in its place.
+`null` is also the answer for a stored message the host cannot rebuild: a wrong object is never returned in its
+place. A service message is a `messageService` when its action is one the app stores completely
+(`messageActionChatAddUser`, `ChatDeleteUser` of one user, `ChatJoinedByLink`, `ChatJoinedByRequest`,
+`ChatEditTitle`, `ChatEditPhoto`, `ChatDeletePhoto`, `PinMessage`, `HistoryClear`, `ChannelCreate`,
+`ChatMigrateTo`, `ChannelMigrateFrom`, `GroupCall`, `GroupCallScheduled`, `InviteToGroupCall`, `ScreenshotTaken`,
+`ContactSignUp`, `SetMessagesTTL`, `BoostApply`, `GameScore`) and `null` for every other action: a basic group's
+`ChatCreate` (the app keeps the title, not the member list), topics, payments, calls, gifts, stars, custom text,
+bot and web-view actions, wallpapers and themes, to-do and poll actions, and the kinds newer than Android's layer.
+The same holds wherever a stored message is handed to a plugin (menu contexts, reply targets of the send hook,
+reaction hooks).
 
 ### `telegram.dialogs`
 
@@ -735,7 +743,9 @@ and cannot close it. `SCREEN_UNAVAILABLE` without a Telegram screen of that acco
 Backs `FileLoader.getPathToMessage` and `getPathToAttach`. Arguments `{account:int, target:{tl}, cache:bool}` where
 `target` is a `Message`, `Document`, `PhotoSize`, `VideoSize` or `Photo`. Result: an absolute path string. When the
 file is completely downloaded it is the path of the local copy; otherwise it is a path inside the app's cache
-directory at which no file exists, so `File.exists()` answers as on Android. A `PhotoSize` or `VideoSize` carries
+directory at which no file exists, so `File.exists()` answers as on Android. The path ends in the extension of the
+document's file name (`.jpg` for a photo), as Android's `<dc>_<id>.<ext>` does, when that is plain letters and digits;
+the name before it is the app's resource id, not Android's. A `PhotoSize` or `VideoSize` carries
 no file identity in this layer's TL; a host that cannot resolve one fails with `UNSUPPORTED_API`.
 
 ### `telegram.files.load`
@@ -811,6 +821,7 @@ what a deletion removes for whom, how cached peers are merged).
 | Operation | Arguments | Backs | Effect |
 |---|---|---|---|
 | `telegram.action.delete_messages` | `{account, dialog_id:int64, ids:[int], revoke:bool}`; 1 to 100 distinct positive ids; `dialog_id` 0 for no dialog | `deleteMessages` (every overload) | Deletes the cloud messages `ids` of the dialog, for this account only or, with `revoke` (Android's `forAll`), for everyone; in a channel always for everyone. With `dialog_id` 0 (Android's `dialogId == 0`) the ids are account-wide ids of messages outside channels (private chats, basic groups, Saved Messages): each stored one is removed from its own chat, and every id is sent to the server in `messages.deleteMessages`, which names no chat. An id that is not stored is removed on the server only |
+| `telegram.action.delete_messages_local` | `{account, dialog_id:int64, ids:[int]}`; 1 to 100 distinct positive ids of one known dialog | `deleteMessages(..., cacheOnly = true)` | The stored cloud messages `ids` of the dialog leave this device's database and every list that shows them; nothing is sent (the removal the account applies for `updateDeleteMessages`). An id that is not stored changes nothing. Android also deletes the messages' cached files; here they stay in the cache the application manages. Local messages (ids not above zero) and `dialogId` 0 are refused by the SDK |
 | `telegram.action.read_dialog` | `{account, dialog_id:int64, max_id:int}` | `markDialogAsRead` | Marks incoming messages up to the stored message `max_id` as read. An update hook runs before its update is applied, so an id above the newest stored message of the dialog is accepted and the read is applied once that message is stored (looked for over the next few seconds, then dropped and logged); `invalid_arguments` for any other id that is not stored |
 | `telegram.action.read_reactions` | `{account, dialog_id:int64, message_id:int}`; `message_id` 0 or a positive id | `markReactionsAsRead(dialogId, 0)` (0), `MessagesStorage.markMessageReactionsAsRead(dialogId, 0, messageId)` | With 0, every reaction of the dialog becomes seen and `messages.readReactions` is queued, the reaction half of the app's "mark all reactions as read" (poll votes are untouched, as on Android). With an id, the reactions of that one stored message become seen on this device and the dialog's counter drops by one; nothing is sent, as on Android, and a message that is not stored or has no unseen reaction changes nothing. Topics (`topicId` other than 0) are refused by the SDK |
 | `telegram.action.read_stories` | `{account, dialog_id:int64, max_id:int}`; positive | `StoriesController.markStoriesAsReadFromServer` (through `MessagesController.getStoriesController()`, which provides this member only) | Records on this device that the peer's stories are read up to `max_id` (never lowering what is stored), as the app does when the server reports a read made on another device; nothing is sent |
@@ -1019,7 +1030,7 @@ bytes; 256 draw commands a call; 16,384 bytes of text; 4,096 path segments. Exce
 | `image.chop` | `image`, `kind` (`difference`, `multiply`, `add`, `subtract`, `offset`), `source?`, `scale?`, `offset?`, `dx?`, `dy?` | Pillow's `ImageChops`; the result has the common size |
 | `image.filter` | `image`, `kind` (`gaussian_blur`, `box_blur` with `radius`; `kernel` with `size` 3 or 5, `kernel`, `scale`, `offset?`; `rank` with odd `size` up to 15 and `rank`; `unsharp` with `radius`, `percent`, `threshold`) | New image; every band is filtered on its own with Pillow's kernels and borders |
 | `image.draw` | `image`, `commands` | In place; the whole list is validated before the first pixel changes. A command has `op`: `rect`, `round_rect`, `ellipse` (`box`, `radius` or `radii`, `ring?`), `arc` (`box`, `start`, `sweep`, `center?`), `line` (`points`), `path` (`segments` of `M`, `L`, `Q`, `C`, `Z`), `fill` (the whole image), `text` (`text`, `origin` on the baseline, `font` handle or `size`, `stroke_width?`, `stroke_ink?`) or `image` (`source`, `dst`, `src?`, `alpha?`, `filter?`). Shared keys: `fill` and `stroke` inks, `width`, `cap`, `join`, `antialias`, `blend` (`replace`, Pillow's default, or `over`, source-over), `matrix` (six numbers) and `clips` (at most 32 of `{matrix, rect}`). `paint` and `path` may instead be references to an `android.graphics.Paint` and `Path` the plugin owns in the host; the paint then supplies color, style, stroke, text size and filtering and the command blends `over` |
-| `image.font.load` | `size` (1...2048), `path?`, `index?` | `{font, size, ascent, descent, family, style, variations}`: a font file, or the system font without `path`. A variable font is one face (`index` 0) loaded at the default of every axis; `variations` lists the names of its instances in the file's order and is empty for any other font |
+| `image.font.load` | `size` (1...2048), `path?`, `index?`, `weight?` (100...900), `italic?` | `{font, size, ascent, descent, family, style, variations}`: a font file, or the system font without `path`; only then `weight` and `italic` choose its face (the SDK sends them for an Android system font file such as `/system/fonts/Roboto-Bold.ttf`, which iOS does not have). A variable font is one face (`index` 0) loaded at the default of every axis; `variations` lists the names of its instances in the file's order and is empty for any other font |
 | `image.font.vary` | `font`, `name` | A new font, described as by `image.font.load`: the instance `name` (one of `variations`, at most 256 UTF-8 bytes) of a variable font at the same size, with the axes the instance does not name at their defaults. It counts against the font quota; the source font stays valid. `invalid_arguments` for a name the font does not have |
 | `image.font.measure` | `font`, `text`, `stroke_width?` | `{advance, ink, ascent, descent}`; `ink` is the outline box relative to the pen on the baseline |
 

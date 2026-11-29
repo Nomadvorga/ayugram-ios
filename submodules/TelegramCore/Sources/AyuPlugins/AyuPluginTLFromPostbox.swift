@@ -316,15 +316,161 @@ private func ayuPluginTLEntities(_ entities: [MessageTextEntity], peers: SimpleD
     }
 }
 
-/// A stored message of the cloud history as a boxed-ready `Message`. Throws `unsupported` for a
-/// message that has no faithful `message` constructor here: a service message, or one in a chat
-/// Android numbers differently.
+/// The `MessageAction` Android holds for a stored service action, for the kinds whose TL is fully
+/// determined by what the app keeps. Nil for every other kind: the app stores less than the
+/// action carries (a group's creation loses its member list, a topic's creation its
+/// `title_missing` flag, a gift its `StarGift`), stores it in its own form (custom text with
+/// entities), or the kind is newer than Android's layer. Such a message stays refused, so a
+/// plugin never reads an action with invented fields.
+private func ayuPluginTLServiceAction(_ action: TelegramMediaActionType, peer: AyuPluginTL.PeerReference) -> AyuPluginTL.ServiceAction? {
+    func users(_ peerIds: [PeerId]) -> [Int64]? {
+        var result: [Int64] = []
+        for peerId in peerIds {
+            guard peerId.namespace == Namespaces.Peer.CloudUser else {
+                return nil
+            }
+            result.append(peerId.id._internalGetInt64Value())
+        }
+        return result
+    }
+    switch action {
+    case let .addedMembers(peerIds):
+        return users(peerIds).map { .chatAddUser(users: $0) }
+    case let .removedMembers(peerIds):
+        // `messageActionChatDeleteUser` names exactly one user.
+        guard peerIds.count == 1, let userId = users(peerIds)?.first else {
+            return nil
+        }
+        return .chatDeleteUser(userId: userId)
+    case let .joinedByLink(inviter):
+        guard inviter.namespace == Namespaces.Peer.CloudUser else {
+            return nil
+        }
+        return .chatJoinedByLink(inviterId: inviter.id._internalGetInt64Value())
+    case .joinedByRequest:
+        return .chatJoinedByRequest
+    case let .titleUpdated(title):
+        return .chatEditTitle(title: title)
+    case let .photoUpdated(image):
+        guard let image else {
+            return .chatDeletePhoto
+        }
+        return ayuPluginTLPhoto(image).map { .chatEditPhoto(photo: $0) }
+    case .pinnedMessageUpdated:
+        return .pinMessage
+    case .historyCleared:
+        return .historyClear
+    case let .groupCreated(title):
+        // The app keeps one kind for `messageActionChannelCreate` and `messageActionChatCreate`,
+        // and of the latter only the title: a basic group's creation cannot be rebuilt.
+        guard case .channel = peer else {
+            return nil
+        }
+        return .channelCreate(title: title)
+    case let .groupMigratedToChannel(channelId):
+        guard channelId.namespace == Namespaces.Peer.CloudChannel else {
+            return nil
+        }
+        return .chatMigrateTo(channelId: channelId.id._internalGetInt64Value())
+    case let .channelMigratedFromGroup(title, groupId):
+        guard groupId.namespace == Namespaces.Peer.CloudGroup else {
+            return nil
+        }
+        return .channelMigrateFrom(title: title, chatId: groupId.id._internalGetInt64Value())
+    case let .groupPhoneCall(callId, accessHash, scheduleDate, duration):
+        if let scheduleDate {
+            return .groupCallScheduled(id: callId, accessHash: accessHash, scheduleDate: scheduleDate)
+        }
+        return .groupCall(id: callId, accessHash: accessHash, duration: duration)
+    case let .inviteToGroupPhoneCall(callId, accessHash, peerIds):
+        return users(peerIds).map { .inviteToGroupCall(id: callId, accessHash: accessHash, users: $0) }
+    case .historyScreenshot:
+        return .screenshotTaken
+    case .peerJoined:
+        return .contactSignUp
+    case let .messageAutoremoveTimeoutUpdated(period, autoSettingSource):
+        if let autoSettingSource, autoSettingSource.namespace != Namespaces.Peer.CloudUser {
+            return nil
+        }
+        return .setMessagesTTL(period: period, autoSettingFrom: autoSettingSource?.id._internalGetInt64Value())
+    case let .boostsApplied(boosts):
+        return .boostApply(boosts: boosts)
+    case let .gameScore(gameId, score):
+        return .gameScore(gameId: gameId, score: score)
+    default:
+        return nil
+    }
+}
+
+/// A stored service message as `messageService`. Throws `unsupported` for an action kind that
+/// `ayuPluginTLServiceAction` does not rebuild.
+private func ayuPluginTLServiceMessage(_ message: Message, action: TelegramMediaAction, peer: AyuPluginTL.PeerReference) throws -> Api.Message {
+    guard let serviceAction = ayuPluginTLServiceAction(action.action, peer: peer) else {
+        throw AyuPluginCoreError.unsupported("a service message of this kind")
+    }
+    var value = AyuPluginTL.ServiceMessage(id: message.id.id, peer: peer, date: message.timestamp, action: serviceAction)
+    var isBroadcast = false
+    if let channel = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = channel.info {
+        isBroadcast = true
+    }
+    if let author = message.author {
+        if isBroadcast && author.id == message.id.peerId {
+            value.isPost = true
+        } else {
+            value.from = ayuPluginPeerReference(author.id)
+        }
+    } else if isBroadcast {
+        value.isPost = true
+    }
+    value.isOut = !message.flags.contains(.Incoming)
+    value.reactionsArePossible = message.flags.contains(.ReactionsArePossible)
+
+    var replyAttribute: ReplyMessageAttribute?
+    var contentConsumed: Bool?
+    for attribute in message.attributes {
+        if let attribute = attribute as? ReplyMessageAttribute {
+            replyAttribute = attribute
+        } else if let attribute = attribute as? AutoremoveTimeoutMessageAttribute {
+            value.ttlPeriod = attribute.timeout
+        } else if let attribute = attribute as? NotificationInfoMessageAttribute {
+            value.isSilent = attribute.flags.contains(.muted)
+        } else if let attribute = attribute as? ConsumablePersonalMentionMessageAttribute {
+            value.isMentioned = true
+            contentConsumed = (contentConsumed ?? true) && attribute.consumed
+        } else if let attribute = attribute as? ConsumableContentMessageAttribute {
+            contentConsumed = (contentConsumed ?? true) && attribute.consumed
+        }
+    }
+    value.isMediaUnread = contentConsumed == false
+
+    // A pin and a game score answer the message they are about.
+    let isForumTopic = message.flags.contains(.IsForumTopic)
+    if let replyAttribute {
+        var header = AyuPluginTL.ReplyHeader(messageId: replyAttribute.messageId.id)
+        if replyAttribute.messageId.peerId != message.id.peerId {
+            header.peer = ayuPluginPeerReference(replyAttribute.messageId.peerId)
+        }
+        header.topMessageId = replyAttribute.threadMessageId?.id
+        header.isForumTopic = isForumTopic
+        value.reply = AyuPluginTL.replyHeader(header)
+    } else if isForumTopic, let threadId = message.threadId, let topicId = Int32(exactly: threadId), message.id.peerId.namespace == Namespaces.Peer.CloudChannel {
+        value.reply = AyuPluginTL.replyHeader(AyuPluginTL.ReplyHeader(messageId: topicId, isForumTopic: true))
+    }
+    return AyuPluginTL.serviceMessage(value)
+}
+
+/// A stored message of the cloud history as a boxed-ready `Message`: `message`, or
+/// `messageService` for the service actions `ayuPluginTLServiceAction` rebuilds. Throws
+/// `unsupported` for a message that has no faithful constructor here: any other service
+/// message, or one in a chat Android numbers differently.
 func ayuPluginTLMessage(_ message: Message) throws -> Api.Message {
     guard let peer = ayuPluginPeerReference(message.id.peerId) else {
         throw AyuPluginCoreError.unsupported("a message of a secret chat")
     }
-    if message.media.contains(where: { $0 is TelegramMediaAction }) {
-        throw AyuPluginCoreError.unsupported("a service message")
+    for media in message.media {
+        if let action = media as? TelegramMediaAction {
+            return try ayuPluginTLServiceMessage(message, action: action, peer: peer)
+        }
     }
     var value = AyuPluginTL.Message(id: message.id.id, peer: peer, date: message.timestamp, text: message.text)
     var isBroadcast = false
@@ -771,7 +917,7 @@ public func ayuPluginDialogsTL(account: Account, limit: Int) -> Signal<[AyuPlugi
 }
 
 /// A message the app holds as a boxed `Message`; nil when it is not a cloud message or cannot
-/// be rebuilt (a service message, a message of a secret chat).
+/// be rebuilt (a service message of a kind that is not rebuilt, a message of a secret chat).
 public func ayuPluginMessageTL(_ message: EngineRawMessage) -> Data? {
     guard message.id.namespace == Namespaces.Message.Cloud, let value = try? ayuPluginTLMessage(message) else {
         return nil

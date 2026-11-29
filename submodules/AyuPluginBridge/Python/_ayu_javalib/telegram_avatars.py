@@ -584,6 +584,15 @@ def _image_receiver(view, *args):
     return ImageReceiver._of(view)
 
 
+def _get_photo_size(*arguments):
+    """``AndroidUtilities.getPhotoSize([highQuality])``: the side photos are sent at, 1280, or 2560 in high quality."""
+    arguments = tuple(map(_l.unbox, arguments))
+    if len(arguments) > 1 or arguments and type(arguments[0]) is not bool:
+        raise TypeError("getPhotoSize takes ([boolean highQuality])")
+    return 2560 if arguments and arguments[0] else 1280
+
+
 HOST_MEMBERS = {VIEW: {"setRoundRadius": _set_round_radius, "setForUserOrChat": _set_for_user_or_chat, "setImage": _set_image,
-                       "getImageReceiver": _image_receiver}}
+                       "getImageReceiver": _image_receiver},
+                "org.telegram.messenger.AndroidUtilities": {"getPhotoSize": _get_photo_size}}
 CLASSES = _l.register({"org.telegram.ui.Components.AvatarDrawable": AvatarDrawable, "org.telegram.messenger.ImageReceiver": ImageReceiver})

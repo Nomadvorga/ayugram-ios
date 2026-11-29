@@ -1133,6 +1133,19 @@ def _activity_window(context, *args):
     return store["activity"]
 
 
+@requires(*WINDOW_OPERATIONS)
+@with_receiver
+def _activity_find_view(context, *args):
+    """``Activity.findViewById``: ``android.R.id.content`` is the window's content parent, here the decor view as
+    far as a plugin may use it (a child goes over the application's screen). Any other id names a view of the
+    application, which is not reachable."""
+    if len(args) != 1:
+        raise TypeError("findViewById takes (int id)")
+    if _l.unbox(args[0]) != _AndroidId.content:
+        raise _l.unsupported("Activity.findViewById finds android.R.id.content only; the application's views are not reachable")
+    return _activity_window(context).getDecorView()
+
+
 def _requested_orientation():
     return _l.scoped_store("window").get("orientation", -1)
 
@@ -1650,15 +1663,24 @@ def static_window_uses(tree):
                 own(child, owner)
 
     own(tree, None)
+    # Telegram's sheet has a window of its own with nothing but its decor view's visibility (``telegram_sheets``).
+    from .telegram_sheets import _SheetDecor, _SheetWindow
+    kind_members = dict(_KIND_MEMBERS, sheet_window=(_public(_SheetWindow), "BottomSheet.getWindow()"),
+                        sheet_decor=(_public(_SheetDecor), "BottomSheet.getWindow().getDecorView()"))
+    sheet_classes = set()
     # Names bound to the Dialog class: ``X = jclass("android.app.Dialog")``, ``from android.app import Dialog as X``.
     overlay_params_classes = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "android.app":
             dialog_classes.update(alias.asname or alias.name for alias in node.names if alias.name == "Dialog")
+        elif isinstance(node, ast.ImportFrom) and node.module == "org.telegram.ui.ActionBar":
+            sheet_classes.update(alias.asname or alias.name for alias in node.names if alias.name == "BottomSheet")
         elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and node.value.args:
             argument = node.value.args[0]
             if isinstance(argument, ast.Constant) and argument.value == "android.app.Dialog":
                 dialog_classes.update(ast.unparse(target) for target in node.targets)
+            elif isinstance(argument, ast.Constant) and argument.value == "org.telegram.ui.ActionBar.BottomSheet":
+                sheet_classes.update(ast.unparse(target) for target in node.targets)
             elif isinstance(argument, ast.Constant) and argument.value == "android.view.WindowManager$LayoutParams":
                 overlay_params_classes.update(ast.unparse(target) for target in node.targets)
 
@@ -1697,6 +1719,10 @@ def static_window_uses(tree):
         function = node.func
         if _is_dialog_class(function) or ast.unparse(function) in dialog_classes:
             return "dialog"
+        if ast.unparse(function) in sheet_classes:
+            return "sheet"
+        if isinstance(function, ast.Attribute) and function.attr == "Builder" and ast.unparse(function.value) in sheet_classes:
+            return "sheet_builder"
         if isinstance(function, ast.Attribute) and function.attr == "LayoutParams" and "WindowManager" in ast.unparse(function.value):
             return "overlay_params"
         if ast.unparse(function) in overlay_params_classes:
@@ -1705,10 +1731,12 @@ def static_window_uses(tree):
         if name == "list" and node.args:
             return kind(node.args[0])
         receiver = kind(function.value) if isinstance(function, ast.Attribute) else None
+        if name in ("create", "show") and receiver == "sheet_builder":
+            return "sheet"
         if name == "getWindow":
-            return "dialog_window" if receiver == "dialog" else "window"
+            return {"dialog": "dialog_window", "sheet": "sheet_window"}.get(receiver, "window")
         if name in ("getDecorView", "peekDecorView"):
-            return "dialog_decor" if receiver == "dialog_window" else "decor"
+            return {"dialog_window": "dialog_decor", "sheet_window": "sheet_decor"}.get(receiver, "decor")
         if name == "getRootView" and receiver in ("decor", "dialog_decor"):
             return receiver
         if name == "getWindowManager":
@@ -1728,8 +1756,16 @@ def static_window_uses(tree):
         if name is None or names.get(name) == found:
             return False
         # Two kinds under one name: the stricter of a dialog's and another window's objects stays.
-        if name in names and {names[name], found} in ({"dialog_window", "window"}, {"dialog_decor", "decor"}):
+        if name in names and {names[name], found} in ({"dialog_window", "window"}, {"dialog_decor", "decor"},
+                                                      {"sheet_window", "window"}, {"sheet_decor", "decor"}):
             found = "window" if "window" in (names[name], found) else "decor"
+            if names[name] == found:
+                return False
+        elif name in names and {names[name], found} in ({"sheet", "dialog"}, {"sheet_window", "dialog_window"},
+                                                        {"sheet_decor", "dialog_decor"}, {"sheet", "sheet_builder"}):
+            # A sheet's window has the fewest members: what is not certain to be a dialog is checked as a sheet.
+            # A builder under a sheet's name has no window at all (``getWindow`` raises on it, as on Android).
+            found = next(item for item in sorted((names[name], found)) if item.startswith("sheet"))
             if names[name] == found:
                 return False
         names[name] = found
@@ -1805,7 +1841,7 @@ def static_window_uses(tree):
             continue
         if id(node.value) in shadowed:
             continue
-        entry = _KIND_MEMBERS.get(kind(node.value))
+        entry = kind_members.get(kind(node.value))
         if entry is not None and node.attr not in entry[0]:
             found.add(f"{entry[1]}.{node.attr}"[:96])
     def constants(node, prefix):
@@ -1819,7 +1855,7 @@ def static_window_uses(tree):
             if entry is not None:
                 for argument in node.args[:1]:
                     for name in sorted(constants(argument, entry[0]) - entry[1]):
-                        found.add(f"{_KIND_MEMBERS[receiver][1]}.{node.func.attr}({name})")
+                        found.add(f"{kind_members[receiver][1]}.{node.func.attr}({name})")
         elif isinstance(node, (ast.Assign, ast.AugAssign)):
             for target in (node.targets if isinstance(node, ast.Assign) else [node.target]):
                 if isinstance(target, ast.Attribute) and target.attr == "flags" and kind(target.value) == "overlay_params":
@@ -1916,7 +1952,7 @@ _view_tree_observer.__ayu_receiver__, _view_tree_observer.__ayu_requires__ = Tru
 # Members of the host's classes served here.
 HOST_MEMBERS = {
     "android.content.Context": {
-        "getWindow": _activity_window, "getWindowManager": _get_window_manager,
+        "getWindow": _activity_window, "getWindowManager": _get_window_manager, "findViewById": _activity_find_view,
         "getRequestedOrientation": _get_requested_orientation, "setRequestedOrientation": _set_requested_orientation,
         "getVolumeControlStream": _get_volume_control_stream, "setVolumeControlStream": _set_volume_control_stream,
     },

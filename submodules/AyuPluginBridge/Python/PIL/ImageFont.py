@@ -1,7 +1,9 @@
 """``PIL.ImageFont``: fonts loaded by the host through CoreText.
 
 ``truetype(path, size)`` reads a TrueType or OpenType file; the size is the em size in
-pixels. ``load_default(size)`` is the system font, not Pillow's embedded Aileron, so its
+pixels. A path that names one of Android's system font files (``/system/fonts/Roboto-Bold.ttf``)
+loads the system font in that face's weight and slant (``_ANDROID_SYSTEM_FONTS``); any other
+path that is not a file raises ``OSError`` as in Pillow. ``load_default(size)`` is the system font, not Pillow's embedded Aileron, so its
 glyph shapes and metrics differ from Pillow's default font. Text is laid out left to right
 on one line without Raqm; glyphs are drawn from their outlines, so color-bitmap glyphs
 (emoji) are not drawn. A variable font loads at the default of every axis and takes a named
@@ -16,6 +18,31 @@ import os
 import _ayu_images
 
 from . import _host
+
+
+# Android's system font files, which plugins open by path. iOS has no such files and no Roboto: each name
+# stands for the system font (San Francisco) in the weight and slant of that face, so the text keeps its
+# size and weight while the glyph shapes and widths differ. A substitution, not the Android font. AOSP
+# ships only ``Roboto-Regular.ttf`` (variable) and ``RobotoStatic-Regular.ttf`` since Android 12; the
+# other static faces exist up to Android 11, the ``DroidSans`` names up to Android 6 and on vendor builds.
+_ANDROID_FONT_DIRECTORY = "/system/fonts"
+_ANDROID_SYSTEM_FONTS = {
+    "Roboto-Thin.ttf": (100, False), "Roboto-ThinItalic.ttf": (100, True),
+    "Roboto-Light.ttf": (300, False), "Roboto-LightItalic.ttf": (300, True),
+    "Roboto-Regular.ttf": (400, False), "Roboto-Italic.ttf": (400, True), "RobotoStatic-Regular.ttf": (400, False),
+    "Roboto-Medium.ttf": (500, False), "Roboto-MediumItalic.ttf": (500, True),
+    "Roboto-Bold.ttf": (700, False), "Roboto-BoldItalic.ttf": (700, True),
+    "Roboto-Black.ttf": (900, False), "Roboto-BlackItalic.ttf": (900, True),
+    "DroidSans.ttf": (400, False), "DroidSans-Bold.ttf": (700, False),
+}
+
+
+def _android_system_face(path):
+    """``(weight, italic)`` for a path that names a known Android system font file, else None."""
+    directory, name = os.path.split(path)
+    if directory != _ANDROID_FONT_DIRECTORY:
+        return None
+    return _ANDROID_SYSTEM_FONTS.get(name)
 
 
 class FreeTypeFont:
@@ -40,10 +67,15 @@ class FreeTypeFont:
                 arguments["path"] = temporary
             else:
                 path = os.fsdecode(os.fspath(font))
-                if not os.path.isfile(path):
+                face = None if os.path.isfile(path) else _android_system_face(path)
+                if face is not None:
+                    arguments["weight"], arguments["italic"] = face
+                elif not os.path.isfile(path):
                     raise OSError("cannot open resource")
-                arguments["path"] = os.path.realpath(path)
-            arguments["index"] = int(index)
+                else:
+                    arguments["path"] = os.path.realpath(path)
+            if "path" in arguments:
+                arguments["index"] = int(index)
         try:
             from ayu_bridge import BridgeError
             try:

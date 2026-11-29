@@ -39,8 +39,8 @@ _MODULE_ALIASES = {"java.chaquopy": "java"}
 ANDROID_ABSENT = frozenset({"ui.dialogs", "client_utils.get_current_fragment", "com.radolyn.ayugram.AyuState",
                             # Not in the plugin SDK's android_utils: a guarded import falls back to the plugin's own proxy class there too.
                             "android_utils.OnKeyListener", "android_utils.OnSeekBarChangeListener"})
-# Members exteraGram 13.2.2 lacks as well: reading one raises AttributeError there too, so a handler
-# that absorbs it, a blanket one included, runs the same fallback on both platforms.
+# Members exteraGram 13.2.2 lacks as well: reading or assigning one raises AttributeError there too, so a
+# handler that absorbs it, a blanket one included, runs the same fallback on both platforms.
 ANDROID_ABSENT_MEMBERS = frozenset("org.telegram.ui.ActionBar.Theme." + key for key in (
     "key_dialogTextRed", "key_dialogButtonRed", "key_dialogTextBlue3", "key_listSelectorSDK21", "key_chat_attachAudioText",
     "key_chat_attachFileText", "key_chat_attachLocationText", "key_chat_attachPollText")) | frozenset(
@@ -50,7 +50,14 @@ ANDROID_ABSENT_MEMBERS = frozenset("org.telegram.ui.ActionBar.Theme." + key for 
         "messenger.MessagesController.getChannel", "messenger.MessagesController.getChatByUsername",
         "messenger.AndroidUtilities.showToast", "messenger.UserObject.isUserOnline",
         "messenger.SendMessagesHelper.forwardMessages", "ui.ActionBar.Theme.getTypeface",
-        "tgnet.TLRPC.TL_inputReplyToForumTopic", "tgnet.TLRPC.TL_initConnection", "tgnet.TLRPC.TL_invokeWithLayer")) | frozenset(
+        "tgnet.TLRPC.TL_inputReplyToForumTopic", "tgnet.TLRPC.TL_initConnection", "tgnet.TLRPC.TL_invokeWithLayer",
+        # The builder is a plain class there, not a Dialog: only the dialog it creates has ``setCancelable``.
+        "ui.ActionBar.AlertDialog$Builder.setCancelable",
+        # ``inputStickerSetItem`` there is the constructor without keywords; Chaquopy refuses to set an unknown field.
+        "tgnet.TLRPC$TL_inputStickerSetItem.keywords",
+        # Private static there (the public surface is the factories and the instance); Chaquopy shows public and protected members only.
+        "ui.Components.RLottieNative.create", "ui.Components.RLottieNative.createWithJson",
+        "ui.Components.RLottieNative.destroy")) | frozenset(
     {"com.exteragram.messenger.plugins.PluginsController.isPluginEnabled"})
 
 
@@ -708,7 +715,12 @@ def _probes_member(statement):
 
 
 def _absorbed_nodes(tree):
-    """The nodes that run inside a ``try`` whose first handler for ``AttributeError`` does not re-raise."""
+    """The nodes that run inside a ``try`` whose first handler for ``AttributeError`` does not re-raise.
+
+    That includes the body of a private function (``_name``) the plugin only ever calls, and only from such
+    places: what it raises reaches the same handlers. A name that is also passed around, read without a
+    call or spelled in a string may run elsewhere and is left out.
+    """
     def catches(kind):
         if kind is None:
             return True
@@ -731,7 +743,72 @@ def _absorbed_nodes(tree):
             # A function defined here runs later, outside the handler.
             pending.extend(child for child in ast.iter_child_nodes(node)
                            if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)))
+    if not found:
+        return found
+    functions, calls, called, loose = {}, {}, set(), set()
+    for node in _bounded_nodes(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("_") and not node.name.startswith("__"):
+            functions.setdefault(node.name, []).append(node)
+        elif isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
+            name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr
+            calls.setdefault(name, []).append(node)
+            called.add(id(node.func))
+    for node in _bounded_nodes(tree):
+        if isinstance(node, ast.Name) and id(node) not in called:
+            loose.add(node.id)
+        elif isinstance(node, ast.Attribute) and id(node) not in called:
+            loose.add(node.attr)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            loose.add(node.value)
+    pending_names = {name for name in functions if name not in loose and calls.get(name)}
+    progress = True
+    while progress:
+        progress = False
+        for name in sorted(pending_names):
+            if all(id(call) in found for call in calls[name]):
+                pending_names.discard(name)
+                progress = True
+                pending = [statement for definition in functions[name] for statement in definition.body]
+                while pending:
+                    node = pending.pop()
+                    found.add(id(node))
+                    pending.extend(child for child in ast.iter_child_nodes(node)
+                                   if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)))
     return found
+
+
+def _dead_nodes(tree, absent):
+    """The nodes that never run on Android because a call of a member Android lacks comes first.
+
+    ``absent`` holds the reads of such members that a handler absorbs. A statement whose value is a call
+    of one always raises there (the callee is evaluated before anything else of the call), and so does a
+    ``try`` whose own body holds such a statement and whose handlers all end by returning or raising:
+    neither ever completes. What follows such a statement in the same block is reached only through
+    it, so it is dead there, nested definitions included. Nothing is concluded across a branch, a loop
+    or a ``with`` (which may swallow the error).
+    """
+    def stops(statement):
+        if isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)):
+            value = statement.value
+            return isinstance(value, ast.Call) and id(value.func) in absent
+        if isinstance(statement, ast.Try):
+            return any(stops(item) for item in statement.body) and all(
+                isinstance(handler.body[-1], (ast.Return, ast.Raise)) for handler in statement.handlers)
+        return False
+    dead = set()
+    if not absent:
+        return dead
+    for owner in _bounded_nodes(tree):
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(owner, field, None)
+            if not isinstance(block, list):
+                continue
+            for index, statement in enumerate(block):
+                if isinstance(statement, ast.stmt) and stops(statement):
+                    for later in block[index + 1:]:
+                        dead.update(id(node) for node in ast.walk(later))
+                    break
+    return dead
 
 
 def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
@@ -1041,6 +1118,9 @@ def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
     counts = {"verified": 0, "guarded": 0, "missing_accesses": 0, "unknown": 0, "unknown_java_style": 0}
     missing, unresolved = {}, set()
     absorbed = _absorbed_nodes(tree)
+    # Reads of members Android lacks that a handler absorbs, and the missing accesses still to be judged:
+    # one that runs only after such a read never runs on Android (``_dead_nodes``).
+    absent, undecided = set(), []
 
     def unknown(name):
         counts["unknown"] += 1
@@ -1068,11 +1148,12 @@ def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
             counts["verified"] += 1
         elif use != "construct" and (id(node) in guarded_nodes or name in probes.get(id(owners[id(node)]), ())):
             counts["guarded"] += 1
-        elif use == "read" and id(node) in absorbed and tables.label(base[1]) + "." + name in ANDROID_ABSENT_MEMBERS:
+        elif use in ("read", "write") and id(node) in absorbed and tables.label(base[1]) + "." + name in ANDROID_ABSENT_MEMBERS:
             counts["guarded"] += 1
+            if use == "read":
+                absent.add(id(node))
         else:
-            counts["missing_accesses"] += 1
-            missing.setdefault((tables.label(base[1]), name, use), node.lineno)
+            undecided.append((node, tables.label(base[1]), name, use))
 
     def loop_names():
         """Calls whose first argument is the variable of an enclosing ``for name in ("a", "b")``: the literals.
@@ -1153,6 +1234,13 @@ def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
                     record(node, called, "<init>", "construct")
                 elif isinstance(node.func, ast.Attribute) and node.func.attr in _REFLECTION_LOOKUPS:
                     reflected(node)
+    dead = _dead_nodes(tree, absent) if undecided else set()
+    for node, label, name, use in undecided:
+        if id(node) in dead:
+            counts["guarded"] += 1
+        else:
+            counts["missing_accesses"] += 1
+            missing.setdefault((label, name, use), node.lineno)
     return dict(counts, unresolved=sorted(unresolved),
                 missing=[{"class": name, "member": member, "use": use, "line": line}
                          for (name, member, use), line in sorted(missing.items())])

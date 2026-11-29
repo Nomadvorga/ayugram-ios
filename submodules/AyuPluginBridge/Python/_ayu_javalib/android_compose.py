@@ -207,6 +207,34 @@ class InputMethodManager(Object):
         return windowToken._view.isAttachedToWindow() is True and hide_keyboard(windowToken._view)
 
 
+_UTILITIES = "org.telegram.messenger.AndroidUtilities"
+
+
+def _dp(*args):
+    """``AndroidUtilities.dp(float)``: ``ceil(density * value)``. A layout calls it for every length, so the
+    density is asked of the host once per plugin (``dpRatio``) and the arithmetic is done here; anything but
+    one finite number in the host's range goes to the host, whose refusal it is."""
+    import math
+    from ayu_bridge import NativeMethod, ProtocolError, WireTarget, runtime
+    scope = runtime.require()
+    host = NativeMethod(runtime, scope, WireTarget({"class_name": _UTILITIES}), "dp")
+    value = _l.unbox(args[0]) if len(args) == 1 else None
+    members = (runtime.capabilities.get("members") or {}).get(_UTILITIES) or {}
+    if (type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 100_000
+            or "dpRatio" not in members.get("static_methods", ())):
+        return host(*args)
+    density = scope.__dict__.get("_ayu_density")
+    if density is None:
+        density = NativeMethod(runtime, scope, WireTarget({"class_name": _UTILITIES}), "dpRatio")()
+        if type(density) not in (int, float) or not 0 < density < math.inf:
+            raise ProtocolError("AndroidUtilities.dpRatio must answer a positive number")
+        scope.__dict__["_ayu_density"] = density
+    return math.ceil(value * density)
+
+
+_dp.__ayu_overrides_host__ = True
+
+
 def _show_keyboard(*args):
     """``AndroidUtilities.showKeyboard(view)``: Android asks the input method to show for the view
     (``showSoftInput(view, SHOW_IMPLICIT)``): false for null and for a view without the focus, and it
@@ -734,7 +762,7 @@ def _get_identifier(*args):
 
 
 # Service names are plain Android constants; only ``PROVIDED_SERVICES`` resolve to a service.
-HOST_MEMBERS = {"android.net.Uri": {"fromFile": _uri_from_file}, "org.telegram.messenger.AndroidUtilities": {"showKeyboard": _show_keyboard},
+HOST_MEMBERS = {"android.net.Uri": {"fromFile": _uri_from_file}, "org.telegram.messenger.AndroidUtilities": {"showKeyboard": _show_keyboard, "dp": _dp},
                 "android.content.res.Resources": {"getIdentifier": _get_identifier},
                 "android.content.Context": {
     "getFilesDir": _files_dir, "getCacheDir": _cache_dir, "getCodeCacheDir": _code_cache_dir,

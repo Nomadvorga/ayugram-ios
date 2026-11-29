@@ -18,6 +18,7 @@ operation only while `AyuPluginTelegramAdapter` lists it.
 | `telegram.hooks.set` | served: main-session requests and responses, pushed containers, their updates, difference `other_updates` (see *Request and update hooks*); type-checked only |
 | `telegram.player` | served through a closure the application binding injects over the shared media player; type-checked only |
 | `telegram.media.waveform` | served through a closure the application binding injects (`AyuTelegramPluginApplicationBinding.pluginWaveform`: `OggOpusReader` from `OpusBinding`, Android's peak rule, the app's `AudioWaveform.makeBitstream` for the 5-bit layout), on a background queue; type-checked only |
+| `telegram.action.delete_messages_local` | `_internal_deleteMessages` in one transaction (`TelegramCore/Sources/AyuPlugins/AyuPluginLocalDelete.swift`); type-checked only |
 | `telegram.action.delete_messages`, `.read_dialog`, `.read_all_dialogs`, `.process_updates`, `.store_peers`, `.load_full_peer`, `.add_dialogs_to_folder`, `.load_stickers` | served through the engine call of the same user action (`TelegramCore/Sources/AyuPlugins/AyuPluginActions.swift`); type-checked only |
 | `telegram.action.set_playlist` | served through a closure the application binding injects over the shared media player; type-checked only |
 
@@ -87,7 +88,9 @@ Refused by name: `ttl`, `quick_reply_shortcut_id`, `monoForumPeer`, `payStars`, 
 `updateStickersOrder`, `params`, `location`, `poll`, `game`, `invoice`, `mediaWebPage`, `webPage`, `replyMarkup`,
 `user`, `todo`, `cover`, `richMessage`. Contradictory requests are `invalid_arguments`, not guessed: `message`
 with an attachment, `caption` without one, an empty text message, `hasMediaSpoilers` without a photo or video,
-`scheduleRepeatPeriod` without a date, entities outside the text or of a type the app does not send.
+`scheduleRepeatPeriod` without a date, entities that start outside the text or are of a type the app does not send.
+An entity that starts inside the text and runs past its end is cut at the end, as Android's
+`MessageObject.addEntitiesToText` cuts it before the message is sent (send hook results included).
 
 A local file is copied into the media store before the call returns (an APFS clone), so the plugin may delete it.
 Photo: decoded with ImageIO, oriented, scaled to 1280 px (2560 with `sendingHighQuality`), JPEG. Video: dimensions
@@ -121,9 +124,10 @@ parses it, must be a sticker, and goes to `_internal_toggleStickerSaved`, the ca
 `TelegramEngine.Stickers.toggleStickerSaved`. The signal is started and not waited for.
 
 **`telegram.peer`, `telegram.messages`.** One Postbox transaction, no request. A negative dialog id, or a `chat`
-id, names the channel with that id if it is cached, else the basic group. A service message is `null` in the
-result of `telegram.messages` (`messageService` and its actions are not rebuilt); it is never returned as a wrong
-object.
+id, names the channel with that id if it is cached, else the basic group. A service message is a
+`messageService` when its action is one the app stores completely (`ayuPluginTLServiceAction` in
+`AyuPluginTLFromPostbox.swift`; the list is in `protocol-telegram.md`, `telegram.messages`) and `null` for any
+other action; it is never returned as a wrong object.
 
 **`telegram.dialogs`.** One Postbox transaction, no request (`ayuPluginDialogsTL`): the top 2,000 entries of the
 main list and of the archive, cut to the 2,000 pinned and most recent dialogs. A `dialog` carries the peer, the
@@ -196,7 +200,7 @@ first of the new set the account has not chosen yet), the bridge asks the plugin
 queued with the `isLarge` flag they answered: the user's reaction appears after the plugins answered or the hook
 timeout passed. Only the flag sent to the server changes; the animation the reacting user sees was chosen by the
 screen before the call. Not shown to plugins: a call for several messages at once, a message outside the cloud
-namespace or one that cannot be rebuilt (a service message), an account without a slot.
+namespace or one that cannot be rebuilt (a service message whose action is not rebuilt), an account without a slot.
 
 **`hooks.message_copy`.** Listed once the binding names it in `setRoutedHookPoints`. The "Copy" action of the
 message menu declares a local `storeMessageTextInPasteboard` that calls `ayuPluginStoreCopiedMessageText`

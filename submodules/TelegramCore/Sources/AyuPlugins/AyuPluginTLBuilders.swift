@@ -505,6 +505,101 @@ enum AyuPluginTL {
         return .message(.init(flags: flags, flags2: flags2, id: message.id, fromId: message.from?.api, fromBoostsApplied: nil, fromRank: nil, peerId: message.peer.api, savedPeerId: message.savedPeer?.api, fwdFrom: message.forward, viaBotId: message.viaBotId, viaBusinessBotId: nil, guestchatViaFrom: nil, replyTo: message.reply, date: message.date, message: message.text, media: message.media, replyMarkup: nil, entities: entities, views: views, forwards: forwards, replies: nil, editDate: message.editDate, postAuthor: message.postAuthor, groupedId: message.groupedId, reactions: nil, restrictionReason: nil, ttlPeriod: message.ttlPeriod, quickReplyShortcutId: nil, effect: message.effect, factcheck: nil, reportDeliveryUntilDate: nil, paidMessageStars: nil, suggestedPost: nil, scheduleRepeatPeriod: nil, summaryFromLanguage: nil, richMessage: nil))
     }
 
+    // MARK: Service messages
+
+    /// The service actions whose TL is fully determined by what the app stores for them. The
+    /// constructors are the same in Android's layer (`TLRPC.java`), checked by the vector tests.
+    enum ServiceAction {
+        case chatAddUser(users: [Int64])
+        case chatDeleteUser(userId: Int64)
+        case chatJoinedByLink(inviterId: Int64)
+        case chatJoinedByRequest
+        case chatEditTitle(title: String)
+        case chatEditPhoto(photo: Api.Photo)
+        case chatDeletePhoto
+        case pinMessage
+        case historyClear
+        case channelCreate(title: String)
+        case chatMigrateTo(channelId: Int64)
+        case channelMigrateFrom(title: String, chatId: Int64)
+        case groupCall(id: Int64, accessHash: Int64, duration: Int32?)
+        case groupCallScheduled(id: Int64, accessHash: Int64, scheduleDate: Int32)
+        case inviteToGroupCall(id: Int64, accessHash: Int64, users: [Int64])
+        case screenshotTaken
+        case contactSignUp
+        case setMessagesTTL(period: Int32, autoSettingFrom: Int64?)
+        case boostApply(boosts: Int32)
+        case gameScore(gameId: Int64, score: Int32)
+    }
+
+    static func serviceAction(_ action: ServiceAction) -> Api.MessageAction {
+        switch action {
+        case let .chatAddUser(users):
+            return .messageActionChatAddUser(.init(users: users))
+        case let .chatDeleteUser(userId):
+            return .messageActionChatDeleteUser(.init(userId: userId))
+        case let .chatJoinedByLink(inviterId):
+            return .messageActionChatJoinedByLink(.init(inviterId: inviterId))
+        case .chatJoinedByRequest:
+            return .messageActionChatJoinedByRequest
+        case let .chatEditTitle(title):
+            return .messageActionChatEditTitle(.init(title: title))
+        case let .chatEditPhoto(photo):
+            return .messageActionChatEditPhoto(.init(photo: photo))
+        case .chatDeletePhoto:
+            return .messageActionChatDeletePhoto
+        case .pinMessage:
+            return .messageActionPinMessage
+        case .historyClear:
+            return .messageActionHistoryClear
+        case let .channelCreate(title):
+            return .messageActionChannelCreate(.init(title: title))
+        case let .chatMigrateTo(channelId):
+            return .messageActionChatMigrateTo(.init(channelId: channelId))
+        case let .channelMigrateFrom(title, chatId):
+            return .messageActionChannelMigrateFrom(.init(title: title, chatId: chatId))
+        case let .groupCall(id, accessHash, duration):
+            return .messageActionGroupCall(.init(flags: some(duration, 0), call: .inputGroupCall(.init(id: id, accessHash: accessHash)), duration: duration))
+        case let .groupCallScheduled(id, accessHash, scheduleDate):
+            return .messageActionGroupCallScheduled(.init(call: .inputGroupCall(.init(id: id, accessHash: accessHash)), scheduleDate: scheduleDate))
+        case let .inviteToGroupCall(id, accessHash, users):
+            return .messageActionInviteToGroupCall(.init(call: .inputGroupCall(.init(id: id, accessHash: accessHash)), users: users))
+        case .screenshotTaken:
+            return .messageActionScreenshotTaken
+        case .contactSignUp:
+            return .messageActionContactSignUp
+        case let .setMessagesTTL(period, autoSettingFrom):
+            return .messageActionSetMessagesTTL(.init(flags: some(autoSettingFrom, 0), period: period, autoSettingFrom: autoSettingFrom))
+        case let .boostApply(boosts):
+            return .messageActionBoostApply(.init(boosts: boosts))
+        case let .gameScore(gameId, score):
+            return .messageActionGameScore(.init(gameId: gameId, score: score))
+        }
+    }
+
+    struct ServiceMessage {
+        var id: Int32
+        var peer: PeerReference
+        var from: PeerReference?
+        var date: Int32
+        var action: ServiceAction
+        var isOut = false
+        var isMentioned = false
+        var isMediaUnread = false
+        var reactionsArePossible = false
+        var isSilent = false
+        var isPost = false
+        var reply: Api.MessageReplyHeader?
+        var ttlPeriod: Int32?
+    }
+
+    static func serviceMessage(_ message: ServiceMessage) -> Api.Message {
+        var flags: Int32 = bit(message.isOut, 1) | some(message.reply, 3) | bit(message.isMentioned, 4) | bit(message.isMediaUnread, 5)
+        flags |= some(message.from, 8) | bit(message.reactionsArePossible, 9) | bit(message.isSilent, 13) | bit(message.isPost, 14)
+        flags |= some(message.ttlPeriod, 25)
+        return .messageService(.init(flags: flags, id: message.id, fromId: message.from?.api, peerId: message.peer.api, savedPeerId: nil, replyTo: message.reply, date: message.date, action: serviceAction(message.action), reactions: nil, ttlPeriod: message.ttlPeriod))
+    }
+
     // MARK: Full peers
 
     struct NotifySettings {

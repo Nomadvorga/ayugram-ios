@@ -13,7 +13,7 @@ import uuid
 import _ayu_mvel
 import _ayu_operations
 import _ayu_threads
-from ayu_bridge import BridgeError, ProtocolError, Registration, UnsupportedAPI, runtime
+from ayu_bridge import BridgeError, ProtocolError, Registration, UnsupportedAPI, runtime, void
 
 SEND_MESSAGE_HOOK = "send_message_hook"
 HOOKS = "telegram.hooks.set"
@@ -362,13 +362,13 @@ def add_menu_item(plugin, item):
         return callback
 
     config = {"type": menu_type, "item_id": item_id, "text": item.text, "priority": item.priority,
-              "on_click": bound(item.on_click)}
+              "on_click": void(bound(item.on_click))}
     if item.icon:
         config["icon"] = item.icon
     if item.subtext:
         config["subtext"] = item.subtext
     if item.on_long_click is not None:
-        config["on_long_click"] = bound(item.on_long_click)
+        config["on_long_click"] = void(bound(item.on_long_click))
     if condition is not None:
         config["condition"] = bound(lambda context: bool(condition(context)), False)
     previous = state.menus.pop(item_id, None)

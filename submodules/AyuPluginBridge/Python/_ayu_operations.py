@@ -197,11 +197,12 @@ UNPROVIDED_MEMBERS = (
     "prepareSendingPhoto", "prepareSendingDocument",                       # SendMessagesHelper
     "findMessageCell",                                                      # ChatActivity
     "getCurrentFocus", "findFocus",                                         # the app's own focused view (Activity, View)
+    "getEditField",                                                         # ChatActivityEnterView: the chat's own input field
     "restartInput",                                                         # InputMethodManager
     "smoothScrollBy",                                                       # views
     "addOnGlobalLayoutListener", "addOnPreDrawListener", "addOnDrawListener",  # ViewTreeObserver (scroll listeners alone are served)
     "getDeclaredField", "queryFinalized",                                   # reflection, SQLiteDatabase
-    "quantize", "getpalette", "putpalette", "getexif", "getmask", "set_variation_by_axes",  # Pillow outside the PIL subset
+    "getexif", "getmask", "set_variation_by_axes",  # Pillow outside the PIL subset
 )
 # Of those, the members something does provide for the classes it models. The entry stays as the net
 # for receivers static inspection cannot name, where plugins reach Android internals nothing models:

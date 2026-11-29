@@ -71,11 +71,40 @@ private func ayuPluginFileTarget(_ target: Data, operation: String) throws -> Ay
 /// Where the file of `target` (a boxed `Message`, `Document` or `Photo`) is, or will be, in the
 /// account's media store: the complete local copy when there is one, else the path at which the
 /// store puts the file once its download finishes (nothing exists there before). The store names
-/// files by resource id, without an extension.
+/// files by resource id, without an extension; Android's file has the document's extension (`.jpg`
+/// for a photo), and plugins read it (`os.path.splitext`, `mimetypes.guess_type`). So the path
+/// carries that extension: for a complete file it is the store's own hard link beside the file
+/// (`completedResourcePath(_:pathExtension:)`), which is what the app shares too.
 public func ayuPluginFilePath(account: Account, target: Data) throws -> String {
     let file = try ayuPluginFileTarget(target, operation: "telegram.files.path")
     let mediaBox = account.postbox.mediaBox
-    return mediaBox.completedResourcePath(file.resource) ?? mediaBox.resourcePath(file.resource)
+    guard let pathExtension = ayuPluginFileExtension(file.media) else {
+        return mediaBox.completedResourcePath(file.resource) ?? mediaBox.resourcePath(file.resource)
+    }
+    if let linked = mediaBox.completedResourcePath(file.resource, pathExtension: pathExtension) {
+        // The link is made on demand; when it could not be made the file itself is the answer.
+        if FileManager.default.fileExists(atPath: linked) {
+            return linked
+        }
+        return mediaBox.completedResourcePath(file.resource) ?? linked
+    }
+    return mediaBox.resourcePath(file.resource) + "." + pathExtension
+}
+
+/// The extension Android's `FileLoader.getAttachFileName` gives the file: the one of the document's
+/// file name, `jpg` for a photo; nil when the name has none that is plain letters and digits.
+private func ayuPluginFileExtension(_ media: Media) -> String? {
+    if media is TelegramMediaImage {
+        return "jpg"
+    }
+    guard let file = media as? TelegramMediaFile, let name = file.fileName else {
+        return nil
+    }
+    let value = (name as NSString).pathExtension.lowercased()
+    guard !value.isEmpty, value.count <= 10, value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+        return nil
+    }
+    return value
 }
 
 /// Downloads in flight for plugins, by account and resource, so that a cancel finds them.

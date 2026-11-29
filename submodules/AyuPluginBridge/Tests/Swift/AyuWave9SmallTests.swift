@@ -94,4 +94,29 @@ final class AyuWave9SmallTests: XCTestCase {
         try await session.flush(text)
         XCTAssertEqual(native.sizeThatFits(unbounded).height, 90)
     }
+
+    func testImeOptionsNameTheReturnKeyAndSurviveTheMultilineEditor() async throws {
+        let session = try await AyuMemberTestHost()
+        let field = try await session.construct("android.widget.EditText")
+        _ = try await session.invoke(field, "setSingleLine", [.bool(true)])
+        let native = try await session.mount(field)
+        let key = { native.textField?.superview != nil ? native.textField?.returnKeyType : native.textView?.returnKeyType }
+        XCTAssertEqual(key(), .default)
+        // EditorInfo.IME_ACTION_SEARCH with IME_FLAG_NO_EXTRACT_UI: the flag has no counterpart.
+        ayuExpect(try await session.invoke(field, "setImeOptions", [.integer(0x1000_0003)]), .null)
+        try await session.flush(field)
+        XCTAssertEqual(key(), .search)
+        for (options, expected) in [(2, UIReturnKeyType.go), (4, .send), (5, .next), (6, .done), (1, .default), (7, .default), (3, .search)] {
+            _ = try await session.invoke(field, "setImeOptions", [.integer(Int64(options))])
+            try await session.flush(field)
+            XCTAssertEqual(key(), expected, "\(options)")
+        }
+        _ = try await session.invoke(field, "setSingleLine", [.bool(false)])
+        try await session.flush(field)
+        XCTAssertEqual(key(), .search)
+        do {
+            _ = try await session.invoke(field, "setImeOptions", [.string("search")])
+            XCTFail("a text is not an option set")
+        } catch {}
+    }
 }

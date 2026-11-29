@@ -276,7 +276,10 @@ class MovieMetadataTests(ExtractorCase):
             self.assertEqual(self.keys(retriever, "DATE", "LOCATION", "TITLE", "ARTIST", "ALBUM", "ALBUMARTIST", "GENRE", "COMPOSER"),
                              ["20240101T000000.000Z", "+37.3320-122.0307/", "Заголовок", "Artist", "Album", "Band", "13", None])
             self.assertEqual(bytes(retriever.getEmbeddedPicture()), b"\x89PNG-cover")
-            for unserved in (3, 25, 32, 35):                  # author, capture rate, frame count, colour
+            # The author is a 3GPP box and the capture rate an item Android's cameras write: this file has neither.
+            self.assertEqual((MMR.METADATA_KEY_AUTHOR, MMR.METADATA_KEY_CAPTURE_FRAMERATE), (3, 25))
+            self.assertEqual(self.keys(retriever, "AUTHOR", "CAPTURE_FRAMERATE"), [None, None])
+            for unserved in (32, 35):                         # frame count, colour
                 with self.assertRaises(bridge.UnsupportedAPI):
                     retriever.extractMetadata(unserved)
             retriever.release()
@@ -315,7 +318,7 @@ class MovieMetadataTests(ExtractorCase):
         self.assertEqual((facts["location"], facts["tags"], facts["picture"]), (None, {}, None))
         whole = movie(user_data=self.TAGS)
         cut = media._movie_boxes(self.file("b.mp4", whole[:whole.index(b"udta") + 40]))
-        self.assertEqual(cut, {"date": None, "location": None, "tags": {}, "picture": None, "foreign": False})
+        self.assertEqual(cut, {"date": None, "location": None, "tags": {}, "picture": None, "foreign": False, "capture_fps": None})
         # A size that runs for ever, and a 64-bit one.
         self.assertEqual(media._movie_boxes(self.file("c.mp4", box(b"ftyp", b"isom") + b"\0\0\0\0moov"))["date"], None)
         wide = b"\0\0\0\1moov" + (16 + 116).to_bytes(8, "big") + box(b"mvhd", bytes(4) + (86_400).to_bytes(4, "big") + bytes(100))

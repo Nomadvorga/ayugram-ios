@@ -244,19 +244,22 @@ public final class AyuPluginMenuHostProvider: AyuPluginHostProvider, AyuPluginSe
     private let players: AyuPluginMediaPlayerBridge
     private let pools: AyuPluginSoundPoolBridge
     private let extractors: AyuPluginMediaExtractorBridge
+    private let frames: AyuPluginMediaFrameBridge
     private let haptics: AyuPluginHapticsBridge
     private let tones: AyuPluginToneBridge
     private let notifications: AyuPluginNotificationsBridge
     public init(application: AyuPluginApplicationBridge, menus: AyuPluginMenuBridge = .shared, telegram: AyuPluginTelegramBridge = .shared, speech: AyuPluginSpeechBridge = .shared,
                 players: AyuPluginMediaPlayerBridge = .shared, pools: AyuPluginSoundPoolBridge = .shared,
                 extractors: AyuPluginMediaExtractorBridge = .shared, haptics: AyuPluginHapticsBridge = .shared,
-                tones: AyuPluginToneBridge = .shared, notifications: AyuPluginNotificationsBridge = .shared) {
+                tones: AyuPluginToneBridge = .shared, notifications: AyuPluginNotificationsBridge = .shared,
+                frames: AyuPluginMediaFrameBridge = .shared) {
         self.notifications = notifications
+        self.frames = frames
         self.application = application; self.menus = menus; self.telegram = telegram; self.speech = speech; self.players = players; self.pools = pools; self.extractors = extractors; self.haptics = haptics; self.tones = tones
         menus.typed.setTLSource { [weak telegram] in telegram?.menuContextSource() }
         telegram.setEnvironment(application.telegramEnvironment())
     }
-    public var capabilities: [String] { self.application.capabilities + self.menus.capabilities + self.telegram.capabilities + self.speech.capabilities + self.extractors.capabilities + self.haptics.capabilities + self.tones.capabilities + self.notifications.capabilities + self.players.capabilities + self.pools.capabilities }
+    public var capabilities: [String] { self.application.capabilities + self.menus.capabilities + self.telegram.capabilities + self.speech.capabilities + self.extractors.capabilities + self.frames.capabilities + self.haptics.capabilities + self.tones.capabilities + self.notifications.capabilities + self.players.capabilities + self.pools.capabilities }
     public func call(pluginID: String, operation: String, arguments: [String: AyuBridgeValue]) throws -> AyuBridgeValue {
         try self.application.call(pluginID: pluginID, operation: operation, arguments: arguments)
     }
@@ -269,6 +272,7 @@ public final class AyuPluginMenuHostProvider: AyuPluginHostProvider, AyuPluginSe
         if operation.hasPrefix("media.tone.") { return try self.tones.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
         if operation.hasPrefix("media.pool.") { return try self.pools.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
         if operation == "media.describe" { return try self.extractors.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
+        if operation == "media.frame" { return try self.frames.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
         if operation.hasPrefix("haptics.") { return try self.haptics.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
         if operation.hasPrefix("notifications.") { return try self.notifications.prepareCall(pluginID: pluginID, operation: operation, arguments: arguments) }
         if operation == "hooks.unregister", let result = try self.telegram.prepareUnregister(pluginID: pluginID, arguments: arguments) { return result }

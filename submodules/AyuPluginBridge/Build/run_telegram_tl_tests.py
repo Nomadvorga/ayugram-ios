@@ -98,6 +98,8 @@ def plain(value, depth=0):
     if isinstance(value, tl.TLObject):
         result = {"_": type(value).__name__}
         for name, item in vars(value).items():
+            if name.startswith("_"):
+                continue  # the SDK's own marks (a decoded size remembers its photo): not TL fields, and cyclic
             result[name] = plain(item, depth + 1)
         return result
     if isinstance(value, (list, tuple)) or type(value).__name__ in ("ArrayList", "Vector"):
@@ -279,6 +281,46 @@ def expectations(R):
         }),
         "message.forwards": (R.Message, {"id": 91, "peer_id._": "TL_peerChat", "views": 0, "forwards": 5,
                                          "flags": 1 << 10}),
+        # Service messages: the constructors are Android's (`TLRPC.java`), so each decodes to its class.
+        "action.chatAddUser": (R.MessageAction, {"_": "TL_messageActionChatAddUser", "users": [0x1_0000_0002, 7]}),
+        "action.chatDeleteUser": (R.MessageAction, {"_": "TL_messageActionChatDeleteUser", "user_id": 0x1_0000_0003}),
+        "action.chatJoinedByLink": (R.MessageAction, {"_": "TL_messageActionChatJoinedByLink", "inviter_id": 8}),
+        "action.chatJoinedByRequest": (R.MessageAction, {"_": "TL_messageActionChatJoinedByRequest"}),
+        "action.chatEditTitle": (R.MessageAction, {"_": "TL_messageActionChatEditTitle", "title": "New \U0001F600"}),
+        "action.chatEditPhoto": (R.MessageAction, {"_": "TL_messageActionChatEditPhoto", "photo._": "TL_photo",
+                                                   "photo.id": 40}),
+        "action.chatDeletePhoto": (R.MessageAction, {"_": "TL_messageActionChatDeletePhoto"}),
+        "action.pinMessage": (R.MessageAction, {"_": "TL_messageActionPinMessage"}),
+        "action.historyClear": (R.MessageAction, {"_": "TL_messageActionHistoryClear"}),
+        "action.channelCreate": (R.MessageAction, {"_": "TL_messageActionChannelCreate", "title": "Channel"}),
+        "action.chatMigrateTo": (R.MessageAction, {"_": "TL_messageActionChatMigrateTo",
+                                                   "channel_id": 0x1_0000_0004}),
+        "action.channelMigrateFrom": (R.MessageAction, {"_": "TL_messageActionChannelMigrateFrom", "title": "Group",
+                                                        "chat_id": 9}),
+        "action.groupCall": (R.MessageAction, {"_": "TL_messageActionGroupCall", "flags": 0, "call._": "TL_inputGroupCall",
+                                               "call.id": 10, "call.access_hash": -11}),
+        "action.groupCall.ended": (R.MessageAction, {"_": "TL_messageActionGroupCall", "flags": 1, "duration": 120,
+                                                     "call.id": 10}),
+        "action.groupCallScheduled": (R.MessageAction, {"_": "TL_messageActionGroupCallScheduled", "call.id": 12,
+                                                        "call.access_hash": 13, "schedule_date": 500}),
+        "action.inviteToGroupCall": (R.MessageAction, {"_": "TL_messageActionInviteToGroupCall", "call.id": 14,
+                                                       "call.access_hash": 15, "users": [16, 17]}),
+        "action.screenshotTaken": (R.MessageAction, {"_": "TL_messageActionScreenshotTaken"}),
+        "action.contactSignUp": (R.MessageAction, {"_": "TL_messageActionContactSignUp"}),
+        "action.setMessagesTTL": (R.MessageAction, {"_": "TL_messageActionSetMessagesTTL", "flags": 0,
+                                                    "period": 86400}),
+        "action.setMessagesTTL.auto": (R.MessageAction, {"_": "TL_messageActionSetMessagesTTL", "flags": 1, "period": 0,
+                                                         "auto_setting_from": 18}),
+        "action.boostApply": (R.MessageAction, {"_": "TL_messageActionBoostApply", "boosts": 3}),
+        "action.gameScore": (R.MessageAction, {"_": "TL_messageActionGameScore", "game_id": 19, "score": 20}),
+        "service.min": (R.Message, {"_": "TL_messageService", "id": 97, "peer_id._": "TL_peerChat", "peer_id.chat_id": 98,
+                                    "date": 404, "flags": 0, "from_id": None, "action._": "TL_messageActionHistoryClear"}),
+        "service.full": (R.Message, {
+            "_": "TL_messageService", "id": 99, "peer_id.channel_id": 83, "from_id.user_id": 84, "date": 405,
+            "out": True, "mentioned": True, "media_unread": True, "reactions_are_possible": True, "silent": True,
+            "post": True, "legacy": False, "reply_to.reply_to_msg_id": 73, "ttl_period": 89,
+            "action._": "TL_messageActionChatAddUser", "action.users": [84],
+        }),
     }
 
 

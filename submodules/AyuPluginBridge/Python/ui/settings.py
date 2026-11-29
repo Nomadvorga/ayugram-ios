@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, List
 
 import _ayu_javalib
-from ayu_bridge import RemoteObject, UnsupportedAPI, WireTarget, runtime
+from ayu_bridge import RemoteObject, UnsupportedAPI, WireTarget, runtime, void
 
 TYPE_SWITCH = "switch"
 TYPE_INPUT = "input"
@@ -228,17 +228,17 @@ def _descriptor(row):
     elif kind == TYPE_SWITCH:
         if key is not None and text is not None and default is not None:
             result = {"type": "Switch", "key": key, "text": text, "default": _flag(default),
-                      "subtext": _text(get("subtext")), "on_change": get("on_change")}
+                      "subtext": _text(get("subtext")), "on_change": void(get("on_change"))}
     elif kind == TYPE_SELECTOR:
         items = get("items")
         if (key is not None and text is not None and default is not None
                 and isinstance(items, (list, tuple)) and items and all(isinstance(item, str) for item in items)):
             result = {"type": "Selector", "key": key, "text": text, "default": int(default),
-                      "items": list(items), "on_change": get("on_change")}
+                      "items": list(items), "on_change": void(get("on_change"))}
     elif kind == TYPE_INPUT:
         if key is not None and text is not None:
             result = {"type": "Input", "key": key, "text": text, "default": "" if default is None else str(default),
-                      "subtext": _text(get("subtext")), "on_change": get("on_change")}
+                      "subtext": _text(get("subtext")), "on_change": void(get("on_change"))}
     elif kind == TYPE_EDIT_TEXT:
         hint = _text(get("hint"))
         if key is not None and hint is not None:
@@ -252,12 +252,12 @@ def _descriptor(row):
             result = {"type": "Input", "key": key, "text": hint, "hint": hint,
                       "default": "" if default is None else str(default),
                       "multiline": _flag(get("multiline", False)), "max_length": _max_length(get("max_length", _EDIT_TEXT_MAX_LENGTH)),
-                      "on_change": get("on_change")}
+                      "on_change": void(get("on_change"))}
     elif kind == TYPE_TEXT:
         if text is not None:
             result = {"type": "Text", "text": text, "subtext": _text(get("subtext")),
                       "accent": _flag(get("accent", False)), "destructive": _flag(get("red", False)),
-                      "on_click": get("on_click")}
+                      "on_click": void(get("on_click"))}
             if get("create_sub_fragment") is not None:
                 result["create_sub_fragment"] = _sub_fragment(get("create_sub_fragment"))
     elif kind == TYPE_CUSTOM:
@@ -266,7 +266,7 @@ def _descriptor(row):
         return None
     if kind not in (TYPE_HEADER, TYPE_DIVIDER, TYPE_EDIT_TEXT):
         result["icon"] = _text(get("icon"))
-        result["on_long_click"] = get("on_long_click")
+        result["on_long_click"] = void(get("on_long_click"))
         result["link_alias"] = _text(get("link_alias"))
     return {name: value for name, value in result.items() if value is not None}
 

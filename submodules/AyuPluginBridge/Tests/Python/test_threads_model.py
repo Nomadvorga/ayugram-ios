@@ -157,13 +157,14 @@ class WorkerBridgeTests(ThreadCase):
         self.done.set()
 ''')
         plugin = scope.instance
-        # Only the worker pump is delivered here; the plugin's own callbacks stay scheduled.
-        self.pump(lambda: plugin.done.is_set() and not self.host.scheduled("pluginsQueue"), "the worker",
-                  queue="pluginsQueue")
+        # Only the worker pump is delivered here; the UI callback stays scheduled. The global queue is a serial
+        # worker of the plugin (``_ayu_queues``): its item runs there once its delay has passed.
+        self.pump(lambda: plugin.done.is_set() and "global" in plugin.ran and not self.host.scheduled("pluginsQueue"),
+                  "the worker", queue="pluginsQueue")
         self.assertEqual(sorted((args["queue"], args["delay_ms"]) for _, args in self.host.scheduled()),
-                         [("globalQueue", 250), ("main", 100)])
+                         [("main", 100)])
         self.host.run_due()
-        self.assertEqual(plugin.ran, ["ui", "global"])
+        self.assertEqual(plugin.ran, ["global", "ui"])
         self.assertEqual(self.host.dispatch_threads, {self.queue})
         self.assertEqual(scope.callbacks, {})
 

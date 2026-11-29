@@ -419,7 +419,8 @@ final class AyuPluginDeliveryQueueEndToEndTests: XCTestCase {
         from android.os import Handler, Looper
         from android_utils import R
         from base_plugin import BasePlugin
-        from client_utils import run_on_queue
+        # The UI queue: a timer of the host. The background queues are plugin threads (`_ayu_queues`).
+        from client_utils import run_on_ui_thread as run_on_queue
         from ui.settings import Input, Text
 
 
@@ -460,7 +461,8 @@ final class AyuPluginDeliveryQueueEndToEndTests: XCTestCase {
         let id = try await stack.start(AyuEndToEnd.source(id: "e2e_timer_raise", """
         import time
         from base_plugin import BasePlugin
-        from client_utils import run_on_queue
+        # The UI queue: a timer of the host. The background queues are plugin threads (`_ayu_queues`).
+        from client_utils import run_on_ui_thread as run_on_queue
         from ui.settings import Input, Text
 
 

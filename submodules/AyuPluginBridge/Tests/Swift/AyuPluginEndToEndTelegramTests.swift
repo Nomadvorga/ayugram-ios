@@ -688,6 +688,261 @@ final class AyuPluginEndToEndTelegramTests: XCTestCase {
         await stack.remove(id)
     }
 
+    /// The calls of a pack copier (choice, new-pack and progress dialogs, the short-name suggestion, the six requests) in its order.
+    func testAPackCopiersDialogsInputsAndRequestsRun() async throws {
+        let stack = try AyuEndToEnd.shared()
+        let (backend, _) = self.bind(stack)
+        defer { self.unbind(stack) }
+        let colors = Dictionary(uniqueKeysWithValues: AyuPluginThemePalette.Slot.allCases.map { ($0, UInt32(0xFF80_8080)) })
+        stack.application.presentation.bind(palette: { AyuPluginThemePalette(isDark: false, isNight: false, colors: colors) }, language: nil)
+        defer { stack.application.presentation.bind(palette: nil, language: nil) }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_tg_pack_copier", """
+        from base_plugin import BasePlugin
+        from client_utils import get_last_fragment, send_request
+        from android_utils import run_on_ui_thread
+        from java import dynamic_proxy
+        from java.lang import Long
+        from java.util import ArrayList
+        from android.view import View
+        from android.widget import LinearLayout, TextView, ScrollView, EditText
+        from android.graphics import Typeface
+        from org.telegram.tgnet import TLRPC
+        from org.telegram.ui.ActionBar import Theme, AlertDialog
+        \(AyuEndToEnd.recorder)
+
+
+        def dp(v):
+            from org.telegram.messenger import AndroidUtilities
+            return AndroidUtilities.dp(v)
+
+
+        def click_listener(fn):
+            class _C(dynamic_proxy(View.OnClickListener)):
+                def onClick(self, v):
+                    fn()
+            return _C()
+
+
+        def shown(builder):
+            try:
+                return builder.show()
+            except Exception as error:
+                return str(error)[:18]
+
+
+        class CopierPlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                self.ui = {"activity": get_last_fragment().getParentActivity()}
+                self.record("options", self.options)
+                self.record("create", self.create)
+                self.record("status", self.status)
+                self.record("progress", self.progress)
+                self.record("targets", self.targets)
+                self.record("requests", self.requests)
+
+            def options(self):
+                activity = self.ui["activity"]
+                builder = AlertDialog.Builder(activity)
+                builder.setTitle("Copy pack")
+                container = LinearLayout(activity)
+                container.setOrientation(LinearLayout.VERTICAL)
+                container.setPadding(0, dp(6), 0, dp(6))
+                for title_text, subtext in (("New", "t.me/addemoji/..."), ("Existing", "@stickers")):
+                    row = LinearLayout(activity)
+                    row.setOrientation(LinearLayout.VERTICAL)
+                    row.setPadding(dp(22), dp(11), dp(22), dp(11))
+                    title = TextView(activity)
+                    title.setText(title_text)
+                    title.setTextSize(1, 16.0)
+                    title.setTypeface(Typeface.DEFAULT_BOLD)
+                    title.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                    row.addView(title, LinearLayout.LayoutParams(-1, -2))
+                    sub = TextView(activity)
+                    sub.setText(subtext)
+                    sub.setTextSize(1, 13.0)
+                    sub.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+                    row.addView(sub, LinearLayout.LayoutParams(-1, -2))
+                    row.setOnClickListener(click_listener(lambda: None))
+                    container.addView(row, LinearLayout.LayoutParams(-1, -2))
+                builder.setView(container)
+                builder.setNegativeButton("Cancel", None)
+                return [container.getChildCount(), shown(builder)]
+
+            def style(self, edit_text):
+                text_color = Theme.getColor(Theme.key_dialogTextBlack)
+                skipped = []
+                for name, call in (("text", lambda: edit_text.setTextColor(text_color)),
+                                   ("hint", lambda: edit_text.setHintTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))),
+                                   ("highlight", lambda: edit_text.setHighlightColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText)))):
+                    try:
+                        call()
+                    except Exception:
+                        skipped.append(name)
+                try:
+                    cursor = edit_text.getTextCursorDrawable()
+                    if cursor is not None:
+                        try:
+                            cursor = cursor.mutate()
+                        except Exception:
+                            pass
+                        try:
+                            cursor.setTint(text_color)
+                        except Exception:
+                            try:
+                                Theme.setDrawableColor(cursor, text_color)
+                            except Exception:
+                                pass
+                        edit_text.setTextCursorDrawable(cursor)
+                except Exception:
+                    skipped.append("cursor")
+                return skipped
+
+            def create(self):
+                activity = self.ui["activity"]
+                builder = AlertDialog.Builder(activity)
+                builder.setTitle("New pack")
+                container = LinearLayout(activity)
+                container.setOrientation(LinearLayout.VERTICAL)
+                container.setPadding(dp(22), dp(10), dp(22), dp(10))
+                title_label = TextView(activity)
+                title_label.setText("Title")
+                title_label.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText))
+                container.addView(title_label, LinearLayout.LayoutParams(-1, -2))
+                title_input = EditText(activity)
+                title_input.setSingleLine(True)
+                skipped = self.style(title_input)
+                title_input.setText("Pack copy"[:64])
+                container.addView(title_input, LinearLayout.LayoutParams(-1, -2))
+                short_label = TextView(activity)
+                short_label.setText("Link")
+                short_label.setPadding(0, dp(10), 0, 0)
+                container.addView(short_label, LinearLayout.LayoutParams(-1, -2))
+                short_input = EditText(activity)
+                short_input.setSingleLine(True)
+                self.style(short_input)
+                short_input.setText("pack_copy_123456")
+                container.addView(short_input, LinearLayout.LayoutParams(-1, -2))
+                create_button = TextView(activity)
+                create_button.setText("Create")
+                create_button.setTypeface(Typeface.DEFAULT_BOLD)
+                create_button.setTextColor(Theme.getColor(Theme.key_featuredStickers_addButton))
+                create_button.setPadding(0, dp(18), 0, dp(8))
+                container.addView(create_button, LinearLayout.LayoutParams(-1, -2))
+                builder.setView(container)
+                builder.setNegativeButton("Cancel", None)
+                result = shown(builder)
+                self.ui["short_input"] = short_input
+                create_button.setOnClickListener(click_listener(lambda: None))
+                suggest = TLRPC.TL_stickers_suggestShortName()
+                suggest.title = str(title_input.getText() or "Pack copy")
+
+                def on_response(response, error):
+                    def apply_suggestion():
+                        suggestion = str(getattr(response, "short_name", "") or "").strip()
+                        if error is None and suggestion and str(short_input.getText() or "").strip() == "pack_copy_123456":
+                            short_input.setText(suggestion[:64])
+                        self.set_setting("suggested", str(short_input.getText()))
+                    run_on_ui_thread(apply_suggestion)
+                send_request(suggest, on_response)
+                return [str(title_input.getText()), str(short_input.getText()), skipped, result]
+
+            def status(self):
+                builder = AlertDialog.Builder(self.ui["activity"])
+                builder.setTitle("Creating")
+                builder.setMessage("Sending")
+                try:
+                    builder.setCancelable(False)
+                    outcome = "set"
+                except AttributeError:
+                    outcome = "AttributeError"
+                return [outcome, shown(builder)]
+
+            def progress(self):
+                activity = self.ui["activity"]
+                builder = AlertDialog.Builder(activity)
+                builder.setTitle("Copying")
+                progress_text = TextView(activity)
+                progress_text.setTextSize(1, 15.0)
+                progress_text.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                progress_text.setPadding(dp(22), dp(16), dp(22), dp(16))
+                builder.setView(progress_text)
+                result = shown(builder)
+                progress_text.setText("Copying: 1 of 3\\nAdded: 1   Skipped: 0")
+                return [str(progress_text.getText()).split("\\n")[0], result]
+
+            def targets(self):
+                activity = self.ui["activity"]
+                builder = AlertDialog.Builder(activity)
+                builder.setTitle("Copy to")
+                scroll = ScrollView(activity)
+                container = LinearLayout(activity)
+                container.setOrientation(LinearLayout.VERTICAL)
+                container.setPadding(0, dp(6), 0, dp(6))
+                for name in ("Mine", "Other"):
+                    row = LinearLayout(activity)
+                    row.setOrientation(LinearLayout.VERTICAL)
+                    row.setPadding(dp(22), dp(10), dp(22), dp(10))
+                    title = TextView(activity)
+                    title.setText(name)
+                    row.addView(title, LinearLayout.LayoutParams(-1, -2))
+                    row.setOnClickListener(click_listener(lambda: None))
+                    container.addView(row, LinearLayout.LayoutParams(-1, -2))
+                scroll.addView(container)
+                builder.setView(scroll)
+                builder.setNegativeButton("Cancel", None)
+                return [container.getChildCount(), shown(builder)]
+
+            def requests(self):
+                documents = TLRPC.TL_messages_getCustomEmojiDocuments()
+                documents.document_id.add(Long.valueOf(5001))
+                source = TLRPC.TL_messages_getStickerSet()
+                source.stickerset = TLRPC.TL_inputStickerSetID()
+                source.stickerset.id, source.stickerset.access_hash, source.hash = 900, 901, 0
+                document = TLRPC.TL_inputDocument()
+                document.id, document.access_hash, document.file_reference = 5001, 6, bytes([1])
+                item = TLRPC.TL_inputStickerSetItem()
+                item.document, item.emoji = document, "s"
+                try:
+                    item.keywords = "smile"
+                    keywords = "set"
+                except Exception as error:
+                    keywords = type(error).__name__
+                create = TLRPC.TL_stickers_createStickerSet()
+                create.user_id, create.title, create.short_name, create.emojis = TLRPC.TL_inputUserSelf(), "Pack copy", "pack_copy_123456", True
+                try:
+                    create.text_color = False
+                except AttributeError:
+                    pass
+                create.flags = 32
+                create.stickers = ArrayList()
+                create.stickers.add(item)
+                add = TLRPC.TL_stickers_addStickerToSet()
+                add.stickerset, add.sticker = source.stickerset, item
+                mine = TLRPC.TL_messages_getMyStickers()
+                mine.offset_id, mine.limit = 0, 100
+                for request in (documents, source, create, add, mine):
+                    send_request(request, lambda response, error: None)
+                return keywords
+        """))
+        // No window in the test runner: every dialog is built and its presentation refused (on screen: the alert the dialog tests cover).
+        let refused = AyuBridgeValue.string("SCREEN_UNAVAILABLE")
+        XCTAssertEqual(stack.stored(id, "options"), .array([.integer(2), refused]))
+        // The selection highlight and the cursor drawable are not served: the plugin skips them (Android below API 29 does the same for the cursor).
+        XCTAssertEqual(stack.stored(id, "create"), .array([.string("Pack copy"), .string("pack_copy_123456"), .array([.string("highlight"), .string("cursor")]), refused]))
+        XCTAssertEqual(stack.stored(id, "status"), .array([.string("AttributeError"), refused]))
+        XCTAssertEqual(stack.stored(id, "progress"), .array([.string("Copying: 1 of 3"), refused]))
+        XCTAssertEqual(stack.stored(id, "targets"), .array([.integer(2), refused]))
+        XCTAssertEqual(stack.stored(id, "requests"), .string("AttributeError"))
+        let requests = backend.state.value.requests
+        let constructors: [UInt32] = requests.map { request in var reader = TLReader(request.function); return reader.uint32() }
+        XCTAssertEqual(constructors, [0x4daf_c503, 0xd9ab_0f54, 0xc8a0_ec74, 0x9021_ab67, 0x8653_febe, 0xd0b5_e1fc])
+        // stickers.suggestedShortName: the suggestion replaces the local short name the field still shows.
+        requests[0].completion(.response(tlBytes([0x85fe_a03f]) + Data([9]) + Data("pack_free".utf8) + Data([0, 0])))
+        let suggested = await stack.waitForStored(id, "suggested")
+        XCTAssertEqual(suggested, .string("pack_free"))
+        await stack.remove(id)
+    }
+
     func testAPeerPhotoReplacesThePlaceholderAndUnloadCancelsTheReadInFlight() async throws {
         let stack = try AyuEndToEnd.shared()
         let (backend, _) = self.bind(stack)

@@ -21,6 +21,31 @@ struct AyuBridgeImageFont {
         return AyuBridgeImageFont(font: font, size: size)
     }
 
+    /// The system font in a weight on the CSS scale (100...900) and upright or italic: what stands in
+    /// for an Android system font file (`/system/fonts/Roboto-Bold.ttf`), which iOS does not have.
+    static func system(size: Double, weight: Int, italic: Bool) -> AyuBridgeImageFont {
+        let base = AyuBridgeImageFont.system(size: size).font
+        var traits: [CFString: Any] = [kCTFontWeightTrait: Self.weightTrait(weight)]
+        if italic { traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitItalic.rawValue }
+        let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(base), [kCTFontTraitsAttribute: traits] as CFDictionary)
+        return AyuBridgeImageFont(font: CTFontCreateWithFontDescriptor(descriptor, CGFloat(size), nil), size: size)
+    }
+
+    /// CoreText's normalized weight (-1...1) for a CSS weight: the values of `UIFont.Weight`.
+    static func weightTrait(_ weight: Int) -> Double {
+        switch weight {
+        case ..<150: return -0.8
+        case ..<250: return -0.6
+        case ..<350: return -0.4
+        case ..<450: return 0
+        case ..<550: return 0.23
+        case ..<650: return 0.3
+        case ..<750: return 0.4
+        case ..<850: return 0.56
+        default: return 0.62
+        }
+    }
+
     static func file(path: String, size: Double, index: Int, limit: Int) throws -> AyuBridgeImageFont {
         let data = try AyuBridgeImageArguments.file(path, limit: limit)
         guard let descriptors = CTFontManagerCreateFontDescriptorsFromData(data as CFData) as? [CTFontDescriptor], !descriptors.isEmpty else {

@@ -71,4 +71,48 @@ class StickersAlert(_l.Object):
         runtime.call(OPERATION, {"account": runtime.jclass("org.telegram.messenger.UserConfig").selectedAccount, "sticker_set": dict(self._set)})
 
 
-CLASSES = _l.register({_PACKAGE + "StickersAlert": StickersAlert})
+class RLottieNative(_l.Object):
+    """Android's wrapper of a native Lottie animation: the class and its public members exist, and none
+    renders anything here (there is no Lottie renderer behind the bridge), so every one of them refuses.
+
+    Instances come from the factories only. The static ``create``/``createWithJson``/``destroy`` and the
+    static ``getFrame(ptr, ...)`` are private on Android, where Chaquopy shows a plugin public and
+    protected members only: they are not members here either (``ANDROID_ABSENT_MEMBERS``).
+    """
+
+    def __init__(self, *args):
+        raise TypeError("RLottieNative has no public constructor")
+
+    @staticmethod
+    def createFromFile(*args):
+        raise _l.unsupported("RLottieNative.createFromFile: Lottie animations are not rendered")
+
+    @staticmethod
+    def createFromRawJson(*args):
+        raise _l.unsupported("RLottieNative.createFromRawJson: Lottie animations are not rendered")
+
+    @staticmethod
+    def getFramesCount(src, json):
+        raise _l.unsupported("RLottieNative.getFramesCount: Lottie animations are not read")
+
+    @staticmethod
+    def getDuration(src, json):
+        raise _l.unsupported("RLottieNative.getDuration: Lottie animations are not read")
+
+    def getFrame(self, frame, bitmap, clear):
+        raise _l.unsupported("RLottieNative.getFrame: Lottie animations are not rendered")
+
+    def getFrameCount(self):
+        raise _l.unsupported("RLottieNative.getFrameCount: Lottie animations are not read")
+
+    def getFps(self):
+        raise _l.unsupported("RLottieNative.getFps: Lottie animations are not read")
+
+    def isRecycled(self):
+        raise _l.unsupported("RLottieNative.isRecycled: Lottie animations are not rendered")
+
+    def recycle(self):
+        raise _l.unsupported("RLottieNative.recycle: Lottie animations are not rendered")
+
+
+CLASSES = _l.register({_PACKAGE + "StickersAlert": StickersAlert, _PACKAGE + "RLottieNative": RLottieNative})

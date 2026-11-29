@@ -9,6 +9,8 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
     /// `revoke` is Android's `forAll`. `dialogID` 0 is Android's `dialogId == 0`: `ids` are the account-wide
     /// ids of messages outside channels (private chats, basic groups, Saved Messages), whatever chat each is in.
     case deleteMessages(dialogID: Int64, ids: [Int32], revoke: Bool)
+    /// Android's `cacheOnly`: the stored messages leave this device only; nothing is sent.
+    case deleteMessagesLocally(dialogID: Int64, ids: [Int32])
     /// Marks the dialog's incoming messages up to the stored message `maxID` as read.
     case readDialog(dialogID: Int64, maxID: Int32)
     /// A boxed `Updates` to process as if the server had sent it.
@@ -41,6 +43,7 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
     public enum StickerKind: Int32, Sendable, CaseIterable { case stickers = 0, masks = 1, emoji = 5 }
 
     public static let deleteMessagesOperation = "telegram.action.delete_messages"
+    public static let deleteMessagesLocallyOperation = "telegram.action.delete_messages_local"
     public static let readDialogOperation = "telegram.action.read_dialog"
     public static let readAllDialogsOperation = "telegram.action.read_all_dialogs"
     public static let processUpdatesOperation = "telegram.action.process_updates"
@@ -52,7 +55,7 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
     public static let readReactionsOperation = "telegram.action.read_reactions"
     public static let readStoriesOperation = "telegram.action.read_stories"
 
-    public static let operations: Set<String> = [readReactionsOperation, readStoriesOperation,
+    public static let operations: Set<String> = [readReactionsOperation, readStoriesOperation, deleteMessagesLocallyOperation,
                                                  deleteMessagesOperation, readDialogOperation, readAllDialogsOperation,
                                                  processUpdatesOperation, storePeersOperation, loadFullPeerOperation,
                                                  addDialogsToFolderOperation, loadStickersOperation, setPlaylistOperation]
@@ -60,6 +63,7 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
     public var operation: String {
         switch self {
         case .deleteMessages: return Self.deleteMessagesOperation
+        case .deleteMessagesLocally: return Self.deleteMessagesLocallyOperation
         case .readDialog: return Self.readDialogOperation
         case .readAllDialogs: return Self.readAllDialogsOperation
         case .processUpdates: return Self.processUpdatesOperation
@@ -100,6 +104,14 @@ extension AyuPluginTelegramBridge {
             let ids = try values.map { Int32(try Self.integer($0, 1...Int64(Int32.max), "ids")) }
             guard Set(ids).count == ids.count else { throw Self.invalid("ids must not repeat a message id") }
             return .deleteMessages(dialogID: dialogID, ids: ids, revoke: try Self.bool(arguments["revoke"], "revoke"))
+        case AyuPluginTelegramAction.deleteMessagesLocallyOperation:
+            try Self.closed(arguments, required: ["account", "dialog_id", "ids"])
+            guard let values = arguments["ids"]?.array, (1...Self.actionMessageLimit).contains(values.count) else {
+                throw Self.invalid("ids must hold 1 to \(Self.actionMessageLimit) message ids")
+            }
+            let ids = try values.map { Int32(try Self.integer($0, 1...Int64(Int32.max), "ids")) }
+            guard Set(ids).count == ids.count else { throw Self.invalid("ids must not repeat a message id") }
+            return .deleteMessagesLocally(dialogID: try Self.dialogID(arguments["dialog_id"], "dialog_id"), ids: ids)
         case AyuPluginTelegramAction.readDialogOperation:
             try Self.closed(arguments, required: ["account", "dialog_id", "max_id"])
             return .readDialog(dialogID: try Self.dialogID(arguments["dialog_id"], "dialog_id"),

@@ -629,8 +629,7 @@ class HttpURLConnection(URLConnection):
         if self._response is not None:
             return self._response
         requests = _requests()
-        if self._url.getProtocol() != "https":
-            raise _io.IOException(f"Cleartext HTTP traffic to {self._url.getHost()} not permitted")
+        # Plain HTTP goes out too: Android's manifest sets ``usesCleartextTraffic="true"``.
         headers = {}
         for name, value in self._headers:
             headers[name] = headers[name] + ", " + value if name in headers else value

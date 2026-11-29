@@ -1114,6 +1114,9 @@ class Class(Object):
             if error.code != "UNSUPPORTED_API":
                 raise
             raise ClassNotFoundException(name) from error
+        if name.startswith("["):
+            # An array class is its name here: ``jclass`` of it is the array constructor, not a class object.
+            return Class._of(name)
         return target.getClass() if isinstance(target, type) and issubclass(target, Object) else Class._of(target)
 
     def _host_name(self):

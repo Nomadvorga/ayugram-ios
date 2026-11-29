@@ -662,6 +662,151 @@ class _AlertDialogBuilder(messenger._l.Object):
         return self._dialog
 
 
+def _platform_text(text):
+    """A dialog text of the platform builder: Android also takes a string resource id, which nothing resolves here."""
+    if type(unbox(text)) is int:
+        raise tl._unsupported("Android string resources are not provided: pass the text itself")
+    return text
+
+
+class PlatformAlertDialog(messenger._l.Object):
+    """``android.app.AlertDialog``: the platform's dialog over the host alert Telegram's ``AlertDialog`` shows.
+
+    What the two classes share works the same way: title, message, the three buttons, cancelling, the
+    dismiss, cancel and show listeners (they receive this object). The platform's own look, a theme
+    included, is not rendered. Members the host alert has no counterpart for (``getButton``,
+    ``getWindow``, ``getListView``, icons, a custom title, a view set after creation) are not defined.
+    A dialog comes from its ``Builder``.
+    """
+    __ayu_requires__ = ("ui.present",)
+    BUTTON_POSITIVE, BUTTON_NEGATIVE, BUTTON_NEUTRAL = -1, -2, -3
+
+    def __init__(self, *args):
+        raise tl._unsupported("android.app.AlertDialog comes from AlertDialog.Builder")
+
+    @classmethod
+    def _of(cls, context):
+        dialog = object.__new__(cls)
+        dialog._inner = AlertDialog(context, 0)
+        return dialog
+
+    def _listener(self, listener, method):
+        call = _dialog_listener(listener, method)
+        return None if call is None else lambda inner, *rest: call(self, *rest)
+
+    def getContext(self):
+        return self._inner.getContext()
+
+    def show(self):
+        self._inner.show()
+
+    def dismiss(self):
+        self._inner.dismiss()
+
+    def cancel(self):
+        self._inner.cancel()
+
+    def isShowing(self):
+        return self._inner.isShowing()
+
+    def setTitle(self, title):
+        self._inner.setTitle(_platform_text(title))
+
+    def setMessage(self, message):
+        self._inner.setMessage(_platform_text(message))
+
+    def setButton(self, whichButton, text, listener):
+        self._inner.setButton(whichButton, _platform_text(text), self._listener(listener, "onClick"))
+
+    def setCancelable(self, flag):
+        self._inner.setCancelable(flag)
+
+    def setCanceledOnTouchOutside(self, cancel):
+        self._inner.setCanceledOnTouchOutside(cancel)
+
+    def setOnDismissListener(self, listener):
+        self._inner.setOnDismissListener(self._listener(listener, "onDismiss"))
+
+    def setOnCancelListener(self, listener):
+        self._inner.setOnCancelListener(self._listener(listener, "onCancel"))
+
+    def setOnShowListener(self, listener):
+        self._inner.setOnShowListener(self._listener(listener, "onShow"))
+
+
+class _PlatformAlertDialogBuilder(messenger._l.Object):
+    """``android.app.AlertDialog.Builder``: ``Builder(Context[, int themeResId])``; a theme is accepted and not rendered."""
+    __ayu_requires__ = ("ui.present",)
+
+    def __init__(self, context, themeResId=0):
+        if type(unbox(themeResId)) is not int:
+            raise TypeError("AlertDialog.Builder takes (Context[, int themeResId])")
+        if unbox(themeResId):
+            _unrendered("the dialog theme")
+        self._dialog = PlatformAlertDialog._of(context)
+        self._presenter = self._dialog._inner._presenter
+
+    def getContext(self):
+        return self._dialog.getContext()
+
+    def setTitle(self, title):
+        self._presenter.set_title(_platform_text(title))
+        return self
+
+    def setMessage(self, message):
+        self._presenter.set_message(_platform_text(message))
+        return self
+
+    def setPositiveButton(self, text, listener):
+        self._dialog.setButton(-1, text, listener)
+        return self
+
+    def setNegativeButton(self, text, listener):
+        self._dialog.setButton(-2, text, listener)
+        return self
+
+    def setNeutralButton(self, text, listener):
+        self._dialog.setButton(-3, text, listener)
+        return self
+
+    def setItems(self, items, listener):
+        if type(unbox(items)) is int:
+            raise tl._unsupported("Android array resources are not provided: pass the items themselves")
+        click = self._dialog._listener(listener, "onClick")
+        self._presenter.set_items(items, None if click is None else lambda presenter, which: click(presenter, which))
+        return self
+
+    def setView(self, view):
+        if type(unbox(view)) is int:
+            raise tl._unsupported("Android layout resources are not provided: pass the view itself")
+        self._presenter.set_view(view, -2)
+        return self
+
+    def setCancelable(self, cancelable):
+        self._dialog.setCancelable(cancelable)
+        return self
+
+    def setOnCancelListener(self, listener):
+        self._dialog.setOnCancelListener(listener)
+        return self
+
+    def setOnDismissListener(self, listener):
+        self._dialog.setOnDismissListener(listener)
+        return self
+
+    @returns(PlatformAlertDialog)
+    def create(self):
+        return self._dialog
+
+    @returns(PlatformAlertDialog)
+    def show(self):
+        self._dialog.show()
+        return self._dialog
+
+
+PlatformAlertDialog.Builder = _PlatformAlertDialogBuilder
+
+
 class _OnButtonClickListener(messenger._l.Object):
     """``AlertDialog.OnButtonClickListener``: ``onClick(dialog, which)``."""
 
@@ -1550,7 +1695,25 @@ def _bulletin_make(*arguments):
     return _MadeBulletin(fragment, layout, duration)
 
 
-HOST_MEMBERS = {PACKAGE + "ActionBar.Theme": {"multAlpha": _mult_alpha},
+def _set_drawable_color(drawable, color):
+    """``Theme.setDrawableColor``: Android's own branches over what the drawable has.
+
+    A ``ShapeDrawable`` takes the colour in its paint; any other drawable a ``PorterDuffColorFilter`` of the
+    colour in ``MULTIPLY``, which a drawable without ``setColorFilter`` here refuses. Null changes nothing.
+    """
+    if drawable is None:
+        return
+    color = messenger._int(color, 32, "color")
+    name = getattr(drawable, "_class_name", None) if type(drawable).__name__ == "RemoteObject" else messenger._l.java_name(type(drawable))
+    if name == "android.graphics.drawable.ShapeDrawable":
+        drawable.getPaint().setColor(color)
+        return
+    runtime = _runtime()
+    mode = runtime.jclass("android.graphics.PorterDuff$Mode").MULTIPLY
+    drawable.setColorFilter(runtime.jclass("android.graphics.PorterDuffColorFilter")(color, mode))
+
+
+HOST_MEMBERS = {PACKAGE + "ActionBar.Theme": {"multAlpha": _mult_alpha, "setDrawableColor": _set_drawable_color},
                 PACKAGE + "Components.Bulletin": {"make": _bulletin_make, "DURATION_SHORT": 1500, "DURATION_LONG": 2750,
                                                   "DURATION_PROLONG": 5000},
                 "android.content.Context": {"presentFragment": _activity_present_fragment}}
@@ -1575,6 +1738,8 @@ CLASSES = {
     PACKAGE + "Components.voip.VoIPHelper": VoIPHelper,
     PACKAGE + "Components.Reactions.ReactionsLayoutInBubble": ReactionsLayoutInBubble,
     PACKAGE + "Components.Reactions.ReactionsLayoutInBubble$VisibleReaction": VisibleReaction,
+    "android.app.AlertDialog": PlatformAlertDialog,
+    "android.app.AlertDialog$Builder": _PlatformAlertDialogBuilder,
     "android.app.ProgressDialog": ProgressDialog,
     "android.widget.RadioButton": RadioButton,
     "android.widget.RadioGroup": RadioGroup,

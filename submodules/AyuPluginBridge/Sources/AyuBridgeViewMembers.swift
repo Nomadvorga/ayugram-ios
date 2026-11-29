@@ -26,6 +26,7 @@ enum AyuBridgeViewMembers {
         "setTextIsSelectable": [textView, button], "isTextSelectable": [textView, button],
         "setShadowLayer": [textView, button], "getShadowRadius": [textView, button], "getShadowDx": [textView, button], "getShadowDy": [textView, button], "getShadowColor": [textView, button],
         "setSelectAllOnFocus": [editText, boldCursorEditText], "setCursorVisible": [editText, boldCursorEditText], "isCursorVisible": [editText, boldCursorEditText],
+        "setImeOptions": [editText, boldCursorEditText],
         "setOnFocusChangeListener": [editText, boldCursorEditText],
         "setBackgroundTintList": [editText, boldCursorEditText],
         "setCursorColor": [boldCursorEditText], "getCursorColor": [boldCursorEditText], "setCursorSize": [boldCursorEditText],
@@ -116,6 +117,11 @@ enum AyuBridgeViewMembers {
                                      "m_shadow_color": .integer(Int64(Int32(truncatingIfNeeded: color)))])
         case "setSelectAllOnFocus":
             return Prepared(method: method, arguments: [.bool(try self.flag(args, method))])
+        case "setImeOptions":
+            guard let options = args[0].integer, Int32(exactly: options) != nil else {
+                throw AyuBridgeFailure("invalid_arguments", "Invalid IME options")
+            }
+            return Prepared(method: method, arguments: [.integer(options)])
         case "setCursorVisible":
             let visible = try self.flag(args, method)
             return Prepared(method: method, arguments: [.bool(visible)], fields: ["m_cursor_visible": .bool(visible)])
@@ -277,6 +283,22 @@ enum AyuBridgeViewMembers {
             members.layoutSelectableText(view)
         case "setSelectAllOnFocus":
             members.selectAllOnFocus = args[0].bool ?? false; members.observeEditing(view)
+        case "setImeOptions":
+            // The action (Android's `IME_MASK_ACTION`) names the return key; the flags (no fullscreen editor, no
+            // extract UI) describe Android's keyboard and have no counterpart.
+            let key: UIReturnKeyType
+            switch (args[0].integer ?? 0) & 0xFF {
+            case 2: key = .go
+            case 3: key = .search
+            case 4: key = .send
+            case 5: key = .next
+            case 6: key = .done
+            default: key = .default
+            }
+            view.textField?.returnKeyType = key
+            view.textView?.returnKeyType = key
+            view.textField?.reloadInputViews()
+            view.textView?.reloadInputViews()
         case "setCursorVisible":
             if let field = view.textField as? AyuBridgeBoldCursorField {
                 field.cursorVisible = args[0].bool != false

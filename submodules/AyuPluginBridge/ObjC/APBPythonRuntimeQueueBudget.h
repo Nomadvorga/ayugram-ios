@@ -13,6 +13,8 @@
 #define APB_QUEUE_MAXIMUM_RESULT_RETAINED_BYTES (7 * APB_QUEUE_MAXIMUM_RESULT_UTF8_BYTES + 512)
 // Coalesced worker-thread wake jobs: one per plugin, at most this many plugins.
 #define APB_QUEUE_MAXIMUM_WAKES ((size_t)32)
+// Callback deliveries nested in one another while their callers wait (`_ayu_host.deliver`).
+#define APB_QUEUE_MAXIMUM_NESTED_DELIVERIES ((size_t)8)
 // `_ayu_host.dispatch` request bytes: one 1 MiB TL value as base64 and its envelope.
 #define APB_DISPATCH_MAXIMUM_REQUEST_UTF8_BYTES ((size_t)1572864)
 

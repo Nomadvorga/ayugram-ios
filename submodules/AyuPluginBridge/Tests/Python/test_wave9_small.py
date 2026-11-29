@@ -9,6 +9,12 @@ import types
 import unittest
 from unittest.mock import patch
 
+import test_android_media_extractor as extractor_case
+import test_android_window as window_case
+import test_telegram_actions as actions_case
+import test_bottom_sheets as sheets_case
+import test_sdkport_ui as ui_case
+import test_threads_looper as looper_case
 import test_threads_model as model
 import test_telegram_host as telegram
 import test_wave9_notifications as notifications_case
@@ -1452,5 +1458,683 @@ class ChatStickersTests(FileImageTests):
                 os.unlink(path)
 
 
+# The field reader of chatemojistickers: plain access first, then the class chain by reflection, then nothing.
+PACK_IMPORTS = ("from client_utils import send_request\nfrom java.lang import Long\nfrom java.util import ArrayList\n"
+                "from org.telegram.tgnet import TLRPC\n")
+PACK_BODY = """
+    @staticmethod
+    def field(obj, name, default=None):
+        if obj is None:
+            return default
+        try:
+            value = getattr(obj, name)
+            return default if value is None else value
+        except Exception:
+            pass
+        try:
+            clazz = obj.getClass()
+            while clazz is not None:
+                try:
+                    found = clazz.getDeclaredField(name)
+                    found.setAccessible(True)
+                    value = found.get(obj)
+                    return default if value is None else value
+                except Exception:
+                    try:
+                        clazz = clazz.getSuperclass()
+                    except Exception:
+                        clazz = None
+        except Exception:
+            pass
+        return default
+
+    @staticmethod
+    def constructor(obj):
+        try:
+            value = int(obj.getConstructor())
+        except Exception:
+            try:
+                found = obj.getClass().getDeclaredField("constructor")
+                found.setAccessible(True)
+                value = int(found.get(None))
+            except Exception:
+                value = 0
+        return value - 4294967296 if value >= 2147483648 else value
+
+    @staticmethod
+    def declared(obj):
+        result, clazz = [], obj.getClass()
+        while clazz is not None:
+            try:
+                fields = clazz.getDeclaredFields()
+                for i in range(len(fields)):
+                    try:
+                        fields[i].setAccessible(True)
+                        result.append((str(fields[i].getName()), str(fields[i].getType().getName())))
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            try:
+                clazz = clazz.getSuperclass()
+            except Exception:
+                clazz = None
+        return result
+"""
+
+
+class PackCopyFlowTests(telegram.TelegramCase):
+    """The requests and readers of a pack copier (chatemojistickers), without a network: what is sent and what is read."""
+
+    def test_fields_are_read_by_name_and_the_reflection_fallback_finds_no_more(self):
+        scope = self.load(body=PACK_BODY, imports=PACK_IMPORTS)
+        module = scope.module
+        field, R = module.Plugin.field, module.TLRPC
+        with bridge.runtime.context(scope):
+            message = R.TL_message()
+            message.id, message.message = 7, "hi"
+            entity = R.TL_messageEntityCustomEmoji()
+            entity.document_id, entity.offset, entity.length = 5001, 0, 2
+            message.entities.add(entity)
+            self.assertEqual((field(message, "id"), field(message, "message"), field(message, "entities").size()), (7, "hi", 1))
+            # A name the class lacks: the chain is walked to its end and the default comes back, as on Android.
+            self.assertEqual((field(message, "messageOwner", "none"), field(entity, "documentId", 0)), ("none", 0))
+            self.assertEqual(field(entity, "document_id"), 5001)
+            self.assertEqual(module.Plugin.constructor(entity), -925956616)
+            # The last resort (every declared field by its type) finds nothing here: a modelled field has no
+            # known type (``Field.getType`` is refused), so only the names above are read.
+            self.assertEqual(module.Plugin.declared(entity), [])
+            self.assertIn("document_id", [item.getName() for item in entity.getClass().getDeclaredFields()])
+
+    def blockers(self, body):
+        report = json.loads(bridge.preflight_plugin_json(telegram.harness.source("sample", body, PACK_IMPORTS)))
+        return report["blockers"]
+
+    def test_a_member_android_lacks_blocks_nothing_where_its_failure_is_absorbed(self):
+        item = ("    def _item(self, keywords):\n        item = TLRPC.TL_inputStickerSetItem()\n"
+                "        item.keywords = keywords\n        return item\n")
+        absorbed = item + ("    def copy(self):\n        try:\n            return self._item('a')\n"
+                           "        except Exception:\n            return None\n")
+        self.assertEqual(self.blockers(absorbed), [])
+        # The same write reached without a handler, by a second call or by the function being handed on, fails on Android.
+        for extra in ("    def other(self):\n        return self._item('b')\n",
+                      "    def other(self):\n        return self._item\n",
+                      "    def other(self):\n        return getattr(self, '_item')('c')\n"):
+            found = self.blockers(absorbed + extra)
+            self.assertEqual(len(found), 1, extra)
+            self.assertEqual(found[0], {"code": "MEMBER", "detail": "org.telegram.tgnet.TLRPC$TL_inputStickerSetItem.keywords (write)"})
+        # A public method may be called by the SDK itself.
+        public = absorbed.replace("_item", "item_of")
+        self.assertEqual(len(self.blockers(public)), 1)
+        # A field the class has is written as before, and one neither has stays a blocker even when absorbed.
+        self.assertEqual(self.blockers(absorbed.replace("item.keywords = keywords", "item.emoji = keywords")), [])
+        self.assertEqual(len(self.blockers(absorbed.replace("item.keywords", "item.captions"))), 1)
+
+    def test_the_builder_has_no_set_cancelable_as_on_android(self):
+        imports = "from org.telegram.ui.ActionBar import AlertDialog\n"
+        bare = ("    def show(self, context):\n        builder = AlertDialog.Builder(context)\n"
+                "        builder.setCancelable(False)\n        return builder.show()\n")
+        guarded = bare.replace("        builder.setCancelable(False)\n",
+                               "        try:\n            builder.setCancelable(False)\n        except Exception:\n            pass\n")
+        report = lambda body: json.loads(bridge.preflight_plugin_json(telegram.harness.source("sample", body, imports)))["blockers"]
+        self.assertEqual(report(guarded), [])
+        self.assertEqual(report(bare), [{"code": "MEMBER", "detail": "org.telegram.ui.ActionBar.AlertDialog$Builder.setCancelable"}])
+        from _ayu_javalib import telegram_ui
+        self.assertFalse(hasattr(telegram_ui._AlertDialogBuilder, "setCancelable"))
+        self.assertTrue(hasattr(telegram_ui.AlertDialog, "setCancelable"))
+
+    def test_set_drawable_color_follows_androids_branches(self):
+        from _ayu_javalib import telegram_ui
+        seen = []
+
+        class RemoteObject:
+            def __init__(self, name):
+                self._class_name = name
+
+            def getPaint(self):
+                return types.SimpleNamespace(setColor=lambda color: seen.append(("paint", color)))
+
+            def setColorFilter(self, value):
+                seen.append(("filter", value))
+
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            self.assertIsNone(telegram_ui._set_drawable_color(None, -1))
+            telegram_ui._set_drawable_color(RemoteObject("android.graphics.drawable.ShapeDrawable"), -65536)
+            self.assertEqual(seen, [("paint", -65536)])
+            with self.assertRaises(TypeError):
+                telegram_ui._set_drawable_color(RemoteObject("android.graphics.drawable.ShapeDrawable"), "red")
+            # Any other drawable takes a MULTIPLY colour filter; this host declares no PorterDuff classes, so it is refused.
+            with self.assertRaises(bridge.UnsupportedAPI):
+                telegram_ui._set_drawable_color(RemoteObject("android.graphics.drawable.GradientDrawable"), -65536)
+            self.assertEqual(len(seen), 1)
+        self.assertIs(telegram_ui.HOST_MEMBERS["org.telegram.ui.ActionBar.Theme"]["setDrawableColor"], telegram_ui._set_drawable_color)
+
+    def test_the_copy_requests_are_sent_and_a_keyword_is_refused_as_on_android(self):
+        scope = self.load(body=PACK_BODY, imports=PACK_IMPORTS)
+        module = scope.module
+        field, R = module.Plugin.field, module.TLRPC
+        self.host.results["telegram.request"] = 11
+        seen = []
+        with bridge.runtime.context(scope):
+            documents = R.TL_messages_getCustomEmojiDocuments()
+            ids = field(documents, "document_id")
+            ids.clear()
+            ids.add(module.Long.valueOf(5001))
+            self.assertEqual(module.send_request(documents, lambda response, error: seen.append((response, error))), 11)
+            source = R.TL_messages_getStickerSet()
+            source.stickerset = R.TL_inputStickerSetID()
+            source.stickerset.id, source.stickerset.access_hash, source.hash = 900, 901, 0
+            module.send_request(source, lambda response, error: seen.append((response, error)))
+            document = R.TL_inputDocument()
+            document.id, document.access_hash, document.file_reference = 5001, 6, b"r"
+            item = R.TL_inputStickerSetItem()
+            item.document, item.emoji = document, "\U0001F642"
+            # exteraGram's class has no such field: Chaquopy raises AttributeError and the plugin skips the document.
+            with self.assertRaises(AttributeError):
+                item.keywords = "smile,happy"
+            create = R.TL_stickers_createStickerSet()
+            create.user_id, create.title, create.short_name, create.emojis = R.TL_inputUserSelf(), "Copy", "copy_1", True
+            try:
+                create.text_color = False
+            except AttributeError:
+                pass
+            create.flags = 32
+            create.stickers = module.ArrayList()
+            create.stickers.add(item)
+            module.send_request(create, lambda response, error: seen.append((response, error)))
+            add = R.TL_stickers_addStickerToSet()
+            add.stickerset, add.sticker = source.stickerset, item
+            module.send_request(add, lambda response, error: seen.append((response, error)))
+            suggest = R.TL_stickers_suggestShortName()
+            suggest.title = "Copy"
+            module.send_request(suggest, lambda response, error: seen.append((response, error)))
+            mine = R.TL_messages_getMyStickers()
+            mine.offset_id, mine.limit = 0, 100
+            module.send_request(mine, lambda response, error: seen.append((response, error)))
+        sent = [arguments for name, arguments in self.host.calls if name == "telegram.request"]
+        self.assertEqual(len(sent), 6)
+        # The answer of createStickerSet: the new set's id is read from the response by name.
+        created = R.TL_messages_stickerSet()
+        created.set = R.TL_stickerSet()
+        created.set.id, created.set.access_hash, created.set.title, created.set.short_name = 77, 78, "Copy", "copy_1"
+        self.fire(scope, sent[2]["callback"], created.to_bridge(), None)
+        response, error = seen[0]
+        with bridge.runtime.context(scope):
+            self.assertEqual((field(field(response, "set"), "id"), field(response, "keywords", "none") is not None, error), (77, True, None))
+        failure = R.TL_error()
+        failure.code, failure.text = 400, "PACK_SHORT_NAME_OCCUPIED"
+        self.fire(scope, sent[3]["callback"], None, failure.to_bridge())
+        with bridge.runtime.context(scope):
+            self.assertEqual(field(seen[1][1], "text"), "PACK_SHORT_NAME_OCCUPIED")
+
+
+class StorageQueueTests(looper_case.SeamCase):
+    """``MessagesStorage.getStorageQueue()``: runnables in order on the plugin queue, apart from the named queues."""
+
+    def test_the_storage_queue_runs_posted_runnables_in_order_and_keeps_its_own_pending_list(self):
+        from _ayu_javalib import telegram_messenger
+        scope = self.load('''
+    def on_plugin_load(self):
+        self.ran = []
+
+    def post(self, storage, plugins):
+        storage.postRunnable(lambda: self.ran.append("first"))
+        storage.postRunnable(lambda: self.ran.append("second"))
+        plugins.postRunnable(lambda: self.ran.append("plugins"), 50)
+        storage.postRunnable(self.late, 700)
+        storage.cleanupQueue()
+        storage.postRunnable(lambda: self.ran.append("third"))
+
+    def late(self):
+        self.ran.append("late")
+''')
+        plugin = scope.instance
+        storage = self.enter(scope, lambda: telegram_messenger.MessagesStorage.getInstance(0).getStorageQueue())
+        self.assertIsInstance(storage, jc.DispatchQueue)
+        self.assertIs(storage, self.enter(scope, lambda: telegram_messenger.MessagesStorage.getInstance(1).getStorageQueue()))
+        self.assertEqual((storage.getName(), storage.isAlive()), ("storageQueue", True))
+        self.assertNotIn("storageQueue", jc.QUEUE_NAMES)
+        self.enter(scope, plugin.post, storage, jc.named_queue("pluginsQueue"))
+        # cleanupQueue removed the storage queue's pending runnables and left the plugin queue's own.
+        self.assertEqual(sorted(self.delays("pluginsQueue")), [0, 50])
+        self.host.run_due()
+        self.assertEqual(plugin.ran, ["third", "plugins"])
+        for call in (storage.start, storage.recycle):
+            with self.assertRaises(bridge.UnsupportedAPI):
+                call()
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+# A picker that minimizes its sheet while a chat is looked at and brings it back, as its plugin writes it.
+MINIMIZE = '''
+from org.telegram.ui.ActionBar import BottomSheet
+from ui.alert import AlertDialogBuilder
+
+
+class Picker:
+    def _show_sheet(self, root):
+        try:
+            b = BottomSheet.Builder(self.ctx, True)
+            b.setCustomView(root)
+            sheet = b.create()
+            sheet.show()
+            self._sheet = sheet
+            return
+        except Exception:
+            pass
+        b = AlertDialogBuilder(self.ctx, AlertDialogBuilder.ALERT_TYPE_MESSAGE)
+        b.show()
+        self._sheet = b
+
+    def _minimize(self):
+        self._sheet.hide()
+
+    def restore(self):
+        target = self._sheet.get_dialog() if isinstance(self._sheet, AlertDialogBuilder) else self._sheet
+        target.show()
+        target.getWindow().getDecorView().setVisibility(0)
+'''
+
+
+class SheetMinimizeTests(sheets_case.Case):
+    """``Dialog.hide()`` on a sheet, ``show()`` again and the visibility of the sheet's own decor view."""
+
+    def test_a_hidden_sheet_leaves_the_screen_unheard_and_show_presents_it_again(self):
+        scope = self.load()
+        events = []
+        with bridge.runtime.context(scope):
+            sheet = bridge.runtime.jclass(sheets_case.SHEET).Builder(None, True).setCustomView(self.view()).create()
+            sheet.setOnDismissListener(lambda dialog: events.append("dismiss"))
+            sheet.setOnHideListener(lambda dialog: events.append("hide"))
+            sheet.hide()  # not on screen yet: nothing to hide, as on Android before the decor exists
+            sheet.show()
+            decor = sheet.getWindow().getDecorView()
+            self.assertIs(sheet.getWindow().getDecorView(), decor)
+            self.assertEqual((sheet.isShowing(), decor.getVisibility()), (True, 0))
+            sheet.hide()
+            sheet.hide()
+            # AOSP ``Dialog.isShowing()``: the decor view is visible.
+            self.assertEqual((sheet.isShowing(), sheet.isDismissed(), decor.getVisibility()), (False, False, 8))
+        self.assertEqual(len(self.host.dismissed), 1)
+        ui_case.invoke("sample", self.host.sheets()[0]["on_dismiss"])
+        self.assertEqual(events, [], "The host's report of a hidden sheet reaches no listener")
+        with bridge.runtime.context(scope):
+            sheet.show()
+            decor.setVisibility(0)
+            self.assertEqual((sheet.isShowing(), decor.getVisibility()), (True, 0))
+            self.assertEqual(self.host.sheets()[1]["view"], self.host.sheets()[0]["view"], "The same content comes back")
+            decor.setVisibility(8)
+            self.assertEqual((sheet.isShowing(), len(self.host.dismissed)), (False, 2))
+            decor.setVisibility(0)
+            self.assertTrue(sheet.isShowing())
+            with self.assertRaises(TypeError):
+                decor.setVisibility(3)
+            for name in ("setBackgroundColor", "addView", "setAlpha"):
+                with self.assertRaises(AttributeError):
+                    getattr(decor, name)
+            with self.assertRaises(AttributeError):
+                sheet.getWindow().setSoftInputMode
+        self.assertEqual(len(self.host.sheets()), 3)
+
+    def test_dismissing_a_hidden_sheet_tells_the_listeners_without_the_host(self):
+        scope = self.load()
+        events, posted = [], []
+        with bridge.runtime.context(scope):
+            sheet = bridge.runtime.jclass(sheets_case.SHEET)(None, True)
+            sheet.setCustomView(self.view())
+            sheet.setOnDismissListener(lambda dialog: events.append("dismiss"))
+            sheet.setOnHideListener(lambda dialog: events.append("hide"))
+            sheet.show()
+            sheet.hide()
+            with patch("android_utils.run_on_ui_thread", lambda function, delay=0: posted.append(function)):
+                sheet.dismiss()
+                sheet.dismiss()
+            # The dismiss listener is posted, as Android sends its dismiss message.
+            self.assertEqual((events, len(posted), sheet.isDismissed(), sheet.isShowing()), (["hide"], 1, True, False))
+            posted[0]()
+            self.assertEqual(events, ["hide", "dismiss"])
+        self.assertEqual(len(self.host.dismissed), 1, "Only hide() reached the host")
+
+    def test_preflight_tells_a_sheets_decor_view_from_the_applications(self):
+        import ast
+        from _ayu_javalib import android_window
+        uses = lambda source: android_window.static_window_uses(ast.parse(source))
+        self.assertEqual(uses(MINIMIZE), [])
+        # The same call on the application's window stays closed, and a sheet's window has no other member.
+        self.assertEqual(uses("activity.getWindow().getDecorView().setVisibility(8)"),
+                         ["getDecorView()", "getDecorView().setVisibility", "getWindow()"])
+        self.assertEqual(uses(MINIMIZE + "        target.getWindow().setSoftInputMode(16)\n"
+                              "        target.getWindow().getDecorView().setAlpha(0.5)\n"),
+                         ["BottomSheet.getWindow().getDecorView().setAlpha", "BottomSheet.getWindow().setSoftInputMode"])
+        # A name that also holds the activity's window is checked as the application's.
+        mixed = MINIMIZE + "        window = target.getWindow()\n        window = self.ctx.getWindow()\n        window.getDecorView().setVisibility(0)\n"
+        self.assertIn("getDecorView().setVisibility", uses(mixed))
+
+
+class ContentParentTests(window_case.Case):
+    """``Activity.findViewById(android.R.id.content)``: where a plugin puts a floating view over the application."""
+
+    def test_the_content_parent_is_the_decor_view_a_plugin_may_add_to_and_no_other_id_is_found(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            context = self.context()
+            content = context.findViewById(0x01020002)
+            self.assertIs(content, context.getWindow().getDecorView())
+            self.assertIs(context.findViewById(bridge.runtime.jclass("android.R$id").content), content)
+            pill = self.view()
+            content.addView(pill, bridge.runtime.jclass(window_case.PARAMS)(-2, 42, 81))
+            content.removeView(pill)
+            for refused in (lambda: context.findViewById(0x7F0A0001), lambda: context.findViewById(0)):
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    refused()
+            with self.assertRaises(AttributeError):
+                content.getChildAt
+
+
+LOCAL_DELETE = "telegram.action.delete_messages_local"
+
+
+class LocalDeleteHost(actions_case.ActionHost):
+    def perform(self, request):
+        if request["operation"] == LOCAL_DELETE:
+            self.calls.append((request["operation"], request["arguments"]))
+            return None
+        return super().perform(request)
+
+
+class LocalDeleteTests(actions_case.ActionCase):
+    """``deleteMessages(..., cacheOnly=True)``: the stored messages leave this device and nothing is sent."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = LocalDeleteHost(actions_case.base.OPERATIONS + actions_case.ACTIONS + [LOCAL_DELETE])
+        actions_case.sys.modules["_ayu_host"].dispatch = self.host.dispatch
+
+    def test_a_cache_only_deletion_is_local_and_takes_cloud_ids_of_one_dialog(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            controller = actions_case.messenger.MessagesController.getInstance(2)
+            # The call of a cleaner after its own messages.deleteMessages: (ids, null, null, dialog, topic, forAll, mode, cacheOnly).
+            controller.deleteMessages([7, 9, 7], None, None, -55, 0, True, 0, True)
+            controller.deleteMessages([6], None, None, 42, False, 0, True, 0, None, 0)
+            controller.deleteMessages(list(range(1, 151)), None, None, 42, 0, False, 0, True)
+            self.assertEqual(self.host.named(LOCAL_DELETE)[:2], [{"account": 2, "dialog_id": -55, "ids": [7, 9]},
+                                                               {"account": 2, "dialog_id": 42, "ids": [6]}])
+            self.assertEqual([len(call["ids"]) for call in self.host.named(LOCAL_DELETE)[2:]], [100, 50])
+            self.assertEqual(self.host.named("telegram.action.delete_messages"), [], "Nothing is sent to the server")
+            controller.deleteMessages([], None, None, 42, 0, True, 0, True)
+            for arguments in (([1], None, None, 0, 0, True, 0, True), ([-3], None, None, 42, 0, True, 0, True),
+                              ([1], None, None, 42, 0, True, 1, True)):
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    controller.deleteMessages(*arguments)
+            self.assertEqual(len(self.host.named(LOCAL_DELETE)), 4)
+
+    def test_a_host_without_the_local_action_refuses_cache_only(self):
+        self.host = actions_case.ActionHost(actions_case.base.OPERATIONS + actions_case.ACTIONS)
+        actions_case.sys.modules["_ayu_host"].dispatch = self.host.dispatch
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            with self.assertRaises(bridge.UnsupportedAPI):
+                actions_case.messenger.MessagesController.getInstance(2).deleteMessages([1], None, None, 42, 0, True, 0, True)
+        self.assertEqual(self.host.calls, [])
+
+
+class VideoFrameTests(extractor_case.ExtractorCase):
+    """``MediaMetadataRetriever.getFrameAtTime`` / ``getScaledFrameAtTime``: the host's frame of a movie as a Bitmap."""
+
+    def setUp(self):
+        super().setUp()
+        self.host.capabilities["operations"] += ["media.frame"]
+        self.frames, self.found = [], True
+        perform = self.host.perform
+
+        def answering(request):
+            if request["operation"] != "media.frame":
+                return perform(request)
+            arguments = dict(request["arguments"])
+            output = arguments.pop("output")
+            self.frames.append(arguments)
+            self.assertEqual(os.path.getsize(output), 0, "The SDK hands over an empty file")
+            if self.found:
+                with open(output, "wb") as stream:
+                    stream.write(b"png")
+            return {"found": self.found}
+        self.host.perform = answering
+
+    def test_frames_are_asked_with_androids_defaults_and_null_is_answered_where_android_has_none(self):
+        from _ayu_javalib import android_bitmap, android_media as media
+        scope = self.load()
+        path = self.file("clip.mp4", extractor_case.movie())
+        decoded = []
+
+        def decode(output, options=None):
+            with open(output, "rb") as stream:
+                decoded.append((output, stream.read()))
+            return "bitmap"
+        with bridge.runtime.context(scope), patch.object(android_bitmap.BitmapFactory, "decodeFile", staticmethod(decode)):
+            retriever = media.MediaMetadataRetriever()
+            self.assertIsNone(retriever.getFrameAtTime(0), "No data source: null, as on Android")
+            retriever.setDataSource(path)
+            R = media.MediaMetadataRetriever
+            self.assertEqual([retriever.getFrameAtTime(), retriever.getFrameAtTime(0), retriever.getFrameAtTime(1_500_000, R.OPTION_CLOSEST),
+                              retriever.getScaledFrameAtTime(-1, R.OPTION_CLOSEST_SYNC, 320, 240)], ["bitmap"] * 4)
+            self.assertEqual(self.frames, [{"path": path, "time_us": -1, "option": 2}, {"path": path, "time_us": 0, "option": 2},
+                                           {"path": path, "time_us": 1_500_000, "option": 3},
+                                           {"path": path, "time_us": -1, "option": 2, "width": 320, "height": 240}])
+            self.assertEqual([data for _, data in decoded], [b"png"] * 4)
+            self.assertFalse(any(os.path.exists(output) for output, _ in decoded), "The frame file is removed")
+            for refused, message in ((lambda: retriever.getFrameAtTime(0, 4), "Unsupported option: 4"),
+                                     (lambda: retriever.getScaledFrameAtTime(0, 2, 0, 5), "Invalid width: 0"),
+                                     (lambda: retriever.getScaledFrameAtTime(0, 2, 5, -1), "Invalid height: -1")):
+                with self.assertRaisesRegex(media.IllegalArgumentException, message):
+                    refused()
+            self.found = False
+            self.assertIsNone(retriever.getFrameAtTime(0))
+            # A movie without a video track, and a released retriever.
+            self.tracks = [extractor_case.AUDIO]
+            sound = media.MediaMetadataRetriever()
+            sound.setDataSource(path)
+            asked = len(self.frames)
+            self.assertIsNone(sound.getFrameAtTime(0))
+            self.assertEqual(len(self.frames), asked)
+            retriever.release()
+            with self.assertRaises(media.IllegalStateException):
+                retriever.getFrameAtTime(0)
+
+
+class PhotoSizeTests(HostCase):
+    def test_the_photo_side_is_androids_and_doubles_in_high_quality(self):
+        from pymembers_fixtures import UTILITIES
+        self.declare(UTILITIES, {}, entry(static_methods=["dp"]))
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            utilities = bridge.runtime.jclass(UTILITIES)
+            self.assertEqual([utilities.getPhotoSize(), utilities.getPhotoSize(False), utilities.getPhotoSize(True)], [1280, 1280, 2560])
+            for refused in (lambda: utilities.getPhotoSize(1), lambda: utilities.getPhotoSize(True, True)):
+                with self.assertRaises(TypeError):
+                    refused()
+
+
+
+class DeadAfterAbsentTests(telegram.TelegramCase):
+    """What follows a call of a member Android lacks never runs there: it blocks nothing when a handler absorbs the raise."""
+
+    IMPORTS = "from org.telegram.ui.Components import RLottieNative\n"
+
+    def blockers(self, body):
+        return json.loads(bridge.preflight_plugin_json(telegram.harness.source("sample", body, self.IMPORTS)))["blockers"]
+
+    def test_code_behind_a_private_factory_is_dead_and_the_public_members_still_block(self):
+        frame = {"code": "MEMBER", "detail": "org.telegram.ui.Components.RLottieNative.getFrame"}
+        shape = ("    def frame(self, path, bitmap):\n"
+                 "        try:\n            ptr = RLottieNative.create(path, None, 512, 512, None, False, None, False, 0)\n"
+                 "        except Exception:\n            return None\n"
+                 "        if not ptr:\n            return None\n"
+                 "        try:\n            return RLottieNative.getFrame(ptr, 0, bitmap, True)\n"
+                 "        finally:\n            try:\n                RLottieNative.destroy(ptr)\n            except Exception:\n                pass\n")
+        self.assertEqual(self.blockers(shape), [])
+        # Straight after the call, in the handler's own block.
+        self.assertEqual(self.blockers(
+            "    def frame(self, path, bitmap):\n        try:\n            ptr = RLottieNative.create(path)\n"
+            "            return RLottieNative.getFrame(ptr, 0, bitmap, True)\n        except Exception:\n            return None\n"), [])
+        # A handler that goes on lets the later call run with whatever it left.
+        self.assertEqual(self.blockers(shape.replace("        except Exception:\n            return None\n        if not ptr",
+                                                     "        except Exception:\n            ptr = 1\n        if not ptr")), [frame])
+        # A branch around the absent call, and a call that comes first.
+        self.assertEqual(self.blockers(
+            "    def frame(self, path, bitmap):\n        try:\n            if path:\n                ptr = RLottieNative.create(path)\n"
+            "            return RLottieNative.getFrame(path, 0, bitmap, True)\n        except Exception:\n            return None\n"), [frame])
+        self.assertEqual(self.blockers(
+            "    def frame(self, path, bitmap):\n        try:\n            got = RLottieNative.getFrame(path, 0, bitmap, True)\n"
+            "            RLottieNative.destroy(path)\n            return got\n        except Exception:\n            return None\n"), [frame])
+        # Unabsorbed, the absent call is itself the blocker and hides nothing.
+        self.assertEqual(sorted(item["detail"] for item in self.blockers(
+            "    def frame(self, path, bitmap):\n        ptr = RLottieNative.create(path)\n"
+            "        return RLottieNative.getFrame(ptr, 0, bitmap, True)\n")),
+            ["org.telegram.ui.Components.RLottieNative.create", "org.telegram.ui.Components.RLottieNative.getFrame"])
+        # The public factory exists on Android, so what follows it runs there: both stay blockers.
+        self.assertEqual(sorted(item["detail"] for item in self.blockers(
+            "    def frame(self, path, bitmap):\n        try:\n            lottie = RLottieNative.createFromFile(path)\n"
+            "            return RLottieNative.getFrame(lottie, 0, bitmap, True)\n        except Exception:\n            return None\n")),
+            ["org.telegram.ui.Components.RLottieNative.createFromFile", "org.telegram.ui.Components.RLottieNative.getFrame"])
+
+    def test_the_class_has_androids_public_surface_and_serves_none_of_it(self):
+        from _ayu_javalib import telegram_stickers
+        lottie = telegram_stickers.RLottieNative
+        for name in ("createFromFile", "createFromRawJson", "getFramesCount", "getDuration", "getFrame", "getFrameCount", "getFps",
+                     "isRecycled", "recycle"):
+            self.assertTrue(callable(getattr(lottie, name)), name)
+        for name in ("create", "createWithJson", "destroy", "nCreate", "nGetFrame"):
+            self.assertFalse(hasattr(lottie, name), name)
+        with self.assertRaises(bridge.UnsupportedAPI):
+            lottie.createFromFile("/tmp/sticker.tgs")
+        with self.assertRaises(TypeError):
+            lottie(1, [0, 0, 0])
+
+
+import test_pil_pixels as pixels_case
+
+
+class _PaletteHost(pixels_case.Host):
+    """The pixel host with the value-moving operations a palette image is made of."""
+
+    def call(self, operation, arguments):
+        if operation == "image.point":
+            self.calls.append((operation, arguments))
+            mode, width, height, data = self.images[arguments["image"]]
+            bands, table = pixels_case.BANDS[mode], arguments["table"]
+            return self.store(mode, width, height, bytes(table[(index % bands) * 256 + value] for index, value in enumerate(data)))
+        if operation == "image.merge":
+            self.calls.append((operation, arguments))
+            planes = [self.images[ident] for ident in arguments["bands"]]
+            return self.store(arguments["mode"], planes[0][1], planes[0][2], bytes(value for pixel in zip(*(plane[3] for plane in planes)) for value in pixel))
+        if operation == "image.paste" and "mask" in arguments:
+            self.calls.append((operation, arguments))
+            mode, width, _, data = self.images[arguments["image"]]
+            _, source_width, source_height, source = self.images[arguments["source"]]
+            mask = self.images[arguments["mask"]][3]
+            assert mode == "L" and arguments["box"] == [0, 0] and source_width == width
+            for index in range(source_width * source_height):
+                if mask[index] == 255:
+                    data[index] = source[index]
+            return None
+        if operation == "image.encode" and "images" in arguments:
+            self.calls.append((operation, arguments))
+            self.written = [(self.images[ident][0], bytes(self.images[ident][3])) for ident in arguments["images"]]
+            return {"bytes": 1}
+        return super().call(operation, arguments)
+
+
+class PaletteImageTests(pixels_case.HostCase):
+    def setUp(self):
+        super().setUp()
+        self.host = _PaletteHost()
+        from PIL import Image
+        self.Image = Image
+
+    def picture(self, colors, width=4):
+        image = self.Image.new("RGB", (width, len(colors) // width), (0, 0, 0))
+        image.putdata(colors)
+        return image
+
+    def test_quantize_makes_a_palette_image_whose_colors_convert_back(self):
+        Image = self.Image
+        self.assertEqual((Image.FASTOCTREE, Image.Quantize.MEDIANCUT, Image.Dither.NONE, Image.NONE, Image.Dither.FLOYDSTEINBERG), (2, 0, 0, 0, 3))
+        colors = [(255, 0, 0)] * 6 + [(0, 255, 0)] * 5 + [(0, 0, 255)] * 4 + [(250, 250, 250)]
+        paletted = self.picture(colors).quantize(colors=255, method=Image.FASTOCTREE, dither=Image.Dither.NONE)
+        self.assertEqual((paletted.mode, paletted.size, paletted.getbands()), ("P", (4, 4), ("P",)))
+        palette = paletted.getpalette()
+        self.assertEqual(sorted(tuple(palette[start:start + 3]) for start in range(0, len(palette), 3)), sorted(set(colors)))
+        self.assertEqual(list(paletted.convert("RGB").getdata()), colors)
+        self.assertEqual(paletted.copy().getpalette(), palette)
+        # Fewer colors than the picture has: every pixel takes the mean of its box.
+        two = self.picture(colors).quantize(2)
+        self.assertEqual(len(two.getpalette()), 6)
+        self.assertEqual(len(set(two.convert("RGB").getdata())), 2)
+        for refused in (lambda: self.picture(colors).quantize(0), lambda: self.picture(colors).quantize(257)):
+            with self.assertRaises(ValueError):
+                refused()
+        for refused in (lambda: self.picture(colors).quantize(8, kmeans=2), lambda: Image.new("RGBA", (2, 2)).quantize(8),
+                        lambda: paletted.resize((2, 2)), lambda: paletted.getcolors(), lambda: paletted.convert("LA"),
+                        lambda: paletted.paste(self.picture(colors)), lambda: Image.new("P", (2, 2), (1, 2, 3))):
+            with self.assertRaises(bridge.UnsupportedAPI):
+                refused()
+
+    def test_a_shared_palette_takes_the_nearest_entry_as_pillow_finds_it(self):
+        Image = self.Image
+        base = Image.new("L", (1, 1), 0)
+        base.putpalette([0, 0, 0, 100, 100, 100, 103, 100, 100, 255, 255, 255])
+        self.assertEqual(base.mode, "P")
+        picture = self.picture([(3, 3, 3), (101, 101, 101), (103, 100, 100), (104, 100, 100), (200, 200, 200), (90, 90, 90), (255, 255, 255), (0, 0, 0)])
+        mapped = picture.quantize(palette=base, dither=Image.Dither.NONE)
+        # Colors are looked up by six bits a channel: 101 and 103 are 100, where the lower index wins; 104 is nearer 103.
+        self.assertEqual(list(mapped.getdata()), [0, 1, 1, 2, 3, 1, 3, 0])
+        self.assertEqual(mapped.getpalette(), base.getpalette())
+        asked = self.host.count("image.pixels.get")
+        self.assertEqual(list(picture.quantize(palette=base, dither=0).getdata()), [0, 1, 1, 2, 3, 1, 3, 0])
+        self.assertEqual(self.host.count("image.pixels.get"), asked + 2)
+        with self.assertRaises(bridge.UnsupportedAPI):
+            picture.quantize(palette=base)  # Pillow's default dithers
+        with self.assertRaises(ValueError):
+            picture.quantize(palette=picture)
+        with self.assertRaises(ValueError):
+            Image.new("RGBA", (1, 1)).quantize(palette=base, dither=0)
+
+    def test_clear_palette_frames_are_saved_as_an_animation_that_clears_between_frames(self):
+        Image = self.Image
+        colors = [(255, 0, 0)] * 8 + [(0, 0, 255)] * 8
+        palette = self.picture(colors).quantize(colors=255, method=2, dither=0)
+        frames = []
+        for hole in (0, 5):
+            paletted = self.picture(colors).quantize(palette=palette, dither=0)
+            mask = Image.new("L", (4, 4), 0)
+            mask.putpixel((hole % 4, hole // 4), 255)
+            paletted.paste(Image.new("P", paletted.size, 255), mask=mask)
+            paletted.info["transparency"] = 255
+            self.assertEqual(paletted.getpixel((hole % 4, hole // 4)), 255)
+            frames.append(paletted)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "out.gif")
+            frames[0].save(path, save_all=True, append_images=frames[1:], duration=40, loop=0, disposal=2, transparency=255, optimize=False)
+            sent = self.host.calls[-1][1]
+            self.assertEqual((sent["format"], sent["durations"], sent["loop"], sent["path"]), ("GIF", [40, 40], 0, os.path.realpath(path)))
+            for (mode, data), hole in zip(self.host.written, (0, 5)):
+                self.assertEqual(mode, "RGBA")
+                pixels = [tuple(data[start:start + 4]) for start in range(0, len(data), 4)]
+                self.assertEqual([index for index, pixel in enumerate(pixels) if pixel[3] == 0], [hole])
+                self.assertEqual([pixel[:3] for index, pixel in enumerate(pixels) if index != hole], [color for index, color in enumerate(colors) if index != hole])
+            # The encoder clears the canvas between frames: any other disposal of frames with clear pixels is refused.
+            for params in ({}, {"disposal": 1}, {"disposal": 3}, {"disposal": [2, 2]}, {"disposal": 2, "transparency": b"\x00"}):
+                with self.assertRaises(bridge.UnsupportedAPI, msg=str(params)):
+                    frames[0].save(path, save_all=True, append_images=frames[1:], duration=40, **params)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                self.picture(colors).save(path, save_all=True, transparency=3, disposal=2)
+            # One frame: the colors, with the clear index as alpha.
+            self.assertEqual(frames[0].convert("RGBA").getpixel((0, 0)), (0, 0, 0, 0))
+            self.assertEqual(frames[0].convert("RGBA").getpixel((1, 0)), (255, 0, 0, 255))
+            self.assertNotIn("transparency", frames[0].convert("RGBA").info)
+            self.assertEqual(frames[0].convert("RGB").info["transparency"], (0, 0, 0))

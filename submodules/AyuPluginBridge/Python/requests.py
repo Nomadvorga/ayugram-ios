@@ -1,4 +1,6 @@
-"""Small, synchronous requests-compatible HTTPS subset using only stdlib.
+"""Small, synchronous requests-compatible HTTP(S) subset using only stdlib.
+
+Plain ``http://`` URLs are served as on Android (self-hosted services on a LAN); ``https://`` is verified as before.
 
 This module is opt-in through host capabilities.modules. It is not the upstream
 requests package, an asynchronous transport, or a network sandbox. No global
@@ -42,7 +44,7 @@ _HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 
 class RequestException(Exception):
-    def __init__(self, message="HTTPS request failed", *, response=None):
+    def __init__(self, message="HTTP request failed", *, response=None):
         super().__init__(message)
         self.response = response
 
@@ -153,7 +155,7 @@ class Response:
                 total += len(chunk)
                 if total > MAX_RESPONSE_BYTES:
                     self.close()
-                    raise ContentTooLarge("HTTPS response exceeds buffering limit")
+                    raise ContentTooLarge("HTTP response exceeds buffering limit")
                 chunks.append(chunk)
             self._content = b"".join(chunks)
         return self._content
@@ -188,12 +190,12 @@ class Response:
                 if chunk:
                     yield chunk
         except zlib.error:
-            raise ContentDecodingError("Invalid gzip HTTPS response") from None
+            raise ContentDecodingError("Invalid gzip HTTP response") from None
         except ssl.SSLError:
             raise SSLError("HTTPS TLS verification or negotiation failed") from None
         except (OSError, ValueError):
             # requests reports a read that times out or breaks mid-body as a connection error.
-            raise ConnectionError("HTTPS connection or response failed") from None
+            raise ConnectionError("HTTP connection or response failed") from None
         self._consumed = True
         self.close()
 
@@ -238,10 +240,13 @@ class Response:
 
 def _normalize_url(url, params=None):
     if not isinstance(url, str) or not url or any(ord(c) < 32 or ord(c) == 127 for c in url):
-        raise InvalidURL("Expected an absolute HTTPS URL")
+        raise InvalidURL("Expected an absolute HTTP or HTTPS URL")
     try:
         parts = _parse.urlsplit(url)
-        if parts.scheme.lower() != "https" or not parts.hostname or parts.username is not None or parts.password is not None:
+        scheme = parts.scheme.lower()
+        # Plain HTTP is allowed as on Android, where Python sockets are outside the network security config:
+        # self-hosted services on a LAN are the usual case. TLS verification of ``https`` is unchanged.
+        if scheme not in ("http", "https") or not parts.hostname or parts.username is not None or parts.password is not None:
             raise ValueError
         host = parts.hostname.encode("idna").decode("ascii").lower()
         port = parts.port
@@ -260,14 +265,15 @@ def _normalize_url(url, params=None):
         addition = _encode_params(params)
         if addition:
             query += ("&" if query else "") + addition
-        return _parse.urlunsplit(("https", authority, path, query, ""))
+        return _parse.urlunsplit((scheme, authority, path, query, ""))
     except (ValueError, UnicodeError, OSError):
-        raise InvalidURL("Invalid HTTPS URL or embedded credentials") from None
+        raise InvalidURL("Invalid HTTP or HTTPS URL or embedded credentials") from None
 
 
 def _origin(url):
     parts = _parse.urlsplit(url)
-    return (parts.scheme.lower(), parts.hostname.lower(), parts.port or 443)
+    scheme = parts.scheme.lower()
+    return (scheme, parts.hostname.lower(), parts.port or (80 if scheme == "http" else 443))
 
 
 def _encode_params(values):
@@ -388,7 +394,7 @@ class _Multipart:
     def _write(self, data):
         self._held += len(data)
         if self._held > MAX_REQUEST_BYTES:
-            raise ContentTooLarge("HTTPS request body exceeds limit")
+            raise ContentTooLarge("HTTP request body exceeds limit")
         self._text += data
         self.length += len(data)
 
@@ -451,7 +457,7 @@ class _Multipart:
             return content
         self._held += len(content)
         if self._held > MAX_REQUEST_BYTES:
-            raise ContentTooLarge("HTTPS request body exceeds limit")
+            raise ContentTooLarge("HTTP request body exceeds limit")
         return bytes(content)
 
     def close(self):
@@ -533,6 +539,33 @@ class _HTTPSHandler(_urlrequest.HTTPSHandler):
         return self.do_open(connection, req, context=self._context)
 
 
+class _PlainConnection(http.client.HTTPConnection):
+    """The same two timeouts for a plain HTTP connection."""
+
+    read_timeout = None
+
+    def getresponse(self):
+        if self.sock is not None and self.read_timeout is not None:
+            self.sock.settimeout(self.read_timeout)
+        return super().getresponse()
+
+
+class _HTTPHandler(_urlrequest.HTTPHandler):
+    def __init__(self, read_timeout=None):
+        super().__init__()
+        self._read_timeout = read_timeout
+
+    def http_open(self, req):
+        read_timeout = self._read_timeout
+
+        def connection(host, **options):
+            created = _PlainConnection(host, **options)
+            created.read_timeout = read_timeout
+            return created
+
+        return self.do_open(connection, req)
+
+
 class _SecureRedirect(_urlrequest.HTTPRedirectHandler):
     max_redirections = 5
     max_repeats = 2
@@ -542,7 +575,7 @@ class _SecureRedirect(_urlrequest.HTTPRedirectHandler):
 
     def _check_deadline(self):
         if self.deadline is not None and time.monotonic() >= self.deadline:
-            raise Timeout("HTTPS request elapsed deadline reached")
+            raise Timeout("HTTP request elapsed deadline reached")
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self._check_deadline()
@@ -572,7 +605,7 @@ class _SecureRedirect(_urlrequest.HTTPRedirectHandler):
             return super().http_error_302(req, fp, code, msg, headers)
         except _error.HTTPError as error:
             if self.enabled and error.code in (301, 302, 303, 307, 308):
-                raise TooManyRedirects("HTTPS redirect limit reached") from None
+                raise TooManyRedirects("HTTP redirect limit reached") from None
             raise
 
     http_error_301 = http_error_302
@@ -591,7 +624,7 @@ def _make_opener(cookies, allow_redirects, deadline=None, read_timeout=None):
     else:
         context = ssl.create_default_context()
     return _urlrequest.build_opener(_SecureRedirect(allow_redirects, deadline),
-                                   _HTTPSHandler(context, read_timeout),
+                                   _HTTPSHandler(context, read_timeout), _HTTPHandler(read_timeout),
                                    _urlrequest.HTTPCookieProcessor(cookies))
 
 
@@ -601,21 +634,21 @@ def _read_response(stream, deadline=None):
     if length is not None:
         try:
             if int(length) > MAX_RESPONSE_BYTES:
-                raise ContentTooLarge("HTTPS response exceeds buffering limit")
+                raise ContentTooLarge("HTTP response exceeds buffering limit")
         except ValueError:
             pass
     chunks, total = [], 0
     while True:
         if deadline is not None and time.monotonic() >= deadline:
-            raise Timeout("HTTPS request elapsed deadline reached")
+            raise Timeout("HTTP request elapsed deadline reached")
         chunk = stream.read(min(65536, MAX_RESPONSE_BYTES - total + 1))
         if deadline is not None and time.monotonic() >= deadline:
-            raise Timeout("HTTPS request elapsed deadline reached")
+            raise Timeout("HTTP request elapsed deadline reached")
         if not chunk:
             break
         total += len(chunk)
         if total > MAX_RESPONSE_BYTES:
-            raise ContentTooLarge("HTTPS response exceeds buffering limit")
+            raise ContentTooLarge("HTTP response exceeds buffering limit")
         chunks.append(chunk)
     content = b"".join(chunks)
     encoding = (headers.get("Content-Encoding") or "identity").lower().strip()
@@ -624,11 +657,11 @@ def _read_response(stream, deadline=None):
             with gzip.GzipFile(fileobj=io.BytesIO(content)) as compressed:
                 content = compressed.read(MAX_RESPONSE_BYTES + 1)
         except (OSError, EOFError):
-            raise ContentDecodingError("Invalid gzip HTTPS response") from None
+            raise ContentDecodingError("Invalid gzip HTTP response") from None
         if len(content) > MAX_RESPONSE_BYTES:
-            raise ContentTooLarge("Decoded HTTPS response exceeds buffering limit")
+            raise ContentTooLarge("Decoded HTTP response exceeds buffering limit")
     elif encoding not in ("", "identity"):
-        raise ContentDecodingError("Unsupported HTTPS content encoding")
+        raise ContentDecodingError("Unsupported HTTP content encoding")
     return content
 
 
@@ -643,7 +676,7 @@ class Session:
                 timeout=DEFAULT_TIMEOUT, stream=False, allow_redirects=True,
                 verify=True, files=None, auth=None, **kwargs):
         if self._closed:
-            raise RequestException("HTTPS session is closed")
+            raise RequestException("HTTP session is closed")
         if kwargs:
             raise UnsupportedOption("Unsupported requests options: " + ", ".join(sorted(kwargs)))
         if type(stream) is not bool:
@@ -697,7 +730,7 @@ class Session:
             # The length is known without reading the files; without it urllib would send chunks.
             sent["Content-Length"] = str(payload.length)
         elif payload is not None and len(payload) > MAX_REQUEST_BYTES:
-            raise ContentTooLarge("HTTPS request body exceeds limit")
+            raise ContentTooLarge("HTTP request body exceeds limit")
         request = _urlrequest.Request(url, data=payload, headers=sent, method=method.upper())
         response = None
         # The elapsed bound of a buffered request: time to connect plus time to read.
@@ -715,7 +748,7 @@ class Session:
             if stream and request.get_method() != "HEAD":
                 encoding = (response.headers.get("Content-Encoding") or "identity").lower().strip()
                 if encoding not in ("", "identity", "gzip"):
-                    raise ContentDecodingError("Unsupported HTTPS content encoding")
+                    raise ContentDecodingError("Unsupported HTTP content encoding")
                 # The body stays on the connection, which the response owns from here on.
                 streamed, response = Response(status, None, response.headers, final_url, stream=response), None
                 return streamed
@@ -724,17 +757,17 @@ class Session:
         except RequestException:
             raise
         except (socket.timeout, TimeoutError):
-            raise Timeout("HTTPS request timed out") from None
+            raise Timeout("HTTP request timed out") from None
         except ssl.SSLError:
             raise SSLError("HTTPS TLS verification or negotiation failed") from None
         except _error.URLError as error:
             if isinstance(error.reason, (socket.timeout, TimeoutError)):
-                raise Timeout("HTTPS request timed out") from None
+                raise Timeout("HTTP request timed out") from None
             if isinstance(error.reason, ssl.SSLError):
                 raise SSLError("HTTPS TLS verification or negotiation failed") from None
-            raise ConnectionError("HTTPS connection failed") from None
+            raise ConnectionError("HTTP connection failed") from None
         except (OSError, ValueError):
-            raise ConnectionError("HTTPS connection or response failed") from None
+            raise ConnectionError("HTTP connection or response failed") from None
         finally:
             if response is not None:
                 response.close()

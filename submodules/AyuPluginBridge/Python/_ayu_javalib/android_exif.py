@@ -1,9 +1,11 @@
-"""``android.media.ExifInterface`` for JPEG files: read the common tags, remove tags, save.
+"""``android.media.ExifInterface``: read the common tags of JPEG, PNG, WebP, TIFF and HEIF files; remove tags and save JPEG.
 
 Values are formatted as AOSP's ``getAttribute`` does. Tags are removed in place inside the
 existing TIFF block (entries dropped, their value bytes zeroed), so maker notes and the
 thumbnail keep their offsets; Android rewrites the whole block instead. Writing a value,
-tags outside the table below and Exif inside PNG/WebP/HEIF/raw files are refused.
+tags outside the table below, saving anything but a JPEG, and raw camera files (RAF) are refused.
+The Exif of a PNG is its ``eXIf`` chunk, of a WebP its ``EXIF`` chunk, of a HEIF image the item of
+type ``Exif`` (an iPhone's photo sent as a file), and a TIFF file is the block itself.
 """
 from __future__ import annotations
 
@@ -51,14 +53,144 @@ def _exif_span(data):
     return None
 
 
-def _foreign_exif(data):
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return b"eXIf" in data
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return b"EXIF" in data
-    if data[4:8] == b"ftyp":
-        return data[8:12] in (b"heic", b"heix", b"hevc", b"mif1", b"msf1", b"avif", b"avis")
-    return data[:4] in (b"II*\0", b"MM\0*") or data[:8] == b"FUJIFILM"
+_HEIF_BRANDS = (b"heic", b"heix", b"hevc", b"mif1", b"msf1", b"avif", b"avis")
+_MAX_BLOCK = 16 << 20
+
+
+def _png_exif(data):
+    position = 8
+    while position + 12 <= len(data):
+        length = struct.unpack_from(">I", data, position)[0]
+        if data[position + 4:position + 8] == b"eXIf":
+            return data[position + 8:position + 8 + length]
+        position += 12 + length
+    return None
+
+
+def _webp_exif(data):
+    position = 12
+    while position + 8 <= len(data):
+        length = struct.unpack_from("<I", data, position + 4)[0]
+        if data[position:position + 4] == b"EXIF":
+            block = data[position + 8:position + 8 + length]
+            return block[6:] if block[:6] == b"Exif\0\0" else block
+        position += 8 + length + (length & 1)
+    return None
+
+
+def _iso_boxes(stream, start, end):
+    """``(type, data start, data end)`` of the boxes in ``[start, end)`` of an ISO base media file."""
+    position = start
+    for _ in range(4096):
+        if position + 8 > end:
+            return
+        stream.seek(position)
+        head = stream.read(8)
+        if len(head) < 8:
+            return
+        size, kind, first = struct.unpack(">I", head[:4])[0], head[4:8], position + 8
+        if size == 1:
+            size, first = struct.unpack(">Q", stream.read(8))[0], position + 16
+        elif size == 0:
+            size = end - position
+        if size < first - position or position + size > end:
+            return
+        yield kind, first, position + size
+        position += size
+
+
+def _heif_exif(path):
+    """The TIFF block of the ``Exif`` item of a HEIF file: ``meta`` names the item (``iinf``) and where it lies (``iloc``)."""
+    with open(path, "rb") as stream:
+        total = os.fstat(stream.fileno()).st_size
+        meta = next(((first, last) for kind, first, last in _iso_boxes(stream, 0, total) if kind == b"meta"), None)
+        if meta is None:
+            return None
+        children = {kind: (first, last) for kind, first, last in _iso_boxes(stream, meta[0] + 4, meta[1])}
+        if b"iinf" not in children or b"iloc" not in children:
+            return None
+        first, last = children[b"iinf"]
+        stream.seek(first)
+        wide = stream.read(1) != b"\0"
+        item = None
+        for kind, start, end in _iso_boxes(stream, first + (8 if wide else 6), last):
+            stream.seek(start)
+            entry = stream.read(min(end - start, 16))
+            if kind != b"infe" or len(entry) < 12 or entry[0] not in (2, 3):
+                continue
+            size = 2 if entry[0] == 2 else 4
+            if entry[4 + size + 2:4 + size + 6] == b"Exif":
+                item = int.from_bytes(entry[4:4 + size], "big")
+                break
+        if item is None:
+            return None
+        first, last = children[b"iloc"]
+        if not 8 <= last - first <= _MAX_BLOCK:
+            return None
+        stream.seek(first)
+        table = stream.read(last - first)
+        version = table[0]
+        if version > 2:
+            return None
+        offset_size, length_size, base_size = table[4] >> 4, table[4] & 15, table[5] >> 4
+        index_size = table[5] & 15 if version else 0
+        wide = version == 2
+        position = 6
+        count = int.from_bytes(table[position:position + (4 if wide else 2)], "big")
+        position += 4 if wide else 2
+        number = lambda size: int.from_bytes(table[position:position + size], "big")
+        for _ in range(min(count, 65536)):
+            if position + 16 > len(table) + 16:
+                return None
+            identity = number(4 if wide else 2)
+            position += 4 if wide else 2
+            method = 0
+            if version:
+                method = number(2) & 15
+                position += 2
+            position += 2
+            base = number(base_size)
+            position += base_size
+            extents = number(2)
+            position += 2
+            spans = []
+            for _ in range(extents):
+                position += index_size
+                start = number(offset_size)
+                position += offset_size
+                spans.append((start, number(length_size)))
+                position += length_size
+            if identity != item:
+                continue
+            # Only data in the file itself (not ``idat``), in one piece: how cameras write it.
+            if method != 0 or len(spans) != 1 or not 10 <= spans[0][1] <= _MAX_BLOCK:
+                return None
+            stream.seek(base + spans[0][0])
+            payload = stream.read(spans[0][1])
+            skip = 4 + int.from_bytes(payload[:4], "big")
+            return payload[skip:] if skip < len(payload) else None
+    return None
+
+
+def _foreign_block(path, data):
+    """The TIFF block of a file that is not a JPEG, or None; a raw camera file is not read."""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return _png_exif(data)
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return _webp_exif(data)
+        if data[4:8] == b"ftyp" and data[8:12] in _HEIF_BRANDS:
+            return _heif_exif(path)
+        if data[:4] in (b"II*\0", b"MM\0*"):
+            if os.path.getsize(path) > _MAX_BLOCK:
+                raise _l.unsupported("ExifInterface reads TIFF files of at most 16 MiB on iOS")
+            with open(path, "rb") as handle:
+                return handle.read()
+    except (OSError, struct.error, IndexError, ValueError):
+        return None
+    if data[:8] == b"FUJIFILM":
+        raise _l.unsupported("ExifInterface does not read raw camera files on iOS")
+    return None
 
 
 class _Tiff:
@@ -207,8 +339,13 @@ class ExifInterface(Object):
                     self._tiff = _Tiff(data[self._span[0]:self._span[1]])
                 except (ValueError, struct.error):
                     self._tiff = None
-        elif _foreign_exif(data):
-            raise _l.unsupported("ExifInterface reads Exif only from JPEG files on iOS")
+        else:
+            block = _foreign_block(path, data)
+            if block:
+                try:
+                    self._tiff = _Tiff(block)
+                except (ValueError, struct.error):
+                    self._tiff = None
 
     def _value(self, tag):
         if tag is None:
@@ -285,6 +422,8 @@ class ExifInterface(Object):
         self._removed.add(tag)
 
     def saveAttributes(self):
+        if not self._jpeg and self._tiff is not None:
+            raise _l.unsupported("ExifInterface saves only JPEG files on iOS")
         if not self._jpeg:
             raise IOException("ExifInterface only supports saving attributes on JPEG, PNG, WebP, and DNG formats.")
         if self._tiff is None or not self._removed:

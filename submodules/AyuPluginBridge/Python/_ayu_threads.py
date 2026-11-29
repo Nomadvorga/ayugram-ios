@@ -10,7 +10,9 @@ queue is full, an idle queue is re-entered through a generation-owned
 ``scheduler.schedule`` pump. A queue thread that
 blocks on a thread, condition or lock created by plugin code keeps servicing
 that plugin's workers, so it cannot deadlock against a worker that is calling
-the bridge.
+the bridge. The same wait also lets the native queue run, nested in the waiting
+callback, the plugin's pending deliveries that Android makes on another thread
+(request answers, runnables of background queues): see ``_deliver``.
 
 Python cannot stop a thread. Unload sets the generation's stop event and fails
 every pending and later bridge call of its threads; a thread that ignores both
@@ -82,6 +84,9 @@ class _State:
         self.uncaught = None
         self.failures = 0
         self.last_failure = None
+        # Deliveries run inside a waiting callback, and the times one was held back by the nesting limit.
+        self.nested = 0
+        self.held = 0
 
     def live(self):
         return bool(self.threads or self.starting or self.requests)
@@ -331,6 +336,7 @@ def _drain(current, cpu_limit, linger):
         return 0
     runtime = _bridge().runtime
     started_cpu, started = time.thread_time(), time.monotonic()
+    collected = runtime.collection_time
     served = 0
     current.draining += 1
     try:
@@ -358,6 +364,10 @@ def _drain(current, cpu_limit, linger):
                 break
     finally:
         current.draining -= 1
+        if not current.draining:
+            # Requests served here are the workers' work, and workers are outside the budget: a callback that
+            # waits for its thread (``join``, ``Event.wait``) is not charged for them (``Runtime.budget``).
+            runtime.collection_time += max(0.0, time.thread_time() - started_cpu - (runtime.collection_time - collected))
     return served
 
 
@@ -397,6 +407,8 @@ def _ensure_pump(current):
     try:
         current.fired = False
         current.pump = runtime.schedule(lambda: _pump(current), queue="pluginsQueue", delay=delay)
+        # A waiting callback drains the workers itself; handing it the pump would only re-arm it.
+        vars(scope).get("_ayu_background", set()).difference_update(current.pump.callback_ids)
         current.pump_due = now + delay / 1000
     except Exception:
         current.pump = None
@@ -424,14 +436,73 @@ def _kick(current):
 
 
 def _pumpable():
-    """State of the plugin running on the queue thread while it has workers."""
+    """State of the plugin running on the queue thread while a wait of it has something to serve:
+    worker threads, or a delivery another thread makes on Android (``_answers``)."""
     bridge = sys.modules.get("ayu_bridge")
     if bridge is None or bridge.runtime.thread_id != threading.get_ident():
         return None
-    current = getattr(bridge._current.get(), _STATE, None)
-    if current is None or current.closed or not current.live():
+    scope = bridge._current.get()
+    current = getattr(scope, _STATE, None)
+    if current is not None and (current.closed or current.live()):
+        return None if current.closed else current
+    if scope is None or not _answers(scope) or _nested() is None:
         return None
-    return current
+    return _state(scope, create=True)
+
+
+def _nested():
+    return getattr(sys.modules.get("_ayu_host"), "deliver", None)
+
+
+def _answers(scope):
+    """Callback ids of this generation whose deliveries do not come from Android's UI thread: answers of
+    requests in flight (``client_utils.send_tl_request``) and runnables posted to a queue other than
+    ``main`` (``Runtime.schedule``). A callback blocked in a wait may be handed these; everything else
+    (clicks, hooks, lifecycle events, ``run_on_ui_thread`` runnables) waits for it, as it would for a
+    blocked UI thread."""
+    if getattr(scope, "state", None) != "active":
+        return ()
+    values = vars(scope)
+    identifiers = list(values.get("_ayu_tl_requests", {}).values())
+    background = values.get("_ayu_background")
+    if background:
+        background.intersection_update(scope.callbacks)
+        identifiers.extend(background)
+    return identifiers
+
+
+def _deliver(current):
+    """Queue thread, inside a callback of ``current`` that is blocked in a wait: have the native queue run
+    one pending delivery of ``_answers`` now (``_ayu_host.deliver``). On Android the answer arrives on
+    another thread and sets the event the callback waits for; here it is queued behind that callback.
+    The delivery is a complete entry with its own budget; its CPU is not the waiting callback's."""
+    deliver = _nested()
+    if deliver is None:
+        return 0
+    identifiers = _answers(current.scope)
+    if not identifiers:
+        return 0
+    runtime = _bridge().runtime
+    started_cpu, collected = time.thread_time(), runtime.collection_time
+    try:
+        ran = deliver(identifiers)
+    except Exception:
+        return 0
+    finally:
+        runtime.collection_time += max(0.0, time.thread_time() - started_cpu - (runtime.collection_time - collected))
+    if ran:
+        current.nested += 1
+        return 1
+    if ran is None:
+        current.held += 1
+        if current.held == 1:
+            try:
+                if "log.write" in runtime.capabilities["operations"]:
+                    runtime.call("log.write", {"level": "warning", "message":
+                                               "A delivery for a waiting callback was held back: nesting limit reached"})
+            except Exception:
+                pass
+    return 0
 
 
 def _pumped(current, attempt, timeout):
@@ -447,7 +518,12 @@ def _pumped(current, attempt, timeout):
             step = min(pause, remaining)
         if attempt(step):
             return True
-        pause = WAIT_SLICE_MIN if _drain(current, None, True) else min(pause * 2, WAIT_SLICE_MAX)
+        pause = WAIT_SLICE_MIN if _drain(current, None, True) + _deliver(current) else min(pause * 2, WAIT_SLICE_MAX)
+
+
+def wait_serving(scope, attempt, timeout):
+    """Queue thread: wait until ``attempt(seconds)`` is true, serving the workers of ``scope`` meanwhile."""
+    return _pumped(_state(scope, create=True), attempt, timeout)
 
 
 # ---- threading hooks ------------------------------------------------------

@@ -156,8 +156,8 @@ class ExifInterfaceTests(unittest.TestCase):
             ExifInterface(str(Path(self.directory.name) / "missing.jpg"))
         with self.assertRaises(TypeError):
             ExifInterface(None)
-        with self.assertRaises(UnsupportedAPI):
-            ExifInterface(self._file(b"\x89PNG\r\n\x1a\n....eXIf....", "a.png"))
+        # A PNG's Exif chunk is read; one that is no TIFF block gives no attributes, as on Android.
+        self.assertIsNone(ExifInterface(self._file(b"\x89PNG\r\n\x1a\n....eXIf....", "a.png")).getAttribute("Make"))
         exif = ExifInterface(self._file(_sample()))
         with self.assertRaises(UnsupportedAPI):
             exif.setAttribute("Make", "Nikon")

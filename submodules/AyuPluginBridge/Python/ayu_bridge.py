@@ -275,6 +275,7 @@ class JavaClass:
         if name.startswith("_"):
             raise AttributeError("Java class internals are read-only")
         self._runtime.call("java.set_field", {"target": self._target(), "name": name, "value": value})
+        self._runtime.require().__dict__.get("_ayu_constants", {}).pop((self._name, name), None)
 
     def __repr__(self):
         return f"<declared Java class {self._name}>"
@@ -316,6 +317,20 @@ class DynamicProxy:
             if not isinstance(self._ayu_native, RemoteObject):
                 raise ProtocolError("java.proxy must return a native handle")
         return self._ayu_native
+
+
+def void(function):
+    """A listener whose Java method returns nothing (a menu item's click, a settings row's click or change):
+    what the plugin's function returns is dropped, as Java drops it. A plugin returns whatever its last call
+    answered (``lambda view: run_on_ui_thread(...)``), which need not be a value the host can be sent."""
+    if function is None:
+        return None
+
+    def listener(*arguments):
+        function(*arguments)
+
+    listener.__wrapped__ = function
+    return listener
 
 
 class Registration:
@@ -513,7 +528,8 @@ class Runtime:
             if "$handle" in value or "$class" in value:
                 if set(value) != {"$handle", "$class"} or not all(isinstance(value[k], str) and value[k] for k in value):
                     raise ProtocolError("Malformed native reference")
-                if value["$class"] not in self.capabilities["classes"]:
+                # An array of a declared class has the class ``[L<component>;``, which no host lists.
+                if value["$class"] not in self.capabilities["classes"] and not self._array_declared(value["$class"], self.capabilities["classes"]):
                     raise ProtocolError("Host returned an undeclared native class")
                 return self.facade(scope, value["$handle"], value["$class"], retain)
             if "$java_class" in value:
@@ -644,6 +660,13 @@ class Runtime:
         if self._declared_method(target, name):
             # The host's member table already says this is a method: asking again would double every call.
             return NativeMethod(self, self.require(), WireTarget(target), name)
+        # A nested class and a constant of a class (``LinearLayout.LayoutParams``, ``Gravity.CENTER``) are read
+        # for every view a layout builds: asked once per plugin generation.
+        constants = self.require().__dict__.setdefault("_ayu_constants", {}) if "class_name" in target else None
+        key = (target.get("class_name"), name)
+        if constants is not None and key in constants:
+            kind, value = constants[key]
+            return self.jclass(value) if kind == "class" else value
         try:
             result = self.call("java.member", {"target": WireTarget(target), "name": name})
         except BridgeError as error:
@@ -656,8 +679,13 @@ class Runtime:
         if result["kind"] == "method" and set(result) == {"kind"}:
             return NativeMethod(self, self.require(), WireTarget(target), name)
         if result["kind"] == "field" and set(result) == {"kind", "value"}:
+            # Java names a ``static final`` in capitals; any other static field may change (``selectedAccount``).
+            if constants is not None and name.isupper() and type(result["value"]) in (int, float, str, bool):
+                constants[key] = ("field", result["value"])
             return result["value"]
         if result["kind"] == "class" and set(result) == {"kind", "class_name"}:
+            if constants is not None and isinstance(result["class_name"], str):
+                constants[key] = ("class", result["class_name"])
             return self.jclass(result["class_name"])
         raise ProtocolError("Invalid native member descriptor fields")
 
@@ -679,10 +707,22 @@ class Runtime:
                 return _ayu_javalib.local_class(name)
             if name in self.capabilities["classes"]:
                 return JavaClass(self, scope, name)
+            if self._array_declared(name, self._declared_classes(self.capabilities)):
+                # ``jclass("[Ljava.lang.String;")`` is Chaquopy's array class: called with a sequence or a length.
+                import java
+                return java.jarray(name[1:])
             needed = _ayu_javalib.missing_operations(name, self.capabilities["operations"])
             if needed:
                 raise UnsupportedAPI(f"Java class {name} needs undeclared host operation {needed[0]}")
         raise UnsupportedAPI(f"Java class is not declared by host: {name}")
+
+    @staticmethod
+    def _array_declared(name, declared):
+        """Whether ``name`` is the JNI descriptor of a one-dimensional array of a declared class (``[Ljava.lang.String;``).
+        A primitive array class (``[I``) is the host's own class object, which constructs nothing."""
+        if not isinstance(name, str) or not name.startswith("[L") or not name.endswith(";"):
+            return False
+        return name[2:-1] in declared
 
     @staticmethod
     def _declared_classes(capabilities):
@@ -736,6 +776,10 @@ class Runtime:
             return _ayu_threads.marshal(self, self.schedule, function, queue, delay)
         scope = self.require()
         if scope.state == "unloading":
+            # Android runs a Runnable that ``on_plugin_unload`` posts without a delay once the method returned
+            # (the usual ``run_on_ui_thread(self._remove_views)``); a delayed one would find no plugin.
+            if callable(function) and isinstance(queue, str) and _ayu_javalib.unbox(delay) == 0:
+                return _UnloadTask(scope, function)
             raise BridgeError("PLUGIN_UNLOADING", "Cannot schedule during unload")
         if len(scope.registrations) >= 1024:
             raise BridgeError("RESOURCE_LIMIT", "Plugin registration limit reached")
@@ -745,6 +789,12 @@ class Runtime:
         # A Runnable has no result: what the function returns (``run_on_ui_thread(builder.show)`` answers the
         # builder) is dropped instead of failing the delivery as a value that cannot cross the bridge.
         reference = self.callback(lambda *arguments: (function(*arguments), None)[1], once=True)
+        if queue != "main":
+            # Not a UI-thread runnable on Android: a callback blocked in a wait may be handed it (``_ayu_threads``).
+            background = vars(scope).setdefault("_ayu_background", set())
+            if len(background) >= 256:
+                background.intersection_update(scope.callbacks)
+            background.add(reference.callback_id)
         try:
             token = self.call("scheduler.schedule", {"queue": queue, "delay_ms": delay, "callback": reference})
             if not isinstance(token, str) or not token:
@@ -886,7 +936,7 @@ class Runtime:
         declared = self._declared_classes(capabilities)
         class_modules, class_symbols = self._class_path_imports(report["imports"], report["imported_symbols"], declared)
         for name in report["classes"]:
-            if name not in declared and name not in class_symbols:
+            if name not in declared and name not in class_symbols and not self._array_declared(name, declared):
                 block("CLASS", name)
         # A class-path import fails on Android too; it blocks only where no handler absorbs the ImportError.
         unguarded = report["unguarded_native_imports"]
@@ -1020,7 +1070,7 @@ class Runtime:
         declared = self._declared_classes(self.capabilities)
         class_modules, class_symbols = self._class_path_imports(imports, inventory["imported_symbols"], declared)
         for name in classes:
-            if name not in declared and name not in class_symbols:
+            if name not in declared and name not in class_symbols and not self._array_declared(name, declared):
                 raise BridgeError("LOAD_REJECTED", f"Undeclared Java class: {name}")
         unguarded = inventory["unguarded_native_imports"]
         for name in sorted(class_modules.intersection(unguarded["modules"]) | class_symbols.intersection(unguarded["symbols"])):
@@ -1075,14 +1125,18 @@ class Runtime:
                 self.call("plugin.activate", {"metadata": metadata, "generation": scope.generation})
                 install_native_importer()
                 _android_environment(source)
+                import base_plugin
+                base_plugin._lifecycle()
                 # The SDK's own __future__ imports must not change how plugin code compiles.
                 exec(compile(tree, filename, "exec", dont_inherit=True), module.__dict__)
                 from base_plugin import BasePlugin
                 if module.__dict__.get("__name__") != module_name:
                     raise BridgeError("LOAD_REJECTED", "Plugin modified its runtime module identity")
-                candidates = [value for value in module.__dict__.values() if isinstance(value, type) and value is not BasePlugin and issubclass(value, BasePlugin) and value.__module__ == module_name]
-                if len(candidates) != 1:
-                    raise BridgeError("LOAD_REJECTED", "Expected exactly one plugin class")
+                # Android's ``BasePlugin._findPluginClass`` takes the first subclass among the module's members in name order.
+                candidates = [value for _, value in sorted(module.__dict__.items(), key=lambda item: str(item[0]))
+                              if isinstance(value, type) and value is not BasePlugin and issubclass(value, BasePlugin)]
+                if not candidates:
+                    raise BridgeError("LOAD_REJECTED", "No class inheriting from BasePlugin")
                 scope.instance = candidates[0]()
                 scope.instance.on_plugin_load()
                 scope.state = "active"
@@ -1132,8 +1186,13 @@ class Runtime:
                 with self.budget(scope, "unload"):
                     # Android's engine calls ``_invoke_plugin_unload`` (scope stop, then the plugin's method).
                     unload = getattr(scope.instance, "_invoke_plugin_unload", None)
-                    (unload if callable(unload) else scope.instance.on_plugin_unload)()
+                    try:
+                        (unload if callable(unload) else scope.instance.on_plugin_unload)()
+                    finally:
+                        _UnloadTask.run(scope)
             finally:
+                # Queue tasks posted by ``on_plugin_unload`` get their bounded time before deactivate.
+                sys.modules["_ayu_queues"].finish(scope) if "_ayu_queues" in sys.modules else None
                 self._cleanup(scope)
         return True
 
@@ -1236,6 +1295,37 @@ class Runtime:
             for callback_id in previous:
                 scope.callbacks.pop(callback_id, None)
             return result
+
+
+class _UnloadTask:
+    """A Runnable ``on_plugin_unload`` posted: run in order after it returns, before the host scope is deactivated."""
+    LIMIT = 64
+
+    def __init__(self, scope, function):
+        pending = scope.__dict__.setdefault("_ayu_unload_tasks", [])
+        if scope.__dict__.get("_ayu_unload_posted", 0) >= self.LIMIT:
+            raise BridgeError("RESOURCE_LIMIT", "Too many tasks posted during unload")
+        scope.__dict__["_ayu_unload_posted"] = scope.__dict__.get("_ayu_unload_posted", 0) + 1
+        self.function, self.closed, self._pending = function, False, pending
+        pending.append(self)
+
+    def cancel(self):
+        self.closed = True
+
+    @staticmethod
+    def run(scope):
+        pending, failure = scope.__dict__.get("_ayu_unload_tasks", []), None
+        while pending:
+            task = pending.pop(0)
+            if task.closed:
+                continue
+            task.closed = True
+            try:
+                task.function()
+            except Exception as error:
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
 
 class CallbackReference:

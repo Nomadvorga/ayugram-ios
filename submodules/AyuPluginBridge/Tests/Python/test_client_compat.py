@@ -265,11 +265,16 @@ class ClientCompatTests(unittest.TestCase):
         seen = []
         with bridge.runtime.context(self.scope), client.account_scope(12):
             client.run_on_queue(lambda: seen.append(client.get_client().account), queue_name=client.STAGE_QUEUE, delay=9)
-            scheduled = self.host.requests[-1]["arguments"]
-            self.assertEqual(scheduled["queue"], client.STAGE_QUEUE)
-            self.assertEqual(scheduled["delay_ms"], 9)
-        bridge.invoke_callback_json(self.event(scheduled["callback"]["$callback"], []))
+        # A background queue is a serial worker of the plugin (``_ayu_queues``), not a callback of the Python queue.
+        import _ayu_queues
+        self.assertTrue(_ayu_queues.settle(self.scope))
         self.assertEqual(seen, [12])
+        with bridge.runtime.context(self.scope), client.account_scope(12):
+            client.run_on_queue(lambda: seen.append(client.get_client().account), queue_name="main", delay=9)
+            scheduled = self.host.requests[-1]["arguments"]
+            self.assertEqual((scheduled["queue"], scheduled["delay_ms"]), ("main", 9))
+        bridge.invoke_callback_json(self.event(scheduled["callback"]["$callback"], []))
+        self.assertEqual(seen, [12, 12])
         with bridge.runtime.context(self.scope):
             self.assertIsNone(client.get_hook_account())
 

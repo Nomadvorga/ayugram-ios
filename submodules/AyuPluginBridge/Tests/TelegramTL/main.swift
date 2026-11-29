@@ -199,6 +199,48 @@ emit("message.full", AyuPluginTL.message(fullMessage))
 private var forwardsOnly = AyuPluginTL.Message(id: 91, peer: .chat(92), date: 403, text: "x")
 forwardsOnly.forwards = 5
 emit("message.forwards", AyuPluginTL.message(forwardsOnly))
+
+// Service messages: every action the bridge rebuilds, then the message around one.
+private let serviceActions: [(String, AyuPluginTL.ServiceAction)] = [
+    ("chatAddUser", .chatAddUser(users: [0x1_0000_0002, 7])),
+    ("chatDeleteUser", .chatDeleteUser(userId: 0x1_0000_0003)),
+    ("chatJoinedByLink", .chatJoinedByLink(inviterId: 8)),
+    ("chatJoinedByRequest", .chatJoinedByRequest),
+    ("chatEditTitle", .chatEditTitle(title: "New \u{1F600}")),
+    ("chatEditPhoto", .chatEditPhoto(photo: photo)),
+    ("chatDeletePhoto", .chatDeletePhoto),
+    ("pinMessage", .pinMessage),
+    ("historyClear", .historyClear),
+    ("channelCreate", .channelCreate(title: "Channel")),
+    ("chatMigrateTo", .chatMigrateTo(channelId: 0x1_0000_0004)),
+    ("channelMigrateFrom", .channelMigrateFrom(title: "Group", chatId: 9)),
+    ("groupCall", .groupCall(id: 10, accessHash: -11, duration: nil)),
+    ("groupCall.ended", .groupCall(id: 10, accessHash: -11, duration: 120)),
+    ("groupCallScheduled", .groupCallScheduled(id: 12, accessHash: 13, scheduleDate: 500)),
+    ("inviteToGroupCall", .inviteToGroupCall(id: 14, accessHash: 15, users: [16, 17])),
+    ("screenshotTaken", .screenshotTaken),
+    ("contactSignUp", .contactSignUp),
+    ("setMessagesTTL", .setMessagesTTL(period: 86400, autoSettingFrom: nil)),
+    ("setMessagesTTL.auto", .setMessagesTTL(period: 0, autoSettingFrom: 18)),
+    ("boostApply", .boostApply(boosts: 3)),
+    ("gameScore", .gameScore(gameId: 19, score: 20)),
+]
+for (name, action) in serviceActions {
+    emit("action." + name, AyuPluginTL.serviceAction(action))
+}
+emit("service.min", AyuPluginTL.serviceMessage(AyuPluginTL.ServiceMessage(id: 97, peer: .chat(98), date: 404, action: .historyClear)))
+private var fullService = AyuPluginTL.ServiceMessage(id: 99, peer: .channel(83), date: 405, action: .chatAddUser(users: [84]))
+fullService.from = .user(84)
+fullService.isOut = true
+fullService.isMentioned = true
+fullService.isMediaUnread = true
+fullService.reactionsArePossible = true
+fullService.isSilent = true
+fullService.isPost = true
+fullService.reply = AyuPluginTL.replyHeader(AyuPluginTL.ReplyHeader(messageId: 73))
+fullService.ttlPeriod = 89
+emit("service.full", AyuPluginTL.serviceMessage(fullService))
+
 emit("media.webpage", AyuPluginTL.emptyWebPageMedia(id: 95, url: "https://example.org/"))
 emit("media.webpage.min", AyuPluginTL.emptyWebPageMedia(id: 96, url: nil))
 emit("media.unsupported", AyuPluginTL.unsupportedMedia)

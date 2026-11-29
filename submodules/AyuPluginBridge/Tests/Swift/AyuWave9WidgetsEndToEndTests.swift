@@ -537,7 +537,8 @@ final class AyuWave9WidgetsEndToEndTests: XCTestCase {
         let editorView = try XCTUnwrap(scrollView.bridgeChildren.first?.bridgeChildren.first)
         let editor = try XCTUnwrap(editorView.textView)
         // A file past the old limits (64 KiB, 1,024 spans): 7,000 lines, a span on the first word of each.
-        XCTAssertEqual(stack.stored(id, "file"), .object(["bytes": .integer(152_892), "spans": .integer(7_001)]))
+        let file = await stack.waitForStored(id, "file")
+        XCTAssertEqual(file, .object(["bytes": .integer(152_892), "spans": .integer(7_001)]))
         XCTAssertEqual(editor.text.components(separatedBy: "\n").count, 7_000)
         func tint(_ index: Int) -> [CGFloat] {
             var red: CGFloat = 1, green: CGFloat = 1, blue: CGFloat = 1, alpha: CGFloat = 0
@@ -1436,6 +1437,310 @@ final class AyuWave9WidgetsEndToEndTests: XCTestCase {
         XCTAssertEqual(closed, .array([.bool(true), .integer(3)]))
         try await flush()
         XCTAssertTrue(decor.bridgeChildren.isEmpty)
+        await stack.remove(id)
+    }
+
+    /// The platform's `AlertDialog.Builder` with a `String[]` made through its class object (`jclass("[Ljava.lang.String;")`).
+    /// The runner has no window, so the list dialog is built, handed to the host and refused there.
+    func testAPlatformListDialogIsBuiltFromAStringArrayClass() async throws {
+        let stack = try AyuEndToEnd.shared()
+        stack.bindApplication()
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_chooser", """
+        from java import jclass, dynamic_proxy
+        from base_plugin import BasePlugin
+        from client_utils import get_last_fragment
+
+        Listener = jclass("android.content.DialogInterface$OnClickListener")
+
+
+        class Choice(dynamic_proxy(Listener)):
+            def __init__(self, plugin):
+                super().__init__()
+                self.plugin = plugin
+
+            def onClick(self, dialog, which):
+                self.plugin.set_setting("which", which)
+
+
+        class Chooser(BasePlugin):
+            def on_plugin_load(self):
+                try:
+                    context = get_last_fragment().getParentActivity()
+                    StringArray = jclass("[Ljava.lang.String;")
+                    options = StringArray(["Dark", "Light", "AMOLED"])
+                    self.set_setting("array", [len(options), str(options[2])])
+                    builder = jclass("android.app.AlertDialog$Builder")(context)
+                    builder.setTitle("Theme")
+                    builder.setItems(options, Choice(self))
+                    builder.setNegativeButton("Cancel", None)
+                    dialog = builder.create()
+                    self.set_setting("built", [type(dialog).__name__, dialog.isShowing(), dialog is builder.create()])
+                except Exception as error:
+                    self.set_setting("error", repr(error))
+                    return
+                try:
+                    builder.show()
+                    self.set_setting("shown", "shown")
+                except Exception as error:
+                    self.set_setting("shown", str(error)[:18])
+        """))
+        let shown = await stack.waitForStored(id, "shown")
+        XCTAssertEqual(stack.stored(id, "error"), .null)
+        XCTAssertEqual(stack.stored(id, "array"), .array([.integer(3), .string("AMOLED")]))
+        XCTAssertEqual(stack.stored(id, "built"), .array([.string("PlatformAlertDialog"), .bool(false), .bool(true)]))
+        XCTAssertEqual(shown, .string("SCREEN_UNAVAILABLE"))
+        await stack.remove(id)
+    }
+
+    /// A stream copy loop with a `jarray(jbyte)` buffer (an archive entry to a file), and the same kind of
+    /// array handed to a host class.
+    func testAnArchiveEntryIsCopiedThroughAByteBufferThePluginMade() async throws {
+        let stack = try AyuEndToEnd.shared()
+        stack.bindApplication()
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_bytes", """
+        import os
+        import zipfile
+        from java import jarray, jbyte, jclass
+        from java.io import FileInputStream, FileOutputStream
+        from java.util.zip import ZipInputStream
+        from base_plugin import BasePlugin
+        from org.telegram.messenger import ApplicationLoader
+
+        PAYLOAD = bytes(range(256)) * 9
+
+
+        class Bytes(BasePlugin):
+            def on_plugin_load(self):
+                try:
+                    folder = str(ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath())
+                    archive = os.path.join(folder, "e2e_wave9_bytes.osz")
+                    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
+                        packed.writestr("map.osu", "osu file format v14")
+                        packed.writestr("audio/song.mp3", PAYLOAD)
+                    self.set_setting("copied", self.extract(archive, folder))
+                    wrapped = jclass("java.nio.ByteBuffer").wrap(jarray(jbyte)(b"\\x01\\x80\\xff"))
+                    self.set_setting("wrapped", [wrapped.remaining(), wrapped.get(1)])
+                except Exception as error:
+                    self.set_setting("error", repr(error))
+
+            def extract(self, osz_path, output_dir):
+                fis = FileInputStream(osz_path)
+                zis = ZipInputStream(fis)
+                zip_entry = zis.getNextEntry()
+                while zip_entry is not None:
+                    entry_name = zip_entry.getName()
+                    if not zip_entry.isDirectory() and entry_name.lower().endswith(".mp3"):
+                        output_path = os.path.join(output_dir, os.path.basename(entry_name))
+                        fos = FileOutputStream(output_path)
+                        buffer = jarray(jbyte)(bytearray(1024))
+                        length = zis.read(buffer)
+                        while length > 0:
+                            fos.write(buffer, 0, length)
+                            length = zis.read(buffer)
+                        fos.close()
+                        zis.closeEntry()
+                        zis.close()
+                        fis.close()
+                        with open(output_path, "rb") as written:
+                            same = written.read() == PAYLOAD
+                        os.remove(output_path)
+                        os.remove(osz_path)
+                        return [entry_name, same]
+                    zis.closeEntry()
+                    zip_entry = zis.getNextEntry()
+                return None
+        """))
+        let copied = await stack.waitForStored(id, "copied")
+        XCTAssertEqual(stack.stored(id, "error"), .null)
+        XCTAssertEqual(copied, .array([.string("audio/song.mp3"), .bool(true)]))
+        XCTAssertEqual(stack.stored(id, "wrapped"), .array([.integer(3), .integer(-128)]))
+        await stack.remove(id)
+    }
+
+    /// A message card composed with PIL and put into a phone frame: letter avatar, circular mask, text measured
+    /// and drawn, a frame with a hole made through pixel access, alpha compositing, a JPEG, and a Java time format.
+    func testAMessageCardIsDrawnMaskedFramedAndSavedAsJPEG() async throws {
+        let stack = try AyuEndToEnd.shared()
+        stack.bindApplication()
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_card", """
+        import os
+        from java.util import Locale, Date
+        from java.text import SimpleDateFormat
+        from PIL import Image, ImageDraw, ImageFont, ImageOps
+        from base_plugin import BasePlugin
+        from org.telegram.messenger import ApplicationLoader
+
+
+        def letter_avatar(name, size, font):
+            img = Image.new("RGB", (size, size), (65, 105, 225))
+            draw = ImageDraw.Draw(img)
+            letter = name.strip()[0].upper()
+            bbox = draw.textbbox((0, 0), letter, font=font)
+            w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            draw.text(((size - w) // 2 - bbox[0], (size - h) // 2 - bbox[1]), letter, font=font, fill=(255, 255, 255))
+            return img
+
+
+        def round_avatar(img, size):
+            mask = Image.new("L", (size, size), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
+            out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            out.paste(img, (0, 0))
+            out.putalpha(mask)
+            return out
+
+
+        class Card(BasePlugin):
+            def on_plugin_load(self):
+                try:
+                    self.set_setting("card", self.render())
+                except Exception as error:
+                    self.set_setting("error", repr(error))
+
+            def render(self):
+                folder = str(ApplicationLoader.applicationContext.getCacheDir().getAbsolutePath())
+                font = ImageFont.load_default()
+                sdf = SimpleDateFormat("HH:mm", Locale.getDefault())
+                time_text = sdf.format(Date(int(1700000000) * 1000))
+                english = not Locale.getDefault().getLanguage().startswith("ru")
+
+                block = Image.new("RGB", (320, 120), (255, 255, 255))
+                draw = ImageDraw.Draw(block)
+                name_bbox = draw.textbbox((0, 0), "Ay", font=font)
+                width = draw.textbbox((0, 0), "hello there", font=font)[2]
+                draw.text((70, 20), "hello there", font=font, fill=(0, 0, 0))
+                time_bbox = draw.textbbox((0, 0), time_text, font=font)
+                draw.text((320 - time_bbox[2] - 8, 100 - time_bbox[3]), time_text, font=font, fill=(170, 170, 170))
+                draw.line([(30, 60), (30, 110)], fill=(225, 225, 225), width=4)
+                card = Image.new("RGB", (320, 140), (255, 255, 255))
+                card.paste(block, (0, 10))
+
+                # The frame: an opaque dark sheet whose middle is made transparent pixel by pixel.
+                raw_path = os.path.join(folder, "e2e_wave9_frame.png")
+                Image.new("RGBA", (200, 300), (10, 10, 10, 255)).save(raw_path)
+                Image.open(raw_path).verify()
+                frame = Image.open(raw_path).convert("RGBA")
+                w, h = frame.size
+                px = frame.load()
+                dark = sum(1 for y in range(0, h, 50) for x in range(0, w, 50) if px[x, y][3] > 200 and sum(px[x, y][:3]) < 90)
+                box = (34, 69, 168, 231)
+                for y in range(box[1], box[3]):
+                    for x in range(box[0], box[2]):
+                        r, g, b, _ = px[x, y]
+                        px[x, y] = (r, g, b, 0)
+                cache_path = os.path.join(folder, "e2e_wave9_frame_cut.png")
+                frame.save(cache_path)
+
+                frame = Image.open(cache_path).convert("RGBA")
+                left, top, right, bottom = box
+                inner_w, inner_h = right - left, bottom - top
+                stretched = card.resize((inner_w, inner_h), Image.LANCZOS)
+                canvas = Image.new("RGBA", frame.size, (0, 0, 0, 255))
+                canvas.paste(stretched, (left, top))
+                fitted = ImageOps.fit(letter_avatar("ann", 96, font).convert("RGB"), (24, 24), Image.LANCZOS)
+                avatar = round_avatar(fitted, 24)
+                canvas.alpha_composite(avatar, (left + 4, top + 4))
+                canvas.alpha_composite(frame)
+                final = canvas.convert("RGB")
+                out_path = os.path.join(folder, "e2e_wave9_card.jpg")
+                final.save(out_path, quality=95)
+                with open(out_path, "rb") as saved:
+                    head = saved.read(3)
+                again = Image.open(out_path)
+                result = [list(final.size), final.mode, head == b"\\xff\\xd8\\xff", list(again.size), dark,
+                          list(final.getpixel((5, 5))), list(avatar.getpixel((0, 0))), avatar.getpixel((12, 12))[3],
+                          list(canvas.getpixel((left + 16, top + 16)))[:3] != [255, 255, 255],
+                          width > 0 and name_bbox[3] > 0, len(time_text), english in (True, False)]
+                for path in (raw_path, cache_path, out_path):
+                    os.remove(path)
+                return result
+        """))
+        let card = await stack.waitForStored(id, "card", timeout: 20)
+        XCTAssertEqual(stack.stored(id, "error"), .null)
+        let values = try XCTUnwrap(card.array)
+        XCTAssertEqual(Array(values[0..<5]), [.array([.integer(200), .integer(300)]), .string("RGB"), .bool(true), .array([.integer(200), .integer(300)]), .integer(24)])
+        // The frame's own pixels outside the hole, a corner of the round avatar left transparent, its middle opaque.
+        let corner = try XCTUnwrap(values[5].array?.compactMap(\.integer))
+        XCTAssertTrue(corner.allSatisfy { $0 < 30 }, "\(corner)")
+        XCTAssertEqual(values[6].array?.last, .integer(0))
+        XCTAssertEqual(values[7], .integer(255))
+        XCTAssertEqual(Array(values[8...]), [.bool(true), .bool(true), .integer(5), .bool(true)])
+        await stack.remove(id)
+    }
+
+    /// A grid of cells built in one turn, as a game builds its level screen: every length goes through
+    /// `AndroidUtilities.dp` and every cell reads the same constants. The lengths and the constants cost no
+    /// request per cell, and the cost of the turn is printed: interpreter CPU inside host requests and outside.
+    func testAGridOfCellsAsksTheHostForNoLengthAndNoConstantTwice() async throws {
+        let stack = try AyuEndToEnd.shared()
+        stack.bindApplication()
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_grid", """
+        import sys
+        import time
+        from android.graphics.drawable import GradientDrawable
+        from android.view import Gravity, View
+        from android.widget import LinearLayout
+        from base_plugin import BasePlugin
+        from org.telegram.messenger import AndroidUtilities, ApplicationLoader
+
+        CELLS = 300
+
+
+        class Grid(BasePlugin):
+            def on_plugin_load(self):
+                host = sys.modules["_ayu_host"]
+                real, cost = host.dispatch, {"n": 0, "cpu": 0.0, "wall": 0.0}
+
+                def timed(text):
+                    cpu, wall = time.thread_time(), time.perf_counter()
+                    try:
+                        return real(text)
+                    finally:
+                        cost["n"] += 1
+                        cost["cpu"] += time.thread_time() - cpu
+                        cost["wall"] += time.perf_counter() - wall
+
+                try:
+                    context = ApplicationLoader.applicationContext
+                    AndroidUtilities.dp(1)
+                    host.dispatch = timed
+                    began = time.thread_time()
+                    sizes = []
+                    row = None
+                    for index in range(CELLS):
+                        if index % 10 == 0:
+                            row = LinearLayout(context)
+                            row.setOrientation(LinearLayout.HORIZONTAL)
+                            row.setGravity(Gravity.CENTER_HORIZONTAL)
+                        cell = View(context)
+                        params = LinearLayout.LayoutParams(AndroidUtilities.dp(40), AndroidUtilities.dp(40.5))
+                        params.setMargins(AndroidUtilities.dp(2), AndroidUtilities.dp(2), AndroidUtilities.dp(2), AndroidUtilities.dp(2))
+                        cell.setLayoutParams(params)
+                        background = GradientDrawable()
+                        background.setColor(-13408615)
+                        background.setCornerRadius(float(AndroidUtilities.dp(6)))
+                        cell.setBackground(background)
+                        row.addView(cell)
+                        sizes.append(AndroidUtilities.dp(index + 0.25))
+                    total = time.thread_time() - began
+                    host.dispatch = real
+                    self.set_setting("sizes", [sizes[0], sizes[7], type(sizes[7]).__name__, AndroidUtilities.dp(-1.5),
+                                               LinearLayout.HORIZONTAL, Gravity.CENTER_HORIZONTAL])
+                    self.set_setting("cost", [cost["n"], round(total, 4), round(cost["cpu"], 4), round(cost["wall"], 4)])
+                except Exception as error:
+                    host.dispatch = real
+                    self.set_setting("error", repr(error))
+                    self.set_setting("cost", [])
+        """))
+        let cost = await stack.waitForStored(id, "cost")
+        XCTAssertEqual(stack.stored(id, "error"), .null)
+        // dp(0.25) is 1, dp(7.25) is 8, dp(-1.5) is -1: Android's ceil; HORIZONTAL 0, CENTER_HORIZONTAL 1.
+        XCTAssertEqual(stack.stored(id, "sizes"), .array([.integer(1), .integer(8), .string("int"), .integer(-1), .integer(0), .integer(1)]))
+        let requests = cost.array?.first?.integer ?? .max
+        // Per cell: the cell, its params and its drawable, and six writes; per row of ten, three more; and the
+        // reports of dropped objects in between. Seven lengths per cell and the constants would add 2,400.
+        XCTAssertLessThanOrEqual(requests, 3_000)
+        print("WAVE9-GRID-COST requests, cpu total, cpu in host, wall in host:", cost)
         await stack.remove(id)
     }
 }

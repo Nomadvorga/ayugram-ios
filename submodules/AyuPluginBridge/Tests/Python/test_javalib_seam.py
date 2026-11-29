@@ -273,9 +273,10 @@ class SeamTests(unittest.TestCase):
             with self.assertRaises(java_io.IOException) as caught:
                 java_net.URL("https://example.invalid/broken").openStream()
             self.assertIn("Server returned HTTP response code: 500", caught.exception.getMessage())
-            with self.assertRaises(java_io.IOException) as caught:
-                java_net.URL("http://example.invalid/").openConnection().getResponseCode()
-            self.assertEqual(caught.exception.getMessage(), "Cleartext HTTP traffic to example.invalid not permitted")
+            # Plain HTTP is sent as on Android, whose manifest allows cleartext traffic.
+            plain = java_net.URL("http://example.invalid:8090/plain").openConnection()
+            self.assertNotIsInstance(plain, java_net.HttpsURLConnection)
+            self.assertEqual((plain.getResponseCode(), calls[-1][1]), (200, "http://example.invalid:8090/plain"))
             with self.assertRaises(java_net.ProtocolException):
                 java_net.URL("https://example.invalid/").openConnection().setRequestMethod("FETCH")
             with self.assertRaises(bridge.UnsupportedAPI):

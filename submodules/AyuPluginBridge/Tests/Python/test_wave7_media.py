@@ -19,10 +19,13 @@ class VideoConstants(unittest.TestCase):
         self.assertEqual((MMR.OPTION_PREVIOUS_SYNC, MMR.OPTION_NEXT_SYNC, MMR.OPTION_CLOSEST_SYNC, MMR.OPTION_CLOSEST),
                          (0, 1, 2, 3))
 
-    def test_frame_extraction_stays_undefined_until_the_host_serves_it(self):
-        for name in ("getFrameAtTime", "getScaledFrameAtTime", "getFrameAtIndex", "METADATA_KEY_VIDEO_FRAME_COUNT",
-                     "METADATA_KEY_CAPTURE_FRAMERATE"):
+    def test_frames_by_time_need_the_hosts_operation_and_frames_by_index_stay_undefined(self):
+        for name in ("getFrameAtTime", "getScaledFrameAtTime"):
+            self.assertEqual(getattr(MMR, name).__ayu_requires__, ("media.frame",), name)
+        for name in ("getFrameAtIndex", "METADATA_KEY_VIDEO_FRAME_COUNT"):
             self.assertFalse(hasattr(MMR, name), name)
+        # The capture rate is the item an Android camera writes into the file, read by the SDK itself.
+        self.assertEqual(MMR.METADATA_KEY_CAPTURE_FRAMERATE, 25)
 
     @unittest.skipIf(wave6.mutagen is None, "mutagen is not importable on this interpreter")
     def test_video_keys_answer_null_for_an_audio_only_file(self):

@@ -60,10 +60,11 @@ class CameraTagTests(unittest.TestCase):
         # An image is: its Exif may sit anywhere in it.
         image = self.file("a.jpg", photo("<") + bytes(4096))
         self.assertEqual(len(ExifInterface(image)._data), os.path.getsize(image))
+        # A HEIF or PNG file without a readable Exif block has no attributes, as on Android.
+        for name, data in (("a.heic", b"\x00\x00\x00\x18ftypheic" + bytes(64)), ("a.png", b"\x89PNG\r\n\x1a\n" + bytes(64) + b"eXIf" + bytes(8))):
+            self.assertIsNone(ExifInterface(self.file(name, data)).getAttribute("Make"))
         with self.assertRaises(bridge.UnsupportedAPI):
-            ExifInterface(self.file("a.heic", b"\x00\x00\x00\x18ftypheic" + bytes(64)))
-        with self.assertRaises(bridge.UnsupportedAPI):
-            ExifInterface(self.file("a.png", b"\x89PNG\r\n\x1a\n" + bytes(64) + b"eXIf" + bytes(8)))
+            ExifInterface(self.file("a.raf", b"FUJIFILMCCD-RAW " + bytes(64)))
 
 
 if __name__ == "__main__":

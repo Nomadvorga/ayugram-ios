@@ -445,14 +445,18 @@ public final class AyuBridgeImageService: @unchecked Sendable {
             }
             return .object(["bytes": .integer(Int64(data.count)), "pages": .integer(Int64(pages))])
         case "image.font.load":
-            try args.only(["path", "size", "index"])
+            try args.only(["path", "size", "index", "weight", "italic"])
             let size = try args.double("size")
             guard size >= 1, size <= 2_048 else { throw AyuBridgeFailure("invalid_arguments", "font size must be 1...2048") }
             guard (self.fonts[owner]?.count ?? 0) < self.limits.fontsPerPlugin else { throw AyuBridgeFailure("resource_limit", "Font quota exceeded") }
             let font: AyuBridgeImageFont
             if arguments["path"] == nil || arguments["path"] == .null {
-                font = AyuBridgeImageFont.system(size: size)
+                // `weight` (100...900) and `italic` choose a face of the system font; without them it is the plain one.
+                let weight = try args.optionalInt("weight"), italic = try args.bool("italic", default: false)
+                if let weight, !(100...900).contains(weight) { throw AyuBridgeFailure("invalid_arguments", "font weight must be 100...900") }
+                font = weight == nil && !italic ? AyuBridgeImageFont.system(size: size) : AyuBridgeImageFont.system(size: size, weight: weight ?? 400, italic: italic)
             } else {
+                guard arguments["weight"] == nil, arguments["italic"] == nil else { throw AyuBridgeFailure("invalid_arguments", "weight and italic belong to the system font") }
                 font = try AyuBridgeImageFont.file(path: try args.path("path"), size: size, index: try args.optionalInt("index") ?? 0, limit: self.limits.fileBytes)
             }
             let id = UUID().uuidString

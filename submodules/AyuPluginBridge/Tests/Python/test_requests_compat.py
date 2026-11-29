@@ -87,14 +87,14 @@ class RequestsCompatibilityTests(unittest.TestCase):
                             getattr(api, method)("https://example.test/", b"payload")
                         self.assertEqual(opener.calls[0][0].data, b"payload")
 
-    def test_http_helpers_keep_https_and_session_close_guards(self):
+    def test_http_helpers_keep_their_scheme_and_session_close_guards(self):
         for method in ("get", "post", "put", "patch", "delete", "head", "options"):
             with self.subTest(method=method), patch.object(compat, "_make_opener") as factory:
                 with self.assertRaises(compat.InvalidURL):
-                    getattr(compat, method)("http://example.test/")
+                    getattr(compat, method)("ftp://example.test/")
                 with compat.Session() as session:
                     with self.assertRaises(compat.InvalidURL):
-                        getattr(session, method)("http://example.test/")
+                        getattr(session, method)("ws://example.test/")
                 with self.assertRaisesRegex(compat.RequestException, "closed"):
                     getattr(session, method)("https://example.test/")
                 factory.assert_not_called()
@@ -190,9 +190,56 @@ class RequestsCompatibilityTests(unittest.TestCase):
                 self.assertEqual(response.headers["Content-Encoding"], "br")
                 self.assertTrue(raw.closed)
 
+    def test_plain_http_is_sent_as_on_android_with_both_timeouts(self):
+        """Round 17 (beszel_stats): a self-hosted service on plain HTTP is the usual case; Android's Python sockets
+        are outside the network security config. The URL keeps its scheme and port, and the opener serves it."""
+        response, opener = self.run_request(FakeResponse(b'{"token": "t"}', url="http://hub.example:8090/api/auth"), "POST",
+                                            "http://hub.example:8090/api/auth", json={"identity": "a"}, timeout=(2, 7))
+        self.assertEqual((response.status_code, response.json(), opener.calls[0][0].full_url),
+                         (200, {"token": "t"}, "http://hub.example:8090/api/auth"))
+        self.assertEqual((compat._origin("http://hub.example/x"), compat._origin("https://hub.example/x")),
+                         (("http", "hub.example", 80), ("https", "hub.example", 443)))
+        opener = compat._make_opener(compat.cookiejar.CookieJar() if hasattr(compat, "cookiejar") else None, True, None, 7)
+        handlers = [handler for handler in opener.handlers if isinstance(handler, urlrequest.HTTPHandler)]
+        self.assertEqual([type(handler).__name__ for handler in handlers], ["_HTTPHandler"])
+        self.assertTrue(any(type(handler).__name__ == "_HTTPSHandler" for handler in opener.handlers))
+
+    def test_plain_http_reaches_a_loopback_server(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                answer = json.dumps({"echo": json.loads(body), "path": self.path}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *arguments):
+                pass
+
+        import socketserver
+        # Not ``HTTPServer``: its bind looks the host name up, which can take seconds.
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = "http://127.0.0.1:%d/api/auth" % server.server_address[1]
+            response = compat.post(url, json={"identity": "a"}, timeout=(5, 5))
+            self.assertEqual((response.status_code, response.json(), response.url),
+                             (200, {"echo": {"identity": "a"}, "path": "/api/auth"}, url))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
     def test_invalid_urls_options_and_header_injection_fail_before_network(self):
         with patch.object(compat, "_make_opener") as factory:
-            for url in ("http://example.test/", "file:///private", "https://user:secret@example.test/", "https://example.test/\nHost:evil"):
+            for url in ("ftp://example.test/", "file:///private", "https://user:secret@example.test/", "http://user:secret@example.test/",
+                        "https://example.test/\nHost:evil"):
                 with self.assertRaises(compat.InvalidURL) as caught:
                     compat.get(url)
                 self.assertNotIn("secret", str(caught.exception))
@@ -311,8 +358,9 @@ class RequestsCompatibilityTests(unittest.TestCase):
         self.assertEqual(redirected.get_header("X-keep"), "yes")
         same = handler.redirect_request(original, None, 307, "", {}, "https://a.example/new")
         self.assertEqual(same.get_header("Authorization"), "Bearer secret")
-        with self.assertRaises(compat.InvalidURL):
-            handler.redirect_request(original, None, 302, "", {}, "http://a.example/down")
+        # A redirect to plain HTTP is followed as upstream does; it is another origin, so credentials stay behind.
+        down = handler.redirect_request(original, None, 307, "", {}, "http://a.example/down")
+        self.assertEqual((down.full_url, down.get_header("Authorization"), down.get_header("Cookie")), ("http://a.example/down", None, None))
         with self.assertRaises(compat.InvalidURL):
             handler.redirect_request(original, None, 302, "", {}, "file:///private")
 

@@ -1,8 +1,11 @@
 """``PIL.Image``: the image class and its factory functions, over host-owned pixels.
 
-Modes are ``L``, ``LA``, ``RGB`` and ``RGBA`` (eight bits per band, straight alpha). Palette
-(``P``), bilevel (``1``), CMYK, HSV and wider modes are not provided: asking for one raises
-``UnsupportedAPI``. Files are read through the host's decoders (JPEG, PNG, GIF, WebP, BMP,
+Modes are ``L``, ``LA``, ``RGB`` and ``RGBA`` (eight bits per band, straight alpha). A palette
+image (``P``) comes from ``quantize()``, ``new("P", ...)`` or ``putpalette()`` and holds its indices in
+a host ``L`` plane and its palette here; it can be read and written by index, copied, pasted
+into another palette image (through a mask too), converted to ``L``/``RGB``/``RGBA`` and saved, and
+every other operation on it raises ``UnsupportedAPI``. Bilevel (``1``), CMYK, HSV and wider modes are
+not provided: asking for one raises ``UnsupportedAPI``. Files are read through the host's decoders (JPEG, PNG, GIF, WebP, BMP,
 TIFF; a multi-frame file one frame at a time through ``seek``, with ``n_frames``, ``tell`` and the
 frame's ``info["duration"]``) and written as PNG, JPEG, BMP, TIFF or GIF (one frame, or an
 animation with ``save_all``/``append_images``/``duration``/``loop``), as WebP where the system
@@ -47,6 +50,20 @@ class Transform(enum.IntEnum):
     EXTENT = 1
 
 
+class Dither(enum.IntEnum):
+    NONE = 0
+    ORDERED = 1
+    RASTERIZE = 2
+    FLOYDSTEINBERG = 3
+
+
+class Quantize(enum.IntEnum):
+    MEDIANCUT = 0
+    MAXCOVERAGE = 1
+    FASTOCTREE = 2
+    LIBIMAGEQUANT = 3
+
+
 NEAREST = Resampling.NEAREST
 BOX = Resampling.BOX
 BILINEAR = Resampling.BILINEAR
@@ -62,6 +79,14 @@ TRANSPOSE = Transpose.TRANSPOSE
 TRANSVERSE = Transpose.TRANSVERSE
 AFFINE = Transform.AFFINE
 EXTENT = Transform.EXTENT
+NONE = Dither.NONE
+ORDERED = Dither.ORDERED
+RASTERIZE = Dither.RASTERIZE
+FLOYDSTEINBERG = Dither.FLOYDSTEINBERG
+MEDIANCUT = Quantize.MEDIANCUT
+MAXCOVERAGE = Quantize.MAXCOVERAGE
+FASTOCTREE = Quantize.FASTOCTREE
+LIBIMAGEQUANT = Quantize.LIBIMAGEQUANT
 
 _FILTERS = {0: "nearest", 4: "box", 2: "bilinear", 5: "hamming", 3: "bicubic", 1: "lanczos"}
 _TRANSPOSES = {0: "flip_left_right", 1: "flip_top_bottom", 2: "rotate_90", 3: "rotate_180", 4: "rotate_270",
@@ -99,7 +124,7 @@ def _ink(color, mode, alpha=False):
 
     ``alpha`` keeps a fourth value of an RGB color (``ImageDraw`` in ``RGBA`` mode on an ``RGB`` image).
     """
-    bands = _MODES[mode]
+    bands = 1 if mode == "P" else _MODES[mode]
     if color is None:
         return [0] * bands
     if isinstance(color, str):
@@ -258,13 +283,15 @@ class Image:
         image._frames = 1
         # Pillow keeps the file's EXIF block in ``info`` of every derived image; this is the part of it that is used.
         image._orientation = source._orientation if source is not None else 1
+        # The palette of a ``P`` image (``RGB`` triples); the host image is then the ``L`` plane of its indices.
+        image._palette = None
         return image
 
     # Attributes
 
     @property
     def mode(self):
-        return self._raw.mode
+        return "P" if self._palette is not None else self._raw.mode
 
     @property
     def size(self):
@@ -344,7 +371,19 @@ class Image:
         return strip
 
     def _id(self):
+        """The host image for an operation on colors: a palette image has indices there, so it is refused."""
+        if self._palette is not None:
+            raise _host.unsupported("this operation on a palette image")
         return self._handle.require()
+
+    def _plane(self):
+        """The host image for an operation that only moves values: the index plane of a palette image too."""
+        return self._handle.require()
+
+    def _indexed(self, handle, palette):
+        image = Image._wrap(handle, self)
+        image._palette = bytearray(palette)
+        return image
 
     def _touch(self):
         """The host image changed: what ``PixelAccess`` kept of it is stale."""
@@ -422,6 +461,8 @@ class Image:
     # Copies and modes
 
     def copy(self):
+        if self._palette is not None:
+            return self._indexed(_host.new("image.copy", {"image": self._plane()}), self._palette)
         return self._new("image.copy", {"image": self._id()})
 
     def convert(self, mode=None, matrix=None, dither=None, palette=0, colors=256):
@@ -429,7 +470,107 @@ class Image:
             return self.copy()
         if matrix is not None:
             raise _host.unsupported("convert() with a matrix")
+        if self._palette is not None:
+            return self._from_palette(_mode(mode))
         return self._new("image.convert", {"image": self._id(), "mode": _mode(mode)})
+
+    def _from_palette(self, mode, transparency=...):
+        """The colors of a palette image. An index stated as ``info["transparency"]`` is clear in ``RGBA``
+        and names its color in the ``info`` of an ``RGB`` or ``L`` result, as Pillow converts."""
+        if transparency is ...:
+            transparency = self.info.get("transparency")
+        if transparency is not None and (isinstance(transparency, bool) or not isinstance(transparency, int)):
+            raise _host.unsupported("a transparency that is not one palette index")
+        if mode not in ("L", "RGB", "RGBA"):
+            raise _host.unsupported("converting a palette image to " + mode)
+        entries = bytes(self._palette) + bytes(768 - len(self._palette))
+        plane = self._plane()
+        tables = [list(entries[band::3]) for band in range(3)]
+        if mode == "RGBA":
+            tables.append([0 if index == transparency else 255 for index in range(256)])
+        bands = [_host.new("image.point", {"image": plane, "table": table}) for table in tables]
+        image = Image._wrap(_host.new("image.merge", {"mode": "RGBA" if mode == "RGBA" else "RGB",
+                                                      "bands": [band.require() for band in bands]}), self)
+        for band in bands:
+            band.release()
+        image.info.pop("transparency", None)
+        if mode == "L":
+            image = image.convert("L")
+        if transparency is not None and mode != "RGBA" and 0 <= transparency < 256:
+            color = tuple(entries[transparency * 3:transparency * 3 + 3])
+            image.info["transparency"] = color if mode == "RGB" else (color[0] * 19595 + color[1] * 38470 + color[2] * 7471 + 0x8000) >> 16
+        return image
+
+    def getpalette(self, rawmode="RGB"):
+        if self._palette is None:
+            return None
+        if rawmode not in (None, "RGB"):
+            raise _host.unsupported("getpalette() in " + repr(rawmode)[:12])
+        return list(self._palette)
+
+    def putpalette(self, data, rawmode="RGB"):
+        if self.mode not in ("L", "P"):
+            raise ValueError("illegal image mode")
+        if rawmode != "RGB" or not isinstance(data, (bytes, bytearray, list, tuple)):
+            raise _host.unsupported("putpalette() of anything but RGB values")
+        palette = bytearray(data)
+        if len(palette) % 3 or len(palette) > 768:
+            raise ValueError("a palette holds up to 256 RGB triples")
+        self._palette = palette
+        self.__dict__.pop("_nearest", None)
+
+    def quantize(self, colors=256, method=None, kmeans=0, palette=None, dither=Dither.FLOYDSTEINBERG):
+        """A palette image of at most ``colors`` colors, or of the colors of ``palette`` (a ``P`` image).
+
+        Without ``palette`` the colors are chosen by median cut whatever ``method`` names (Pillow's
+        octree and maximum-coverage quantizers choose other, equally many colors) and every pixel takes
+        the color of its box. With ``palette`` every pixel takes the nearest entry as Pillow finds it
+        (per color rounded down to six bits a channel, the lowest index among equals); only
+        ``dither=Dither.NONE`` is provided there. ``RGB`` and ``L`` images only.
+        """
+        if self.mode not in ("L", "RGB"):
+            if palette is not None:
+                raise ValueError("only RGB or L mode images can be quantized to a palette")
+            raise _host.unsupported("quantize() of a " + self.mode + " image")
+        data = _ayu_images.read(self._handle)
+        if self.mode == "L":
+            channels = (data, data, data)
+        else:
+            channels = (data[0::3], data[1::3], data[2::3])
+        if palette is not None:
+            if not isinstance(palette, Image) or palette.mode != "P":
+                raise ValueError("bad mode for palette image")
+            if dither != Dither.NONE:
+                raise _host.unsupported("quantize() to a palette with dithering")
+            entries = palette._palette
+            if not entries:
+                raise _host.unsupported("quantize() to an empty palette")
+            # Pillow keeps the same cache in the palette: one entry per color of six bits a channel.
+            cache = palette.__dict__.setdefault("_nearest", {})
+            keys = list(zip(*(channel.translate(_SIX_BITS) for channel in channels)))
+            triples = [tuple(entries[start:start + 3]) for start in range(0, len(entries), 3)]
+            for key in set(keys).difference(cache):
+                red, green, blue = key[0] << 2, key[1] << 2, key[2] << 2
+                best, nearest = 0, None
+                for index, (r, g, b) in enumerate(triples):
+                    distance = (red - r) * (red - r) + (green - g) * (green - g) + (blue - b) * (blue - b)
+                    if nearest is None or distance < nearest:
+                        best, nearest = index, distance
+                cache[key] = best
+            indices, chosen = bytes(map(cache.__getitem__, keys)), entries
+        else:
+            if isinstance(colors, bool) or not isinstance(colors, int) or not 1 <= colors <= 256:
+                raise ValueError("bad number of colors")
+            if method is not None and method not in (0, 1, 2):
+                raise _host.unsupported("quantize() method " + repr(method)[:24])
+            if kmeans < 0:
+                raise ValueError("kmeans must not be negative")
+            if kmeans:
+                raise _host.unsupported("quantize() with kmeans")
+            indices, chosen = _median_cut(list(zip(*channels)), colors)
+        handle = _host.new("image.create", {"mode": "L", "width": self.width, "height": self.height, "color": [0]})
+        _ayu_images.write(handle, indices)
+        return self._indexed(handle, chosen)
 
     def split(self):
         return tuple(self._new("image.band", {"image": self._id(), "band": index}) for index in range(len(self.mode)))
@@ -572,19 +713,23 @@ class Image:
             raise TypeError("mask must be an image")
         if mask is not None and mask.size != region:
             raise ValueError("images do not match")
-        arguments = {"image": self._id(), "box": [left, top]}
+        indexed = self._palette is not None
+        arguments = {"image": self._plane() if indexed else self._id(), "box": [left, top]}
         keep = None
         if isinstance(im, Image):
             if im.size != region:
                 raise ValueError("images do not match")
+            if indexed and im.mode != "P":
+                raise _host.unsupported("pasting a " + im.mode + " image into a palette image")
             # Pasting an alpha image into RGB copies its color bands, which is what the conversion does.
+            # A palette image pasted into another one brings its indices, not its palette, as in Pillow.
             keep = im if im.mode == self.mode else im.convert(self.mode)
-            arguments["source"] = keep._id()
+            arguments["source"] = keep._plane()
         elif mask is None:
             if region[0] <= 0 or region[1] <= 0:
                 return
             keep = new(self.mode, region, im)
-            arguments["source"] = keep._id()
+            arguments["source"] = keep._plane()
         else:
             arguments["color"] = _ink(im, self.mode)
         if mask is not None:
@@ -723,6 +868,10 @@ class Image:
             raise _host.unsupported("saving as " + format)
         if refused:
             raise _host.unsupported("save(" + refused[0] + "=...)")
+        if self._palette is not None:
+            # The file holds the colors the palette names (and the clear index as alpha), not a palette of its own.
+            clear = self.info.get("transparency") is not None and format != "JPEG"
+            return self._from_palette("RGBA" if clear else "RGB").save(fp, format, **params)
         quality = None
         if format != "PNG":
             quality = params.get("quality", 75)
@@ -754,19 +903,37 @@ class Image:
 def _save_animation(image, fp, filename, params):
     """``save(..., "GIF", save_all=True)``: every frame of the image and of ``append_images``, with
     ``duration`` (one number or one per frame, milliseconds; a frame's own ``info["duration"]`` when
-    omitted) and ``loop`` (omitted: the file plays once). Equal neighbouring frames are not merged."""
-    known = {"save_all", "append_images", "duration", "loop"} | _HINTS
+    omitted) and ``loop`` (omitted: the file plays once). Equal neighbouring frames are not merged.
+
+    Palette frames are written by their colors, with the index ``transparency`` names (or the frame's
+    own ``info["transparency"]``) clear. The system's encoder writes every frame over a cleared canvas
+    (disposal 2, the frame trimmed to its opaque pixels), with one color table for the file that it builds itself: so ``disposal=2`` is
+    what the file has, frames with clear pixels are refused under any other disposal, and a color may
+    differ from the palette's by a few levels."""
+    known = {"save_all", "append_images", "duration", "loop", "disposal", "transparency"} | _HINTS
     for key in sorted(set(params) - known):
         if params[key] not in (None, False):
             raise _host.unsupported("save(" + key + "=...) of an animated GIF")
     duration, loop = params.get("duration"), params.get("loop")
     if loop is not None and (isinstance(loop, bool) or not isinstance(loop, int)):
         raise TypeError("loop must be an integer")
+    disposal, transparency = params.get("disposal"), params.get("transparency")
+    if disposal is not None and (isinstance(disposal, bool) or disposal not in (0, 1, 2)):
+        raise _host.unsupported("save(disposal=...) other than 0, 1 or 2 for every frame")
+    if transparency is not None and (isinstance(transparency, bool) or not isinstance(transparency, int)):
+        raise _host.unsupported("save(transparency=...) that is not one palette index")
     frames, durations = [], []
     try:
         for sequence in [image] + list(params.get("append_images") or []):
             if not isinstance(sequence, Image):
                 raise TypeError("append_images must hold images")
+            if sequence._palette is not None:
+                clear = transparency if transparency is not None else sequence.info.get("transparency")
+                if clear is not None and disposal != 2:
+                    raise _host.unsupported("save() of palette frames with a clear index without disposal=2")
+                sequence = sequence._from_palette("RGB" if clear is None else "RGBA", clear)
+            elif transparency is not None:
+                raise _host.unsupported("save(transparency=...) of frames that are not palette images")
             for index in range(sequence.n_frames):
                 sequence.seek(index)
                 if isinstance(duration, (list, tuple)):
@@ -853,12 +1020,59 @@ def _save_pdf(image, fp, filename, params):
         fp.write(bytes(out))
 
 
+_SIX_BITS = bytes(value >> 2 for value in range(256))
+
+
+def _median_cut(pixels, colors):
+    """Indices and a palette of at most ``colors`` entries for ``RGB`` tuples: the most populous box that
+    still holds two colors is cut at its median along its widest channel until there are enough boxes;
+    a box's entry is the mean of its pixels."""
+    counts = {}
+    for pixel in pixels:
+        counts[pixel] = counts.get(pixel, 0) + 1
+
+    def box(members):
+        spans = [max(color[band] for color, _ in members) - min(color[band] for color, _ in members) for band in range(3)]
+        return [sum(count for _, count in members), spans.index(max(spans)), members]
+
+    boxes = [box(sorted(counts.items()))]
+    while len(boxes) < colors:
+        splittable = [item for item in boxes if len(item[2]) > 1]
+        if not splittable:
+            break
+        target = max(splittable, key=lambda item: item[0])
+        members = sorted(target[2], key=lambda member: member[0][target[1]])
+        half, running, cut = target[0] / 2.0, 0, 1
+        for position, (_, count) in enumerate(members[:-1], 1):
+            running += count
+            cut = position
+            if running >= half:
+                break
+        position = next(index for index, item in enumerate(boxes) if item is target)
+        boxes[position:position + 1] = [box(members[:cut]), box(members[cut:])]
+    palette, lookup = bytearray(), {}
+    for index, (total, _, members) in enumerate(boxes):
+        for band in range(3):
+            palette.append((sum(color[band] * count for color, count in members) + total // 2) // total)
+        for color, _ in members:
+            lookup[color] = index
+    return bytes(map(lookup.__getitem__, pixels)), palette
+
+
 # Factories
 
 def new(mode, size, color=0):
     width, height = _size(size)
     if width == 0 or height == 0:
         raise _host.unsupported("an image without pixels")
+    if mode == "P":
+        # Pillow's new palette image has an empty palette; its pixels are the index given.
+        if isinstance(color, bool) or not isinstance(color, int):
+            raise _host.unsupported("a new palette image filled with a color instead of an index")
+        handle = _host.new("image.create", {"mode": "L", "width": width, "height": height, "color": [_byte(color)]})
+        image = Image._wrap(handle)
+        image._palette = bytearray()
+        return image
     return Image._wrap(_host.new("image.create", {"mode": _mode(mode), "width": width, "height": height, "color": _ink(color, mode)}))
 
 

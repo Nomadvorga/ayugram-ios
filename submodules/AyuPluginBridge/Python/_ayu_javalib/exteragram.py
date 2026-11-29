@@ -188,6 +188,41 @@ class PluginsController(_Java):
     def getPlugins(self):
         return self.plugins
 
+    @staticmethod
+    def _setting(plugin_id, key, default):
+        # Android reads any plugin's preferences; the host hands a plugin its own alone.
+        if plugin_id != _runtime().require().plugin_id:
+            raise _unsupported("PluginsController reads and writes the settings of the calling plugin only")
+        import plugin_settings
+        return plugin_settings.get_setting(key, default)
+
+    def getPluginSettingBoolean(self, pluginId, key, defaultValue):
+        if not pluginId or not key:
+            return defaultValue
+        value = self._setting(pluginId, key, defaultValue)
+        return value if isinstance(value, bool) else defaultValue
+
+    def getPluginSettingString(self, pluginId, key, defaultValue):
+        if not pluginId or not key:
+            return defaultValue
+        value = self._setting(pluginId, key, defaultValue)
+        if value is None:
+            return defaultValue
+        return ("true" if value else "false") if isinstance(value, bool) else str(value)
+
+    def getPluginSettingInt(self, pluginId, key, defaultValue):
+        if not pluginId or not key:
+            return defaultValue
+        value = self._setting(pluginId, key, defaultValue)
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else defaultValue
+
+    def setPluginSetting(self, pluginId, key, value):
+        if not pluginId or not key:
+            return None
+        self._setting(pluginId, key, None)
+        import plugin_settings
+        plugin_settings.set_setting(key, value)
+
     @property
     def pluginsDir(self):
         """The directory plugin files have on Android: ``plugins`` below ``ApplicationLoader.getFilesDirFixed()``."""

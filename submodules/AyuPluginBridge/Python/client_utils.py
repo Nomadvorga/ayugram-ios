@@ -11,6 +11,7 @@ import os
 
 import _ayu_javalib
 import _ayu_operations
+import _ayu_queues
 from ayu_bridge import BridgeError, DynamicProxy, JavaClass, ProtocolError, RemoteObject, UnsupportedAPI, runtime
 
 STAGE_QUEUE = "stageQueue"
@@ -73,7 +74,11 @@ def _with_account(function, account):
 def run_on_queue(fn, queue_name=PLUGINS_QUEUE, delay=0):
     if not callable(fn):
         raise TypeError("Expected a callable")
-    return runtime.schedule(_with_account(fn, get_hook_account()), queue=queue_name, delay=delay)
+    task = _with_account(fn, get_hook_account())
+    if _ayu_queues.serves(queue_name):
+        # Android's background queues have no time limit: a serial worker of the plugin, not a budgeted callback.
+        return _ayu_queues.post(runtime, queue_name, task, _ayu_javalib.unbox(delay))
+    return runtime.schedule(task, queue=queue_name, delay=delay)
 
 
 def run_on_ui_thread(function, delay=0):

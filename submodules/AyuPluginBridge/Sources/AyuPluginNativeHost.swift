@@ -624,6 +624,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
              "media.player.prepare", "media.player.start", "media.player.pause", "media.player.seek", "media.player.configure", "media.player.position", "media.player.release",
              "media.pool.load", "media.pool.play", "media.pool.stream", "media.pool.configure", "media.pool.unload", "media.pool.release",
              "media.describe",
+             "media.frame",
              "media.tone.start", "media.tone.stop", "media.tone.release",
              "haptics.capabilities", "haptics.vibrate", "haptics.effect", "haptics.cancel",
              "notifications.enabled", "notifications.post", "notifications.cancel", "notifications.cancel_all",
@@ -3510,7 +3511,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "setClipToPadding": 1, "setOverScrollMode": 1, "scrollTo": 2, "scrollBy": 2, "smoothScrollTo": 2]
     private static let otherWriteMethods: [String: Int] = ["setImageBitmap": 1, "setBackgroundDrawable": 1, "setMax": 1, "setProgress": 1, "setProgressTintList": 1, "setChecked": 1, "setButtonTintList": 1, "setOnCheckedChangeListener": 1,
         "setIncludeFontPadding": 1, "setLineSpacing": 2, "setLetterSpacing": 1, "setMinHeight": 1, "setMinWidth": 1, "setTextIsSelectable": 1, "setShadowLayer": 4,
-        "setSelectAllOnFocus": 1, "setCursorVisible": 1, "setBackgroundTintList": 1, "setCursorColor": 1, "setCursorSize": 1, "setCursorWidth": 1, "setLineColors": 3, "setOnFocusChangeListener": 1, "setOnLongClickListener": 1, "setLongClickable": 1,
+        "setSelectAllOnFocus": 1, "setCursorVisible": 1, "setImeOptions": 1, "setBackgroundTintList": 1, "setCursorColor": 1, "setCursorSize": 1, "setCursorWidth": 1, "setLineColors": 3, "setOnFocusChangeListener": 1, "setOnLongClickListener": 1, "setLongClickable": 1,
         "setWeightSum": 1, "setAllCaps": 1, "requestDisallowInterceptTouchEvent": 1, "setColumnCount": 1, "setRowCount": 1, "setAlignmentMode": 1, "setIndeterminate": 1, "setIndeterminateTintList": 1, "setProgressBackgroundTintList": 1, "setProgressDrawable": 1, "setHeight": 1]
     /// Commands accepted by `AyuBridgeUI.apply`. Keep transaction input narrower
     /// than the general View method registry: direct-only methods such as

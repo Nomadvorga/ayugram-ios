@@ -180,6 +180,30 @@ final class AyuPluginTelegramActionsTests: XCTestCase {
         XCTAssertEqual(backend.performed.value.map(\.1), [.deleteMessages(dialogID: 0, ids: [7, 9], revoke: false)])
     }
 
+    /// Android's `cacheOnly`: its own operation, cloud ids of one known dialog, nothing about revoking.
+    func testALocalDeletionIsItsOwnActionAndTakesOneDialogsCloudIds() throws {
+        let backend = ActionBackend()
+        let bridge = self.makeBridge(backend)
+        let operation = "telegram.action.delete_messages_local"
+        func arguments(_ change: (inout [String: AyuBridgeValue]) -> Void = { _ in }) -> [String: AyuBridgeValue] {
+            var result: [String: AyuBridgeValue] = ["account": .integer(3), "dialog_id": .integer(-55), "ids": self.ids([7, 9])]
+            change(&result)
+            return result
+        }
+        XCTAssertEqual(try self.call(bridge, operation, arguments()), .null)
+        XCTAssertEqual(backend.performed.value.map(\.1), [.deleteMessagesLocally(dialogID: -55, ids: [7, 9])])
+        XCTAssertEqual(AyuPluginTelegramAction.deleteMessagesLocally(dialogID: 1, ids: [1]).operation, operation)
+        backend.performed.value = []
+        let invalid: [(inout [String: AyuBridgeValue]) -> Void] = [
+            { $0["revoke"] = .bool(false) }, { $0["dialog_id"] = .integer(0) }, { $0["dialog_id"] = nil }, { $0["ids"] = self.ids([]) },
+            { $0["ids"] = self.ids(Array(1...101)) }, { $0["ids"] = self.ids([0]) }, { $0["ids"] = self.ids([-4]) }, { $0["ids"] = self.ids([4, 4]) },
+        ]
+        for change in invalid { XCTAssertEqual(self.code(try self.call(bridge, operation, arguments(change))), "INVALID_ARGUMENTS") }
+        XCTAssertTrue(backend.performed.value.isEmpty, "A refused call never reaches the backend")
+        backend.listed.value = [AyuPluginTelegramAction.deleteMessagesOperation]
+        XCTAssertEqual(self.code(try self.call(bridge, operation, arguments())), "UNSUPPORTED_API")
+    }
+
     func testReadProcessStoreAndLoadArguments() throws {
         let backend = ActionBackend()
         let bridge = self.makeBridge(backend)

@@ -7,6 +7,7 @@ import types
 
 import _ayu_javalib
 from ayu_bridge import DynamicProxy, JavaClass, RemoteObject, UnsupportedAPI, runtime
+from _ayu_javalib import java_lang as _java_lang
 
 # Allow java.lang etc. to be resolved by the registry-backed native importer.
 __path__ = []
@@ -149,6 +150,66 @@ def _local_array(component):
     return construct
 
 
+_MAX_LOCAL_BYTES = 67_108_864
+
+
+class ByteArray(_java_lang.ByteArray):
+    """The ``byte[]`` a plugin makes with ``jarray(jbyte)``.
+
+    The bytes are held here, so the Python-local streams, buffers and digests read and fill it
+    (``stream.read(buffer)``), and ``bytes(buffer[:n])`` copies them out. One element reads as Java's
+    signed byte and takes -128..255. Passed to the host it becomes a host ``byte[]`` with the same
+    values: a copy, which a host method cannot write back into.
+    """
+
+    def __getitem__(self, index):
+        value = super().__getitem__(index)
+        return value - 256 if type(value) is int and value > 127 else value
+
+    def __setitem__(self, index, value):
+        if isinstance(index, slice):
+            value = bytes(item & 0xFF for item in value) if not isinstance(value, (bytes, bytearray, memoryview)) else bytes(value)
+            if len(value) != len(range(*index.indices(len(self)))):
+                raise ValueError("A Java array cannot change its length")
+        else:
+            value = _byte(value)
+        super().__setitem__(index, value)
+
+    def __iter__(self):
+        return (item - 256 if item > 127 else item for item in super().__iter__())
+
+    def _fixed(self, *args, **kwargs):
+        raise TypeError("A Java array cannot change its length")
+
+    append = extend = insert = pop = remove = clear = __delitem__ = __iadd__ = __imul__ = _fixed
+
+    def to_bridge(self):
+        if len(self) > 100000:
+            raise ValueError("Native array exceeds supported length")
+        return runtime.call("java.array", {"component": "byte", "values": list(self)})
+
+
+def _byte(value):
+    value = _ayu_javalib.unbox(value)
+    if type(value) is not int or not -128 <= value <= 255:
+        raise OverflowError("Value is outside Java byte range")
+    return value & 0xFF
+
+
+def _byte_array(values):
+    """``jarray(jbyte)(length | bytes-like | sequence)``: bytes-like data is taken as it is, as Chaquopy takes it."""
+    values = _ayu_javalib.unbox(values)
+    if type(values) is int:
+        if values < 0 or values > _MAX_LOCAL_BYTES:
+            raise ValueError("Invalid native array length")
+        return ByteArray(values)
+    if not isinstance(values, (bytes, bytearray, memoryview)):
+        values = bytes(_byte(item) for item in values)
+    if len(values) > _MAX_LOCAL_BYTES:
+        raise ValueError("Native array exceeds supported length")
+    return ByteArray(values)
+
+
 def _signature_component(signature):
     """Chaquopy accepts a JNI type signature in place of a component class."""
     if signature in _SIGNATURES:
@@ -169,6 +230,8 @@ def jarray(component):
         name = component._name
     elif isinstance(component, _Primitive):
         name = component.__ayu_java_type__
+        if name == "byte":
+            return _byte_array
     else:
         raise TypeError("Array component must be a Java class or primitive")
 

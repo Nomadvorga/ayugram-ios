@@ -35,15 +35,18 @@ final class AyuPluginEndToEndConcurrencyTests: XCTestCase {
         class SchedulerPlugin(Recorder, BasePlugin):
             def mark(self, name):
                 def run():
-                    order = self.get_setting("order", [])
-                    order.append(name)
-                    self.set_setting("order", order)
+                    # The background queues are threads, as on Android: the list is updated under a lock.
+                    with self.lock:
+                        order = self.get_setting("order", [])
+                        order.append(name)
+                        self.set_setting("order", order)
                     self.set_setting("at_" + name, [threading.get_ident() == self.queue_thread, round((time.monotonic() - self.started) * 1000)])
                 return run
 
             def on_plugin_load(self):
                 self.started = time.monotonic()
                 self.queue_thread = threading.get_ident()
+                self.lock = threading.Lock()
                 self.set_setting("order", [])
                 run_on_ui_thread(self.mark("ui"))
                 run_on_queue(self.mark("queue"))
@@ -87,11 +90,16 @@ final class AyuPluginEndToEndConcurrencyTests: XCTestCase {
         _ = await stack.waitForStored(id, "at_handler_delayed", timeout: 5)
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(stored("sync"), .array([]), "A callback cannot fire inside the call that schedules it")
-        XCTAssertEqual(stored("order"), .array(["ui", "queue", "global", "ui_delayed", "queue_delayed", "view_post", "utilities", "own_proxy",
-            "view_post_delayed", "handler", "handler_delayed"].map(AyuBridgeValue.string)))
+        // `run_on_queue` work runs on the plugin's queue workers, beside the UI callbacks: the first three have no order.
+        let ran = (stored("order").array ?? []).compactMap(\.string)
+        XCTAssertEqual(Set(ran.prefix(3)), ["ui", "queue", "global"])
+        XCTAssertEqual(Array(ran.dropFirst(3)), ["ui_delayed", "queue_delayed", "view_post", "utilities", "own_proxy",
+            "view_post_delayed", "handler", "handler_delayed"])
+        XCTAssertEqual(stored("at_queue").array?.first, .bool(false), "the plugins queue is a thread of its own")
+        XCTAssertEqual(stored("at_global").array?.first, .bool(false))
         for (name, earliest) in [("ui_delayed", 150), ("queue_delayed", 250), ("view_post_delayed", 470), ("handler_delayed", 720)] {
             let at = stored("at_" + name).array ?? []
-            XCTAssertEqual(at.first, .bool(true), "\(name) runs on the Python queue thread")
+            XCTAssertEqual(at.first, .bool(name != "queue_delayed"), "\(name): UI work runs on the Python queue thread, queue work on its worker")
             XCTAssertGreaterThanOrEqual(at.last?.integer ?? -1, Int64(earliest), "\(name) ran early")
             XCTAssertLessThan(at.last?.integer ?? .max, Int64(earliest + 400), "\(name) ran late")
         }
@@ -103,7 +111,8 @@ final class AyuPluginEndToEndConcurrencyTests: XCTestCase {
         XCTAssertEqual(stored("own_proxy"), .bool(true))
         XCTAssertEqual(stored("click_listener"), .null)
         XCTAssertEqual(stored("incomplete_proxy").string?.hasPrefix("!UnsupportedAPI"), true, "\(stored("incomplete_proxy"))")
-        XCTAssertEqual(stored("handler"), .array([.bool(true), .bool(true), .bool(true), .null, .bool(true)]))
+        // `handlers` runs on the plugins queue: its looper is not the main one, as on Android.
+        XCTAssertEqual(stored("handler"), .array([.bool(true), .bool(true), .bool(true), .null, .bool(false)]))
         XCTAssertEqual(stored("observe"), .null)
 
         // The app reports another active account; the observer registered through the proxy hears it.

@@ -6,6 +6,8 @@
 static NSString *const APBErrorDomain = @"AyuPluginPython";
 static APBPythonRuntime *APBProcessRuntime;
 static __thread void *APBTrustedOwner;
+/// Callback deliveries running inside a waiting callback on the interpreter thread.
+static __thread NSUInteger APBNestedDeliveries;
 
 /// NSString length is measured in UTF-16 code units. Charge four bytes per
 /// unit (twice UTF-16 storage) plus object/array overhead so ASCII-backed
@@ -19,9 +21,28 @@ static NSUInteger APBQueuePayloadCost(NSArray<NSString *> *strings) {
     return (NSUInteger)total;
 }
 
+/// What a waiting callback may do with a queued job of its own plugin (`_ayu_host.deliver`).
+typedef NS_ENUM(NSInteger, APBJobKind) {
+    /// Unload, settings: nothing queued behind it is served ahead of it.
+    APBJobBarrier = 0,
+    /// A callback delivery: served when the SDK names its callback id.
+    APBJobCallback = 1,
+    /// A lifecycle event or a wake: stays queued, later callbacks may pass it.
+    APBJobPassable = 2,
+};
+
 @interface APBQueuedJob : NSObject
 @property (nonatomic, copy) void (^block)(NSUInteger outstandingCost);
 @property (nonatomic) NSUInteger outstandingCost;
+/// The plugin the job is an entry of; nil for a job that is not addressed to one.
+@property (nonatomic, copy) NSString *owner;
+@property (nonatomic) APBJobKind kind;
+/// The event of a callback delivery.
+@property (nonatomic, strong) NSString *json;
+/// Read from `json` on the interpreter thread when a waiting callback asks; empty when unreadable.
+@property (nonatomic, copy) NSString *callbackID;
+/// Wanted ids `json` was searched for and does not contain.
+@property (nonatomic, strong) NSMutableSet<NSString *> *unmentioned;
 @end
 
 @implementation APBQueuedJob
@@ -50,6 +71,7 @@ static NSUInteger APBQueuePayloadCost(NSArray<NSString *> *strings) {
 }
 - (NSString *)dispatchRequest:(NSString *)request owner:(NSString *)owner;
 - (BOOL)wakeOwner:(NSString *)owner;
+- (NSInteger)deliverNestedForOwner:(NSString *)owner callbackIDs:(NSArray<NSString *> *)callbackIDs;
 - (void)completeAdmitted:(APBCompletion)completion result:(NSString *)result error:(NSError *)error outstandingCost:(NSUInteger)outstandingCost;
 - (void)rejectWithoutQueue:(APBCompletion)completion error:(NSError *)error;
 - (void (^)(void))takeCapacityHandlerLocked;
@@ -156,8 +178,44 @@ static PyObject *APBWake(PyObject *self, PyObject *args) {
     return PyBool_FromLong(queued);
 }
 
+/// Interpreter thread only, inside an entry of a plugin: a callback of that plugin is blocked
+/// in a wait and names the callbacks whose deliveries may run meanwhile (request answers, which
+/// Android delivers on another thread). Runs the first such queued delivery now, nested in the
+/// waiting entry. True: one ran. False: none is queued. None: one is queued and was held back
+/// by the nesting depth or the result budget.
+static PyObject *APBDeliver(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *sequence = NULL;
+    if (!PyArg_ParseTuple(args, "O", &sequence)) return NULL;
+    if (!APBTrustedOwner || !APBProcessRuntime || [NSThread isMainThread]) {
+        PyErr_SetString(PyExc_RuntimeError, "WRONG_QUEUE: native bridge requires its dedicated Python thread and owner");
+        return NULL;
+    }
+    PyObject *items = PySequence_Fast(sequence, "Expected a sequence of callback ids");
+    if (!items) return NULL;
+    NSInteger outcome = 0;
+    @autoreleasepool {
+        Py_ssize_t count = PySequence_Fast_GET_SIZE(items);
+        NSMutableArray<NSString *> *identifiers = [[NSMutableArray alloc] init];
+        for (Py_ssize_t index = 0; index < count && index < 4096; index++) {
+            Py_ssize_t length = 0;
+            PyObject *item = PySequence_Fast_GET_ITEM(items, index); // Borrowed.
+            const char *bytes = PyUnicode_Check(item) ? PyUnicode_AsUTF8AndSize(item, &length) : NULL;
+            if (!bytes) { PyErr_Clear(); continue; }
+            NSString *identifier = (length > 0 && length <= 128) ? [[NSString alloc] initWithBytes:bytes length:(NSUInteger)length encoding:NSUTF8StringEncoding] : nil;
+            if (identifier) [identifiers addObject:identifier];
+        }
+        Py_DECREF(items);
+        NSString *owner = [(__bridge NSString *)APBTrustedOwner copy];
+        if (identifiers.count > 0) outcome = [APBProcessRuntime deliverNestedForOwner:owner callbackIDs:identifiers];
+    }
+    if (outcome < 0) Py_RETURN_NONE;
+    return PyBool_FromLong(outcome > 0);
+}
+
 static PyMethodDef APBMethods[] = {
     {"dispatch", APBDispatch, METH_VARARGS, "Dispatch to the explicitly registered iOS adapters."},
+    {"deliver", APBDeliver, METH_VARARGS, "Run one queued callback delivery of the waiting plugin, by callback id."},
     {"wake", APBWake, METH_VARARGS, "Request a queue entry that serves the worker threads of one plugin."},
     {NULL, NULL, 0, NULL}
 };
@@ -185,6 +243,10 @@ static PyObject *APBInitHost(void) { return PyModule_Create(&APBModule); }
 }
 
 - (BOOL)enqueue:(void (^)(NSUInteger outstandingCost))job payloadCost:(NSUInteger)payloadCost {
+    return [self enqueue:job payloadCost:payloadCost owner:nil kind:APBJobBarrier json:nil];
+}
+
+- (BOOL)enqueue:(void (^)(NSUInteger outstandingCost))job payloadCost:(NSUInteger)payloadCost owner:(NSString *)owner kind:(APBJobKind)kind json:(NSString *)json {
     [_condition lock];
     // The same locked budget covers queued work, the executing job, and jobs
     // whose results are waiting for main-thread completion delivery.
@@ -197,6 +259,9 @@ static PyObject *APBInitHost(void) { return PyModule_Create(&APBModule); }
     APBQueuedJob *queued = [[APBQueuedJob alloc] init];
     queued.block = job;
     queued.outstandingCost = (NSUInteger)outstandingCost;
+    queued.owner = owner;
+    queued.kind = kind;
+    queued.json = json;
     [_jobs addObject:queued];
     [_condition signal];
     [_condition unlock];
@@ -221,6 +286,67 @@ static PyObject *APBInitHost(void) { return PyModule_Create(&APBModule); }
             queued.block(queued.outstandingCost);
         }
     }
+}
+
+/// The callback id of a callback event; empty when the event is not one.
+static NSString *APBCallbackID(NSString *json) {
+    NSData *data = [json dataUsingEncoding:NSUTF8StringEncoding];
+    id value = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    id identifier = [value isKindOfClass:[NSDictionary class]] ? value[@"callback_id"] : nil;
+    return [identifier isKindOfClass:[NSString class]] ? [identifier copy] : @"";
+}
+
+/// Interpreter thread, inside an entry of `owner` that is waiting. Deliveries of other plugins
+/// and this plugin's other callbacks, events and wakes keep their places; a queued unload or
+/// settings read of the plugin ends the search, so nothing passes it. Among the named callbacks
+/// the queue order is the order they run in. 1: one ran; 0: none queued; -1: held back.
+- (NSInteger)deliverNestedForOwner:(NSString *)owner callbackIDs:(NSArray<NSString *> *)callbackIDs {
+    if ([NSThread currentThread] != _worker) return 0;
+    NSMutableArray<APBQueuedJob *> *candidates = [[NSMutableArray alloc] init];
+    [_condition lock];
+    for (APBQueuedJob *job in _jobs) {
+        if (!job.owner || ![job.owner isEqualToString:owner]) continue;
+        if (job.kind == APBJobBarrier) break;
+        if (job.kind == APBJobCallback && job.json) [candidates addObject:job];
+    }
+    [_condition unlock];
+    // Only this thread takes jobs off the queue and reads their ids, so the candidates stay queued meanwhile.
+    APBQueuedJob *chosen = nil;
+    for (APBQueuedJob *job in candidates) {
+        if (!job.callbackID) {
+            // The event is parsed only when it mentions a wanted id at all (its arguments can be megabytes),
+            // and it is searched for each id once, however often the waiting callback asks.
+            BOOL mentioned = NO;
+            for (NSString *identifier in callbackIDs) {
+                if ([job.unmentioned containsObject:identifier]) continue;
+                if ([job.json rangeOfString:identifier options:NSLiteralSearch].location != NSNotFound) { mentioned = YES; break; }
+                if (!job.unmentioned) job.unmentioned = [[NSMutableSet alloc] init];
+                [job.unmentioned addObject:identifier];
+            }
+            if (!mentioned) continue;
+            job.unmentioned = nil;
+            job.callbackID = APBCallbackID(job.json);
+        }
+        if ([callbackIDs containsObject:job.callbackID]) { chosen = job; break; }
+    }
+    if (!chosen) return 0;
+    if (APBNestedDeliveries >= APB_QUEUE_MAXIMUM_NESTED_DELIVERIES) return -1;
+    [_condition lock];
+    // The waiting entry keeps its own result reservation; the nested one needs a second.
+    size_t executingCost = (size_t)chosen.outstandingCost;
+    if (!apb_queue_budget_begin_result(&_queueBudget, &executingCost)) { [_condition unlock]; return -1; }
+    chosen.outstandingCost = (NSUInteger)executingCost;
+    [_jobs removeObjectIdenticalTo:chosen];
+    [_condition unlock];
+    void *waiting = APBTrustedOwner;
+    APBNestedDeliveries += 1;
+    @try {
+        chosen.block(chosen.outstandingCost);
+    } @finally {
+        APBNestedDeliveries -= 1;
+        APBTrustedOwner = waiting;
+    }
+    return 1;
 }
 
 - (void)completeAdmitted:(APBCompletion)completion result:(NSString *)result error:(NSError *)error outstandingCost:(NSUInteger)outstandingCost {
@@ -307,7 +433,7 @@ static PyObject *APBInitHost(void) { return PyModule_Create(&APBModule); }
             PyGILState_Release(gil);
         }
         [self releaseAdmitted:outstandingCost];
-    } payloadCost:APBQueuePayloadCost(@[stableOwner])];
+    } payloadCost:APBQueuePayloadCost(@[stableOwner]) owner:stableOwner kind:APBJobPassable json:nil];
     if (!queued) {
         [_condition lock];
         [_pendingWakes removeObject:stableOwner];
@@ -468,6 +594,8 @@ static PyObject *APBInitHost(void) { return PyModule_Create(&APBModule); }
     NSString *stableOwner = [owner copy];
     NSArray<NSString *> *stableArguments = [[NSArray alloc] initWithArray:arguments copyItems:YES];
     NSUInteger payloadCost = APBQueuePayloadCost([@[functionName, stableOwner] arrayByAddingObjectsFromArray:stableArguments]);
+    BOOL isCallback = strcmp(name, "invoke_callback_json") == 0 && stableArguments.count == 1;
+    APBJobKind kind = isCallback ? APBJobCallback : (strcmp(name, "emit_event_json") == 0 ? APBJobPassable : APBJobBarrier);
     BOOL queued = [self enqueue:^(NSUInteger outstandingCost) {
         if (!self->_ready) { [self completeAdmitted:completion result:nil error:APBError(1, @"Python runtime is not ready") outstandingCost:outstandingCost]; return; }
         PyGILState_STATE gil = PyGILState_Ensure();
@@ -480,7 +608,7 @@ static PyObject *APBInitHost(void) { return PyModule_Create(&APBModule); }
         APBTrustedOwner = NULL;
         PyGILState_Release(gil);
         [self completeAdmitted:completion result:json error:error outstandingCost:outstandingCost];
-    } payloadCost:payloadCost];
+    } payloadCost:payloadCost owner:stableOwner kind:kind json:(isCallback ? stableArguments.firstObject : nil)];
     if (!queued) [self rejectWithoutQueue:completion error:APBError(4, @"Plugin runtime queue is full")];
 }
 

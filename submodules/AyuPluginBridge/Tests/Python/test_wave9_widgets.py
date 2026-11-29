@@ -1261,3 +1261,349 @@ class WindowSnapshotTests(window.Case):
                 self.context().getWindow().getDecorView().draw(jclass("android.graphics.Canvas")(Bitmap.createBitmap(390, 844, Bitmap.Config.ARGB_8888)))
             with self.assertRaises(bridge.UnsupportedAPI):
                 jclass("android.view.PixelCopy")
+
+
+import test_pymembers_dialogs as dialogs
+
+PLATFORM = "android.app.AlertDialog"
+CHOOSER = """
+from java import jclass
+Builder = jclass("android.app.AlertDialog$Builder")
+StringArray = jclass("[Ljava.lang.String;")
+def choose(context, listener):
+    builder = Builder(context)
+    builder.setTitle("Theme")
+    builder.setItems(StringArray(["Dark", "Light"]), listener)
+    builder.setPositiveButton("OK", None)
+    return builder.show()
+"""
+
+
+class PlatformDialogTests(dialogs.DialogCase):
+    """``android.app.AlertDialog.Builder`` over the alert Telegram's builder presents, and ``String[]`` as a class."""
+
+    def setUp(self):
+        super().setUp()
+        self.declare("java.lang.String")
+        perform = self.host.perform
+
+        def arrays(request):
+            if request["operation"] == "java.array":
+                return list(request["arguments"]["values"])
+            return perform(request)
+
+        self.host.perform = arrays
+
+    def test_the_platform_builder_presents_the_same_alert_and_hands_listeners_the_platform_dialog(self):
+        scope, events = self.load(imports=CHOOSER), []
+        with bridge.runtime.context(scope):
+            from _ayu_javalib import telegram_ui
+            context = self.reference(dialogs.CONTEXT)
+            builder_class = jclass(PLATFORM + "$Builder")
+            self.assertIs(jclass(PLATFORM), telegram_ui.PlatformAlertDialog)
+            self.assertIs(jclass(PLATFORM).Builder, builder_class)
+            builder = builder_class(context, 16974374)
+            for result in (builder.setTitle("Title"), builder.setMessage("Message"), builder.setCancelable(True),
+                           builder.setPositiveButton("Yes", lambda dialog, which: events.append(("yes", dialog, which))),
+                           builder.setNegativeButton("No", None),
+                           builder.setOnDismissListener(lambda dialog: events.append(("dismissed", dialog))),
+                           builder.setOnCancelListener(lambda dialog: events.append(("cancelled", dialog)))):
+                self.assertIs(result, builder)
+            dialog = builder.create()
+            self.assertIs(type(dialog), telegram_ui.PlatformAlertDialog)
+            self.assertFalse(dialog.isShowing())
+            self.assertIs(builder.show(), dialog)
+            self.assertTrue(dialog.isShowing())
+            self.assertEqual((dialog.BUTTON_POSITIVE, dialog.BUTTON_NEGATIVE, dialog.BUTTON_NEUTRAL), (-1, -2, -3))
+            # A theme is accepted and said not to be rendered; a resource id in place of a text is refused.
+            self.assertTrue(any("dialog theme" in line for line in self.logged()))
+            for call in (lambda: builder.setTitle(17039370), lambda: builder.setMessage(1), lambda: builder.setItems(5, None),
+                         lambda: builder.setView(7), lambda: builder.setPositiveButton(17039370, None), lambda: jclass(PLATFORM)(context)):
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    call()
+            # What the host alert has nothing for is not there, so preflight and ``hasattr`` both say so.
+            for name in ("getButton", "getWindow", "getListView", "setIcon", "setOnKeyListener", "setSingleChoiceItems", "setAdapter"):
+                self.assertFalse(hasattr(builder, name) or hasattr(dialog, name), name)
+        config, = self.presented()
+        self.assertEqual((config["title"], config["message"]), ("Title", "Message"))
+        self.assertEqual([config[key]["text"] for key in ("positive_button", "negative_button")], ["Yes", "No"])
+        self.click(config["positive_button"]["on_click"], -1)
+        self.assertEqual(events, [("yes", dialog, -1), ("dismissed", dialog)])
+
+    def test_a_string_array_class_makes_the_items_of_a_list_dialog(self):
+        scope, chosen = self.load(imports=CHOOSER), []
+        with bridge.runtime.context(scope):
+            dialog = scope.module.choose(self.reference(dialogs.CONTEXT), lambda dialog, which: chosen.append((dialog, which)))
+            array = jclass("[Ljava.lang.String;")
+            self.assertEqual((array(["a", "b"]), array(2)), (["a", "b"], [None, None]))
+            # A primitive array class is the host's class object where the host declares one; nested arrays are not modelled.
+            for name in ("[I", "[[Ljava.lang.String;", "[Lcom.example.Missing;", "[", "[Ljava.lang.String"):
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    jclass(name)
+            # The host's array of a declared class is an object of ``[L<component>;``, a class no host lists.
+            reference = bridge.runtime.decode({"$handle": "names", "$class": "[Ljava.lang.String;"})
+            self.assertEqual(reference._class_name, "[Ljava.lang.String;")
+            with self.assertRaises(bridge.ProtocolError):
+                bridge.runtime.decode({"$handle": "others", "$class": "[Lcom.example.Missing;"})
+        config, = self.presented()
+        self.assertEqual((config["title"], config["items"]["labels"]), ("Theme", ["Dark", "Light"]))
+        self.click(config["items"]["on_click"], 1)
+        self.assertEqual(chosen, [(dialog, 1)])
+
+        def blockers(source):
+            report = json.loads(bridge.preflight_plugin_json(fixtures.source(imports=source)))
+            return [(item["code"], item["detail"]) for item in report["blockers"]]
+
+        self.assertEqual(blockers(CHOOSER), [])
+        self.assertEqual(blockers(CHOOSER.replace("[Ljava.lang.String;", "[Lcom.example.Missing;")), [("CLASS", "[Lcom.example.Missing;")])
+        self.assertEqual(blockers(CHOOSER.replace("builder.setPositiveButton", "builder.setIcon")),
+                         [("MEMBER", "android.app.AlertDialog$Builder.setIcon")])
+
+    def test_the_chats_own_input_field_is_named_as_not_provided(self):
+        # ``chatActivityEnterView`` is read behind ``hasattr``, so without the net such a plugin would pass and do nothing.
+        source = ("from client_utils import get_last_fragment\ndef field():\n    fragment = get_last_fragment()\n"
+                  "    if hasattr(fragment, 'chatActivityEnterView'):\n        return fragment.chatActivityEnterView.getEditField()\n")
+        report = json.loads(bridge.preflight_plugin_json(fixtures.source(imports=source)))
+        self.assertIn(("OPERATION", "sdk.unprovided_member (getEditField())"), [(item["code"], item["detail"]) for item in report["blockers"]])
+        self.assertIn("getEditField", operations.UNPROVIDED_MEMBERS)
+
+
+class PluginByteArrayTests(window.Case):
+    """``jarray(jbyte)``: the buffer of every stream copy loop. It is held by the SDK, so local streams fill it."""
+
+    def test_a_stream_fills_the_buffer_a_plugin_made_and_the_bytes_come_back_out(self):
+        import io, os, tempfile, zipfile
+        payload = bytes(range(256)) * 9
+        folder = tempfile.mkdtemp()
+        archive = os.path.join(folder, "set.osz")
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as packed:
+            packed.writestr("notes.txt", "x")
+            packed.writestr("audio/song.mp3", payload)
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            from java import jarray, jbyte
+            from java.io import FileInputStream, FileOutputStream
+            from java.util.zip import ZipInputStream
+            before = len(self.host.requests)
+            stream = ZipInputStream(FileInputStream(archive))
+            entry = stream.getNextEntry()
+            while not entry.getName().endswith(".mp3"):
+                stream.closeEntry()
+                entry = stream.getNextEntry()
+            target = os.path.join(folder, "song.mp3")
+            out, buffer = FileOutputStream(target), jarray(jbyte)(bytearray(1024))
+            length = stream.read(buffer)
+            while length > 0:
+                out.write(buffer, 0, length)
+                length = stream.read(buffer)
+            out.close()
+            stream.close()
+            with open(target, "rb") as written:
+                self.assertEqual(written.read(), payload)
+            # Nothing of this asked the host: a buffer of 262,144 bytes is no host array.
+            self.assertEqual([item["operation"] for item in self.host.requests[before:]], [])
+            self.assertEqual(len(jarray(jbyte)(262144)), 262144)
+
+            # Bytes-like data is taken as it is (Chaquopy), an element reads as Java's signed byte, the length is fixed.
+            data = jarray(jbyte)(b"\x00\x7f\x80\xff")
+            self.assertEqual((list(data), data[2], data[-1], data.length, bytes(data), bytes(data[1:3])),
+                             ([0, 127, -128, -1], -128, -1, 4, b"\x00\x7f\x80\xff", b"\x7f\x80"))
+            data[0] = -2
+            data[1] = 200
+            self.assertEqual(bytes(data), b"\xfe\xc8\x80\xff")
+            self.assertEqual(bytes(jarray(jbyte)([1, -1, 255])), b"\x01\xff\xff")
+            for call in (lambda: data.append(1), lambda: data.__setitem__(slice(0, 2), b"abc"), lambda: data.extend(b"x")):
+                with self.assertRaises((TypeError, ValueError)):
+                    call()
+            for bad in (256, -129, 1.5, "a"):
+                with self.assertRaises((OverflowError, TypeError)):
+                    jarray(jbyte)([bad])
+            # Handed to the host it is a host byte[] with the same signed values.
+            self.host.requests.clear()
+            bridge.runtime.encode(data)
+            sent = [item["arguments"] for item in self.host.requests if item["operation"] == "java.array"]
+            self.assertEqual(sent, [{"component": "byte", "values": [-2, -56, -128, -1]}])
+
+
+class MenuHost(window.WindowHost):
+    def __init__(self):
+        super().__init__()
+        self.capabilities["operations"] += ["menus.add", "telegram.peer", "telegram.messages"]
+
+    def perform(self, request):
+        if request["operation"] == "menus.add":
+            return "menu-" + str(len(self.requests))
+        if request["operation"] == "client.call" and request["arguments"]["name"] == "get_last_fragment":
+            return None
+        return super().perform(request)
+
+
+class VoidListenerTests(window.Case):
+    """A menu item's click and a settings row's click or change return nothing to Java, whatever the plugin's function returns."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = MenuHost()
+        sys.modules["_ayu_host"].dispatch = self.host.dispatch
+
+    SOURCE = """
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from client_utils import run_on_queue
+from ui.settings import Switch, Text
+RAN = []
+def rows():
+    return [Text(text="t", on_click=lambda view: run_on_ui_thread(lambda: RAN.append("row")),
+                 on_long_click=lambda view: {1, 2}),
+            Switch(key="k", text="s", default=False, on_change=lambda value: run_on_queue(lambda: RAN.append(value)))]
+"""
+
+    def test_what_a_listener_returns_is_dropped_and_its_work_is_still_scheduled(self):
+        scope = self.load(imports=self.SOURCE, body="    def create_settings(self):\n        return rows()\n"
+                          "    def on_plugin_load(self):\n        self.add_menu_item(MenuItemData(menu_type=MenuItemType.CHAT_ACTION_MENU, text='m',\n"
+                          "            on_click=lambda context: run_on_ui_thread(lambda: RAN.append('menu')),\n"
+                          "            on_long_click=lambda context: run_on_queue(lambda: RAN.append('long'))))\n")
+        rows = json.loads(bridge.serialize_settings("sample"))
+        menu = next(item["arguments"] for item in self.host.requests if item["operation"] == "menus.add")
+        calls = [(rows[0]["on_click"], [None]), (rows[0]["on_long_click"], [None]), (rows[1]["on_change"], [True]),
+                 (menu["on_click"], [{"account": 0, "dialog_id": 42}]), (menu["on_long_click"], [{"account": 0, "dialog_id": 42}])]
+        for callback, arguments in calls:
+            # Without the listeners' own answer the result (a scheduled task, a set) is no value of the protocol.
+            self.assertEqual(window.ui.invoke("sample", callback, arguments), "null")
+        self.run_posted()
+        # ``run_on_queue`` work runs on the plugin's queue worker (``_ayu_queues``), in its own time.
+        import _ayu_queues
+        self.assertTrue(_ayu_queues.settle(scope))
+        self.assertEqual(sorted(map(str, scope.module.RAN)), sorted(map(str, ["row", True, "menu", "long"])))
+        with bridge.runtime.context(scope):
+            plain = bridge.runtime.encode(lambda: {1, 2})
+        with self.assertRaises(bridge.ProtocolError):
+            window.ui.invoke("sample", plain, [])
+
+
+class PluginClassAndUnloadTests(unittest.TestCase):
+    """What the sweep over the passing plugins found at load and unload."""
+    setUp, tearDown, load = fixtures.BridgeTests.setUp, fixtures.BridgeTests.tearDown, fixtures.BridgeTests.load
+
+    def test_the_plugin_class_is_chosen_as_android_chooses_it(self):
+        # An alias of the plugin class (``Plugin = MyPlugin``) is the same class twice in the module.
+        bridge.load_plugin(fixtures.source("sample") + "\nEntry = Plugin\n", expected_id="sample")
+        self.assertEqual(type(bridge.runtime.scopes["sample"].instance).__name__, "Plugin")
+        bridge.unload_plugin("sample")
+        text = fixtures.source("second") + "\nclass Zed(Plugin):\n    pass\nclass Another(Plugin):\n    pass\n"
+        bridge.load_plugin(text, expected_id="second")
+        self.assertEqual(type(bridge.runtime.scopes["second"].instance).__name__, "Another")
+        with self.assertRaisesRegex(bridge.BridgeError, "LOAD_REJECTED"):
+            bridge.load_plugin('__id__ = "third"\n__name__ = "Synthetic Plugin"\nfrom base_plugin import BasePlugin\n', expected_id="third")
+
+    def test_a_task_posted_by_unload_runs_after_it_and_a_delayed_one_is_refused(self):
+        imports = "from android_utils import run_on_ui_thread\nRAN = []\n"
+        body = ("    def on_plugin_unload(self):\n        run_on_ui_thread(lambda: RAN.append('views removed'))\n"
+                "        task = run_on_ui_thread(lambda: RAN.append('cancelled'))\n        task.cancel()\n"
+                "        RAN.append('state saved')\n"
+                "        try:\n            run_on_ui_thread(lambda: RAN.append('late'), 500)\n"
+                "        except Exception as error:\n            RAN.append(type(error).__name__ + ' ' + error.code)\n")
+        scope = self.load(body=body, imports=imports)
+        ran = scope.module.RAN if hasattr(scope, "module") else sys.modules[scope.module_key].RAN
+        before = len(self.host.requests)
+        self.assertTrue(bridge.unload_plugin("sample"))
+        self.assertEqual(ran, ["state saved", "BridgeError PLUGIN_UNLOADING", "views removed"])
+        self.assertNotIn("scheduler.schedule", [item["operation"] for item in self.host.requests[before:]])
+
+    def test_a_plugin_that_replaces_an_sdk_module_entry_still_gets_its_lifecycle(self):
+        import extera_utils
+        imports = "import sys\nimport client_utils\nsys.modules['extera_utils'] = client_utils\n"
+        try:
+            scope = self.load(imports=imports, body="    def on_plugin_load(self):\n        self.loaded = True\n")
+            self.assertTrue(scope.instance.loaded)
+            self.assertTrue(bridge.unload_plugin("sample"))
+        finally:
+            sys.modules["extera_utils"] = extera_utils
+
+
+class PluginsControllerSettingsTests(unittest.TestCase):
+    """``PluginsController.getPluginSetting*``: a plugin reading its own settings through the controller."""
+    setUp, tearDown, load = fixtures.BridgeTests.setUp, fixtures.BridgeTests.tearDown, fixtures.BridgeTests.load
+
+    def test_the_controller_reads_and_writes_the_callers_settings_with_androids_types(self):
+        self.host.capabilities["operations"] += ["plugins.list", "plugins.settings"]
+        scope = self.load()
+        self.host.settings["sample"] = {"flag": True, "count": 7.0, "name": "x", "none": None}
+        with bridge.runtime.context(scope):
+            c = jclass("com.exteragram.messenger.plugins.PluginsController").getInstance()
+            self.assertEqual([c.getPluginSettingBoolean("sample", "flag", False), c.getPluginSettingBoolean("sample", "count", False),
+                              c.getPluginSettingBoolean("sample", "absent", True), c.getPluginSettingBoolean("", "flag", False)],
+                             [True, False, True, False])
+            self.assertEqual([c.getPluginSettingInt("sample", "count", 0), c.getPluginSettingInt("sample", "flag", 3),
+                              c.getPluginSettingInt("sample", "name", 5)], [7, 3, 5])
+            self.assertEqual([c.getPluginSettingString("sample", "flag", "d"), c.getPluginSettingString("sample", "name", "d"),
+                              c.getPluginSettingString("sample", "none", "d"), c.getPluginSettingString("sample", None, "d")],
+                             ["true", "x", "d", "d"])
+            c.setPluginSetting("sample", "count", 9)
+            self.assertEqual(self.host.settings["sample"]["count"], 9)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                c.getPluginSettingInt("another", "count", 0)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                c.setPluginSetting("another", "count", 1)
+
+
+class LocalLengthAndConstantTests(unittest.TestCase):
+    """What a layout asks for every view it builds: ``AndroidUtilities.dp`` and the constants of classes."""
+    setUp, tearDown, load = fixtures.BridgeTests.setUp, fixtures.BridgeTests.tearDown, fixtures.BridgeTests.load
+    UTILITIES, LAYOUT = "org.telegram.messenger.AndroidUtilities", "android.widget.LinearLayout"
+
+    def host_with(self, density=1.0):
+        names = ("constructor", "methods", "fields", "writable_fields", "static_methods", "static_fields", "results")
+        table = lambda **given: {name: given.get(name, False if name == "constructor" else {} if name == "results" else []) for name in names}
+        self.host.capabilities["classes"] += [self.UTILITIES, self.LAYOUT, self.LAYOUT + "$LayoutParams"]
+        self.host.capabilities["members"] = {"version": 1, "classes": {
+            self.UTILITIES: table(static_methods=["dp", "dpRatio"], static_fields=["statusBarHeight"]),
+            self.LAYOUT: table(static_fields=["HORIZONTAL"]), self.LAYOUT + "$LayoutParams": table()}}
+        inner, lab = self.host.perform, self
+        lab.asked, lab.status = [], 44
+
+        def perform(request):
+            op, args = request["operation"], request["arguments"]
+            if op in ("java.member", "java.invoke"):
+                name = args["name"]
+                lab.asked.append((op, name))
+                if op == "java.invoke":
+                    if name == "dpRatio":
+                        return density
+                    raise bridge.BridgeError("INVALID_ARGUMENTS", "host refused dp")
+                if name == "HORIZONTAL":
+                    return {"kind": "field", "value": 0}
+                if name == "statusBarHeight":
+                    lab.status += 1
+                    return {"kind": "field", "value": lab.status}
+                if name == "LayoutParams":
+                    return {"kind": "class", "class_name": lab.LAYOUT + "$LayoutParams"}
+            return inner(request)
+        self.host.perform = perform
+
+    def test_lengths_are_computed_here_and_constants_are_asked_once(self):
+        self.host_with(density=1.0)
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            utilities, layout = jclass(self.UTILITIES), jclass(self.LAYOUT)
+            self.assertEqual([utilities.dp(4), utilities.dp(4.2), utilities.dp(-1.5), utilities.dp(0), type(utilities.dp(7.0))],
+                             [4, 5, -1, 0, int])
+            self.assertEqual([layout.HORIZONTAL, layout.HORIZONTAL, layout.LayoutParams._name, layout.LayoutParams._name],
+                             [0, 0, self.LAYOUT + "$LayoutParams", self.LAYOUT + "$LayoutParams"])
+            # A static that is not a constant is read every time.
+            self.assertEqual([utilities.statusBarHeight, utilities.statusBarHeight], [45, 46])
+            # What the host would refuse is the host's to refuse.
+            for bad in (200_000, "4", True):
+                with self.assertRaisesRegex(bridge.BridgeError, "host refused dp"):
+                    utilities.dp(bad)
+        self.assertEqual([item for item in self.asked if item[1] != "dp"],
+                         [("java.invoke", "dpRatio"), ("java.member", "HORIZONTAL"), ("java.member", "LayoutParams"),
+                          ("java.member", "statusBarHeight"), ("java.member", "statusBarHeight")])
+        self.assertEqual(self.asked.count(("java.invoke", "dp")), 3)
+
+    def test_the_density_is_the_hosts(self):
+        self.host_with(density=2.5)
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            self.assertEqual([jclass(self.UTILITIES).dp(3), jclass(self.UTILITIES).dp(4)], [8, 10])
+        self.assertEqual(self.asked, [("java.invoke", "dpRatio")])

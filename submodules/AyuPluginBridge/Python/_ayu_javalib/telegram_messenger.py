@@ -1900,10 +1900,13 @@ class MessagesController(_Java):
         """Every Android overload: ``(..., dialogId, [topicId,] forAll, mode[, cacheOnly, ...])``.
 
         Deletes cloud messages of a chat for this account, or for everyone with ``forAll``. Secret
-        chats, scheduled and quick-reply messages (``mode`` other than 0) and a cache-only
-        deletion have no host operation and raise. ``dialogId`` 0 is Android's "no dialog": the
-        ids are account-wide ids of messages outside channels, deleted wherever they are. An id
-        given twice is sent once.
+        chats and scheduled and quick-reply messages (``mode`` other than 0) have no host operation
+        and raise. ``dialogId`` 0 is Android's "no dialog": the ids are account-wide ids of messages
+        outside channels, deleted wherever they are. An id given twice is sent once.
+
+        ``cacheOnly`` removes the stored messages from this device and sends nothing (what a plugin
+        calls after deleting them with its own request); it takes cloud ids of one dialog, so a
+        local message (an id not above zero) and ``dialogId`` 0 are refused.
         """
         if encryptedChat is not None or randoms:
             raise _unsupported("MessagesController.deleteMessages in a secret chat is not implemented")
@@ -1914,12 +1917,18 @@ class MessagesController(_Java):
             raise TypeError("deleteMessages(messages, randoms, encryptedChat, dialogId, [topicId,] forAll, mode, ...)")
         if rest[1]:
             raise _unsupported("MessagesController.deleteMessages of scheduled or quick-reply messages is not implemented")
-        if len(rest) > 2 and rest[2]:
-            raise _unsupported("MessagesController.deleteMessages with cacheOnly is not implemented")
         ids = list(dict.fromkeys(_int(item, 32, "message id") for item in (messages or ())))
         if not ids:
             return
         dialog = _int(dialogId, 64, "dialogId")
+        if len(rest) > 2 and rest[2]:
+            if type(rest[2]) is not bool:
+                raise TypeError("deleteMessages cacheOnly is a boolean")
+            if not dialog or min(ids) <= 0:
+                raise _unsupported("MessagesController.deleteMessages with cacheOnly takes cloud messages of one dialog")
+            for start in range(0, len(ids), 100):
+                self._action("delete_messages_local", "deleteMessages", dialog_id=dialog, ids=ids[start:start + 100])
+            return
         for start in range(0, len(ids), 100):
             self._action("delete_messages", "deleteMessages", dialog_id=dialog, ids=ids[start:start + 100], revoke=rest[0])
 
@@ -2648,6 +2657,14 @@ class MessagesStorage(_Java):
         if not isinstance(result, list) or len(result) != 1:
             raise _runtime_error("Host returned an invalid message list")
         return tl.from_bridge(result[0], TLRPC.Message)
+
+    def getStorageQueue(self):
+        """The queue Android runs its database work on: here a serial queue of runnables (``concurrency._StorageQueue``)."""
+        from . import concurrency
+        for operation in concurrency.SCHEDULER:
+            if operation not in _runtime().capabilities["operations"]:
+                raise _unsupported("MessagesStorage.getStorageQueue needs host operation " + operation)
+        return concurrency.storage_queue()
 
     def readAllDialogs(self, folderId):
         """Marks every dialog with unread messages as read: of one folder, or of all for a negative id."""

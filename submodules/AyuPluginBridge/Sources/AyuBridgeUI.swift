@@ -1883,6 +1883,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             bold.multilineEditor = editor
         } else {
             editor.tintColor = field.tintColor
+            editor.returnKeyType = field.returnKeyType
         }
         editor.delegate = self
         let focused = field.isFirstResponder

@@ -9,7 +9,7 @@ import _ayu_hook_map
 import _ayu_hooks
 import _ayu_javalib
 import _ayu_xposed
-from ayu_bridge import BridgeError, Registration, UnsupportedAPI, runtime
+from ayu_bridge import BridgeError, Registration, UnsupportedAPI, runtime, void
 
 
 class HookStrategy(IntEnum):
@@ -119,7 +119,7 @@ class MenuItemData:
 
     def to_bridge(self):
         result = {"type": MenuItemType(self.menu_type).value, "text": self.text,
-                  "on_click": self.on_click, "priority": self.priority}
+                  "on_click": void(self.on_click), "priority": self.priority}
         for name in ("item_id", "icon", "subtext", "condition", "on_long_click"):
             value = getattr(self, name)
             if value is not None:
@@ -425,10 +425,18 @@ class _Logger:
     exception = error
 
 
+_LIFECYCLE = None
+
+
 def _lifecycle():
-    # extera_utils imports this module, so the lifecycle helpers are bound lazily.
-    from extera_utils import lifecycle
-    return lifecycle
+    # extera_utils imports this module, so the lifecycle helpers are bound lazily. They are bound once, before
+    # plugin code runs (``load_plugin``): Android's base_plugin imported them at start, so a plugin that puts
+    # another module at ``sys.modules["extera_utils"]`` does not take them away.
+    global _LIFECYCLE
+    if _LIFECYCLE is None:
+        from extera_utils import lifecycle
+        _LIFECYCLE = lifecycle
+    return _LIFECYCLE
 
 
 class BasePlugin:

@@ -308,9 +308,10 @@ class ServedStaticsTests(PeerCase):
             controller.runOnPluginsQueue(Task())
             controller.runOnPluginsQueue(lambda: ran.append("callable"))
             self.assertEqual((controller.isPluginEngineSupported(), controller.getInstance().isInitialized()), (True, True))
-        scheduled = [item["arguments"] for item in self.host.requests if item["operation"] == "scheduler.schedule"]
-        self.assertEqual([item["queue"] for item in scheduled], ["pluginsQueue", "pluginsQueue"])
-        self.assertEqual(ran, [])
+        # The plugins queue is a serial worker of the plugin (``_ayu_queues``): both ran there, in order.
+        import _ayu_queues
+        self.assertTrue(_ayu_queues.settle(scope))
+        self.assertEqual(ran, ["task", "callable"])
 
 
 if __name__ == "__main__":

@@ -2389,6 +2389,31 @@ def named_queue(name):
     return queue
 
 
+class _StoragePosts(_HostPosts):
+    def _pending(self):
+        return _threads().state().storage.setdefault(("posts", "storageQueue"), [])
+
+
+class _StorageQueue(_HostQueue):
+    """``MessagesStorage.getStorageQueue()``: Android's serial database thread, as a queue of runnables only.
+
+    Posted runnables run in order on the serial plugin queue, like the app's other named queues, for every
+    account; there is no database behind it (``getDatabase`` and SQL stay refused).
+    """
+
+    def __init__(self):
+        self._name = "storageQueue"
+        self._posts = _StoragePosts("pluginsQueue")
+        self.index = len(QUEUE_NAMES)
+
+
+def storage_queue():
+    queue = _HOST_QUEUES.get("storageQueue")
+    if queue is None:
+        queue = _HOST_QUEUES["storageQueue"] = _StorageQueue()
+    return queue
+
+
 class CountDownTimer(_Java):
     __ayu_requires__ = SCHEDULER
 

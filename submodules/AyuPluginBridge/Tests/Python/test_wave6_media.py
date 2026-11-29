@@ -35,8 +35,7 @@ class ConstantsAndLifecycle(unittest.TestCase):
                           MMR.METADATA_KEY_MIMETYPE, MMR.METADATA_KEY_ALBUMARTIST, MMR.METADATA_KEY_HAS_AUDIO,
                           MMR.METADATA_KEY_BITRATE, MMR.METADATA_KEY_SAMPLERATE, MMR.METADATA_KEY_BITS_PER_SAMPLE),
                          (1, 2, 7, 9, 12, 13, 16, 20, 38, 39))
-        for name in ("getFrameAtTime", "METADATA_KEY_YEAR", "getScaledFrameAtTime"):
-            self.assertFalse(hasattr(MMR, name), name)
+        self.assertFalse(hasattr(MMR, "METADATA_KEY_YEAR"))
         self.assertIs(javalib.local_class("android.media.MediaMetadataRetriever"), MMR)
 
     def test_source_errors_and_release_follow_android(self):

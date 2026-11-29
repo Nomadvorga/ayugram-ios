@@ -109,6 +109,12 @@ public func ayuPluginDialogId(peerId: PeerId) -> Int64? {
 }
 
 /// Entities a plugin sent, checked against the text before any range is built from them.
+///
+/// An entity that starts inside the text and runs past its end is cut at the end, as Android
+/// does: `MessageObject.addEntitiesToText` sets `entity.length = text.length() - entity.offset`
+/// on the very objects `SendMessagesHelper` then sends (the local `MessageObject` is built
+/// first), so the wire carries the cut entity. An entity that starts outside the text is
+/// refused: Android sends it as it is and the answer is the server's.
 func ayuPluginMessageEntities(_ values: [Data], text: String) throws -> [MessageTextEntity] {
     let textLength = (text as NSString).length
     var result: [MessageTextEntity] = []
@@ -125,21 +131,22 @@ func ayuPluginMessageEntities(_ values: [Data], text: String) throws -> [Message
                 length = parameter.value as? Int32
             }
         }
-        guard let offset, let length, offset >= 0, length >= 0, Int(offset) + Int(length) <= textLength else {
+        guard let offset, let length, offset >= 0, length >= 0, Int(offset) <= textLength, Int(offset) < textLength || length == 0 else {
             throw AyuPluginCoreError.invalidArguments("an entity lies outside the text")
         }
+        let range = Int(offset) ..< min(Int(offset) + Int(length), textLength)
         if case let .inputMessageEntityMentionName(data) = entity {
             guard case let .inputUser(user) = data.userId, user.userId > 0, user.userId <= (1 << 52) - 1 else {
                 throw AyuPluginCoreError.unsupported("a mention entity of a user without an id")
             }
-            result.append(MessageTextEntity(range: Int(offset) ..< Int(offset) + Int(length), type: .TextMention(peerId: PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(user.userId)))))
+            result.append(MessageTextEntity(range: range, type: .TextMention(peerId: PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(user.userId)))))
             continue
         }
         let converted = messageTextEntitiesFromApiEntities([entity])
         guard converted.count == 1 else {
             throw AyuPluginCoreError.unsupported("an entity type the app does not send")
         }
-        result.append(contentsOf: converted)
+        result.append(MessageTextEntity(range: range, type: converted[0].type))
     }
     return result
 }

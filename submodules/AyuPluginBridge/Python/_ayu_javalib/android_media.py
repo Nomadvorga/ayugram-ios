@@ -33,10 +33,12 @@ import base64
 import os
 
 from . import java_lang as _l
-from . import unbox
+from . import requires, unbox
 from .java_lang import IllegalArgumentException, IllegalStateException, Object, RuntimeException
 
 _TAGS = {1: "album", 2: "artist", 4: "composer", 6: "genre", 7: "title", 13: "albumartist"}
+# METADATA_KEY_AUTHOR: ID3's TEXT frame (mutagen's "lyricist"), a Vorbis comment AUTHOR.
+_AUTHOR_TAGS = {"audio/mpeg": "lyricist", "audio/x-wav": "lyricist", "audio/flac": "author", "audio/ogg": "author"}
 # Android answers null for these on a file with one audio track and nothing else.
 _ABSENT = frozenset((17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37))
 
@@ -64,6 +66,7 @@ def _load(path):
 
 
 EXTRACTOR_OPERATIONS = ("media.describe",)
+FRAME_OPERATIONS = ("media.frame",)
 _MAX_TRACKS = 64
 _TRACK_FIELDS = frozenset(("id", "codec", "duration", "language", "bitrate", "width", "height", "rotation", "frame_rate",
                            "sample_rate", "channels"))
@@ -191,6 +194,46 @@ _3GPP_TAGS = frozenset((b"titl", b"perf", b"auth", b"gnre", b"albm", b"yrrc"))
 _MAX_TAG_BYTES, _MAX_PICTURE_BYTES = 65536, 16 << 20
 
 
+def _capture_fps(stream, moov):
+    """``com.android.capture.fps`` of the QuickTime metadata below ``moov``, or None.
+
+    Android's cameras write it for a high-speed recording and its extractor answers it as
+    ``METADATA_KEY_CAPTURE_FRAMERATE``; it is not the frame rate of the track.
+    """
+    import struct
+    for kind, first, last in _boxes(stream, *moov):
+        if kind != b"meta":
+            continue
+        # QuickTime's ``meta`` starts with its first box, ISO's with four zero bytes.
+        stream.seek(first)
+        start = first + 4 if stream.read(4) == bytes(4) else first
+        keys, items = _box(stream, start, last, b"keys"), _box(stream, start, last, b"ilst")
+        if keys is None or items is None or not 8 <= keys[1] - keys[0] <= _MAX_TAG_BYTES:
+            continue
+        stream.seek(keys[0])
+        data = stream.read(keys[1] - keys[0])
+        names, position = [], 8
+        for _ in range(min(int.from_bytes(data[4:8], "big"), 1024)):
+            size = int.from_bytes(data[position:position + 4], "big")
+            if size < 8 or position + size > len(data):
+                break
+            names.append(data[position + 8:position + size].lower())
+            position += size
+        for kind, a, b in _boxes(stream, *items):
+            index = int.from_bytes(kind, "big")
+            if not 1 <= index <= len(names) or names[index - 1] != b"com.android.capture.fps":
+                continue
+            value = _box(stream, a, b, b"data")
+            if value is None or value[1] - value[0] < 12:
+                continue
+            stream.seek(value[0])
+            payload = stream.read(12)
+            # Type 23: a big-endian 32-bit float.
+            if int.from_bytes(payload[:4], "big") == 23:
+                return struct.unpack(">f", payload[8:12])[0]
+    return None
+
+
 def _movie_boxes(path):
     """What Android's MPEG-4 extractor reads from the boxes of a file and the host does not state.
 
@@ -199,11 +242,15 @@ def _movie_boxes(path):
     ``METADATA_KEY``; ``picture``: the cover; ``foreign``: whether 3GPP user-data tags, which are not
     read here, are present.
     """
-    facts = {"date": None, "location": None, "tags": {}, "picture": None, "foreign": False}
+    facts = {"date": None, "location": None, "tags": {}, "picture": None, "foreign": False, "capture_fps": None}
     with open(path, "rb") as stream:
         moov = _box(stream, 0, os.fstat(stream.fileno()).st_size, b"moov")
         if moov is None:
             return facts
+        try:
+            facts["capture_fps"] = _capture_fps(stream, moov)
+        except (OSError, ValueError, IndexError):
+            pass
         header = _box(stream, *moov, b"mvhd")
         if header is not None and header[1] - header[0] >= 32:
             stream.seek(header[0])
@@ -269,6 +316,7 @@ class _Movie:
         if tracks is None:
             raise RuntimeException("setDataSource failed: status = 0x80000000")
         self._tracks, self._size, self._boxes = tracks, os.path.getsize(path), _movie_boxes(path)
+        self._path = path
 
     def _first(self, kind):
         return next((pair for pair in self._tracks if pair[0].startswith(kind)), (None, None))
@@ -280,7 +328,12 @@ class _Movie:
         (_, video), (sound, audio) = self._first("video/"), self._first("audio/")
         # The longest track, as Android takes it.
         longest = max((track["duration"] for _, track in self._tracks), default=0)
-        if key in (1, 2, 6, 7, 13):
+        if key == 25:
+            # Only what an Android camera wrote; any other file has none, as on Android.
+            fps = self._boxes["capture_fps"]
+            return None if fps is None else "%f" % fps
+        # 3: the author is the 3GPP ``auth`` box only; no iTunes item is.
+        if key in (1, 2, 3, 6, 7, 13):
             if self._boxes["foreign"]:
                 raise _l.unsupported("MediaMetadataRetriever does not read 3GPP tags on iOS")
             return self._boxes["tags"].get(key)
@@ -324,6 +377,7 @@ class _Movie:
 class MediaMetadataRetriever(Object):
     METADATA_KEY_ALBUM = 1
     METADATA_KEY_ARTIST = 2
+    METADATA_KEY_AUTHOR = 3
     METADATA_KEY_COMPOSER = 4
     METADATA_KEY_DATE = 5
     METADATA_KEY_GENRE = 6
@@ -340,6 +394,7 @@ class MediaMetadataRetriever(Object):
     METADATA_KEY_BITRATE = 20
     METADATA_KEY_LOCATION = 23
     METADATA_KEY_VIDEO_ROTATION = 24
+    METADATA_KEY_CAPTURE_FRAMERATE = 25
     METADATA_KEY_SAMPLERATE = 38
     METADATA_KEY_BITS_PER_SAMPLE = 39
 
@@ -388,8 +443,9 @@ class MediaMetadataRetriever(Object):
             # Android takes the date from a Vorbis comment only; ID3 and RIFF have none it reads.
             values = (parsed.tags or {}).get("date") if mime in ("audio/flac", "audio/ogg") else None
             return str(values[0]) if values else None
-        if key in _TAGS:
-            values = (easy.tags or {}).get(_TAGS[key]) if easy is not None else None
+        if key in _TAGS or key == 3:
+            name = _TAGS[key] if key in _TAGS else _AUTHOR_TAGS.get(mime)
+            values = (easy.tags or {}).get(name) if easy is not None and name else None
             return str(values[0]) if values else None
         if key == 9:
             return str(int(info.length * 1000))
@@ -434,6 +490,51 @@ class MediaMetadataRetriever(Object):
             except Exception:
                 data = None
         return _l.ByteArray(data) if data else None
+
+    # Frames
+
+    def _frame(self, timeUs, option, size=None):
+        """One video frame as a ``Bitmap``, or null where Android has none to give: no data source, a sound
+        file, a movie without video. The host reads it (``media.frame``); a negative time is Android's
+        "representative" frame, here the first sync frame."""
+        self._check()
+        time_us, option = int(unbox(timeUs)), int(unbox(option))
+        if not 0 <= option <= 3:
+            raise IllegalArgumentException(f"Unsupported option: {option}")
+        arguments = {}
+        if size is not None:
+            width, height = (int(unbox(item)) for item in size)
+            if width <= 0:
+                raise IllegalArgumentException(f"Invalid width: {width}")
+            if height <= 0:
+                raise IllegalArgumentException(f"Invalid height: {height}")
+            arguments = {"width": width, "height": height}
+        if not isinstance(self._source, _Movie) or self._source._first("video/")[1] is None:
+            return None
+        import _ayu_images
+        from .android_bitmap import BitmapFactory
+        output = _ayu_images.temporary(".png")
+        try:
+            found = _runtime().call("media.frame", dict(arguments, path=self._source._path, time_us=time_us, option=option,
+                                                        output=output))
+            if not isinstance(found, dict) or found.get("found") is not True:
+                return None
+            return BitmapFactory.decodeFile(output)
+        finally:
+            _ayu_images.remove(output)
+
+    @requires(*FRAME_OPERATIONS)
+    def getFrameAtTime(self, *arguments):
+        """``()``, ``(timeUs)`` and ``(timeUs, option)``; the option defaults to ``OPTION_CLOSEST_SYNC``."""
+        if len(arguments) > 2:
+            raise _l.unsupported("MediaMetadataRetriever.getFrameAtTime with BitmapParams is not provided on iOS")
+        return self._frame(*((-1, self.OPTION_CLOSEST_SYNC) if not arguments else (arguments[0], self.OPTION_CLOSEST_SYNC)
+                             if len(arguments) == 1 else arguments))
+
+    @requires(*FRAME_OPERATIONS)
+    def getScaledFrameAtTime(self, timeUs, option, dstWidth, dstHeight):
+        """The frame made to fit ``dstWidth`` x ``dstHeight`` in its own shape, smaller or larger."""
+        return self._frame(timeUs, option, (dstWidth, dstHeight))
 
     def release(self):
         self._released = True
