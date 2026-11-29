@@ -316,6 +316,45 @@ import UIKit
         XCTAssertEqual(provider.presented.value.count, 3)
     }
 
+    func testACustomViewDialogReportsThatItIsOnScreenOnce() async throws {
+        let provider = DialogProvider()
+        let host = try await AyuMemberTestHost(provider: provider)
+        let reference = try await self.present(host, [
+            "view": try await host.construct("android.widget.LinearLayout"), "on_show": .object(["$callback": .string("shown")]),
+        ])
+        let dialog = try XCTUnwrap(provider.presented.value.first as? AyuBridgeDialogViewController)
+        dialog.loadViewIfNeeded()
+        // Accepted, but not on screen yet (it may be waiting for the dialog before it): nothing is reported.
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(host.callbacks.value.count, 0)
+        XCTAssertNotNil(dialog.onShown)
+        // UIKit runs this when the presentation has ended.
+        dialog.viewDidAppear(true)
+        let delivered = await host.deliveredCallbacks(count: 1)
+        XCTAssertEqual(delivered.map(\.id), ["shown"])
+        XCTAssertEqual(delivered.first?.arguments, [reference], "Android's onShow(dialog)")
+        // Seen again when a dialog over it has left: not shown a second time.
+        dialog.viewDidAppear(true)
+
+        // A dialog that left before it was on screen was never shown.
+        _ = try await self.present(host, [
+            "view": try await host.construct("android.widget.LinearLayout"), "on_show": .object(["$callback": .string("never")]),
+        ])
+        let gone = try XCTUnwrap(provider.presented.value.last as? AyuBridgeDialogViewController)
+        gone.loadViewIfNeeded()
+        gone.viewDidDisappear(false)
+        gone.viewDidAppear(false)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(host.callbacks.value.map(\.id), ["shown"])
+
+        // Without a listener nothing is registered; a wrong value is refused before anything is reserved.
+        _ = try await self.present(host, ["view": try await host.construct("android.widget.LinearLayout"), "on_show": .null])
+        XCTAssertNil((provider.presented.value.last as? AyuBridgeDialogViewController)?.onShown)
+        let refused = await host.failure { try await self.present(host, ["view": try await host.construct("android.widget.LinearLayout"), "on_show": .integer(1)]) }
+        XCTAssertNotNil(refused)
+        XCTAssertEqual(provider.presented.value.count, 3)
+    }
+
     func testADialogTakesALongMessage() async throws {
         // A log or a summary in Cyrillic: two bytes a character. Android has no limit and the text scrolls.
         let provider = DialogProvider()

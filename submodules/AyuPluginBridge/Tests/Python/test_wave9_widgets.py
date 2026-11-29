@@ -152,7 +152,8 @@ class TextLayoutTests(window.Case):
 
     def test_the_layout_is_a_record_of_the_lines_the_host_answered(self):
         self.assertIs(javalib.host_member(TEXT, "getLayout")[0], android_text._text_layout)
-        self.assertIsNone(javalib.host_member("android.widget.EditText", "getLayout"))
+        # A multi-line field answers the lines of its own layout manager through the same operation.
+        self.assertIs(javalib.host_member("android.widget.EditText", "getLayout")[0], android_text._text_layout)
         scope = self.load()
         with bridge.runtime.context(scope):
             label = self.view(TEXT)
@@ -205,15 +206,28 @@ class FieldHost(window.WindowHost):
 
     def __init__(self):
         super().__init__()
-        self.capabilities["operations"] += list(android_text.FILTER_OPERATIONS)
+        self.capabilities["operations"] += list(android_text.FILTER_OPERATIONS + android_text.SPAN_OPERATIONS)
         self.capabilities["classes"] += [EDIT, WATCHER]
         self.capabilities["proxy_interfaces"][WATCHER] = ["beforeTextChanged", "onTextChanged", "afterTextChanged"]
         self.capabilities["members"] = {"version": 1, "classes": {EDIT: TABLE}}
         self.text, self.reads, self.edits, self.logged = "", 0, [], []
         self.filtering, self.commits, self.set = [], [], []
+        self.spans, self.span_updates = {}, []
 
     def perform(self, request):
         operation, arguments = request["operation"], request["arguments"]
+        if operation == "ui.text_spans":
+            length = len(java_lang.units(self.text))
+            if set(arguments) == {"view"}:
+                return {"length": length, "spans": [[number] + self.spans[number] for number in sorted(self.spans)]}
+            if any(item[2] > length for item in arguments["set"]):
+                raise bridge.BridgeError("INVALID_ARGUMENTS", "A span ends beyond the text of the field")
+            self.span_updates.append((arguments["set"], arguments["remove"]))
+            for number in arguments["remove"]:
+                self.spans.pop(number, None)
+            for number, start, end, _kind, _value in arguments["set"]:
+                self.spans[number] = [start, end]
+            return None
         if operation == "ui.text_read":
             self.reads += 1
             return self.text
@@ -455,8 +469,7 @@ class FieldTextTests(window.Case):
                          lambda: text.charAt(0), lambda: text.replace(0, 0, "ab", 1, 3)):
                 with self.assertRaises(android_text.IndexOutOfBoundsException):
                     call()
-            for call in (lambda: text.setSpan(object(), 0, 0, 33), lambda: text.removeSpan(object()), text.clearSpans,
-                         lambda: text.append("x", object(), 33), android_text._FieldText):
+            for call in (lambda: text.append("x", object(), 33), android_text._FieldText):
                 with self.assertRaises(bridge.UnsupportedAPI):
                     call()
             with self.assertRaises(TypeError):
@@ -465,6 +478,99 @@ class FieldTextTests(window.Case):
             # As an argument it crosses as its text.
             self.host.text = "wire"
             self.assertEqual(bridge.runtime.encode(text), "wire")
+
+    def test_spans_set_on_the_text_of_a_field_go_in_one_request_and_the_field_answers_where_they_are(self):
+        scope = self.load()
+        operations = lambda: [item["operation"] for item in self.host.requests]
+        with bridge.runtime.context(scope):
+            field = self.view(EDIT)
+            self.host.text = "one two one"
+            text = field.getText()
+            before = len(self.host.requests)
+            self.assertEqual(text.getSpans(0, 11, android_text.BackgroundColorSpan), [])
+            self.assertEqual(len(self.host.requests), before)
+            first, second, mark = android_text.BackgroundColorSpan(-256), android_text.BackgroundColorSpan(-1), android_text.Object()
+            text.setSpan(first, 0, 3, 33)
+            text.setSpan(second, 8, 11, 33)
+            text.setSpan(mark, 4, 7, 0)
+            # One read for the length the ranges are checked against; nothing is sent yet.
+            self.assertEqual((operations()[before:], self.host.span_updates), (["ui.text_spans"], []))
+            self.assertEqual(text.getSpans(0, 11, android_text.BackgroundColorSpan), [first, second])
+            self.assertEqual(self.host.span_updates, [([[1, 0, 3, "background", -256], [2, 8, 11, "background", -1], [3, 4, 7, "mark", None]], [])])
+            self.assertEqual((text.getSpanStart(second), text.getSpanEnd(second), text.getSpanFlags(mark)), (8, 11, 0))
+            self.assertEqual(text.getSpans(4, 5, None), [mark])
+            # A removal and a new span wait for the next request of the plugin, whatever it is, and go before it.
+            text.removeSpan(first)
+            third = android_text.ForegroundColorSpan(-65536)
+            text.setSpan(third, 4, 7, 33)
+            unsent = android_text.UnderlineSpan()
+            text.setSpan(unsent, 0, 1, 33)
+            text.removeSpan(unsent)
+            before = len(self.host.requests)
+            self.assertEqual(field.getText().toString(), "one two one")
+            self.assertEqual(operations()[before:], ["ui.text_spans", "ui.text_read"])
+            self.assertEqual(self.host.span_updates[-1], ([[4, 4, 7, "foreground", -65536]], [1]))
+            # The field moves a span when the user types before it and drops one whose text is deleted.
+            self.host.text = "one two !one"
+            self.host.spans[2] = [9, 12]
+            del self.host.spans[3]
+            self.assertEqual((text.getSpanStart(second), text.getSpanEnd(second), text.getSpanStart(mark)), (9, 12, -1))
+            self.assertEqual(text.getSpans(0, text.length(), None), [second, third])
+            # Setting a span again moves it.
+            text.setSpan(second, 0, 2, 33)
+            self.assertEqual((text.getSpanStart(second), self.host.span_updates[-1]), (0, ([[6, 0, 2, "background", -1]], [2])))
+            updates = len(self.host.span_updates)
+            with self.assertRaises(android_text.IndexOutOfBoundsException):
+                text.setSpan(android_text.UnderlineSpan(), 5, 13, 33)
+            with self.assertRaises(android_text.IndexOutOfBoundsException):
+                text.setSpan(android_text.UnderlineSpan(), 3, 2, 33)
+            for call in (lambda: text.setSpan(android_text.UnderlineSpan(), 0, 2, 18), lambda: text.setSpan(android_text.URLSpan("https://example.org"), 0, 2, 33)):
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    call()
+            text.setSpan(android_text.UnderlineSpan(), 2, 2, 33)
+            text.removeSpan(object())
+            text.clearSpans()
+            self.assertEqual(text.getSpans(0, text.length(), None), [])
+            self.assertEqual(self.host.span_updates[updates:], [([], [4, 6])])
+
+    def test_spans_a_callback_leaves_unsent_go_when_it_returns_and_a_refusal_is_logged(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            field = self.view(EDIT)
+            callbacks = self.watch(afterTextChanged=lambda watcher, s: s.setSpan(android_text.BackgroundColorSpan(-256), 0, 3, 33))
+        self.host.text = "one two"
+        self.deliver(callbacks, "afterTextChanged", "one two", view=field)
+        self.assertEqual(self.host.span_updates, [([[1, 0, 3, "background", -256]], [])])
+        # The user shortened the text between the check and the sending.
+        self.host.text = "on"
+        self.deliver(callbacks, "afterTextChanged", "one two", view=field)
+        self.assertEqual(len(self.host.span_updates), 1)
+        self.assertIn("Spans of a field were not set", self.host.logged[-1])
+
+    def test_a_watcher_of_a_large_field_fetches_the_text_when_it_asks_for_it(self):
+        scope, seen = self.load(), []
+
+        def after(watcher, s):
+            seen.append((s.length(), s.toString(), str(s)))
+
+        def changed(watcher, s, start, before, count):
+            seen.append((start, before, count))
+
+        def before(watcher, s, start, count, after):
+            seen.append((start, count, after))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                s.toString()
+
+        with bridge.runtime.context(scope):
+            field = self.view(EDIT)
+            callbacks = self.watch(afterTextChanged=after, onTextChanged=changed, beforeTextChanged=before)
+        self.host.text = "x" * 70000
+        self.deliver(callbacks, "beforeTextChanged", None, 5, 0, 1, view=field)
+        self.deliver(callbacks, "onTextChanged", None, 5, 0, 1, view=field)
+        self.assertEqual((seen, self.host.reads), ([(5, 0, 1), (5, 0, 1)], 0))
+        self.deliver(callbacks, "afterTextChanged", None, view=field)
+        # One read for the whole callback.
+        self.assertEqual((seen[2], self.host.reads), ((70000, self.host.text, self.host.text), 1))
 
     def test_a_host_without_the_operations_keeps_its_own_get_text(self):
         self.assertIsNotNone(javalib.served_member(self.host.capabilities, EDIT, "getText", False))
@@ -479,17 +585,238 @@ if __name__ == "__main__":
 
 
 class SpanClassTests(window.Case):
-    """A label draws the spans of a host spannable, so a span class the host declares is the host's value."""
+    """Spans are the SDK's own values, whether or not the host declares an adapter of the name."""
     NAME = "android.text.style.BackgroundColorSpan"
 
-    def test_the_background_span_is_the_sdk_own_value_on_a_host_without_it(self):
+    def test_a_span_class_is_the_sdk_own_on_a_host_without_it(self):
         with bridge.runtime.context(self.load()):
             self.assertIs(jclass(self.NAME), android_text.BackgroundColorSpan)
 
-    def test_the_background_span_is_the_hosts_where_the_host_declares_it(self):
-        self.host.capabilities["classes"].append(self.NAME)
+    def test_a_span_class_is_the_sdk_own_where_the_host_declares_it(self):
+        self.host.capabilities["classes"] += [self.NAME, "android.text.SpannableStringBuilder"]
         bridge.runtime.capabilities = None
         with bridge.runtime.context(self.load()):
-            found = jclass(self.NAME)
-            self.assertIsNot(found, android_text.BackgroundColorSpan)
-            self.assertEqual(found._name, self.NAME)
+            self.assertIs(jclass(self.NAME), android_text.BackgroundColorSpan)
+            self.assertIs(jclass("android.text.SpannableStringBuilder"), android_text.SpannableStringBuilder)
+
+
+class ControlClassTests(unittest.TestCase):
+    def test_a_switch_and_a_seek_bar_are_host_views_with_a_window_token(self):
+        for name in ("android.widget.Switch", "android.widget.SeekBar"):
+            self.assertIn(name, android_window._VIEW_CLASSES)
+            self.assertIs(javalib.host_member(name, "getWindowToken")[0], android_window._view_window_token)
+
+
+SCROLL = "android.widget.ScrollView"
+READER = """
+from android.view import ViewTreeObserver
+from android.widget import EditText, ScrollView
+from java import dynamic_proxy
+class Watch(dynamic_proxy(ViewTreeObserver.OnScrollChangedListener)):
+    def onScrollChanged(self):
+        pass
+def build(ctx):
+    scroll, field = ScrollView(ctx), EditText(ctx)
+    scroll.getViewTreeObserver().addOnScrollChangedListener(Watch())
+    field.setKeyListener(None)
+    return field.getKeyListener()
+"""
+
+
+class ReaderHost(window.WindowHost):
+    """A scroll view whose scroll watch the host keeps, and a field that has a key listener or not."""
+
+    def __init__(self):
+        super().__init__()
+        self.capabilities["operations"] += list(android_window.SCROLL_OPERATIONS + android_text.KEY_OPERATIONS)
+        self.capabilities["classes"] += [EDIT, SCROLL]
+        self.capabilities["members"] = {"version": 1, "classes": {EDIT: TABLE, SCROLL: TABLE}}
+        self.watching, self.editable = [], True
+
+    def perform(self, request):
+        operation, arguments = request["operation"], request["arguments"]
+        if operation == "ui.scroll_watch":
+            self.watching.append((arguments["view"]["$handle"], arguments["callback"]))
+            return None
+        if operation == "ui.text_editable":
+            if "editable" in arguments:
+                self.editable = arguments["editable"]
+            return self.editable
+        return super().perform(request)
+
+
+class ReaderTests(window.Case):
+    def setUp(self):
+        super().setUp()
+        self.host = ReaderHost()
+        sys.modules["_ayu_host"].dispatch = self.host.dispatch
+
+    def test_scroll_listeners_of_a_view_share_one_watch_and_hear_in_order(self):
+        scope, heard = self.load(), []
+        interface = javalib.local_class("android.view.ViewTreeObserver$OnScrollChangedListener")
+        self.assertIs(interface, android_window.ViewTreeObserver.OnScrollChangedListener)
+
+        with bridge.runtime.context(scope):
+            class Watch(dynamic_proxy(interface)):
+                def onScrollChanged(self):
+                    heard.append("proxy")
+
+            scroll = self.view(SCROLL)
+            observer = scroll.getViewTreeObserver()
+            self.assertIsInstance(observer, android_window.ViewTreeObserver)
+            self.assertTrue(observer.isAlive())
+            first, second = Watch(), (lambda: heard.append("callable"))
+            observer.addOnScrollChangedListener(first)
+            scroll.getViewTreeObserver().addOnScrollChangedListener(second)
+            self.assertEqual(len(self.host.watching), 1)
+            handle, callback = self.host.watching[0]
+            self.assertEqual(handle, scroll._handle)
+            window.ui.invoke("sample", callback, [{"$handle": scroll._handle, "$class": SCROLL}])
+            self.assertEqual(heard, ["proxy", "callable"])
+            # Removing the last listener ends the watch; a listener that was never added is ignored.
+            observer.removeOnScrollChangedListener(object())
+            observer.removeOnScrollChangedListener(first)
+            self.assertEqual(len(self.host.watching), 1)
+            scroll.getViewTreeObserver().removeOnScrollChangedListener(second)
+            self.assertEqual(self.host.watching[-1], (scroll._handle, None))
+            window.ui.invoke("sample", callback, [{"$handle": scroll._handle, "$class": SCROLL}])
+            self.assertEqual(heard, ["proxy", "callable"])
+            with self.assertRaises(TypeError):
+                observer.addOnScrollChangedListener(None)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                android_window.ViewTreeObserver()
+            self.assertFalse(hasattr(observer, "addOnGlobalLayoutListener"))
+
+    def test_a_field_without_a_key_listener_is_read_only_and_gets_one_back_from_another_field(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            field = self.view(EDIT)
+            keys = field.getKeyListener()
+            self.assertIsInstance(keys, android_text.KeyListener)
+            field.setKeyListener(None)
+            self.assertFalse(self.host.editable)
+            self.assertIsNone(field.getKeyListener())
+            field.setKeyListener(keys)
+            self.assertTrue(self.host.editable)
+            self.assertIs(field.getKeyListener(), keys)
+            with self.assertRaises(TypeError):
+                field.setKeyListener("keys")
+
+    def test_both_are_blockers_without_their_operations_and_other_tree_listeners_stay_blockers(self):
+        def blockers(source=READER):
+            report = json.loads(bridge.preflight_plugin_json(fixtures.source(imports=source)))
+            return [(item["code"], item["detail"]) for item in report["blockers"]]
+
+        self.assertEqual(blockers(), [])
+        layout = READER.replace("    field.setKeyListener(None)", "    scroll.getViewTreeObserver().addOnGlobalLayoutListener(lambda: None)\n    field.setKeyListener(None)")
+        self.assertEqual(blockers(layout), [("OPERATION", "sdk.unprovided_member (addOnGlobalLayoutListener())")])
+        for name in android_window.SCROLL_OPERATIONS + android_text.KEY_OPERATIONS:
+            self.host.capabilities["operations"].remove(name)
+        bridge.runtime.capabilities = None
+        self.assertEqual(blockers(), [("MEMBER", EDIT + ".getKeyListener"), ("MEMBER", EDIT + ".setKeyListener"),
+                                      ("MEMBER", SCROLL + ".getViewTreeObserver")])
+
+
+class SpannedHost(LayoutHost):
+    def __init__(self):
+        super().__init__()
+        self.capabilities["operations"] += list(android_text.FILTER_OPERATIONS)
+        self.capabilities["classes"] += [EDIT, "android.text.SpannableStringBuilder", "android.text.style.ForegroundColorSpan"]
+        self.capabilities["members"]["classes"][EDIT] = TABLE
+        self.set = []
+
+    def perform(self, request):
+        arguments = request["arguments"]
+        if request["operation"] == "java.invoke" and arguments["name"] == "setText":
+            self.set.append((arguments["target"]["$class"], arguments["args"]))
+            return None
+        return super().perform(request)
+
+
+class SpannedTextTests(window.Case):
+    """A text and its spans are built without the host and cross once, in ``setText``."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = SpannedHost()
+        sys.modules["_ayu_host"].dispatch = self.host.dispatch
+
+    def test_a_spanned_text_is_built_locally_and_crosses_once_with_the_ranges_a_view_draws(self):
+        text = android_text
+        with bridge.runtime.context(self.load()):
+            label, field = self.view(TEXT), self.view(EDIT)
+            before = len(self.host.requests)
+            builder = jclass("android.text.SpannableStringBuilder")()
+            self.assertIsInstance(builder, text.SpannableStringBuilder)
+            for word, color in (("red", -65536), ("green", -16711936)):
+                start = builder.length()
+                builder.append(word)
+                builder.setSpan(jclass("android.text.style.ForegroundColorSpan")(color), start, builder.length(), 33)
+                builder.append(" ")
+            builder.setSpan(text.BackgroundColorSpan(-256), 4, 9, 33)
+            builder.setSpan(text.UnderlineSpan(), 0, 3, 33)
+            builder.setSpan(text.StrikethroughSpan(), 0, 3, 33)
+            builder.setSpan(text.StyleSpan(3), 4, 9, 33)
+            builder.setSpan(text.TypefaceSpan("monospace"), 4, 9, 33)
+            builder.setSpan(text.RelativeSizeSpan(1.5), 0, 3, 33)
+            builder.setSpan(text.AbsoluteSizeSpan(30), 4, 9, 33)
+            builder.setSpan(text.UnderlineSpan(), 2, 2, 33)
+            builder.setSpan(java_lang.Object(), 0, 9, 33)
+            self.assertEqual(len(builder.getSpans(0, builder.length(), text.ForegroundColorSpan)), 2)
+            self.assertEqual(len(self.host.requests), before, "building and reading a spanned text asks the host nothing")
+            label.setText(builder)
+            field.setText(builder)
+            self.assertEqual(len(self.host.requests), before + 2)
+            expected = {"$text": "red green ", "spans": [
+                [0, 3, "foreground", -65536], [4, 9, "foreground", -16711936], [4, 9, "background", -256], [0, 3, "underline", None],
+                [0, 3, "strikethrough", None], [4, 9, "style", 3], [4, 9, "typeface", "monospace"], [0, 3, "relative_size", 1.5],
+                [4, 9, "absolute_size", 30]]}
+            self.assertEqual(self.host.set, [(TEXT, [expected]), (EDIT, [expected])])
+            # Without a drawn span, and for plain text, the text crosses as a string.
+            label.setText(text.SpannableString("plain"))
+            label.setText("text")
+            self.assertEqual([args for _name, args in self.host.set[2:]], [["plain"], ["text"]])
+
+    def test_a_style_the_host_does_not_draw_is_refused_and_the_limits_are_those_of_a_text_container(self):
+        text = android_text
+        with bridge.runtime.context(self.load()):
+            label = self.view(TEXT)
+            for span in (text.URLSpan("https://example.org"), text.SuperscriptSpan(), text.ScaleXSpan(2.0), text.QuoteSpan()):
+                spanned = text.SpannableString("link")
+                spanned.setSpan(span, 0, 4, 33)
+                with self.assertRaises(bridge.UnsupportedAPI, msg=type(span).__name__):
+                    label.setText(spanned)
+            self.assertEqual(self.host.set, [])
+            many = text.SpannableStringBuilder("ab" * (text.TEXT_SPANS + 1))
+            for index in range(text.TEXT_SPANS + 1):
+                many._spans.append([text.UnderlineSpan(), index * 2, index * 2 + 1, 33])
+            with self.assertRaises(bridge.UnsupportedAPI):
+                label.setText(many)
+            long = text.SpannableString("a" * (text.TEXT_BYTES + 1))
+            long.setSpan(text.UnderlineSpan(), 0, 1, 33)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                label.setText(long)
+            self.assertEqual(self.host.set, [])
+
+    def test_a_file_too_large_for_one_request_is_an_exception_the_plugin_catches_and_nothing_is_cut(self):
+        text = android_text
+        with bridge.runtime.context(self.load()):
+            field = self.view(EDIT)
+            # A highlighted source: the request binds before the text and span limits of a container.
+            source = text.SpannableStringBuilder("x = 1\n" * 60_000)
+            for index in range(45_000):
+                source._spans.append([text.ForegroundColorSpan(-65536), index * 6 + 4, index * 6 + 5, 33])
+            # Text that is not ASCII costs six bytes a character in the request.
+            for value in (source, "ж" * 270_000):
+                try:
+                    field.setText(value)
+                except Exception as error:
+                    self.assertEqual((type(error), error.code, error.message), (bridge.BridgeError, "RESOURCE_LIMIT", "Request is too large"))
+                else:
+                    self.fail("a text over the request limit was sent")
+            self.assertEqual(self.host.set, [])
+            fits = text.SpannableStringBuilder("x = 1\n" * 25_000)
+            for index in range(25_000):
+                fits._spans.append([text.ForegroundColorSpan(-65536), index * 6 + 4, index * 6 + 5, 33])
+            field.setText(fits)
+            self.assertEqual(len(self.host.set[0][1][0]["spans"]), 25_000)

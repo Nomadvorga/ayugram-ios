@@ -811,7 +811,7 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         result = try start(["high": answer(.bool(true)), "low": answer(.bool(true))])
         XCTAssertEqual(result.0, true)
         XCTAssertEqual(result.1.map { $0.0 }, ["high:call", "low:call"])
-        XCTAssertEqual(result.1[0].1, [.integer(3), .integer(42), .bool(true), .bool(false)])
+        XCTAssertEqual(result.1[0].1, [.integer(3), .integer(42), .bool(true), .bool(false), .string("entry")])
         XCTAssertEqual(result.1[1].1[3], AyuBridgeValue.bool(true), "The next plugin sees the flag as the first left it")
 
         // A skipped call ends the chain: no call is placed and the next plugin is not asked.
@@ -822,6 +822,27 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         // No answer and an answer of another shape change nothing.
         result = try start(["low": .object(["confirmed": .bool(true), "extra": .null]), "high": answer(.string("yes"))])
         XCTAssertEqual(result.0, false)
+
+        // The call the person confirmed is not the entry; a voice chat is asked about with its stage and the link's hash.
+        let asked = self.script(bridge, ["high": answer(.bool(true)), "low": answer(.null)])
+        let decided: Bool? = try self.await { bridge.interceptStartCall(account: 3, userID: 42, isVideo: false, confirmed: true, isEntry: false, completion: $0) }
+        XCTAssertNil(decided)
+        XCTAssertEqual(asked.value[0].1, [.integer(3), .integer(42), .bool(false), .bool(true), .string("confirmed")])
+        func group(_ answers: [String: AyuBridgeValue?], _ start: AyuPluginTelegramGroupCallStart, invite: String? = nil) throws -> (Bool, [(String, [AyuBridgeValue])]) {
+            let asked = self.script(bridge, answers)
+            let proceed: Bool = try self.await { bridge.interceptStartGroupCall(account: 3, chatID: 77, start: start, invite: invite, completion: $0) }
+            return (proceed, asked.value)
+        }
+        var joined = try group(["high": answer(.bool(true)), "low": answer(.bool(true))], .join, invite: "hash")
+        XCTAssertTrue(joined.0)
+        XCTAssertEqual(joined.1.map { $0.0 }, ["high:call", "low:call"])
+        XCTAssertEqual(joined.1[0].1, [.integer(3), .integer(77), .bool(false), .bool(true), .string("join"), .string("hash")])
+        joined = try group(["high": answer(.null), "low": answer(.bool(true))], .recreate)
+        XCTAssertFalse(joined.0, "A skipped voice chat is not created")
+        XCTAssertEqual(joined.1.map { $0.0 }, ["high:call"])
+        XCTAssertEqual(joined.1[0].1, [.integer(3), .integer(77), .bool(false), .bool(true), .string("recreate"), .null])
+        XCTAssertTrue(try group(["high": answer(.string("no")), "low": .object([:])], .create).0, "An answer of another shape changes nothing")
+        XCTAssertEqual(AyuPluginTelegramGroupCallStart.allCases.map(\.rawValue), ["join", "create", "recreate"])
 
         bridge.detach(pluginID: "high")
         bridge.detach(pluginID: "low")
@@ -837,7 +858,7 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         func set(_ point: AyuPluginStaticOverride, _ enabled: Bool, owner: String) throws {
             XCTAssertEqual(try self.call(bridge, point.rawValue, ["enabled": .bool(enabled)], owner: owner), .null)
         }
-        XCTAssertEqual(Set(AyuPluginStaticOverride.allCases.map(\.rawValue)), ["hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.override.bot_button_color"])
+        XCTAssertEqual(Set(AyuPluginStaticOverride.allCases.map(\.rawValue)), ["hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.override.bot_button_color", "hooks.override.unviewed_downloads"])
         XCTAssertTrue(AyuPluginStaticOverride.allCases.allSatisfy { AyuPluginTelegramBridge.Operation.hookPoints.contains($0.rawValue) && !bridge.hasOverride($0) })
 
         try set(.adminRankTap, true, owner: "alpha")

@@ -29,6 +29,10 @@ enum AyuBridgeTextLayout {
         container.lineBreakMode = .byWordWrapping
         manager.addTextContainer(container)
         storage.addLayoutManager(manager)
+        return self.lines(of: manager, container: container, length: text.length, width: width)
+    }
+
+    @MainActor private static func lines(of manager: NSLayoutManager, container: NSTextContainer, length: Int, width: CGFloat) -> Lines {
         manager.ensureLayout(for: container)
         var lines = Lines(width: width, starts: [], tops: [])
         var bottom: CGFloat = 0
@@ -40,17 +44,26 @@ enum AyuBridgeTextLayout {
         // The empty line after a final line break, and the one line of an empty text.
         let extra = manager.extraLineFragmentRect
         if extra.height > 0 {
-            lines.starts.append(text.length)
+            lines.starts.append(length)
             lines.tops.append(extra.minY)
             bottom = extra.maxY
         }
-        lines.starts.append(text.length)
+        lines.starts.append(length)
         lines.tops.append(bottom)
         return lines
     }
 
     /// Null until the label has a width, as Android has no layout before the first measure.
     @MainActor static func snapshot(of view: AyuBridgeView) throws -> AyuBridgeValue {
+        if let editor = view.textView {
+            // A multi-line field: the lines of its own layout manager, which are the ones it draws. Tops are from
+            // the top of the text, without the field's padding, as Android's.
+            view.layoutBridgeHierarchy()
+            let container = editor.textContainer
+            let width = container.size.width - 2 * container.lineFragmentPadding
+            guard editor.bounds.width > 0, width > 0 else { return .null }
+            return self.wire(self.lines(of: editor.layoutManager, container: container, length: editor.textStorage.length, width: width))
+        }
         guard let label = view.label else { throw AyuBridgeFailure.unsupported(view.className + ".getLayout") }
         // Android lays a single-line text out as one unbroken line and cuts an ellipsized one at its line limit,
         // and the label ends a limited text with an ellipsis of its own: only unlimited wrapped text is answered.
@@ -65,9 +78,12 @@ enum AyuBridgeTextLayout {
             // An empty text still has one line of the label's font.
             text = NSAttributedString(string: "", attributes: [.font: label.font ?? UIFont.systemFont(ofSize: UIFont.labelFontSize)])
         }
-        let lines = self.lines(of: text, width: width)
-        return .object([
-            "width": .integer(Int64(width.rounded())),
+        return self.wire(self.lines(of: text, width: width))
+    }
+
+    private static func wire(_ lines: Lines) -> AyuBridgeValue {
+        .object([
+            "width": .integer(Int64(lines.width.rounded())),
             "starts": .array(lines.starts.map { .integer(Int64($0)) }),
             "tops": .array(lines.tops.map { .integer(Int64($0.rounded())) }),
         ])

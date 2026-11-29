@@ -647,6 +647,12 @@ class ControllerTests(TelegramCase):
             self.host.results["telegram.screen"] = {"kind": "dialogs", "account": 0}
             client.get_last_fragment().presentFragment(settings(other))
             self.assertEqual(self.host.last("plugins.settings"), {"action": "open", "plugin_id": "other"})
+            # Android's list of plugins is a fragment too.
+            manager = runtime_class("com.exteragram.messenger.plugins.ui.PluginsActivity")
+            client.get_last_fragment().presentFragment(manager())
+            self.assertEqual(self.host.last("plugins.settings"), {"action": "manager"})
+            with self.assertRaises(TypeError):
+                manager(other)
             self.host.results["plugins.list"] = [{"id": 1}]
             with self.assertRaises(bridge.ProtocolError):
                 controller.plugins

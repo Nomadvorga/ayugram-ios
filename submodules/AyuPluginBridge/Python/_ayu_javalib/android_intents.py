@@ -549,6 +549,29 @@ _DOCUMENT_COLUMNS = ("document_id", "mime_type", "_display_name", "last_modified
 _PROVIDER_COLUMNS = ("_display_name", "_size")
 
 
+class _StagedOutputStream(FileOutputStream):
+    """The stream of a staged download: closing it publishes the row unless it is still pending."""
+
+    def __init__(self, text, record):
+        super().__init__(record["path"])
+        self._text, self._record = text, record
+        record["open"] += 1
+
+    def _write(self, data):
+        super()._write(data)
+        self._record["written"] = True
+
+    def close(self):
+        if self._closed:
+            return
+        try:
+            super().close()
+        finally:
+            self._record["open"] -= 1
+        from . import android_provider
+        android_provider.settle(self._text)
+
+
 class ContentResolver(Object):
     """Reads what the bridge itself can name: picked documents, ``FileProvider`` files and ``file://`` paths.
 
@@ -579,6 +602,10 @@ class ContentResolver(Object):
 
     def openOutputStream(self, uri, mode="w"):
         text, found = ContentResolver._resolve(uri)
+        if found is not None and found[0] == "media":
+            if mode not in ("w", "wt", "rwt"):
+                raise _l.unsupported("ContentResolver.openOutputStream of a staged download takes the mode w, wt or rwt")
+            return _StagedOutputStream(text, found[1])
         if found is None:
             raise FileNotFoundException("No content provider: " + text)
         if found[0] == "document":
@@ -587,8 +614,37 @@ class ContentResolver(Object):
             raise _l.unsupported("ContentResolver.openOutputStream takes the mode w, wt, wa or rwt")
         return FileOutputStream(found[1]["path"], mode == "wa")
 
+    def insert(self, uri, values):
+        """A new row of ``MediaStore.Downloads`` ("Public files" in ``protocol.md``); no other collection exists."""
+        from . import android_provider
+        text = _ayu_intents.uri_text(uri)
+        if not android_provider.is_collection(text):
+            raise _l.unsupported("ContentResolver.insert into " + text + ": only MediaStore.Downloads takes rows")
+        from ayu_bridge import runtime
+        return runtime.jclass("android.net.Uri").parse(android_provider.insert(values))
+
+    def update(self, uri, values, where, selectionArgs):
+        from . import android_provider
+        text = _ayu_intents.uri_text(uri)
+        if where is not None or selectionArgs is not None:
+            raise _l.unsupported("ContentResolver.update with a selection")
+        if android_provider.row(text) is None and not text.startswith(android_provider.Downloads._COLLECTION + "/"):
+            raise _l.unsupported("ContentResolver.update of " + text + ": only a staged download can be updated")
+        return android_provider.update(text, values)
+
+    def delete(self, uri, where, selectionArgs):
+        from . import android_provider
+        text = _ayu_intents.uri_text(uri)
+        if where is not None or selectionArgs is not None:
+            raise _l.unsupported("ContentResolver.delete with a selection")
+        if android_provider.row(text) is None and not text.startswith(android_provider.Downloads._COLLECTION + "/"):
+            raise _l.unsupported("ContentResolver.delete of " + text + ": only a staged download can be deleted")
+        return android_provider.delete(text)
+
     def getType(self, uri):
         _, found = ContentResolver._resolve(uri)
+        if found is not None and found[0] == "media" and found[1]["mime_type"] is not None:
+            return str(found[1]["mime_type"])
         if found is None or found[0] == "file":
             return None
         if found[0] == "document":

@@ -51,6 +51,11 @@ def get_private_field(obj, field_name):
         if field_name == "currentAccount" and "currentAccount" in getattr(obj, "__dict__", ()):
             # ``BaseController.currentAccount``, which the SDK's controllers carry.
             return obj.__dict__["currentAccount"]
+        # A private field the local class models for reflection (``__ayu_private_fields__``), as
+        # ``getDeclaredField`` finds it: declared by the object's own class.
+        reader = vars(type(obj)).get("__ayu_private_fields__", {}).get(field_name) if isinstance(field_name, str) else None
+        if reader is not None:
+            return reader(obj)
         return getattr(obj, _local_field(obj, field_name, fields))
     getter = _GETTER_FIELDS.get((getattr(obj, "_class_name", None), field_name)) if isinstance(field_name, str) else None
     if getter is not None:

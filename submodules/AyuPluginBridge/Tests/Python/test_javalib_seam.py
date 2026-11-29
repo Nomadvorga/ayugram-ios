@@ -152,14 +152,17 @@ class SeamTests(unittest.TestCase):
         self.assertEqual(authorize["arguments"]["classes"], [])
 
     def test_lookup_paths_agree_and_the_host_declaration_wins(self):
+        self.host.capabilities["classes"].append("android.text.TextWatcher")
+        bridge.runtime.capabilities = None
         scope = self.load()
         with bridge.runtime.context(scope):
             self.assertIs(java.jclass("java.util.ArrayList"), java_util.ArrayList)
             self.assertIs(hook_utils.find_class("android.os.Build$VERSION"), javalib.local_class("android.os.Build").VERSION)
             self.assertIs(__import__("java.io", fromlist=["File"]).File, java_io.File)
-            self.assertIsInstance(java.jclass("android.text.SpannableString"), bridge.JavaClass)
+            self.assertIsInstance(java.jclass("android.text.TextWatcher"), bridge.JavaClass)
+            self.assertIs(java.jclass("android.text.SpannableString"), android_text.SpannableString)
             self.assertIs(java.jclass("android.text.style.BackgroundColorSpan"), android_text.BackgroundColorSpan)
-            self.assertNotIn("android.text.SpannableString", bridge.runtime.capabilities["local_classes"])
+            self.assertNotIn("android.text.TextWatcher", bridge.runtime.capabilities["local_classes"])
             self.assertEqual(java_lang.Class.forName("java.io.File").getName(), "java.io.File")
             self.assertEqual(java_lang.Class.forName("example.Native").getName(), "example.Native")
             self.assertIs(java_lang.ClassLoader.getSystemClassLoader().loadClass("java.util.HashMap"), java_util.HashMap.getClass())

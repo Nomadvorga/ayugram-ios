@@ -141,7 +141,10 @@ extension PeerInfoScreenNode {
                 }))
             }
             
-            startCall(true)
+            // Plugins that hook Android's `VoIPHelper` may skip the voice chat before anything of it is shown.
+            ayuPluginGateGroupCallStart(account: self.context.account, peerId: peerId, start: AyuPluginGroupCallStart.create) {
+                startCall(true)
+            }
         }
     }
 

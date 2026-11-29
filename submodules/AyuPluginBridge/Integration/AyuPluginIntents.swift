@@ -45,6 +45,38 @@ public enum AyuPluginShareItem: Sendable, Equatable {
     case file(URL)
 }
 
+/// The user's photo library as `intents.launch` `publish` adds to it. Tests replace this value.
+public struct AyuPluginPhotoLibrary: Sendable {
+    public enum Media: String, Sendable { case image, video }
+    /// Adds the file as a new asset. `completion` is called once, on any queue, with the asset's
+    /// local identifier, or nil when the user denied access or the library refused the file.
+    public var add: @Sendable (URL, Media, @escaping @Sendable (String?) -> Void) -> Void
+
+    public init(add: @escaping @Sendable (URL, Media, @escaping @Sendable (String?) -> Void) -> Void) { self.add = add }
+
+    /// Add-only access (`NSPhotoLibraryAddUsageDescription`): the plugin never reads the library.
+    public static let system = AyuPluginPhotoLibrary { url, media, completion in
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else { completion(nil); return }
+            let created = AyuPluginCreatedAsset()
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.shouldMoveFile = false
+                request.addResource(with: media == .image ? .photo : .video, fileURL: url, options: options)
+                created.set(request.placeholderForCreatedAsset?.localIdentifier)
+            }, completionHandler: { saved, _ in completion(saved ? created.get() : nil) })
+        }
+    }
+}
+
+private final class AyuPluginCreatedAsset: @unchecked Sendable {
+    private let lock = NSLock()
+    private var identifier: String?
+    func set(_ value: String?) { self.lock.lock(); self.identifier = value; self.lock.unlock() }
+    func get() -> String? { self.lock.lock(); defer { self.lock.unlock() }; return self.identifier }
+}
+
 /// The UIKit step of `intents.launch`. Everything else (validation, quotas, copying, delivery)
 /// is `AyuPluginIntentBridge`; tests replace this value to stand in for the user.
 public struct AyuPluginIntentPresentation: Sendable {
@@ -103,6 +135,10 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
         public var textBytes = 65_536
         public var urlBytes = 8_192
         public var linksPerPlugin = 4
+        /// `publish`: photo library saves and export sheets one plugin may start in `publishWindow` seconds.
+        public var photoSavesPerWindow = 10
+        public var publishSheetsPerWindow = 3
+        public var publishWindow: TimeInterval = 60
         public init() {}
     }
 
@@ -110,7 +146,15 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
         case pick(AyuPluginPickRequest, AyuBridgeNativeCallback)
         case share([AyuPluginShareItem])
         case view(URL)
-        var isPresentation: Bool { if case .view = self { return false }; return true }
+        /// A public file: an image or a video goes to the photo library, any other file to the share sheet.
+        case publish(URL, AyuPluginPhotoLibrary.Media?, AyuBridgeNativeCallback?)
+        var isPresentation: Bool {
+            switch self {
+            case .view: return false
+            case let .publish(_, media, _): return media == nil
+            case .pick, .share: return true
+            }
+        }
     }
     private struct Request {
         let owner: String
@@ -126,6 +170,9 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
     private var epochs: [String: UInt64] = [:]
     private var held: [String: Held] = [:]
     private var purged = false
+    private var published: [String: (saves: [Date], sheets: [Date])] = [:]
+    /// Replaced by tests; the application always uses the system photo library.
+    @MainActor var photoLibrary = AyuPluginPhotoLibrary.system
     @MainActor private var dismissals: [String: AyuPluginIntentPresentation.Dismissal] = [:]
     /// Replaced by tests; the application always uses the UIKit pickers.
     @MainActor var presentation = AyuPluginIntentPresentation.uiKit
@@ -180,6 +227,15 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
             let url = try self.viewURL(text)
             guard environment.hasURLRoute() else { throw AyuBridgeFailure("screen_unavailable", "The application's link route is not bound") }
             request = .view(url)
+        case "publish":
+            guard Set(arguments.keys).isSubset(of: ["kind", "context", "path", "mime_type", "callback"]), let path = arguments["path"] else { throw Self.invalid("Invalid publish arguments") }
+            var mimeType: String?
+            if let value = arguments["mime_type"] {
+                guard let type = value.string, Self.isMIMEType(type), !type.contains("*") else { throw Self.invalid("Invalid MIME type") }
+                mimeType = type
+            }
+            let url = try Self.sharedFile(path)
+            request = .publish(url, Self.publicMedia(url, mimeType: mimeType), try arguments["callback"].map { try context.callback($0) })
         default:
             throw AyuBridgeFailure.unsupported("intent kind " + String(kind.prefix(32)))
         }
@@ -196,6 +252,19 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
         guard allowed else {
             self.lock.unlock()
             throw AyuBridgeFailure("resource_limit", request.isPresentation ? "Another picker or share sheet is open" : "Too many links are being opened")
+        }
+        if case let .publish(_, media, _) = request {
+            // A loop over files cannot flood the photo library or stack export sheets.
+            let now = Date()
+            var recent = self.published[owner] ?? ([], [])
+            recent.saves.removeAll { now.timeIntervalSince($0) >= self.limits.publishWindow }
+            recent.sheets.removeAll { now.timeIntervalSince($0) >= self.limits.publishWindow }
+            guard media != nil ? recent.saves.count < self.limits.photoSavesPerWindow : recent.sheets.count < self.limits.publishSheetsPerWindow else {
+                self.lock.unlock()
+                throw AyuBridgeFailure("resource_limit", media != nil ? "Too many photo library saves" : "Too many export sheets")
+            }
+            if media != nil { recent.saves.append(now) } else { recent.sheets.append(now) }
+            self.published[owner] = recent
         }
         self.requests[token] = Request(owner: owner, epoch: self.epochs[owner] ?? 0, screen: screen, kind: request)
         let purge = !self.purged
@@ -232,6 +301,7 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
         for (token, request) in revoked {
             self.dismissals.removeValue(forKey: token)?()
             if case let .pick(_, callback) = request.kind { Self.deliver(callback, token: token, documents: [], error: "SCREEN_UNAVAILABLE") }
+            if case let .publish(_, _, callback) = request.kind { Self.deliver(published: callback, uri: nil) }
         }
     }
 
@@ -244,6 +314,7 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
               !request.kind.isPresentation || self.presentation.canPresent(visible.presenter) else {
             guard self.take(token) != nil else { return }
             if case let .pick(_, callback) = request.kind { Self.deliver(callback, token: token, documents: [], error: "SCREEN_UNAVAILABLE") }
+            if case let .publish(_, _, callback) = request.kind { Self.deliver(published: callback, uri: nil) }
             return
         }
         switch request.kind {
@@ -254,6 +325,18 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
             self.dismissals[token] = self.presentation.share(visible.presenter, items) { [weak self] in
                 guard let self else { return }
                 _ = self.take(token)
+                DispatchQueue.main.async { self.dismissals.removeValue(forKey: token) }
+            }
+        case let .publish(url, media?, callback):
+            guard self.take(token) != nil else { return }
+            self.photoLibrary.add(url, media) { identifier in
+                Self.deliver(published: callback, uri: identifier.map { "ph://" + $0 })
+            }
+        case let .publish(url, nil, callback):
+            // The sheet does not say what the user did with the file: closing it counts as offered.
+            self.dismissals[token] = self.presentation.share(visible.presenter, [.file(url)]) { [weak self] in
+                guard let self, self.take(token) != nil else { return }
+                Self.deliver(published: callback, uri: url.absoluteString)
                 DispatchQueue.main.async { self.dismissals.removeValue(forKey: token) }
             }
         case let .pick(pick, _):
@@ -318,6 +401,20 @@ public final class AyuPluginIntentBridge: @unchecked Sendable {
         cancelled["error"] = .string("RESPONSE_TOO_LARGE")
         callback.send([.object(result)], orOnOverflow: [.object(cancelled)])
         callback.release()
+    }
+
+    /// `OnScanCompletedListener`: the URI of the published file, or null when it was not published.
+    private static func deliver(published callback: AyuBridgeNativeCallback?, uri: String?) {
+        guard let callback else { return }
+        callback.send([uri.map { .string($0) } ?? .null])
+        callback.release()
+    }
+
+    /// What Android's scanner decides from the stated MIME type, else from the file extension.
+    static func publicMedia(_ url: URL, mimeType: String?) -> AyuPluginPhotoLibrary.Media? {
+        if let mimeType { return mimeType.hasPrefix("image/") ? .image : mimeType.hasPrefix("video/") ? .video : nil }
+        guard let type = UTType(filenameExtension: url.pathExtension) else { return nil }
+        return type.conforms(to: .image) ? .image : type.conforms(to: .movie) ? .video : nil
     }
 
     private func request(_ token: String) -> Request? {

@@ -159,6 +159,8 @@ struct AyuBridgeImageRenderer {
         var gradient: Gradient?
         var clips: [(matrix: CGAffineTransform, rect: CGRect)] = []
         var bitmap: Bitmap?
+        /// The line of a plain text command (no outline stroke): a vector target draws it as text, not as outlines.
+        var text: (text: String, font: CTFont, origin: CGPoint)?
     }
 
     private static let keys: Set<String> = [
@@ -318,12 +320,14 @@ struct AyuBridgeImageRenderer {
             // Glyph edges are always smoothed, as FreeType and Skia do.
             command.antialias = true
             command.stroke = nil
+            command.text = (text, font.font, CGPoint(x: origin[0], y: origin[1]))
             if let strokeWidth = try args.optionalDouble("stroke_width"), strokeWidth > 0 {
                 guard strokeWidth <= 256 else { throw AyuBridgeFailure("invalid_arguments", "Invalid stroke width") }
                 command.stroke = try self.ink(fields["stroke_ink"], target: target, over: command.over) ?? command.fill
                 command.lineWidth = CGFloat(strokeWidth * 2)
                 command.join = .round
                 command.strokeFills = true
+                command.text = nil
             }
         case "image":
             var source = try self.image(try args.string("source"))

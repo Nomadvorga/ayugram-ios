@@ -768,7 +768,190 @@ class BitmapDrawable(Object):
         return self._bitmap.to_bridge()
 
 
+class PageInfo(Object):
+    """``PdfDocument.PageInfo``: a page size in PostScript points (1/72 inch), its number and content rectangle."""
+
+    def __init__(self, width, height, number, content=None):
+        self._width, self._height, self._number = width, height, number
+        self._content = content if content is not None else (0, 0, width, height)
+
+    def getPageWidth(self):
+        return self._width
+
+    def getPageHeight(self):
+        return self._height
+
+    def getPageNumber(self):
+        return self._number
+
+    def getContentRect(self):
+        return _g.Rect(*self._content)
+
+
+class PageInfoBuilder(Object):
+    def __init__(self, pageWidth, pageHeight, pageNumber):
+        pageWidth, pageHeight, pageNumber = int(pageWidth), int(pageHeight), int(pageNumber)
+        if pageWidth <= 0:
+            raise IllegalArgumentException("page width must be positive")
+        if pageHeight <= 0:
+            raise IllegalArgumentException("page height must be positive")
+        if pageNumber < 0:
+            raise IllegalArgumentException("pageNumber must be non negative")
+        if pageWidth > 14400 or pageHeight > 14400:
+            raise _l.unsupported("a PDF page larger than 14400 points")
+        self._width, self._height, self._number, self._content = pageWidth, pageHeight, pageNumber, None
+
+    def setContentRect(self, contentRect):
+        if contentRect is not None:
+            box = [int(value) for value in _box((contentRect,), "setContentRect")]
+            if box[0] < 0 or box[1] < 0 or box[2] > self._width or box[3] > self._height:
+                raise IllegalArgumentException("contentRect cannot be null and must be contained in the page")
+            self._content = tuple(box)
+        return self
+
+    def create(self):
+        return PageInfo(self._width, self._height, self._number, self._content)
+
+
+PageInfo.Builder = PageInfoBuilder
+
+
+class _PageCanvas(Canvas):
+    """The canvas of one PDF page: the commands of a bitmap canvas, drawn as vector graphics by the host."""
+
+    def __init__(self, document, info):
+        super().__init__()
+        self._document, self._info, self._finished = document, info, False
+        left, top, right, bottom = info._content
+        if (left, top, right, bottom) != (0, 0, info._width, info._height):
+            # Android clips to the content rectangle and puts the origin at its corner.
+            self.clipRect(left, top, right, bottom)
+            self.translate(left, top)
+            self._saved = []
+
+    def setBitmap(self, bitmap):
+        if bitmap is not None:
+            raise _l.unsupported("Canvas.setBitmap on a PDF page")
+
+    def getWidth(self):
+        return self._info._width
+
+    def getHeight(self):
+        return self._info._height
+
+    def _draw(self, command, paint=None, needs_paint=True):
+        if self._finished:
+            raise IllegalStateException("page already finished")
+        if paint is None and needs_paint:
+            raise NullPointerException("paint is null")
+        if paint is not None:
+            if type(paint).__name__ != "RemoteObject":
+                raise _l.unsupported("a Paint the host does not own")
+            command["paint"] = paint
+        if self._matrix != _IDENTITY:
+            command["matrix"] = list(self._matrix)
+        if self._clips:
+            command["clips"] = self._clips
+        _call("image.pdf", {"document": self._document._require(), "commands": [command]})
+
+
+class Page(Object):
+    def __init__(self, document, info):
+        self._info = info
+        self._canvas = _PageCanvas(document, info)
+
+    def getCanvas(self):
+        return self._canvas
+
+    def getInfo(self):
+        return self._info
+
+
+class PdfDocument(Object):
+    """``android.graphics.pdf.PdfDocument`` over the host's PDF writer (``image.pdf``, "PDF documents" in ``protocol.md``).
+
+    A page's canvas takes what a bitmap canvas takes, drawn as vector graphics: text stays text.
+    Deviations: a paint's shader is refused; after the first ``writeTo`` the document is complete,
+    so ``startPage`` is refused (a later ``writeTo`` writes the same bytes again).
+    """
+    __ayu_requires__ = ("image.pdf",)
+    PageInfo = PageInfo
+    Page = Page
+
+    def __init__(self):
+        self._id = _call("image.pdf", {"open": True})
+        self._page, self._pages, self._data, self._closed = None, [], None, False
+
+    def _require(self):
+        if self._closed:
+            raise IllegalStateException("document is closed!")
+        if self._data is not None:
+            raise _l.unsupported("changing a PdfDocument after writeTo")
+        return self._id
+
+    def startPage(self, pageInfo):
+        if self._closed:
+            raise IllegalStateException("document is closed!")
+        if self._page is not None:
+            raise IllegalStateException("Previous page not finished!")
+        if pageInfo is None:
+            raise IllegalArgumentException("page cannot be null")
+        if not isinstance(pageInfo, PageInfo):
+            raise TypeError("Expected a PdfDocument.PageInfo")
+        _call("image.pdf", {"document": self._require(), "page": [pageInfo._width, pageInfo._height]})
+        self._page = Page(self, pageInfo)
+        return self._page
+
+    def finishPage(self, page):
+        if self._closed:
+            raise IllegalStateException("document is closed!")
+        if page is None:
+            raise IllegalArgumentException("page cannot be null")
+        if page is not self._page:
+            raise IllegalStateException("invalid page")
+        if page._canvas._finished:
+            raise IllegalStateException("page already finished")
+        page._canvas._finished = True
+        self._pages.append(page._info)
+        self._page = None
+
+    def writeTo(self, out):
+        if self._closed:
+            raise IllegalStateException("document is closed!")
+        if self._page is not None:
+            raise IllegalStateException("Current page not finished!")
+        if out is None:
+            raise IllegalArgumentException("out cannot be null!")
+        if self._data is None:
+            path = _ayu_images.temporary(".pdf")
+            try:
+                _call("image.pdf", {"document": self._id, "path": path})
+                with open(path, "rb") as stream:
+                    self._data = stream.read()
+            finally:
+                _ayu_images.remove(path)
+        out.write(self._data)
+
+    def getPages(self):
+        from . import java_util
+        return java_util.ArrayList(list(self._pages))
+
+    def close(self):
+        if self._closed:
+            return
+        if self._page is not None:
+            raise IllegalStateException("Current page not finished!")
+        self._closed = True
+        if self._data is None:
+            _call("image.pdf", {"document": self._id, "discard": True})
+        self._data = None
+
+
 CLASSES = _l.register({
+    "android.graphics.pdf.PdfDocument": PdfDocument,
+    "android.graphics.pdf.PdfDocument$PageInfo": PageInfo,
+    "android.graphics.pdf.PdfDocument$PageInfo$Builder": PageInfoBuilder,
+    "android.graphics.pdf.PdfDocument$Page": Page,
     "android.graphics.Bitmap": Bitmap,
     "android.graphics.BitmapFactory": BitmapFactory,
     "android.graphics.BitmapFactory$Options": Options,

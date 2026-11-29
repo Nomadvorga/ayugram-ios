@@ -17,6 +17,7 @@ operation only while `AyuPluginTelegramAdapter` lists it.
 | `telegram.navigation.open` | served through a closure the application binding injects |
 | `telegram.hooks.set` | served: main-session requests and responses, pushed containers, their updates, difference `other_updates` (see *Request and update hooks*); type-checked only |
 | `telegram.player` | served through a closure the application binding injects over the shared media player; type-checked only |
+| `telegram.media.waveform` | served through a closure the application binding injects (`AyuTelegramPluginApplicationBinding.pluginWaveform`: `OggOpusReader` from `OpusBinding`, Android's peak rule, the app's `AudioWaveform.makeBitstream` for the 5-bit layout), on a background queue; type-checked only |
 | `telegram.action.delete_messages`, `.read_dialog`, `.read_all_dialogs`, `.process_updates`, `.store_peers`, `.load_full_peer`, `.add_dialogs_to_folder`, `.load_stickers` | served through the engine call of the same user action (`TelegramCore/Sources/AyuPlugins/AyuPluginActions.swift`); type-checked only |
 | `telegram.action.set_playlist` | served through a closure the application binding injects over the shared media player; type-checked only |
 

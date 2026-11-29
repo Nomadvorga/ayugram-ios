@@ -218,7 +218,7 @@ class ValueAnimatorTests(model.ThreadCase):
             self.enter(scope, build, None, "alpha", 1.0)
         with self.assertRaises(TypeError):
             self.enter(scope, build, target, "alpha")
-        for missing in ("ofInt", "ofArgb", "ofObject"):
+        for missing in ("ofArgb", "ofObject"):
             with self.assertRaises(bridge.UnsupportedAPI, msg=missing):
                 getattr(jc.ObjectAnimator, missing)
 

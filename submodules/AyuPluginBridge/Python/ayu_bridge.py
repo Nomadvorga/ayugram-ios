@@ -53,7 +53,7 @@ SDK_MODULES = frozenset({
     "_sdk_version", "elyx", "elyxcore", "elyxcore.assets", "elyxcore.localization", "elyxcore.settings",
     "elyxcore.utils", "audioop",
     "PIL", "PIL.Image", "PIL.ImageChops", "PIL.ImageColor", "PIL.ImageDraw", "PIL.ImageEnhance", "PIL.ImageFilter",
-    "PIL.ImageFont", "PIL.ImageOps",
+    "PIL.ImageFont", "PIL.ImageOps", "PIL.ImageSequence",
 })
 UNSUPPORTED_IMPORTS = {
     "_thread": "Low-level thread creation is unsupported; use threading",
@@ -134,6 +134,8 @@ class Scope:
     callbacks: dict = field(default_factory=dict)
     registrations: dict = field(default_factory=dict)
     module: Any = None
+    # Set by the SDK while it holds changes to send in one request; called before the next request and when a callback returns.
+    before_request: Any = None
     module_key: str = ""
     source_filename: str = ""
     # The copy of the source kept at ``source_filename`` while the plugin is loaded, or None.
@@ -534,8 +536,10 @@ class Runtime:
         request = {"version": VERSION, "id": request_id, "plugin_id": plugin_id,
                    "operation": operation, "arguments": arguments}
         text = json.dumps(request, allow_nan=False, separators=(",", ":"))
-        # ASCII, so characters are bytes. Only the operations that carry TL values get the larger envelope.
-        if len(text) > (MAX_TL_REQUEST_BYTES if operation.startswith("telegram.") else MAX_REQUEST_BYTES):
+        # ASCII, so characters are bytes. Only the operations that carry TL values or the text of a view get the larger envelope.
+        large = operation.startswith("telegram.") or operation in ("ui.text_read", "ui.text_replace") or \
+            (operation == "java.invoke" and arguments.get("name") == "setText")
+        if len(text) > (MAX_TL_REQUEST_BYTES if large else MAX_REQUEST_BYTES):
             raise BridgeError("RESOURCE_LIMIT", "Request is too large")
         try:
             response = parse_json(_ayu_host.dispatch(text))
@@ -562,6 +566,9 @@ class Runtime:
             raise UnsupportedAPI(f"Host does not declare operation {operation}")
         state = scope.lifetimes
         if not state.depth:
+            if scope.before_request is not None:
+                # What the SDK coalesces per turn (the spans set on a field's text) goes before the next request.
+                scope.before_request()
             # Between requests: what the plugin dropped since the last one is reported in batches.
             _ayu_lifetimes.before_call(self, scope)
         made = len(state.made)
@@ -1154,6 +1161,11 @@ class Runtime:
                     raise
                 return json.dumps(self.encode(result), allow_nan=False, separators=(",", ":"))
             finally:
+                if scope.before_request is not None and scope.state == "active":
+                    try:
+                        scope.before_request(True)
+                    except Exception:
+                        scope.before_request = None
                 _ayu_lifetimes.after_entry(self, scope)
 
     def service_workers(self, plugin_id):

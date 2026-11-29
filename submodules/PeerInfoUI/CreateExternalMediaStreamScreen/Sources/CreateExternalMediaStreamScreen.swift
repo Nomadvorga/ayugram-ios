@@ -168,7 +168,10 @@ private final class CreateExternalMediaStreamScreenComponent: CombinedComponent 
                 }))
             }
             
-            startCall(true)
+            // Plugins that hook Android's `VoIPHelper` may skip the live stream before anything of it is shown.
+            ayuPluginGateGroupCallStart(account: self.context.account, peerId: self.peerId, start: AyuPluginGroupCallStart.create) {
+                startCall(true)
+            }
         }
     }
     

@@ -130,13 +130,36 @@ EDGE_TO_EDGE = Target("org.telegram.ui.ActionBar.BaseFragment", "isSupportEdgeTo
 FEED_ADS = Target("com.exteragram.messenger.feed.ads.FeedAdController", "isEnabled", (), "boolean",
                   HookPoint("feed.ads", None), contract=Contract(constant=(False,)))
 
+# The touch handler of Android's in-app browser and Instant View window: all it does is the left-to-right swipe
+# back to the previous page of the viewer's own page stack (with one page it does nothing). A before hook that
+# answers false leaves the viewer without that swipe. The iOS browser goes back by its button only; the swipe
+# that closes its sheet is another gesture, which Android's handler never was, and stays.
+BROWSER_PAGE_SWIPE = Target("org.telegram.ui.ArticleViewer$WindowView", "handleTouchEvent", ("android.view.MotionEvent",),
+                            "boolean", HookPoint("browser.page_swipe", None), contract=_DISABLED)
+
 CALL_START_POINT = HookPoint("call.start", "hooks.call_start")
-# The overload every call to a user that the person starts ends in. Without ``confirmed`` (``args[6]``) Android
-# asks first and calls again with it set; a callback may set it, and may skip the call, which places none.
-CALL_START = Target("org.telegram.ui.Components.voip.VoIPHelper", "startCall",
-                    ("org.telegram.tgnet.TLRPC$User", "boolean", "boolean", "android.app.Activity",
-                     "org.telegram.tgnet.TLRPC$UserFull", "org.telegram.messenger.AccountInstance", "boolean"), "void",
-                    CALL_START_POINT, contract=Contract(writable=(6,), result=True))
+_VOIP = "org.telegram.ui.Components.voip.VoIPHelper"
+_ACCOUNT, _FRAGMENT = "org.telegram.messenger.AccountInstance", "org.telegram.ui.ActionBar.BaseFragment"
+_USER_CALL = ("org.telegram.tgnet.TLRPC$User", "boolean", "boolean", "android.app.Activity",
+              "org.telegram.tgnet.TLRPC$UserFull", _ACCOUNT)
+_SKIPPABLE = Contract(result=True)
+# Where a call to a user the person starts enters: it calls the next overload with ``confirmed`` false.
+CALL_ENTRY = Target(_VOIP, "startCall", _USER_CALL, "void", CALL_START_POINT, contract=_SKIPPABLE)
+# The overload every such call ends in. Without ``confirmed`` (``args[6]``) Android asks first and calls again
+# with it set; a callback may set it, and may skip the call, which places none.
+CALL_START = Target(_VOIP, "startCall", _USER_CALL + ("boolean",), "void", CALL_START_POINT,
+                    contract=Contract(writable=(6,), result=True))
+_GROUP_CALL = ("org.telegram.tgnet.TLRPC$Chat", "org.telegram.tgnet.TLRPC$InputPeer", "java.lang.String", "boolean")
+_GROUP_HOST = ("android.app.Activity", _FRAGMENT, _ACCOUNT)
+# Joining a chat's voice chat or live stream, or creating one (``createCall``, ``args[3]``); the first overload
+# calls the second with ``checkJoiner`` null. A callback may skip the call: nothing is joined or created.
+GROUP_CALL_START = Target(_VOIP, "startCall", _GROUP_CALL + _GROUP_HOST, "void", CALL_START_POINT, contract=_SKIPPABLE)
+GROUP_CALL_CHECKED = Target(_VOIP, "startCall", _GROUP_CALL + ("java.lang.Boolean",) + _GROUP_HOST, "void",
+                            CALL_START_POINT, contract=_SKIPPABLE)
+# What the profile and the chat call to create a voice chat; it goes on to ``startCall`` with ``createCall`` set.
+GROUP_CALL_ALERT = Target(_VOIP, "showGroupCallAlert",
+                          (_FRAGMENT, "org.telegram.tgnet.TLRPC$Chat", "org.telegram.tgnet.TLRPC$InputPeer", "boolean",
+                           _ACCOUNT), "void", CALL_START_POINT, contract=_SKIPPABLE)
 
 _KEYBOARD = "org.telegram.messenger.BotInlineKeyboard"
 
@@ -154,12 +177,18 @@ BOT_BUTTON_COLOR = Target(_KEYBOARD + "$ButtonBot", "getColor", (), _KEYBOARD + 
                           contract=Contract(constant=(_no_color,), spellings=("BotInlineKeyboard.BackgroundColor.NONE",),
                                             neutral_conditions=("this.button.style != null",)))
 
-TARGETS = {(target.class_name, target.method): (target,)
-           for target in (ACTIVITY_RESULT, URL_OPEN, URL_OPEN_SYSTEM, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
-                          BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS, CALL_START, BOT_BUTTON_COLOR)}
-# Names of which Android has overloads no point serves (``startCall`` for a group's voice chat): a hook on the
-# one reflected overload is served, a hook on all methods of the name is not.
-PARTIAL = frozenset({(CALL_START.class_name, CALL_START.method)})
+# Whether downloads finished that the person has not looked at; while it holds, Android's chat list shows its
+# downloads button with the "done" icon. A hook that answers true keeps the button there. The method only reads.
+UNVIEWED_DOWNLOADS = Target("org.telegram.messenger.DownloadController", "hasUnviewedDownloads", (), "boolean",
+                            HookPoint("downloads.unviewed", "hooks.override.unviewed_downloads"),
+                            contract=Contract(constant=(True,)))
+
+TARGETS = {}
+for _target in (ACTIVITY_RESULT, URL_OPEN, URL_OPEN_SYSTEM, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
+                BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS, BROWSER_PAGE_SWIPE, CALL_ENTRY, CALL_START, GROUP_CALL_START, GROUP_CALL_CHECKED,
+                GROUP_CALL_ALERT, BOT_BUTTON_COLOR, UNVIEWED_DOWNLOADS):
+    # Every overload Android declares under the name: ``hook_all_methods`` hooks them all.
+    TARGETS[(_target.class_name, _target.method)] = TARGETS.get((_target.class_name, _target.method), ()) + (_target,)
 # Every method name Android declares on a class the SDK knows whole. ``XposedBridge.hookAllMethods`` finds no
 # method under another name: the SDK registers nothing and returns None, and so does the bridge.
 DECLARED = {CALL_START.class_name: frozenset({
@@ -221,11 +250,23 @@ def _reflected(member):
         return None
     class_name = android_class(member.getDeclaringClass())
     targets = None if class_name is None else mapped(class_name, member.getName())
-    arity = getattr(member, "_ayu_arity", None)
-    if targets is not None and arity is not None:
-        # A method that exists only as a hook target was found by its parameter count.
-        targets = tuple(target for target in targets if len(target.parameters) == arity) or None
+    found = getattr(member, "_ayu_target", None)
+    if targets is not None and found is not None:
+        # A method that exists only as a hook target was found by its parameter types.
+        targets = (found,) if found in targets else None
     return targets
+
+
+def overload(class_name, method, types):
+    """The target of a class and method name whose parameters are exactly ``types``, or None.
+
+    ``types`` are what ``Class.getDeclaredMethod`` was given: classes, or Java type names.
+    """
+    names = [HOST_CLASSES.get(item, item) if isinstance(item, str) else android_class(item) for item in types]
+    for target in mapped(class_name, method) or ():
+        if [HOST_CLASSES.get(item, item) for item in target.parameters] == names:
+            return target
+    return None
 
 
 def method_of(target):
@@ -593,9 +634,18 @@ def _deliver_copy(account, message, text):
     return {"text": copied_text(account, message, text)}
 
 
-def _deliver_call(account, user_id, video, confirmed):
-    """The host's ``hooks.call_start`` callback: ``{"confirmed": ...}``, None for a call a hook skipped."""
-    return {"confirmed": start_call(account, user_id, video, confirmed)}
+def _deliver_call(account, peer_id, video, confirmed, stage, invite=None):
+    """The host's ``hooks.call_start`` callback: ``{"confirmed": ...}``, None for a call a hook skipped.
+
+    ``stage`` is ``entry`` or ``confirmed`` for a call to a user, and ``join``, ``create`` or ``recreate``
+    for a chat's voice chat, whose answer is true unless a hook skipped it.
+    """
+    if stage in GROUP_STAGES:
+        return {"confirmed": True if start_group_call(account, peer_id, stage, invite) else None}
+    if stage not in ("entry", "confirmed"):
+        from ayu_bridge import ProtocolError
+        raise ProtocolError("Host sent an invalid call event")
+    return {"confirmed": start_call(account, peer_id, video, confirmed, entry=stage == "entry")}
 
 
 # The function the host calls for a point it raises itself: one per plugin generation.
@@ -645,7 +695,7 @@ def hook_all_methods(plugin, hook_class, method_name, xposed_hook=None, priority
     if class_name is not None and not declares(class_name, method_name):
         return None
     overloads = mapped(class_name, method_name) if class_name is not None else None
-    if overloads is None or (class_name, method_name) in PARTIAL:
+    if overloads is None:
         return NotImplemented
     return _install(plugin, list(overloads), xposed_hook, priority, before, after, before_filters, after_filters)
 
@@ -715,8 +765,11 @@ def open_url(url, context=None, system_browser=False):
     return str(param._call_args[1])
 
 
-def start_call(account, user_id, video, confirmed):
+def start_call(account, user_id, video, confirmed, entry=True):
     """Raise ``call.start`` for a call to a user the person is starting: ``confirmed`` as the hooks left it, or None.
+
+    ``entry`` is the tap that starts the call: Android enters through the overload without ``confirmed``,
+    which is raised first; the call after the person confirmed goes straight to the other.
 
     None is a call a before hook or a replacement skipped: the app places none and asks nothing.
     False makes the app ask before it calls, as Android does without ``confirmed``; True places the call.
@@ -727,7 +780,7 @@ def start_call(account, user_id, video, confirmed):
     from ayu_bridge import BridgeError, ProtocolError, runtime
     if type(video) is not bool or type(confirmed) is not bool or type(user_id) is not int or type(account) is not int:
         raise ProtocolError("Host sent an invalid call event")
-    if not hook_count(CALL_START):
+    if not hook_count(CALL_START) and not (entry and hook_count(CALL_ENTRY)):
         return confirmed
     from _ayu_javalib import telegram_messenger, telegram_tl
     try:
@@ -744,12 +797,48 @@ def start_call(account, user_id, video, confirmed):
     args = [user, video, bool(full is not None and getattr(full, "video_calls_available", False)),
             runtime.jclass("org.telegram.messenger.ApplicationLoader").applicationContext, full,
             runtime.jclass("org.telegram.messenger.AccountInstance").getInstance(account), confirmed]
+    if entry and fire(CALL_ENTRY, None, args[:6])._call_skipped:
+        return None
     param = fire(CALL_START, None, args)
     if param._call_skipped:
         return None
     value = _ayu_javalib.unbox(param._call_args[6]) if len(param._call_args) > 6 else confirmed
     # Chaquopy turns a Python bool (or a ``Boolean`` box) into the Java ``boolean``; any other value fails the call on Android.
     return value if type(value) is bool else confirmed
+
+
+GROUP_STAGES = ("join", "create", "recreate")
+
+
+def start_group_call(account, chat_id, stage, invite=None):
+    """Raise ``call.start`` for a chat's voice chat the person joins or creates: False when a hook skipped it.
+
+    Android's order: creating goes through ``showGroupCallAlert`` (``recreate`` is true from the chat's
+    service message) and then ``startCall`` with ``createCall`` set; joining is ``startCall`` with the
+    invite hash of a link. The shorter ``startCall`` calls the longer with ``checkJoiner`` null. The
+    fragment arguments are None: the bridge has no ``BaseFragment`` of the screen that asked.
+    """
+    from ayu_bridge import BridgeError, ProtocolError, runtime
+    if type(account) is not int or type(chat_id) is not int or stage not in GROUP_STAGES or not (invite is None or isinstance(invite, str)):
+        raise ProtocolError("Host sent an invalid call event")
+    create = stage != "join"
+    order = ((GROUP_CALL_ALERT,) if create else ()) + (GROUP_CALL_START, GROUP_CALL_CHECKED)
+    if not any(hook_count(target) for target in order):
+        return True
+    from _ayu_javalib import telegram_messenger, telegram_tl
+    try:
+        chat = telegram_messenger._peer(account, "chat", chat_id, telegram_tl.TLRPC.Chat)
+    except BridgeError:
+        chat = None
+    if chat is None:
+        _log("A voice chat of a chat the app cannot describe passes the hooks on " + GROUP_CALL_START.label + " by")
+        return True
+    activity = runtime.jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+    instance = runtime.jclass("org.telegram.messenger.AccountInstance").getInstance(account)
+    arguments = {GROUP_CALL_ALERT: [None, chat, None, stage == "recreate", instance],
+                 GROUP_CALL_START: [chat, None, invite, create, activity, None, instance],
+                 GROUP_CALL_CHECKED: [chat, None, invite, create, None, activity, None, instance]}
+    return not any(fire(target, None, arguments[target])._call_skipped for target in order)
 
 
 class _Applied:
@@ -870,6 +959,8 @@ def message_content(message, previous_uid, name):
 
 _CLASS_FINDERS = frozenset({"find_class", "jclass"})
 _METHOD_FINDERS = frozenset({"getDeclaredMethod", "getMethod"})
+_PRIMITIVE_SPELLINGS = {"Boolean.TYPE": "boolean", "Integer.TYPE": "int", "Long.TYPE": "long", "Float.TYPE": "float",
+                        "Double.TYPE": "double", "Short.TYPE": "short", "Byte.TYPE": "byte", "Character.TYPE": "char"}
 _METHOD_LISTS = frozenset({"getDeclaredMethods", "getMethods"})
 _ACTIVITY = "org.telegram.ui.LaunchActivity"
 # ``MethodHookParam`` members a callback may use whatever the contract; the two setters are checked apart.
@@ -1145,7 +1236,10 @@ class _Inspector:
             owners, names = self._classes(function.value, depth, True), self.value(first, depth + 1)
             if owners is None or not names or any(item[0] != "str" for item in names):
                 return None
-            return frozenset(("method", owner, item[1]) for owner in owners for item in names)
+            # The parameter types as the source spells them: they tell the overloads of a name apart.
+            types = node.args[1:]
+            spelled = None if node.keywords or any(isinstance(item, ast.Starred) for item in types) else tuple(map(ast.unparse, types))
+            return frozenset(("method", owner, item[1], spelled) for owner in owners for item in names)
         if name in _METHOD_LISTS and not node.args:
             owners = self._classes(function.value, depth, True)
             return None if owners is None else frozenset(("methods", owner, None) for owner in owners)
@@ -1401,12 +1495,34 @@ class _Inspector:
         overloads = TARGETS.get((HOST_CLASSES.get(owner, owner), name))
         return None if overloads is None else {target.label for target in overloads}
 
+    @staticmethod
+    def _overloads(owner, name, spelled):
+        """The overloads of a mapped name that parameter types spelled in the source can mean.
+
+        A type inspection cannot place (a variable, a class the table does not list) fits any
+        parameter; one that names another overload's parameter at its position rules this one out.
+        """
+        overloads = TARGETS[(HOST_CLASSES.get(owner, owner), name)]
+        if spelled is None:
+            return overloads
+
+        def simple(parameter):
+            return parameter.rpartition(".")[2].rpartition("$")[2]
+
+        named = [_PRIMITIVE_SPELLINGS.get(text, text.rpartition(".")[2]) for text in spelled]
+        same = [target for target in overloads if len(target.parameters) == len(named)]
+        fitting = tuple(target for target in same if not any(
+            simple(target.parameters[index]) != text and any(simple(other.parameters[index]) == text for other in same)
+            for index, text in enumerate(named)))
+        return fitting or overloads
+
     def site(self, api, call):
         """Labels of the mapped targets one hook call names, or None when it names anything else.
 
         A target with a contract whose callback steps outside it, or cannot be read, is listed as
         ``<label>: <what the callback does>``, which ``requirement`` keeps a ``hooks.java_method``.
         """
+        self._narrowed = {}
         labels = self._site(api, call)
         if not labels:
             return labels
@@ -1415,7 +1531,7 @@ class _Inspector:
         for label in labels:
             class_name, _, method = label.rpartition(".")
             reasons = set()
-            for target in TARGETS[(class_name, method)]:
+            for target in self._narrowed.get(label) or TARGETS[(class_name, method)]:
                 if target.contract is None:
                     continue
                 if callbacks is ...:
@@ -1450,6 +1566,11 @@ class _Inspector:
                 if found is None:
                     return None
                 labels |= found
+                if value[1] is not None:
+                    # One reflected method is one overload: its callback answers to that overload's contract.
+                    fitting = self._overloads(value[1], value[2], value[3] if len(value) > 3 else None)
+                    for label in found:
+                        self._narrowed[label] = tuple(dict.fromkeys(self._narrowed.get(label, ()) + fitting))
             return labels
         if api == "hook_all_methods":
             owner = positional[0] if positional else arguments.get("hook_class")
@@ -1471,7 +1592,7 @@ class _Inspector:
                         # Android's class has no method of that name: nothing is registered.
                         continue
                     found = self._target(item[1], method_name[1])
-                    if found is None or (HOST_CLASSES.get(item[1], item[1]), method_name[1]) in PARTIAL:
+                    if found is None:
                         return None
                     labels |= found
             return labels

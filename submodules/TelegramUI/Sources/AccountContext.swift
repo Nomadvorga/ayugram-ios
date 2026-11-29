@@ -812,10 +812,19 @@ public final class AccountContextImpl: AccountContext {
     }
     
     public func scheduleGroupCall(peerId: EnginePeer.Id, parentController: ViewController) {
-        let _ = self.sharedContext.callManager?.scheduleGroupCall(context: self, peerId: peerId, endCurrentIfAny: true, parentController: parentController)
+        // Plugins that hook Android's `VoIPHelper` see a voice chat before it is scheduled, created or joined and may skip it.
+        ayuPluginGateGroupCallStart(account: self.account, peerId: peerId, start: AyuPluginGroupCallStart.create) { [self] in
+            let _ = self.sharedContext.callManager?.scheduleGroupCall(context: self, peerId: peerId, endCurrentIfAny: true, parentController: parentController)
+        }
     }
     
     public func joinGroupCall(peerId: EnginePeer.Id, invite: String?, requestJoinAsPeerId: ((@escaping (EnginePeer.Id?) -> Void) -> Void)?, activeCall: EngineGroupCallDescription) {
+        ayuPluginGateGroupCallStart(account: self.account, peerId: peerId, start: AyuPluginGroupCallStart.join, invite: invite) { [self] in
+            self.joinGroupCallAfterPluginHooks(peerId: peerId, invite: invite, requestJoinAsPeerId: requestJoinAsPeerId, activeCall: activeCall)
+        }
+    }
+    
+    private func joinGroupCallAfterPluginHooks(peerId: EnginePeer.Id, invite: String?, requestJoinAsPeerId: ((@escaping (EnginePeer.Id?) -> Void) -> Void)?, activeCall: EngineGroupCallDescription) {
         let callResult = self.sharedContext.callManager?.joinGroupCall(context: self, peerId: peerId, invite: invite, requestJoinAsPeerId: requestJoinAsPeerId, initialCall: activeCall, endCurrentIfAny: false)
         if let callResult = callResult, case let .alreadyInProgress(currentCallType) = callResult {
             if case let .peer(currentPeerId) = currentCallType, currentPeerId == peerId {
@@ -1093,7 +1102,7 @@ public final class AccountContextImpl: AccountContext {
         // Plugins that hook Android's `VoIPHelper.startCall` see the call first, and again once it was confirmed:
         // one may skip it, or decide whether the confirmation is asked for.
         let account = self.account
-        AyuPluginTelegramAdapter.shared.applyCallStartHooks(account: account, peerId: peerId, isVideo: isVideo, confirmed: !SGSimpleSettings.shared.confirmCalls) { [weak self] confirmed in
+        AyuPluginTelegramAdapter.shared.applyCallStartHooks(account: account, peerId: peerId, isVideo: isVideo, confirmed: !SGSimpleSettings.shared.confirmCalls, isEntry: true) { [weak self] confirmed in
         guard let self, let confirmed else {
             return
         }
@@ -1103,7 +1112,7 @@ public final class AccountContextImpl: AccountContext {
                 guard let _ = self else {
                     return
                 }
-                AyuPluginTelegramAdapter.shared.applyCallStartHooks(account: account, peerId: peerId, isVideo: isVideo, confirmed: true) { confirmed in
+                AyuPluginTelegramAdapter.shared.applyCallStartHooks(account: account, peerId: peerId, isVideo: isVideo, confirmed: true, isEntry: false) { confirmed in
                     if confirmed != nil {
                         makeCall()
                     }

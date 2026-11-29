@@ -247,7 +247,7 @@ final class AyuBridgeImageServiceTests: XCTestCase {
         self.assertFailure("INVALID_ARGUMENTS") { _ = try self.call(service, "encode", ["image": .string(image), "format": .string("JPEG"), "path": .string(path), "quality": .integer(101)]) }
         self.assertFailure("INVALID_ARGUMENTS") { _ = try self.call(service, "encode", ["image": .string(image), "format": .string("PNG"), "path": .string("relative.png")]) }
         self.assertFailure("IO_ERROR") { _ = try self.call(service, "encode", ["image": .string(image), "format": .string("PNG"), "path": .string("/nonexistent-directory-for-tests/out.png")]) }
-        for format in ["GIF", "BMP", "TIFF", "PDF", "png", ""] {
+        for format in ["PDF", "ICO", "png", ""] {
             self.assertFailure("UNSUPPORTED_API") { _ = try self.call(service, "encode", ["image": .string(image), "format": .string(format), "path": .string(path)]) }
         }
     }
@@ -507,7 +507,7 @@ final class AyuBridgeImageServiceTests: XCTestCase {
         let capabilities = try dispatch("inspector", "runtime.capabilities", [:], plugin: "$runtime")
         let declared = Set((capabilities["operations"].array ?? []).compactMap(\.string))
         XCTAssertTrue(Set(AyuBridgeImageService.operations).isSubset(of: declared))
-        XCTAssertEqual(AyuBridgeImageService.operations.count, 26)
+        XCTAssertEqual(AyuBridgeImageService.operations.count, 27)
         let modules = Set((capabilities["modules"].array ?? []).compactMap(\.string))
         XCTAssertTrue(modules.isSuperset(of: ["PIL", "PIL.Image", "PIL.ImageDraw", "PIL.ImageFont", "PIL.ImageFilter", "PIL.ImageOps", "PIL.ImageEnhance", "PIL.ImageChops", "PIL.ImageColor"]))
 

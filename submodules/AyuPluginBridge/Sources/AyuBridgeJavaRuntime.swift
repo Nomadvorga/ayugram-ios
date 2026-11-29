@@ -1411,6 +1411,18 @@ enum AyuBridgeJavaRuntime {
                     state["text_size"] = .number(Double(Float(size))); return .value(.null)
                 },
                 "getTextSize": { state, args, _ in try Self.arity(args, 0); return .value(state["text_size"] ?? .number(12)) },
+                "measureText": { state, args, _ in
+                    try Self.arity(args, 1)
+                    guard let text = args[0].string, text.utf8.count <= 16_384 else { throw Self.unsupported("Paint.measureText overload") }
+                    return .value(.number(Double(Float(try AyuBridgeImageFont.paint(state).advance(text)))))
+                },
+                "breakText": { state, args, _ in
+                    // (text, measureForwards, maxWidth, measuredWidth): forwards only, and no array to fill.
+                    try Self.arity(args, 4)
+                    guard let text = args[0].string, text.utf8.count <= 16_384, args[1].bool == true, args[3] == .null,
+                          let width = args[2].number ?? args[2].integer.map(Double.init) else { throw Self.unsupported("Paint.breakText overload") }
+                    return .value(.integer(Int64(try AyuBridgeImageFont.paint(state).breakText(text, maxWidth: width))))
+                },
                 "setStyle": { state, args, context in
                     try Self.arity(args, 1); state["style"] = .string(try Self.paintEnumValue(args[0], name: Self.paintStyleName, allowed: Self.paintStyles, context: context)); return .value(.null)
                 },

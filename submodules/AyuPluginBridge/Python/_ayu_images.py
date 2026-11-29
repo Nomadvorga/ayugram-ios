@@ -151,23 +151,36 @@ def remove(path):
         pass
 
 
-def decode(source):
-    """Decode a path or the bytes of an encoded image; returns ``(Handle, info)``."""
+def decode(source, frame=0):
+    """Decode a path or the bytes of an encoded image; returns ``(Handle, info)``.
+
+    ``frame`` picks one frame of a multi-frame file; the host decodes that frame only.
+    """
+    extra = {"frame": frame} if frame else {}
     if isinstance(source, (bytes, bytearray, memoryview)):
         data = bytes(source)
         if len(data) <= 96_000:
-            info = call("image.decode", {"data": base64.b64encode(data).decode("ascii")})
+            info = call("image.decode", dict({"data": base64.b64encode(data).decode("ascii")}, **extra))
         else:
             path = temporary(".img")
             try:
                 with open(path, "wb") as stream:
                     stream.write(data)
-                info = call("image.decode", {"path": path})
+                info = call("image.decode", dict({"path": path}, **extra))
             finally:
                 remove(path)
     else:
-        info = call("image.decode", {"path": os.path.realpath(os.fspath(source))})
+        info = call("image.decode", dict({"path": os.path.realpath(os.fspath(source))}, **extra))
     return Handle(info), info
+
+
+def encode_animation(handles, path, durations, loop=None):
+    """Write the images as the frames of one animated GIF."""
+    arguments = {"images": [handle.require() for handle in handles], "format": "GIF", "path": os.path.realpath(os.fspath(path)),
+                 "durations": list(durations)}
+    if loop is not None:
+        arguments["loop"] = loop
+    return call("image.encode", arguments)["bytes"]
 
 
 def describe(source):

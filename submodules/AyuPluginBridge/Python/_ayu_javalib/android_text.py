@@ -1,8 +1,10 @@
 """``android.text`` text containers, spans and helpers implemented in Python.
 
 Spans are value objects: nothing here measures or draws text, so ``TextUtils.ellipsize``,
-layouts, ``TextPaint`` and movement methods stay with the host. A local spannable handed
-to the host is sent as its plain text. Indices are UTF-16 code units.
+layouts, ``TextPaint`` and movement methods stay with the host. These classes replace the host's
+adapters of the same names: building a text and setting its spans asks the host nothing. A spannable
+crosses once, in ``setText`` of a label or a field, as its text and the ranges a view draws
+(``_text_wire``); anywhere else it is sent as its plain text. Indices are UTF-16 code units.
 
 Deliberate differences from Android:
 - ``SpannableStringBuilder`` edits follow the mark/point rules for insertions; a boundary
@@ -20,6 +22,7 @@ from .java_lang import CharSequence, Enum, IllegalArgumentException, IndexOutOfB
 
 
 class Spanned(CharSequence):
+    __ayu_overrides_host__ = True
     SPAN_POINT_MARK_MASK, SPAN_MARK_MARK, SPAN_MARK_POINT, SPAN_POINT_MARK, SPAN_POINT_POINT = 0x33, 0x11, 0x12, 0x21, 0x22
     SPAN_PARAGRAPH = 0x33
     SPAN_INCLUSIVE_EXCLUSIVE, SPAN_INCLUSIVE_INCLUSIVE, SPAN_EXCLUSIVE_EXCLUSIVE, SPAN_EXCLUSIVE_INCLUSIVE = \
@@ -104,7 +107,14 @@ class _SpanText(Spanned):
         return type(self)(self, start, end)
 
     def _entry(self, what):
-        return next((entry for entry in self._spans if entry[0] is what), None)
+        """The entry of a span, by identity. The index is rebuilt when the list was changed behind it."""
+        spans, index = self._spans, getattr(self, "_index", None)
+        if index is None or index[0] is not spans or index[1] != len(spans):
+            index = self._index = [spans, len(spans), {id(entry[0]): entry for entry in spans}]
+        entry = index[2].get(id(what))
+        if entry is None or entry[0] is not what:
+            return None
+        return entry
 
     def getSpanStart(self, what):
         entry = self._entry(what)
@@ -165,7 +175,10 @@ class _SpanText(Spanned):
                     raise _l.RuntimeException(f"PARAGRAPH span must {name} at paragraph boundary")
         entry = self._entry(what)
         if entry is None:
-            self._spans.append([what, start, end, flags])
+            entry = [what, start, end, flags]
+            self._spans.append(entry)
+            self._index[1] += 1
+            self._index[2][id(what)] = entry
         else:
             entry[1:] = [start, end, flags]
 
@@ -173,6 +186,7 @@ class _SpanText(Spanned):
         entry = self._entry(what)
         if entry is not None:
             self._spans.remove(entry)
+            self._index = None
 
 
 class SpannedString(_SpanText):
@@ -182,6 +196,8 @@ class SpannedString(_SpanText):
 
 
 class SpannableString(_SpanText, Spannable):
+    __ayu_overrides_host__ = True
+
     @staticmethod
     def valueOf(source):
         return source if isinstance(source, SpannableString) else SpannableString(source)
@@ -194,6 +210,8 @@ class SpannableString(_SpanText, Spannable):
 
 
 class SpannableStringBuilder(_SpanText, Editable):
+    __ayu_overrides_host__ = True
+
     @staticmethod
     def valueOf(source):
         return source if isinstance(source, SpannableStringBuilder) else SpannableStringBuilder(source)
@@ -291,28 +309,107 @@ class _FieldText(SpannableStringBuilder):
 
     Every read is the field's text at that moment (one host call); inside a watcher it is the text of the
     watched edit, as Android's watchers run before anything else can change it. An edit goes to the field
-    in one host call, moves its selection and reaches its watchers as on Android. The field shows plain
-    text, so spans cannot be set on it.
+    in one host call, moves its selection and reaches its watchers as on Android. A span set on it is held by
+    the field, which moves it with every edit (``ui.text_spans``): what is set and removed in one turn goes
+    in one request, before the next request of the plugin or when its callback returns.
     """
 
     def __init__(self, *args):
         raise _l.unsupported("The text of a field comes from EditText.getText()")
 
     @classmethod
-    def _of(cls, view, event=None, depth=0, writable=True):
+    def _of(cls, view, event=None, depth=0, writable=True, lazy=None):
         text = object.__new__(cls)
-        text._view, text._event, text._depth, text._writable, text._spans = view, event, depth, writable, []
+        text._view, text._event, text._depth, text._writable, text._lazy = view, event, depth, writable, lazy
         return text
 
     @property
     def _chars(self):
         if self._event is not None:
             return self._event
+        if self._lazy == "beforeTextChanged":
+            raise _l.unsupported("The text before an edit is not kept for a field of more than 64 KiB; the offsets and counts are")
         from ayu_bridge import ProtocolError, runtime
         found = runtime.call("ui.text_read", {"view": self._view})
         if not isinstance(found, str):
             raise ProtocolError("ui.text_read must return a string")
+        if self._lazy:
+            # A watcher of a large field: the text is fetched when it is first asked for and is then this edit's.
+            self._event = _l.units(found)
+            return self._event
         return _l.units(found)
+
+    @property
+    def _spans(self):
+        """Where the field holds the spans set on this text, in attachment order: one request."""
+        from ayu_bridge import runtime
+        entry = _field_spans(self._view)
+        if entry is None or not entry["objects"]:
+            return []
+        _flush_field_spans()
+        state = _span_state(self._view)
+        found, spans, objects = state["spans"], [], entry["objects"]
+        # Good until the next request: the hook forgets it.
+        entry["length"] = state["length"]
+        _watch_field_spans()
+        for number, start, end in found:
+            if number in objects:
+                spans.append([objects[number][0], start, end, objects[number][1]])
+        # A span whose text was deleted is gone, as Android removes an exclusive span of no characters.
+        for number in set(objects) - {item[0] for item in found}:
+            entry["numbers"].pop(id(objects.pop(number)[0]), None)
+        return spans
+
+    def setSpan(self, what, start, end, flags):
+        start, end, flags = _l.unbox(start), _l.unbox(end), _l.unbox(flags)
+        if what is None or type(start) is not int or type(end) is not int or type(flags) is not int:
+            raise TypeError("setSpan(Object, int, int, int)")
+        drawn = _span_wire(what)
+        if flags & Spanned.SPAN_POINT_MARK_MASK not in (0, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE):
+            raise _l.unsupported("A span of a field's text that grows at its ends: the field holds SPAN_EXCLUSIVE_EXCLUSIVE spans")
+        entry = _field_spans(self._view, True)
+        if entry["length"] is None:
+            # One read per batch, which does not send what is waiting.
+            scope = _l.active_scope()
+            held, scope.before_request = scope.before_request, None
+            try:
+                entry["length"] = len(self._event) if self._event is not None else _span_state(self._view)["length"]
+            finally:
+                scope.before_request = held
+        length = entry["length"]
+        if end < start:
+            raise IndexOutOfBoundsException(f"setSpan ({start} ... {end}) has end before start")
+        if start > length or end > length:
+            raise IndexOutOfBoundsException(f"setSpan ({start} ... {end}) ends beyond length {length}")
+        if start < 0:
+            raise IndexOutOfBoundsException(f"setSpan ({start} ... {end}) starts before 0")
+        self.removeSpan(what)
+        if start == end:
+            # Android: "SPAN_EXCLUSIVE_EXCLUSIVE spans cannot have a zero length", logged and not set.
+            return
+        if len(entry["objects"]) >= TEXT_SPANS:
+            raise _l.unsupported(f"More than {TEXT_SPANS} spans on the text of a field")
+        store = _l.scoped_store("field_spans")
+        number = store["next"] = store.get("next", 0) + 1
+        entry["objects"][number] = (what, flags)
+        entry["numbers"][id(what)] = number
+        entry["set"][number] = [number, start, end] + (["mark", None] if drawn is None else list(drawn))
+        _watch_field_spans()
+
+    def removeSpan(self, what):
+        entry = _field_spans(self._view)
+        number = None if entry is None else entry["numbers"].get(id(what))
+        if number is None or entry["objects"][number][0] is not what:
+            return
+        del entry["numbers"][id(what)], entry["objects"][number]
+        if entry["set"].pop(number, None) is None:
+            entry["remove"].append(number)
+            _watch_field_spans()
+
+    def clearSpans(self):
+        entry = _field_spans(self._view)
+        for what, _flags in list(entry["objects"].values()) if entry else ():
+            self.removeSpan(what)
 
     def charAt(self, index):
         chars = self._chars
@@ -349,6 +446,9 @@ class _FieldText(SpannableStringBuilder):
             if error.code != "INVALID_ARGUMENTS":
                 raise
             raise IndexOutOfBoundsException(f"replace ({start} ... {end}) is outside the text of the field") from None
+        entry = _field_spans(self._view)
+        if entry is not None:
+            entry["length"] = None
         if self._event is not None:
             first = len(self._event) if start is None else start
             last = len(self._event) if end is None else end
@@ -374,7 +474,7 @@ class _FieldText(SpannableStringBuilder):
 
     def append(self, *args):
         if len(args) == 3 and not _l.is_int(args[1]):
-            self.setSpan(args[1], 0, 0, args[2])
+            raise _l.unsupported("append(text, span, flags) on the text of a field")
         if len(args) not in (1, 3):
             raise TypeError("append takes (text) or (text, start, end)")
         source = _l.units(_l._text("null" if args[0] is None else args[0], "text"))
@@ -383,10 +483,73 @@ class _FieldText(SpannableStringBuilder):
             raise IndexOutOfBoundsException(f"start {first}, end {last}, length {len(source)}")
         return self._write(None, None, _l.from_units(source[first:last]))
 
-    def _plain(self, *args):
-        raise _l.unsupported("The text of a field is plain: it takes no spans")
 
-    setSpan = removeSpan = clearSpans = _plain
+# --- spans of a field's live text ---------------------------------------------------------------
+# The field holds them (``ui.text_spans`` in protocol.md). Python keeps the span objects by number and what is
+# not sent yet; the ranges are the field's, because the user edits the text between two callbacks.
+SPAN_OPERATIONS = ("ui.text_spans",)
+_SPAN_BATCH = 4096
+
+
+def _field_spans(view, create=False):
+    store, handle = _l.scoped_store("field_spans"), getattr(view, "_handle", None)
+    entry = store.get(("view", handle))
+    if entry is None and create:
+        from ayu_bridge import runtime
+        if "ui.text_spans" not in runtime.capabilities["operations"]:
+            raise _l.unsupported("Host does not declare operation ui.text_spans: the text of a field takes no spans")
+        entry = store[("view", handle)] = {"view": view, "objects": {}, "numbers": {}, "set": {}, "remove": [], "length": None}
+    return entry
+
+
+def _span_state(view):
+    from ayu_bridge import ProtocolError, runtime
+    found = runtime.call("ui.text_spans", {"view": view})
+    if not isinstance(found, dict) or type(found.get("length")) is not int or not isinstance(found.get("spans"), list) or \
+            not all(isinstance(item, list) and len(item) == 3 and all(type(part) is int for part in item) for item in found["spans"]):
+        raise ProtocolError("ui.text_spans must return a length and [id, start, end] ranges")
+    return found
+
+
+def _watch_field_spans():
+    scope = _l.active_scope()
+    if scope is not None:
+        scope.before_request = _flush_field_spans
+
+
+def _flush_field_spans(quiet=False):
+    """Sends what was set and removed since the last request. ``quiet``: the callback has returned, nobody is
+    left to raise to, so a refusal is logged."""
+    from ayu_bridge import BridgeError, runtime
+    scope = _l.active_scope()
+    if scope is not None:
+        scope.before_request = None
+    for key, entry in list(_l.scoped_store("field_spans").items()):
+        if key == "next":
+            continue
+        entry["length"] = None
+        if not (entry["set"] or entry["remove"]):
+            continue
+        added, removed = list(entry["set"].values()), entry["remove"]
+        entry["set"], entry["remove"] = {}, []
+        try:
+            while added or removed:
+                runtime.call("ui.text_spans", {"view": entry["view"], "set": added[:_SPAN_BATCH], "remove": removed[:_SPAN_BATCH]})
+                del added[:_SPAN_BATCH], removed[:_SPAN_BATCH]
+        except BridgeError as error:
+            for item in added:
+                held = entry["objects"].pop(item[0], None)
+                if held is not None:
+                    entry["numbers"].pop(id(held[0]), None)
+            if error.code == "INVALID_HANDLE":
+                # The field is gone, and its spans with it.
+                _l.scoped_store("field_spans").pop(key, None)
+            elif quiet:
+                runtime.call("log.write", {"level": "error", "message": f"Spans of a field were not set: {error.code}: {error.message}"[:1024]})
+            elif error.code == "INVALID_ARGUMENTS":
+                raise IndexOutOfBoundsException("setSpan: the text of the field changed and a span ends beyond it") from None
+            else:
+                raise
 
 
 def _field_text(view, *args):
@@ -465,6 +628,8 @@ def _field_set_text(view, *args):
     filters = _filters_of(view)
     if filters and args and isinstance(args[0], (str, CharSequence)):
         args = (_filtered(filters, _l._text(args[0]), SpannedString(""), 0, 0),) + args[1:]
+    elif args:
+        args = (_text_wire(args[0]),) + args[1:]
     return NativeMethod(runtime, runtime.require(), WireTarget(view._target()), "setText")(*args)
 
 
@@ -489,9 +654,11 @@ def watcher_method(name, method):
         view, depth = None, 0
         if len(args) == arity + 2:
             *args, depth, view = args
-        if not args or not isinstance(args[0], str) or type(depth) is not int:
+        # Null for the text: a field of more than 64 KiB, whose text the watcher fetches when it asks for it.
+        lazy = name if args and args[0] is None and view is not None else None
+        if not args or not (isinstance(args[0], str) or lazy) or type(depth) is not int:
             return method(*args)
-        text = _FieldText._of(view, _l.units(args[0]), depth, name == "afterTextChanged")
+        text = _FieldText._of(view, None if lazy else _l.units(args[0]), depth, name == "afterTextChanged", lazy)
         store = _l.scoped_store("field_text")
         outer = store.get("depth")
         store["depth"] = depth
@@ -506,14 +673,16 @@ def watcher_method(name, method):
 # --- spans ---------------------------------------------------------------------------------
 
 class UpdateAppearance(Object):
-    pass
+    __ayu_overrides_host__ = True
 
 
 class UpdateLayout(UpdateAppearance):
-    pass
+    __ayu_overrides_host__ = True
 
 
 class CharacterStyle(Object):
+    __ayu_overrides_host__ = True
+
     @staticmethod
     def wrap(style):
         return style
@@ -523,7 +692,7 @@ class CharacterStyle(Object):
 
 
 class MetricAffectingSpan(CharacterStyle, UpdateLayout):
-    pass
+    __ayu_overrides_host__ = True
 
 
 class ClickableSpan(CharacterStyle, UpdateAppearance):
@@ -539,7 +708,7 @@ def _span(name, base, *fields, check=None):
         values = list(args) + [default for _getter, default in fields[len(args):]]
         self._values = tuple(check(values) if check else values)
 
-    members = {"__module__": __name__, "__qualname__": name, "__init__": __init__}
+    members = {"__module__": __name__, "__qualname__": name, "__init__": __init__, "__ayu_overrides_host__": True}
     for index, (getter, _default) in enumerate(fields):
         members[getter] = lambda self, _index=index: self._values[_index]
     return _l.JavaMeta(name, base if isinstance(base, tuple) else (base,), members)
@@ -581,6 +750,61 @@ ScaleXSpan = _span("ScaleXSpan", MetricAffectingSpan, ("getScaleX", _REQUIRED), 
 AbsoluteSizeSpan = _span("AbsoluteSizeSpan", MetricAffectingSpan, ("getSize", _REQUIRED), ("getDip", False))
 URLSpan = _span("URLSpan", ClickableSpan, ("getURL", _REQUIRED))
 QuoteSpan = _span("QuoteSpan", Object, ("getColor", -16776961))
+
+
+# --- the crossing of a spanned text -----------------------------------------------------------
+# One text container: its UTF-8 bytes and its spans, checked here and again by the host.
+TEXT_BYTES, TEXT_SPANS = 1_048_576, 65_536
+_DRAWN = (
+    (ForegroundColorSpan, "foreground", lambda span: span.getForegroundColor()),
+    (BackgroundColorSpan, "background", lambda span: span.getBackgroundColor()),
+    (UnderlineSpan, "underline", lambda span: None),
+    (StrikethroughSpan, "strikethrough", lambda span: None),
+    (StyleSpan, "style", lambda span: span.getStyle()),
+    (RelativeSizeSpan, "relative_size", lambda span: span.getSizeChange()),
+    (AbsoluteSizeSpan, "absolute_size", lambda span: span.getSize()),
+)
+
+
+def _span_wire(what):
+    """``(kind, value)`` of a span a view draws; None for an object that styles nothing, which Android's
+    ``TextView`` ignores too. A style the host does not draw is refused: it would be missing without a word."""
+    for cls, kind, value in _DRAWN:
+        if type(what) is cls:
+            return kind, value(what)
+    if type(what) is TypefaceSpan and what.getFamily() is not None:
+        return "typeface", what.getFamily()
+    if isinstance(what, (CharacterStyle, UpdateAppearance, QuoteSpan)):
+        raise _l.unsupported(f"setText with a {type(what).__name__}: the host does not draw it")
+    return None
+
+
+def _text_wire(text):
+    """What ``setText`` sends for ``text``: a spannable with drawn spans as ``{"$text", "spans": [[start, end,
+    kind, value], ...]}`` in attachment order, anything else unchanged."""
+    spans = getattr(text, "_spans", None) if isinstance(text, _SpanText) else None
+    if not spans:
+        return text
+    from ayu_bridge import WireTarget
+    plain, ranges = text.toString(), []
+    for what, start, end, _flags in spans:
+        drawn = _span_wire(what) if end > start else None
+        if drawn is not None:
+            ranges.append([start, end, drawn[0], drawn[1]])
+    if len(ranges) > TEXT_SPANS:
+        raise _l.unsupported(f"A text with {len(ranges)} spans: a view takes {TEXT_SPANS}")
+    if len(plain.encode("utf-8", "surrogatepass")) > TEXT_BYTES:
+        raise _l.unsupported(f"A text of more than {TEXT_BYTES} bytes")
+    return WireTarget({"$text": plain, "spans": ranges}) if ranges else plain
+
+
+def _label_set_text(view, *args):
+    """``TextView.setText`` of a label: a spannable goes with the spans the label draws."""
+    from ayu_bridge import NativeMethod, WireTarget, runtime
+    return NativeMethod(runtime, runtime.require(), WireTarget(view._target()), "setText")(*(_text_wire(args[0]),) + args[1:] if args else ())
+
+
+_label_set_text.__ayu_receiver__, _label_set_text.__ayu_overrides_host__ = True, True
 
 
 class _Alignment(Enum):
@@ -1027,6 +1251,42 @@ class Html(Object):
         raise _l.unsupported("Html.toHtml is not supported")
 
 
+# --- the key listener of a field -------------------------------------------------------------
+KEY_OPERATIONS = ("ui.text_editable",)
+
+
+class KeyListener(Object):
+    """``android.text.method.KeyListener``: what makes a field take typing. Opaque: a field has one or has none."""
+
+
+class _FieldKeyListener(KeyListener):
+    pass
+
+
+_KEYS = _FieldKeyListener()
+
+
+def _get_key_listener(view, *args):
+    """``TextView.getKeyListener()`` of a field: null once ``setKeyListener(None)`` made it read-only."""
+    from ayu_bridge import runtime
+    if args:
+        raise TypeError("getKeyListener takes no arguments")
+    return _KEYS if runtime.call("ui.text_editable", {"view": view}) else None
+
+
+def _set_key_listener(view, *args):
+    """``TextView.setKeyListener``: without a listener the field takes no typing and shows no keyboard; its text can
+    still be selected, copied and set by the program."""
+    from ayu_bridge import runtime
+    if len(args) != 1 or (args[0] is not None and not isinstance(args[0], KeyListener)):
+        raise TypeError("setKeyListener takes a KeyListener or null")
+    runtime.call("ui.text_editable", {"view": view, "editable": args[0] is not None})
+
+
+for _member in (_get_key_listener, _set_key_listener):
+    _member.__ayu_receiver__, _member.__ayu_requires__ = True, KEY_OPERATIONS
+
+
 CLASSES = _l.register({
     "android.text.Spanned": Spanned,
     "android.text.Spannable": Spannable,
@@ -1044,6 +1304,7 @@ CLASSES = _l.register({
     "android.text.Html": Html,
     "android.text.Layout": Layout,
     "android.text.Layout$Alignment": _Alignment,
+    "android.text.method.KeyListener": KeyListener,
     "android.text.style.CharacterStyle": CharacterStyle,
     "android.text.style.MetricAffectingSpan": MetricAffectingSpan,
     "android.text.style.UpdateAppearance": UpdateAppearance,
@@ -1075,6 +1336,25 @@ def _text_layout(view, *args):
 
 _text_layout.__ayu_receiver__, _text_layout.__ayu_requires__, _text_layout.__ayu_returns__ = True, ("ui.text_layout",), Layout
 
+def _field_length(view, *args):
+    """``TextView.length()`` of a field: the UTF-16 units of its text, read from the live text."""
+    if args:
+        raise TypeError("length takes no arguments")
+    return _field_text(view).length()
+
+
+def _set_hint_color(view, *args):
+    """``EditTextBoldCursor.setHintColor(int)``: the placeholder's colour, the plain field's ``setHintTextColor``."""
+    from ayu_bridge import NativeMethod, WireTarget, runtime
+    color = _l.unbox(args[0]) if len(args) == 1 else None
+    if type(color) is not int:
+        raise TypeError("setHintColor takes a colour int")
+    return NativeMethod(runtime, runtime.require(), WireTarget(view._target()), "setHintTextColor")(color)
+
+
+_field_length.__ayu_receiver__, _field_length.__ayu_requires__ = True, FIELD_OPERATIONS
+_set_hint_color.__ayu_receiver__, _set_hint_color.__ayu_requires__ = True, ()
+
 # The host's ``TextUtils`` answers ``isEmpty`` alone; the rest is pure text logic, served here.
 # ``ellipsize`` needs text measurement and stays missing.
 HOST_MEMBERS = {"android.text.TextUtils": {
@@ -1083,5 +1363,10 @@ HOST_MEMBERS = {"android.text.TextUtils": {
         "isGraphic", "getTrimmedLength", "substring", "indexOf", "lastIndexOf", "regionMatches", "stringOrSpannedString",
         "concat", "replace", "expandTemplate", "copySpansFrom")}}
 HOST_MEMBERS.update({name: {"getLayout": _text_layout} for name in ("android.widget.TextView", "android.widget.Button", "android.widget.CheckBox")})
-HOST_MEMBERS.update({name: {"getText": _field_text, "setText": _field_set_text, "setFilters": _set_filters, "getFilters": _get_filters}
+for _name in ("android.widget.TextView", "android.widget.Button"):
+    HOST_MEMBERS[_name]["setText"] = _label_set_text
+HOST_MEMBERS.update({name: {"getText": _field_text, "setText": _field_set_text, "setFilters": _set_filters, "getFilters": _get_filters,
+                            "getKeyListener": _get_key_listener, "setKeyListener": _set_key_listener, "length": _field_length,
+                            "getLayout": _text_layout}
                      for name in ("android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor")})
+HOST_MEMBERS["org.telegram.ui.Components.EditTextBoldCursor"]["setHintColor"] = _set_hint_color

@@ -15,6 +15,14 @@ OVERRIDDEN = {
     "android.graphics.Color", "android.graphics.Matrix", "android.graphics.Rect", "android.graphics.RectF",
     "android.os.Bundle", "android.os.Handler", "android.os.SystemClock", "android.text.InputType",
     "android.view.MotionEvent",
+    # Text containers and spans: built and read without the host, crossing once in ``setText``.
+    "android.text.Spanned", "android.text.SpannableString", "android.text.SpannableStringBuilder",
+    "android.text.style.AbsoluteSizeSpan", "android.text.style.BackgroundColorSpan", "android.text.style.CharacterStyle",
+    "android.text.style.ForegroundColorSpan", "android.text.style.MetricAffectingSpan", "android.text.style.QuoteSpan",
+    "android.text.style.RelativeSizeSpan", "android.text.style.ScaleXSpan", "android.text.style.StrikethroughSpan",
+    "android.text.style.StyleSpan", "android.text.style.SubscriptSpan", "android.text.style.SuperscriptSpan",
+    "android.text.style.TypefaceSpan", "android.text.style.URLSpan", "android.text.style.UnderlineSpan",
+    "android.text.style.UpdateAppearance", "android.text.style.UpdateLayout",
     "java.lang.Boolean", "java.lang.Byte", "java.lang.Float", "java.lang.Integer", "java.lang.Long",
     "java.lang.Short", "java.lang.System", "java.lang.ref.WeakReference", "java.net.URL", "java.net.URLEncoder",
     "java.util.ArrayList", "java.util.Collections", "java.util.HashMap",
@@ -23,7 +31,7 @@ OVERRIDDEN = {
 HOST_FIRST = {
     "java.lang.String", "java.lang.Object", "java.lang.Class", "java.lang.CharSequence", "java.lang.Runnable",
     "java.io.ByteArrayOutputStream", "java.nio.ByteBuffer", "java.util.Locale", "android.text.TextUtils",
-    "android.text.SpannableString", "android.text.style.StyleSpan", "android.text.TextWatcher",
+    "android.text.TextWatcher",
     "android.graphics.Typeface", "android.graphics.PorterDuff$Mode", "android.util.TypedValue",
 }
 

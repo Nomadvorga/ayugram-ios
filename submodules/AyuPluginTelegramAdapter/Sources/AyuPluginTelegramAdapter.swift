@@ -39,7 +39,13 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
     public typealias PlaylistStarter = @Sendable (_ account: Account, _ messages: [EngineRawMessage], _ index: Int,
                                                   _ completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void) -> Void
 
+    /// The waveform bytes of an Ogg Opus file, or nil for a file the decoder does not open. Blocking; called
+    /// on a background queue. Injected by app UI code (the decoder lives there); without it
+    /// `telegram.media.waveform` is not served.
+    public typealias WaveformReader = @Sendable (_ path: String) -> Data?
+
     private struct State {
+        var waveformReader: WaveformReader?
         var slots: [Int64: Slot] = [:]
         var bridge: AyuPluginTelegramBridge?
         var describesScreen = false
@@ -94,8 +100,11 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         }
         bridge.bind(backend: self)
         self.installReactionSendHook(bridge)
+        self.installGroupCallStartHook(bridge)
         // Read by the message's buttons (`ayuPluginBotButtonColor`), which are laid out below this module.
         ayuPluginSetBotButtonColorsDisabled({ [weak self] in self?.disablesBotButtonColors ?? false })
+        // Read by the chat list (`ayuPluginForcesUnviewedDownloads`), which is laid out below this module.
+        ayuPluginSetUnviewedDownloadsForced({ [weak self] in self?.forcesUnviewedDownloads ?? false })
     }
 
     /// Hook-point operations whose gate lives in app UI code and that the caller wired
@@ -112,6 +121,8 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
     public var disablesBoostCounterTap: Bool { self.holds(.boostCounterTap) }
     /// Whether a plugin switched off the colours of the buttons bots send under messages.
     public var disablesBotButtonColors: Bool { self.holds(.botButtonColor) }
+    /// Whether a plugin makes the chat list keep its downloads button.
+    public var forcesUnviewedDownloads: Bool { self.holds(.unviewedDownloads) }
 
     private func holds(_ point: AyuPluginStaticOverride) -> Bool {
         guard let bridge = self.read({ $0.routedHookPoints.contains(point.rawValue) ? $0.bridge : nil }) else { return false }
@@ -124,6 +135,10 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
 
     public func setPlayer(_ player: Player?) {
         self.write { $0.player = player }
+    }
+
+    public func setWaveformReader(_ reader: WaveformReader?) {
+        self.write { $0.waveformReader = reader }
     }
 
     public func setPlaylistStarter(_ starter: PlaylistStarter?) {
@@ -168,6 +183,7 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         if ayuPluginInterceptsAllHookStreams { result.insert("telegram.hooks.set") }
         if state.navigator != nil { result.insert("telegram.navigation.open") }
         if state.player != nil { result.insert("telegram.player") }
+        if state.waveformReader != nil { result.insert("telegram.media.waveform") }
         if state.playlistStarter == nil { result.remove(AyuPluginTelegramAction.setPlaylistOperation) }
         return result
     }
@@ -345,6 +361,12 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         })
     }
 
+    public func audioWaveform(path: String, completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void) {
+        guard let reader = self.read({ $0.waveformReader }) else { completion(.failure(.unsupported("telegram.media.waveform"))); return }
+        // Decoding the whole file blocks: never on the bridge's worker's caller or on main.
+        DispatchQueue.global(qos: .userInitiated).async { completion(.success(reader(path))) }
+    }
+
     public func player(action: AyuPluginTelegramPlayerAction,
                        completion: @escaping @Sendable (Result<AyuPluginTelegramPlayerState, AyuPluginTelegramBackendError>) -> Void) {
         guard let player = self.read({ $0.player }) else { completion(.failure(.unsupported("telegram.player"))); return }
@@ -472,19 +494,36 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
     // MARK: Call hook (called where the user starts a call)
 
     /// Shows a call to a user that is about to start to the plugins that hook Android's
-    /// `VoIPHelper.startCall` (`confirmed`: the app will not ask first). `completion` gets
+    /// `VoIPHelper.startCall` (`confirmed`: the app will not ask first; `isEntry`: the tap that
+    /// starts the call, false for the call the person confirmed). `completion` gets
     /// `confirmed` as the plugins left it, or nil when one skipped the call: at once on the
     /// caller's thread while no plugin hooks (or the peer is not a user), on main otherwise.
-    public func applyCallStartHooks(account: Account, peerId: EnginePeer.Id, isVideo: Bool, confirmed: Bool, completion: @escaping (Bool?) -> Void) {
+    public func applyCallStartHooks(account: Account, peerId: EnginePeer.Id, isVideo: Bool, confirmed: Bool, isEntry: Bool, completion: @escaping (Bool?) -> Void) {
         guard let bridge = self.read({ $0.routedHookPoints.contains("hooks.call_start") ? $0.bridge : nil }), bridge.hasCallStartHooks,
               peerId.namespace == Namespaces.Peer.CloudUser, let index = self.slotIndex(where: { $0 === account }) else {
             completion(confirmed)
             return
         }
         let completion = AyuPluginUncheckedBox(completion)
-        bridge.interceptStartCall(account: index, userID: peerId.id._internalGetInt64Value(), isVideo: isVideo, confirmed: confirmed) { decided in
+        bridge.interceptStartCall(account: index, userID: peerId.id._internalGetInt64Value(), isVideo: isVideo, confirmed: confirmed, isEntry: isEntry) { decided in
             Queue.mainQueue().async { completion.value(decided) }
         }
+    }
+
+    /// Gives TelegramCore's gate (`ayuPluginGateGroupCallStart`, called where the app joins or creates a
+    /// voice chat) the plugins that hook Android's `VoIPHelper`. A chat of an account without a slot, and
+    /// every call while the app's gates are not wired, passes.
+    private func installGroupCallStartHook(_ bridge: AyuPluginTelegramBridge) {
+        ayuPluginSetGroupCallStartHook(AyuPluginGroupCallStartHook(isActive: { bridge.hasCallStartHooks }, intercept: { [weak self] account, peerId, start, invite, completion in
+            guard let self, self.read({ $0.routedHookPoints.contains("hooks.call_start") }),
+                  peerId.namespace == Namespaces.Peer.CloudGroup || peerId.namespace == Namespaces.Peer.CloudChannel,
+                  let index = self.slotIndex(where: { $0 === account }), let start = AyuPluginTelegramGroupCallStart(rawValue: start.rawValue) else {
+                completion(true)
+                return
+            }
+            let completion = AyuPluginUncheckedBox(completion)
+            bridge.interceptStartGroupCall(account: index, chatID: peerId.id._internalGetInt64Value(), start: start, invite: invite) { completion.value($0) }
+        }))
     }
 
     // MARK: Copy hook (called by the chat screen)

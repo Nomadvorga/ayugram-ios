@@ -214,18 +214,14 @@ class BridgeTests(unittest.TestCase):
                                             StrikethroughSpan, StyleSpan, TypefaceSpan, UnderlineSpan,
                                             UpdateAppearance, UpdateLayout)
 
-            self.assertEqual(Spanned._name, "android.text.Spanned")
-            self.assertEqual(SpannableString._name, "android.text.SpannableString")
-            self.assertEqual(SpannableStringBuilder._name, "android.text.SpannableStringBuilder")
-            self.assertEqual(StyleSpan._name, "android.text.style.StyleSpan")
-            self.assertEqual(UnderlineSpan._name, "android.text.style.UnderlineSpan")
-            self.assertEqual(StrikethroughSpan._name, "android.text.style.StrikethroughSpan")
-            self.assertEqual(TypefaceSpan._name, "android.text.style.TypefaceSpan")
-            self.assertEqual(ForegroundColorSpan._name, "android.text.style.ForegroundColorSpan")
-            self.assertEqual(CharacterStyle._name, "android.text.style.CharacterStyle")
-            self.assertEqual(MetricAffectingSpan._name, "android.text.style.MetricAffectingSpan")
-            self.assertEqual(UpdateAppearance._name, "android.text.style.UpdateAppearance")
-            self.assertEqual(UpdateLayout._name, "android.text.style.UpdateLayout")
+            # Text containers and spans are the SDK's own classes although the host declares adapters of these names.
+            import _ayu_javalib
+            for cls in (Spanned, SpannableString, SpannableStringBuilder, StyleSpan, UnderlineSpan, StrikethroughSpan, TypefaceSpan,
+                        ForegroundColorSpan, CharacterStyle, MetricAffectingSpan, UpdateAppearance, UpdateLayout):
+                name = _ayu_javalib.local_name(cls)
+                self.assertTrue(name.startswith("android.text."), cls)
+                self.assertIn(name, self.host.capabilities["classes"])
+                self.assertIs(cls, _ayu_javalib.local_class(name))
             with self.assertRaises(bridge.UnsupportedAPI):
                 from android.text.style import URLSpanNoUnderline
 

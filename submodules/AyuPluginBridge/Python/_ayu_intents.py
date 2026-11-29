@@ -175,6 +175,11 @@ def resolve(text):
         if parts.netloc == PROVIDER_AUTHORITY:
             path = _provider_path(parts)
             return None if path is None else ("provider", {"path": path, "name": os.path.basename(path)})
+        if parts.netloc == "media":
+            # A staged row of ``MediaStore.Downloads`` ("Public files" in ``protocol.md``).
+            from _ayu_javalib import android_provider
+            record = android_provider.row(text)
+            return None if record is None else ("media", record)
         return None
     if parts.scheme == "file" and parts.netloc in ("", "localhost"):
         path = urllib.parse.unquote(parts.path)

@@ -1,5 +1,6 @@
 import Foundation
-@preconcurrency import XCTest
+@preconcurrency import PDFKit
+import XCTest
 @testable import AyuPluginBridge
 
 /// A backend whose only file is at `path`: a download is accepted and the test decides when the file appears.
@@ -10,8 +11,16 @@ private final class FileEventsBackend: AyuPluginTelegramBackend, @unchecked Send
     let path: String
     let loads = AyuTestBox(0)
     let load = AyuTestBox<AyuPluginTelegramFileLoadState>(.idle)
+    let waveform = AyuTestBox<Data?>(nil)
+    let waveformPaths = AyuTestBox<[String]>([])
 
     init(path: String) { self.path = path }
+
+    func audioWaveform(path: String, completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void) {
+        self.waveformPaths.update { $0.append(path) }
+        let value = self.waveform.value
+        DispatchQueue.global().async { completion(.success(value)) }
+    }
 
     func sendRequest(account: AyuPluginTelegramAccount, function: Data, flags: Int32,
                      completion: @escaping @Sendable (AyuPluginTelegramRequestResult) -> Void) throws -> AyuPluginTelegramCancellation {
@@ -388,6 +397,618 @@ final class AyuWave9FileEventsTests: XCTestCase {
         let after = await stack.waitForStored(id, "after")
         XCTAssertEqual(after, .array([.bool(false), .bool(true), .bool(false)]), "The timed lock left by itself, the long one when released")
         XCTAssertEqual(disabled.value, [true, false])
+        await stack.remove(id)
+    }
+}
+
+/// A bulletin the plugin names (`id`): Android's `Bulletin.make(fragment, layout, duration)` with a spinner, a
+/// button, any duration up to an hour, `hide()` and a live `textView.setText`.
+@MainActor final class AyuWave9NamedBulletinTests: XCTestCase {
+    private func context(_ owner: String = "alpha") -> AyuBridgeAdapterContext {
+        AyuBridgeAdapterContext(pluginID: owner, resolveCallback: { _ in throw AyuBridgeFailure("resource_limit", "Synthetic callback quota") },
+                                resolve: { _ in throw AyuBridgeFailure.unsupported("synthetic") })
+    }
+
+    private func codes(_ provider: AyuPluginApplicationBridge, _ configs: [[String: AyuBridgeValue]], commit: Bool = true) async -> [String] {
+        let context = self.context()
+        return await Task.detached { () -> [String] in
+            configs.map { config in
+                do {
+                    let pending = try provider.prepareCall(pluginID: "alpha", operation: "ui.present", arguments: ["kind": .string("bulletin"), "config": .object(config)], context: context)
+                    if commit { pending.commit(.null) } else { pending.rollback() }
+                    return "SUCCESS"
+                } catch { return (error as? AyuBridgeFailure)?.code ?? "UNEXPECTED_ERROR" }
+            }
+        }.value
+    }
+
+    private func flushMain() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in DispatchQueue.main.async { continuation.resume() } }
+    }
+
+    /// Hiding or retitling a bulletin that is gone does nothing and needs no screen, as on Android.
+    func testHidingOrRetitlingABulletinThatIsGoneDoesNothing() async {
+        let provider = AyuPluginApplicationBridge()
+        let name = AyuBridgeValue.string(UUID().uuidString)
+        let codes = await self.codes(provider, [
+            ["id": name, "hide": .bool(true)], ["id": name, "text": .string("Step 2")],
+            ["id": .string("not-a-uuid"), "hide": .bool(true)], ["id": name, "hide": .bool(false)],
+            ["id": name, "text": .string("")], ["id": .integer(1), "text": .string("x")]
+        ])
+        await self.flushMain()
+        XCTAssertEqual(codes, ["SUCCESS", "SUCCESS"] + Array(repeating: "INVALID_ARGUMENTS", count: 4))
+    }
+
+    /// (Needs a window scene.) A named bulletin shows a spinner and its text, takes an hour as its duration, is
+    /// retitled in place and hidden by name; the unnamed form keeps its ten seconds.
+    func testANamedBulletinIsShownRetitledAndHidden() async throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw XCTSkip("Presentation integration requires an application-owned UIWindowScene")
+        }
+        let provider = AyuPluginApplicationBridge()
+        provider.updateAccounts([AyuPluginAccountSnapshot(index: 0, identity: UUID(), userID: 12)], selected: 0)
+        let screen = AyuPluginScreenSnapshot(identity: UUID(), accountIndex: 0)
+        let presenter = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 320, height: 640)
+        window.rootViewController = presenter
+        window.isHidden = false
+        defer { window.isHidden = true; provider.invalidatePresentations() }
+        provider.bindScreen(screen: { screen }, presenter: { presenter })
+        let name = AyuBridgeValue.string(UUID().uuidString)
+        let show: [String: AyuBridgeValue] = ["style": .string("simple"), "text": .string("Voicing"), "id": name,
+                                              "duration_ms": .integer(3_600_000), "progress": .bool(true)]
+        var refused = show; refused["id"] = nil
+        var tooLong = show; tooLong["duration_ms"] = .integer(3_600_001)
+        var withIcon = show; withIcon["icon"] = .integer(7)
+        let first = await self.codes(provider, [refused, tooLong, withIcon, show, show])
+        XCTAssertEqual(first, ["INVALID_ARGUMENTS", "INVALID_ARGUMENTS", "INVALID_ARGUMENTS", "SUCCESS", "INVALID_STATE"])
+        await self.flushMain()
+        func labels() -> [UILabel] { presenter.view.subviews.flatMap(\.subviews).compactMap { $0 as? UILabel } }
+        XCTAssertEqual(labels().map(\.text), ["Voicing"])
+        XCTAssertEqual(presenter.view.subviews.flatMap(\.subviews).filter { $0 is UIActivityIndicatorView }.count, 1)
+        _ = await self.codes(provider, [["id": name, "text": .string("Step 2")]])
+        await self.flushMain(); await self.flushMain()
+        XCTAssertEqual(labels().map(\.text), ["Step 2"])
+        _ = await self.codes(provider, [["id": name, "hide": .bool(true)]])
+        await self.flushMain(); await self.flushMain()
+        XCTAssertTrue(labels().isEmpty)
+        let again = await self.codes(provider, [show])
+        XCTAssertEqual(again, ["SUCCESS"], "A hidden bulletin can be shown again")
+    }
+}
+
+/// `telegram.media.waveform` and `MediaController.getWaveform(path)`: the backend's 63 bytes or null, as Android.
+@MainActor final class AyuWave9WaveformTests: XCTestCase {
+    private static let plugin = """
+    from base_plugin import BasePlugin
+    from org.telegram.messenger import MediaController
+    from org.telegram.tgnet import TLRPC
+
+
+    class WavePlugin(BasePlugin):
+        def on_plugin_load(self):
+            path = "VOICE_PATH"
+            wave = MediaController.getWaveform(path)
+            attribute = TLRPC.TL_documentAttributeAudio()
+            attribute.voice, attribute.duration = True, 2.0
+            if wave is not None:
+                attribute.waveform = wave
+                attribute.flags |= 4
+            missing = MediaController.getWaveform(path + ".absent")
+            self.set_setting("wave", [type(wave).__name__, len(wave or b""), list(wave or b"")[:3], missing is None,
+                                      len(attribute.to_bridge()["tl"]) > 80])
+    """
+
+    func testTheMemberAnswersTheBackendsBytesAndNullForWhatCannotBeOpened() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication(dialogID: 77, telegram: AyuPluginTelegramScreen(kind: .chat, dialogID: 77))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ayu-waveform-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent("voice.ogg").path
+        try Data("OggS".utf8).write(to: URL(fileURLWithPath: path))
+        let backend = FileEventsBackend(path: path)
+        backend.waveform.value = Data((0 ..< 63).map { UInt8($0) })
+        AyuPluginTelegramBridge.shared.bind(backend: backend)
+        defer {
+            AyuPluginTelegramBridge.shared.bind(backend: nil)
+            stack.unbindApplication()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_waveform", Self.plugin.replacingOccurrences(of: "VOICE_PATH", with: path)))
+        let wave = await stack.waitForStored(id, "wave")
+        XCTAssertEqual(wave, .array([.string("bytes"), .integer(63), .array([.integer(0), .integer(1), .integer(2)]), .bool(true), .bool(true)]))
+        // A path that is not a file never reaches the decoder: Android's null for a file it cannot open.
+        XCTAssertEqual(backend.waveformPaths.value, [path])
+
+        func ask(_ arguments: [String: AyuBridgeValue]) async -> String {
+            do {
+                let answer = try await stack.host(id, "telegram.media.waveform", arguments)
+                return String(decoding: try AyuBridgeJSON.encode(answer), as: UTF8.self)
+            } catch { return (error as? AyuBridgeFailure)?.code ?? "\(error)" }
+        }
+        backend.waveform.value = nil
+        let notOpus = await ask(["path": .string(path)])
+        XCTAssertEqual(notOpus, "null")
+        backend.waveform.value = Data(count: 62)
+        let short = await ask(["path": .string(path)])
+        XCTAssertEqual(short, "INVALID_STATE")
+        let relative = await ask(["path": .string("voice.ogg")])
+        XCTAssertEqual(relative, "INVALID_ARGUMENTS")
+        let extra = await ask(["path": .string(path), "account": .integer(0)])
+        XCTAssertEqual(extra, "INVALID_ARGUMENTS")
+        let folder = await ask(["path": .string(directory.path)])
+        XCTAssertEqual(folder, "null")
+        // A backend without a decoder keeps the protocol's default and refuses.
+        AyuPluginTelegramBridge.shared.bind(backend: SilentLoadBackend())
+        let refused = await ask(["path": .string(path)])
+        XCTAssertEqual(refused, "UNSUPPORTED_API")
+        await stack.remove(id)
+    }
+}
+
+/// `MediaScannerConnection.scanFile`: an image goes to the photo library (a stand-in here), any
+/// other file to the export sheet, and the listener learns which files were published.
+@MainActor final class AyuWave9PublicFilesTests: XCTestCase {
+    private static let plugin = """
+    import os
+    from collections import Counter
+    from base_plugin import BasePlugin
+    from hook_utils import find_class
+    from java import dynamic_proxy
+    from org.telegram.messenger import ApplicationLoader
+
+    Listener = find_class("android.media.MediaScannerConnection$OnScanCompletedListener")
+
+
+    class PublishPlugin(BasePlugin):
+        def on_plugin_load(self):
+            Environment = find_class("android.os.Environment")
+            folder = str(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getAbsolutePath())
+            Scanner = find_class("android.media.MediaScannerConnection")
+            context = ApplicationLoader.applicationContext
+            seen, plugin = [], self
+
+            class Done(dynamic_proxy(Listener)):
+                def onScanCompleted(self, path, uri):
+                    seen.append(os.path.basename(path) + ":" + ("null" if uri is None else uri.getScheme()))
+                    if len(seen) == 16:
+                        plugin.set_setting("done", sorted([key, count] for key, count in Counter(seen).items()))
+
+            def write(name, data):
+                path = os.path.join(folder, name)
+                with open(path, "wb") as stream:
+                    stream.write(data)
+                return path
+
+            image = write("wallpaper_77.jpg", b"\\xff\\xd8\\xff\\xe0" + bytes(2048))
+            denied = write("denied.png", b"\\x89PNG" + bytes(64))
+            note = write("notes.txt", b"text")
+            # The call of download_chat_wallpaper: no listener.
+            Scanner.scanFile(context, [image], None, None)
+            Scanner.scanFile(context, [image, note, os.path.join(folder, "absent.jpg"), denied], None, Done())
+            # A loop cannot flood the library: 10 saves a minute, the rest are refused and reported as failed.
+            for _ in range(12):
+                Scanner.scanFile(context, [image], None, Done())
+            self.set_setting("folder", folder)
+    """
+
+    func testImagesReachThePhotoLibraryOtherFilesTheSheetAndTheListenerLearnsTheOutcome() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication()
+        let saved = AyuTestBox<[String]>([]), shared = AyuTestBox<[[AyuPluginShareItem]]>([])
+        stack.application.intents.photoLibrary = AyuPluginPhotoLibrary { url, media, completion in
+            saved.update { $0.append(url.lastPathComponent + ":" + media.rawValue) }
+            completion(url.lastPathComponent == "denied.png" ? nil : "ASSET-\(saved.value.count)")
+        }
+        stack.application.intents.presentation = AyuPluginIntentPresentation(canPresent: { _ in true }, pick: { _, _, _ in {} }, share: { _, items, completion in
+            shared.update { $0.append(items) }
+            completion()
+            return {}
+        })
+        defer {
+            stack.application.intents.photoLibrary = .system
+            stack.application.intents.presentation = .uiKit
+            stack.unbindApplication()
+        }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_publish", Self.plugin))
+        let done = await stack.waitForStored(id, "done")
+        XCTAssertEqual(done, .array([
+            .array([.string("absent.jpg:null"), .integer(1)]),
+            .array([.string("denied.png:null"), .integer(1)]),
+            .array([.string("notes.txt:file"), .integer(1)]),
+            .array([.string("wallpaper_77.jpg:null"), .integer(5)]),
+            .array([.string("wallpaper_77.jpg:ph"), .integer(8)])
+        ]))
+        XCTAssertEqual(saved.value.count, 10)
+        XCTAssertEqual(saved.value.filter { $0 == "wallpaper_77.jpg:image" }.count, 9)
+        XCTAssertEqual(saved.value.filter { $0 == "denied.png:image" }.count, 1)
+        XCTAssertEqual(shared.value.count, 1)
+        if case let .file(url)? = shared.value.first?.first { XCTAssertEqual(url.lastPathComponent, "notes.txt") } else { XCTFail("the note was not offered") }
+
+        func ask(_ arguments: [String: AyuBridgeValue]) async -> String {
+            do { _ = try await stack.host(id, "intents.launch", arguments); return "ok" } catch { return (error as? AyuBridgeFailure)?.code ?? "\(error)" }
+        }
+        // Without the context the SDK passes, or for a file outside the plugin storage, nothing is published.
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("ayu-publish-\(UUID().uuidString).jpg")
+        try Data([0xFF, 0xD8]).write(to: outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let noContext = await ask(["kind": .string("publish"), "path": .string(outside.path)])
+        XCTAssertEqual(noContext, "INVALID_ARGUMENTS")
+        XCTAssertEqual(saved.value.count, 10)
+        XCTAssertEqual(AyuPluginIntentBridge.publicMedia(URL(fileURLWithPath: "/a/clip.mp4"), mimeType: nil), .video)
+        XCTAssertEqual(AyuPluginIntentBridge.publicMedia(URL(fileURLWithPath: "/a/clip.mp4"), mimeType: "application/pdf"), nil)
+        XCTAssertEqual(AyuPluginIntentBridge.publicMedia(URL(fileURLWithPath: "/a/book.pdf"), mimeType: nil), nil)
+        XCTAssertEqual(AyuPluginIntentBridge.publicMedia(URL(fileURLWithPath: "/a/raw"), mimeType: "image/png"), .image)
+        await stack.remove(id)
+    }
+}
+
+/// `android.graphics.pdf.PdfDocument`: text wrapped with `Paint.breakText` and drawn on page
+/// canvases becomes a real PDF with pages in points and text that is still text.
+@MainActor final class AyuWave9PdfDocumentTests: XCTestCase {
+    private static let plugin = """
+    import os
+    from base_plugin import BasePlugin
+    from file_utils import get_cache_dir
+    from java import jclass
+
+
+    def wrap(text, paint, max_width):
+        for source_line in text.expandtabs(4).splitlines() or [""]:
+            remaining = source_line
+            if not remaining:
+                yield ""
+                continue
+            while remaining:
+                count = int(paint.breakText(remaining, True, max_width, None))
+                if count <= 0:
+                    count = 1
+                if count < len(remaining):
+                    whitespace = remaining.rfind(" ", 0, count + 1)
+                    if whitespace > 0:
+                        count = whitespace
+                yield remaining[:count].rstrip()
+                remaining = remaining[count:].lstrip()
+
+
+    class PdfPlugin(BasePlugin):
+        def on_plugin_load(self):
+            PdfDocument = jclass("android.graphics.pdf.PdfDocument")
+            PageInfoBuilder = jclass("android.graphics.pdf.PdfDocument$PageInfo$Builder")
+            Paint = jclass("android.graphics.Paint")
+            Typeface = jclass("android.graphics.Typeface")
+            FileOutputStream = jclass("java.io.FileOutputStream")
+            output = os.path.join(get_cache_dir(), "wave9-converted.pdf")
+            width, height, margin, top, bottom = 595, 842, 42, 50, 46
+            document = PdfDocument()
+            paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            paint.setColor(-15658735)
+            paint.setTextSize(11.0)
+            text = "\\n".join("Line %d of the converted document, long enough to be wrapped at the right margin of an A4 page once or twice." % n for n in range(60))
+            lines = list(wrap(text, paint, width - margin * 2))
+            widest = max(float(paint.measureText(line)) for line in lines)
+            page_number = index = 0
+            try:
+                while index < len(lines) or page_number == 0:
+                    page_number += 1
+                    page = document.startPage(PageInfoBuilder(width, height, page_number).create())
+                    canvas = page.getCanvas()
+                    y = top
+                    if page_number == 1:
+                        paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD))
+                        paint.setTextSize(18.0)
+                        canvas.drawText("Synthetic title", float(margin), float(y), paint)
+                        y += 30
+                        paint.setTypeface(Typeface.DEFAULT)
+                        paint.setTextSize(11.0)
+                    while index < len(lines) and y <= height - bottom:
+                        canvas.drawText(lines[index], float(margin), float(y), paint)
+                        y += 15
+                        index += 1
+                    document.finishPage(page)
+                stream = FileOutputStream(output)
+                try:
+                    document.writeTo(stream)
+                finally:
+                    stream.close()
+            finally:
+                document.close()
+            self.set_setting("pdf", [output, page_number, len(lines) > 60, widest <= width - margin * 2, canvas.getWidth(), canvas.getHeight()])
+    """
+
+    func testWrappedTextBecomesAPagedPDFWhoseTextIsText() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication()
+        defer { stack.unbindApplication() }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_pdf", Self.plugin))
+        guard case let .array(stored) = await stack.waitForStored(id, "pdf"), let path = stored.first?.string, let pages = stored.dropFirst().first?.integer else {
+            return XCTFail("the plugin wrote no PDF")
+        }
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertEqual(Array(stored.dropFirst(2)), [.bool(true), .bool(true), .integer(595), .integer(842)])
+        XCTAssertGreaterThan(pages, 1)
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertEqual(data.prefix(5), Data("%PDF-".utf8))
+        guard let provider = CGDataProvider(data: data as CFData), let document = CGPDFDocument(provider) else { return XCTFail("not a PDF") }
+        XCTAssertEqual(document.numberOfPages, Int(pages))
+        XCTAssertEqual(document.page(at: 1)?.getBoxRect(.mediaBox), CGRect(x: 0, y: 0, width: 595, height: 842))
+        // Text, not pictures of text: the page has fonts and no images.
+        guard let resources = document.page(at: 1)?.dictionary.flatMap({ dictionary -> CGPDFDictionaryRef? in
+            var found: CGPDFDictionaryRef?
+            return CGPDFDictionaryGetDictionary(dictionary, "Resources", &found) ? found : nil
+        }) else { return XCTFail("the page has no resources") }
+        var fonts: CGPDFDictionaryRef?, objects: CGPDFDictionaryRef?
+        XCTAssertTrue(CGPDFDictionaryGetDictionary(resources, "Font", &fonts))
+        XCTAssertGreaterThanOrEqual(fonts.map(CGPDFDictionaryGetCount) ?? 0, 2, "the bold title and the body")
+        XCTAssertFalse(CGPDFDictionaryGetDictionary(resources, "XObject", &objects))
+        // The words can be read back, and the title's baseline is 50 points below the top, 42 from the left.
+        guard let readable = PDFDocument(data: data), let first = readable.page(at: 0), let words = first.string else { return XCTFail("PDFKit cannot read it") }
+        XCTAssertTrue(words.hasPrefix("Synthetic title"), String(words.prefix(40)))
+        XCTAssertTrue(words.contains("Line 0 of the converted document"))
+        let letter = first.characterBounds(at: 0)
+        XCTAssertEqual(letter.minX, 42, accuracy: 2)
+        XCTAssertTrue((842 - 50 - 6 ... 842 - 50 + 1).contains(letter.minY), "\(letter)")
+        XCTAssertGreaterThan(letter.maxY, 842 - 50 + 8)
+        await stack.remove(id)
+    }
+}
+
+/// The "save to device" tail of a converter: a worker thread stages the file in
+/// `MediaStore.Downloads`, and clearing `IS_PENDING` offers it in the export sheet.
+@MainActor final class AyuWave9StagedDownloadTests: XCTestCase {
+    private static let plugin = """
+    import mimetypes
+    import os
+    import threading
+    from base_plugin import BasePlugin
+    from client_utils import get_last_fragment
+    from file_utils import get_cache_dir
+    from java import jclass
+
+
+    class SavePlugin(BasePlugin):
+        def on_plugin_load(self):
+            output = os.path.join(get_cache_dir(), "table_1a2b3c.csv")
+            with open(output, "wb") as stream:
+                stream.write(b"a,b\\n1,2\\n" * 20000)
+            activity = get_last_fragment().getParentActivity()
+
+            def worker():
+                uri = resolver = None
+                try:
+                    source_name = os.path.basename(output)
+                    BuildVersion = jclass("android.os.Build$VERSION")
+                    assert int(BuildVersion.SDK_INT) >= 29
+                    ContentValues = jclass("android.content.ContentValues")
+                    Environment = jclass("android.os.Environment")
+                    MediaColumns = jclass("android.provider.MediaStore$MediaColumns")
+                    Downloads = jclass("android.provider.MediaStore$Downloads")
+                    values = ContentValues()
+                    values.put(MediaColumns.DISPLAY_NAME, source_name)
+                    values.put(MediaColumns.MIME_TYPE, mimetypes.guess_type(output)[0] or "application/octet-stream")
+                    values.put(MediaColumns.RELATIVE_PATH, f"{Environment.DIRECTORY_DOWNLOADS}/Convert Anything")
+                    values.put(MediaColumns.IS_PENDING, 1)
+                    resolver = activity.getContentResolver()
+                    uri = resolver.insert(Downloads.EXTERNAL_CONTENT_URI, values)
+                    stream = resolver.openOutputStream(uri)
+                    try:
+                        with open(output, "rb") as source:
+                            while True:
+                                chunk = source.read(65536)
+                                if not chunk:
+                                    break
+                                stream.write(chunk)
+                        stream.flush()
+                    finally:
+                        stream.close()
+                    values.clear()
+                    values.put(MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, None, None)
+                    self.set_setting("saved", [str(uri.toString()).rsplit("/", 1)[0], os.path.getsize(output)])
+                except Exception as error:
+                    if uri is not None and resolver is not None:
+                        resolver.delete(uri, None, None)
+                    self.set_setting("saved", ["error", repr(error)])
+
+            threading.Thread(target=worker, name="SyntheticSave", daemon=True).start()
+    """
+
+    func testAWorkerThreadStagesTheFileAndClearingPendingOffersIt() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication()
+        let saved = AyuTestBox<[String]>([]), shared = AyuTestBox<[[AyuPluginShareItem]]>([])
+        stack.application.intents.photoLibrary = AyuPluginPhotoLibrary { url, _, completion in
+            saved.update { $0.append(url.lastPathComponent) }
+            completion("ASSET")
+        }
+        stack.application.intents.presentation = AyuPluginIntentPresentation(canPresent: { _ in true }, pick: { _, _, _ in {} }, share: { _, items, completion in
+            shared.update { $0.append(items) }
+            completion()
+            return {}
+        })
+        defer {
+            stack.application.intents.photoLibrary = .system
+            stack.application.intents.presentation = .uiKit
+            stack.unbindApplication()
+        }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_staged", Self.plugin))
+        let stored = await stack.waitForStored(id, "saved")
+        XCTAssertEqual(stored, .array([.string("content://media/external/downloads"), .integer(160_000)]))
+        let deadline = Date().addingTimeInterval(10)
+        while shared.value.isEmpty, Date() < deadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(shared.value.count, 1)
+        XCTAssertEqual(saved.value, [])
+        guard case let .file(url)? = shared.value.first?.first else { return XCTFail("nothing was offered") }
+        XCTAssertEqual(url.lastPathComponent, "table_1a2b3c.csv")
+        XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "Convert Anything")
+        XCTAssertEqual(try Data(contentsOf: url).count, 160_000)
+        try? FileManager.default.removeItem(at: url)
+        await stack.remove(id)
+    }
+}
+
+/// `Image.save(path, "PDF", save_all=True, append_images=..., resolution=...)`: JPEG pages sized in points.
+@MainActor final class AyuWave9PillowPdfTests: XCTestCase {
+    private static let plugin = """
+    import io
+    import os
+    from base_plugin import BasePlugin
+    from file_utils import get_cache_dir
+    from PIL import Image
+
+
+    class PagesPlugin(BasePlugin):
+        def on_plugin_load(self):
+            output = os.path.join(get_cache_dir(), "wave9-pages.pdf")
+            pages = [Image.new("RGB", (300, 150), "white"), Image.new("RGB", (150, 300), (200, 30, 30)), Image.new("L", (75, 75), 128)]
+            pages[0].save(output, "PDF", save_all=True, append_images=pages[1:], resolution=150.0)
+            single = io.BytesIO()
+            pages[1].save(single, "PDF")
+            refused = []
+            for bad in (lambda: Image.new("RGBA", (4, 4)).save(output + ".x", "PDF"), lambda: pages[0].save(output + ".x", "PDF", title="t")):
+                try:
+                    bad()
+                    refused.append("saved")
+                except Exception as error:
+                    refused.append(type(error).__name__)
+            self.set_setting("pages", [output, single.getvalue()[:5].decode(), refused, os.path.exists(output + ".x")])
+    """
+
+    func testPagesAreJPEGsOnPagesMeasuredInPoints() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication()
+        defer { stack.unbindApplication() }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_pillow_pdf", Self.plugin))
+        guard case let .array(stored) = await stack.waitForStored(id, "pages"), let path = stored.first?.string else { return XCTFail("no PDF") }
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertEqual(Array(stored.dropFirst()), [.string("%PDF-"), .array([.string("UnsupportedAPI"), .string("UnsupportedAPI")]), .bool(false)])
+        guard let document = PDFDocument(url: URL(fileURLWithPath: path)) else { return XCTFail("not a PDF") }
+        XCTAssertEqual(document.pageCount, 3)
+        XCTAssertEqual(document.page(at: 0)?.bounds(for: .mediaBox), CGRect(x: 0, y: 0, width: 144, height: 72))
+        XCTAssertEqual(document.page(at: 1)?.bounds(for: .mediaBox), CGRect(x: 0, y: 0, width: 72, height: 144))
+        XCTAssertEqual(document.page(at: 2)?.bounds(for: .mediaBox), CGRect(x: 0, y: 0, width: 36, height: 36))
+        // The second page is the red image, edge to edge.
+        guard let page = document.page(at: 1)?.pageRef, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: 72, height: 144, bitsPerComponent: 8, bytesPerRow: 72 * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return XCTFail("cannot draw the page") }
+        context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 72, height: 144))
+        context.drawPDFPage(page)
+        guard let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return XCTFail("no pixels") }
+        for (x, y) in [(2, 2), (36, 72), (69, 141)] {
+            let offset = (y * 72 + x) * 4
+            XCTAssertEqual(Double(pixels[offset]), 200, accuracy: 12, "red at \(x),\(y)")
+            XCTAssertEqual(Double(pixels[offset + 1]), 30, accuracy: 12, "green at \(x),\(y)")
+        }
+        await stack.remove(id)
+    }
+}
+
+/// Frames of a multi-frame image are decoded one at a time on `seek`, composited as the file
+/// says, and `PIL.ImageSequence` walks them; BMP, TIFF and GIF (also animated) are written.
+@MainActor final class AyuWave9ImageFramesTests: XCTestCase {
+    /// A hand-made GIF89a, 4x4, looping forever: all red for 100 ms; then a 2x2 green block at
+    /// (1, 1) for 250 ms; then one blue pixel at (0, 0) for 50 ms. Later frames are partial.
+    private static let gif = "R0lGODlhBAAEAPEAAP8AAAD/AAAA/////yH/C05FVFNDQVBFMi4wAwEAAAAh+QQECgAAACwAAAAABAAEAAACCgQIECBAgAABAgUAIfkEBBkAAAAsAQABAAIAAgAAAgNMmBQAIfkEBAUAAAAsAAAAAAEAAQAAAgJUAQA7"
+
+    private static let plugin = """
+    import io
+    import os
+    from base_plugin import BasePlugin
+    from PIL import Image, ImageSequence
+
+    SOURCE = "GIF_PATH"
+
+
+    def flatten(image):
+        if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
+            rgba = image.convert("RGBA")
+            background = Image.new("RGB", rgba.size, "white")
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            return background
+        return image.convert("RGB")
+
+
+    def look(image):
+        rgb = image.convert("RGB")
+        return [list(rgb.getpixel(point)) for point in ((0, 0), (1, 1), (3, 3))]
+
+
+    class FramesPlugin(BasePlugin):
+        def on_plugin_load(self):
+            folder = os.path.dirname(SOURCE)
+            with Image.open(SOURCE) as image:
+                seen = [[frame.tell(), frame.info.get("duration"), look(frame)] for frame in ImageSequence.Iterator(image)]
+                self.set_setting("frames", [image.format, image.n_frames, image.is_animated, image.info.get("loop"), image.tell(), seen])
+                # image -> pdf, as the converter does it
+                pages = [flatten(frame.copy()) for frame in ImageSequence.Iterator(image)]
+                pages[0].save(os.path.join(folder, "frames.pdf"), "PDF", save_all=True, append_images=pages[1:], resolution=150.0)
+                try:
+                    image.seek(3)
+                    beyond = "sought"
+                except EOFError:
+                    beyond = "EOFError"
+                image.seek(1)
+                copies = ImageSequence.all_frames(image)
+                position = image.tell()
+            written = []
+            for name, kind in (("one.bmp", "BMP"), ("one.tiff", "TIFF"), ("one.gif", "GIF")):
+                path = os.path.join(folder, name)
+                flatten(copies[1]).save(path, kind)
+                with Image.open(path) as back:
+                    written.append([back.format, list(back.size), back.n_frames, look(back)])
+            try:
+                copies[1].save(os.path.join(folder, "one.webp"), "WEBP", quality=90, method=4)
+                webp = "written"
+            except Exception as error:
+                webp = getattr(error, "code", type(error).__name__)
+            animated = os.path.join(folder, "again.gif")
+            copies[0].save(animated, "GIF", save_all=True, append_images=copies[1:], duration=[120, 340, 60], loop=3)
+            with Image.open(animated) as back:
+                again = [back.n_frames, back.info.get("loop"), [[frame.info.get("duration"), look(frame)] for frame in ImageSequence.Iterator(back)]]
+            with open(SOURCE, "rb") as stream:
+                held = Image.open(io.BytesIO(stream.read()))
+            held.seek(2)
+            self.set_setting("written", [beyond, position, len(copies), written, webp, again, look(held), held.tell()])
+    """
+
+    func testFramesAreSoughtCompositedIteratedAndWrittenBack() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ayu-frames-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = folder.appendingPathComponent("three.gif")
+        try XCTUnwrap(Data(base64Encoded: Self.gif)).write(to: source)
+        defer {
+            stack.unbindApplication()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_frames", Self.plugin.replacingOccurrences(of: "GIF_PATH", with: source.path)))
+        func rgb(_ r: Int64, _ g: Int64, _ b: Int64) -> AyuBridgeValue { .array([.integer(r), .integer(g), .integer(b)]) }
+        let red = rgb(255, 0, 0), green = rgb(0, 255, 0), blue = rgb(0, 0, 255)
+        // Each frame is the whole picture so far: the partial frames are drawn over the ones before.
+        let first: AyuBridgeValue = .array([red, red, red]), second: AyuBridgeValue = .array([red, green, red]), third: AyuBridgeValue = .array([blue, green, red])
+        let frames = await stack.waitForStored(id, "frames")
+        XCTAssertEqual(frames, .array([.string("GIF"), .integer(3), .bool(true), .integer(0), .integer(2), .array([
+            .array([.integer(0), .integer(100), first]), .array([.integer(1), .integer(250), second]), .array([.integer(2), .integer(50), third]),
+        ])]))
+        let written = await stack.waitForStored(id, "written")
+        guard case let .array(values) = written, values.count == 8 else { return XCTFail("\(written)") }
+        XCTAssertEqual(Array(values.prefix(3)), [.string("EOFError"), .integer(1), .integer(3)])
+        let size: AyuBridgeValue = .array([.integer(4), .integer(4)])
+        XCTAssertEqual(values[3], .array([
+            .array([.string("BMP"), size, .integer(1), second]), .array([.string("TIFF"), size, .integer(1), second]), .array([.string("GIF"), size, .integer(1), second]),
+        ]))
+        // WebP is written only where the system has an encoder; otherwise the save is refused, never faked.
+        XCTAssertEqual(values[4], .string(AyuBridgeImageCodec.canEncode("WEBP") ? "written" : "UNSUPPORTED_API"))
+        XCTAssertEqual(values[5], .array([.integer(3), .integer(3), .array([
+            .array([.integer(120), first]), .array([.integer(340), second]), .array([.integer(60), third]),
+        ])]))
+        XCTAssertEqual(Array(values.suffix(2)), [third, .integer(2)])
+        guard let document = PDFDocument(url: folder.appendingPathComponent("frames.pdf")) else { return XCTFail("image -> pdf wrote no PDF") }
+        XCTAssertEqual(document.pageCount, 3)
+        XCTAssertEqual(document.page(at: 2)?.bounds(for: .mediaBox).width ?? 0, 4 * 72.0 / 150, accuracy: 0.001)
         await stack.remove(id)
     }
 }

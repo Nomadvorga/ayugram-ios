@@ -538,5 +538,256 @@ class TypingTests(TelegramCase):
         self.assertEqual(len(self.sent()), 4)
 
 
+class WaveformTests(TelegramCase):
+    """``MediaController.getWaveform``: 63 bytes or null from ``telegram.media.waveform``."""
+    operations = tuple(TelegramCase.operations) + ("telegram.media.waveform",)
+
+    def setUp(self):
+        super().setUp()
+        inner = self.host.perform
+
+        def perform(request):
+            if request["operation"] != "telegram.media.waveform":
+                return inner(request)
+            self.host.calls.append((request["operation"], request["arguments"]))
+            return self.host.results.get(request["operation"])
+        self.host.perform = perform
+
+    def test_the_bytes_or_null_as_android(self):
+        import base64
+        from _ayu_javalib import telegram_messenger as messenger
+        import _ayu_operations
+        scope = self.load()
+        wave = bytes(range(63))
+        with bridge.runtime.context(scope):
+            controller = bridge.runtime.jclass("org.telegram.messenger.MediaController")
+            self.assertIs(controller, messenger.MediaController)
+            self.host.results["telegram.media.waveform"] = base64.b64encode(wave).decode()
+            self.assertEqual(controller.getWaveform("/tmp/voice.ogg"), wave)
+            self.assertEqual(self.host.last("telegram.media.waveform"), {"path": "/tmp/voice.ogg"})
+            # The attribute takes it as it takes Android's byte[].
+            audio = R.TL_documentAttributeAudio()
+            audio.voice, audio.waveform = True, controller.getWaveform("/tmp/voice.ogg")
+            audio.flags |= 4
+            from _ayu_javalib import telegram_tl as tl
+            self.assertEqual(tl.from_bridge(audio.to_bridge()).waveform, wave)
+            self.host.results["telegram.media.waveform"] = None
+            self.assertIsNone(controller.getWaveform("/tmp/song.mp3"))
+            with self.assertRaises(TypeError):
+                controller.getWaveform(None)
+            for invalid in (base64.b64encode(bytes(62)).decode(), "not base64!", 5):
+                self.host.results["telegram.media.waveform"] = invalid
+                with self.assertRaises(Exception) as raised:
+                    controller.getWaveform("/tmp/voice.ogg")
+                self.assertIn("invalid waveform", str(raised.exception))
+        self.assertEqual(_ayu_operations.METHODS["getWaveform"], (("telegram.media.waveform",),))
+
+
+class ProgressBulletinTests(TelegramCase):
+    """``Bulletin.make`` with a ``Bulletin$LottieLayout``: a named ``ui.present`` bulletin, retitled and hidden by name."""
+    BULLETIN = "org.telegram.ui.Components.Bulletin"
+
+    def setUp(self):
+        super().setUp()
+        self.host.capabilities["classes"].append(self.BULLETIN)
+        self.host.capabilities.setdefault("members", {"version": 1, "classes": {}})["classes"][self.BULLETIN] = {
+            "constructor": False, "fields": [], "writable_fields": [], "methods": ["isShowing", "setDuration", "show"],
+            "results": {}, "static_fields": [], "static_methods": []}
+        self.host.results["telegram.screen"] = {"kind": "chat", "account": 0, "dialog_id": 42}
+        self.scope = self.load()
+        self.refuse = None
+        inner = self.host.perform
+
+        def perform(request):
+            if request["operation"] != "ui.present":
+                return inner(request)
+            if self.refuse:
+                raise bridge.BridgeError(self.refuse, "synthetic")
+            return None
+        self.host.perform = perform
+
+    def presented(self):
+        return [item["arguments"]["config"] for item in self.host.requests if item["operation"] == "ui.present"]
+
+    def build(self, ran):
+        jclass = bridge.runtime.jclass
+        fragment = client.get_last_fragment()
+        self.assertIsNone(fragment.getResourceProvider())
+        layout = jclass(self.BULLETIN + "$LottieLayout")(fragment.getParentActivity(), None)
+        layout.textView.setText("Voicing")
+        layout.imageView.setVisibility(4)
+        spinner = jclass("org.telegram.ui.Components.RadialProgressView")(None, None)
+        spinner.setSize(22)
+        spinner.setStrokeWidth(2.5)
+        spinner.setProgressColor(layout.textView.getCurrentTextColor())
+        layout.addView(spinner, object())
+
+        class Run:
+            def run(self):
+                ran.append("undo")
+        button = jclass(self.BULLETIN + "$UndoButton")(None, True, None)
+        self.assertIs(button.setText("Cancel").setUndoAction(Run()), button)
+        layout.setButton(button)
+        return fragment, layout
+
+    def test_show_retitle_and_hide_go_by_the_bulletins_name(self):
+        ran = []
+        with bridge.runtime.context(self.scope):
+            fragment, layout = self.build(ran)
+            host_class = bridge.runtime.jclass(self.BULLETIN)
+            self.assertEqual((host_class.DURATION_SHORT, host_class.DURATION_LONG, host_class.DURATION_PROLONG), (1500, 2750, 5000))
+            self.assertIs(host_class.LottieLayout, type(layout))
+            bulletin = host_class.make(fragment, layout, 3600 * 1000)
+            self.assertIs(bulletin.getLayout(), layout)
+            # Nothing reaches the host before show(): a hide or a new text of a bulletin never shown is local.
+            bulletin.hide()
+            layout.textView.setText("Voicing…")
+            self.assertEqual(self.presented(), [])
+            self.assertIs(bulletin.show(), bulletin)
+            shown = self.presented()[0]
+            name, callback = shown["id"], shown["button"]["on_click"]
+            self.assertEqual({key: value for key, value in shown.items() if key not in ("fragment", "button")},
+                             {"style": "simple", "text": "Voicing…", "id": name, "duration_ms": 3_600_000, "progress": True})
+            self.assertEqual((shown["button"]["text"], shown["fragment"]["$handle"]), ("Cancel", "fragment"))
+            layout.textView.setText("Step 2")
+            # Still up: Android's show() of a showing bulletin does nothing, and the button keeps its callback.
+            self.refuse = "invalid_state"
+            self.assertIs(bulletin.show(), bulletin)
+            self.refuse = None
+        self.fire(self.scope, callback)
+        self.assertEqual(ran, ["undo"])
+        with bridge.runtime.context(self.scope):
+            bulletin.hide()
+            self.refuse = "screen_unavailable"
+            with self.assertRaises(bridge.BridgeError):
+                bulletin.show()
+        self.assertEqual(self.presented()[1], {"id": name, "text": "Step 2"})
+        self.assertEqual(self.presented()[3], {"id": name, "hide": True})
+        self.assertEqual(len(self.presented()), 5)
+
+    def test_what_the_host_cannot_draw_is_refused(self):
+        with bridge.runtime.context(self.scope):
+            fragment, layout = self.build([])
+            jclass = bridge.runtime.jclass
+            make = jclass(self.BULLETIN).make
+            for call in (lambda: jclass(self.BULLETIN + "$UndoButton")(None, False, None), lambda: layout.addView(object()),
+                         lambda: layout.setButton(object()), lambda: make(fragment, object(), 1500),
+                         lambda: make(object(), layout, 1500), lambda: make(fragment, layout, 3_600_001),
+                         lambda: make(fragment, layout, 0), lambda: make(fragment, layout)):
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    call()
+            with self.assertRaises(TypeError):
+                make(fragment, layout, 1.5)
+            empty = jclass(self.BULLETIN + "$LottieLayout")(None, None)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                make(fragment, empty, 1500).show()
+            # Without a spinner and an icon the bulletin is its text and nothing else.
+            empty.textView.setText("Done")
+            make(None, empty, 1500).setDuration(2750).show()
+        last = self.presented()[-1]
+        self.assertEqual({key: value for key, value in last.items() if key != "id"},
+                         {"style": "simple", "text": "Done", "duration_ms": 2750})
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+import test_intents_launch as _intents
+
+
+class PublicFileTests(_intents.IntentCase):
+    """``MediaScannerConnection.scanFile``: one ``intents.launch`` ``publish`` per path ("Public files")."""
+
+    def test_each_path_is_one_publish_launch_and_the_listener_gets_a_uri_or_none(self):
+        import _ayu_operations
+        scope = self.load(imports=_intents.IMPORTS)
+        seen = []
+
+        class Done:
+            def onScanCompleted(self, path, uri):
+                seen.append((path, None if uri is None else uri.toString()))
+
+        with bridge.runtime.context(scope):
+            scanner = bridge.runtime.jclass("android.media.MediaScannerConnection")
+            context = self.context()
+            image = os.path.join(context.getFilesDir().getPath(), "wallpaper_77.jpg")
+            with open(image, "wb") as stream:
+                stream.write(b"\xff\xd8\xff\xe0" + bytes(2048))
+            # The call of download_chat_wallpaper.
+            scanner.scanFile(context, [image], None, None)
+            callbacks = len(scope.callbacks)
+            scanner.scanFile(context, [image, image], ["image/JPEG", None], Done())
+            self.assertEqual(len(scope.callbacks), callbacks + 2)
+            with self.assertRaises(Exception):
+                scanner.scanFile(context, None, None, None)
+            with self.assertRaises(TypeError):
+                scanner.scanFile(context, [5], None, None)
+        reference = {"$handle": "context", "$class": _intents.CONTEXT}
+        real = os.path.realpath(image)
+        plain, typed, untyped = self.launches
+        self.assertEqual(plain, {"kind": "publish", "context": reference, "path": real})
+        self.assertEqual({key: value for key, value in typed.items() if key != "callback"},
+                         {"kind": "publish", "context": reference, "path": real, "mime_type": "image/jpeg"})
+        self.assertEqual(set(untyped), {"kind", "context", "path", "callback"})
+        self.answer(scope, "ph://ASSET-1", launch=1)
+        self.answer(scope, None, launch=2)
+        self.assertEqual(seen, [(image, "ph://ASSET-1"), (image, None)])
+        self.assertEqual(_ayu_operations.METHODS["scanFile"], (("intents.launch",),))
+
+
+class StagedDownloadTests(_intents.IntentCase):
+    """``MediaStore.Downloads``: a staged file, published when its stream is closed and it is not pending."""
+
+    def setUp(self):
+        super().setUp()
+        self.declare("org.telegram.messenger.ApplicationLoader", {"applicationContext": {"$handle": "context", "$class": _intents.CONTEXT}},
+                     _intents.entry(static_fields=["applicationContext"], results={"applicationContext": _intents.CONTEXT}))
+
+    def test_the_flow_of_convert_anything_publishes_once_after_pending_is_cleared(self):
+        scope = self.load(imports=_intents.IMPORTS)
+        with bridge.runtime.context(scope):
+            jclass = bridge.runtime.jclass
+            values = jclass("android.content.ContentValues")()
+            columns, downloads = jclass("android.provider.MediaStore$MediaColumns"), jclass("android.provider.MediaStore$Downloads")
+            values.put(columns.DISPLAY_NAME, "report_ab12cd.pdf")
+            values.put(columns.MIME_TYPE, "application/pdf")
+            values.put(columns.RELATIVE_PATH, "Download/Convert Anything")
+            values.put(columns.IS_PENDING, 1)
+            resolver = self.context().getContentResolver()
+            uri = resolver.insert(downloads.EXTERNAL_CONTENT_URI, values)
+            self.assertRegex(uri.toString(), r"^content://media/external/downloads/\d+$")
+            stream = resolver.openOutputStream(uri)
+            stream.write(b"%PDF-1.4 synthetic")
+            stream.flush()
+            stream.close()
+            self.assertEqual(self.launches, [])
+            values.clear()
+            values.put(columns.IS_PENDING, 0)
+            self.assertEqual(resolver.update(uri, values, None, None), 1)
+            self.assertEqual(resolver.update(uri, values, None, None), 1)
+            self.assertEqual(resolver.getType(uri), "application/pdf")
+            # The same name again gets Android's numbered name; without IS_PENDING closing the stream publishes.
+            values.clear()
+            values.put(columns.DISPLAY_NAME, "report_ab12cd.pdf")
+            second = resolver.insert(downloads.EXTERNAL_CONTENT_URI, values)
+            with resolver.openOutputStream(second) as stream:
+                stream.write(b"again")
+            # An empty row that is deleted is never published, and its file goes.
+            third = resolver.insert(downloads.EXTERNAL_CONTENT_URI, values)
+            self.assertEqual(resolver.delete(third, None, None), 1)
+            self.assertEqual(resolver.delete(third, None, None), 0)
+            values.put(columns.RELATIVE_PATH, "Pictures/x")
+            with self.assertRaises(Exception) as refused:
+                resolver.insert(downloads.EXTERNAL_CONTENT_URI, values)
+            self.assertIn("allowed directories are [Download]", str(refused.exception))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                resolver.insert(bridge.runtime.jclass("android.net.Uri").parse("content://media/external/images/media"), values)
+        self.assertEqual([launch["kind"] for launch in self.launches], ["publish", "publish"])
+        first, again = self.launches
+        self.assertTrue(first["path"].endswith("/Download/Convert Anything/report_ab12cd.pdf"))
+        self.assertEqual(first["mime_type"], "application/pdf")
+        with open(first["path"], "rb") as stream:
+            self.assertEqual(stream.read(), b"%PDF-1.4 synthetic")
+        self.assertTrue(again["path"].endswith("/Download/report_ab12cd.pdf") or again["path"].endswith("/Download/report_ab12cd (1).pdf"))
+        self.assertNotIn("mime_type", again)

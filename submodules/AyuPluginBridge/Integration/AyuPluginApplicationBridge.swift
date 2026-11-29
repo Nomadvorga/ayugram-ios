@@ -1137,6 +1137,8 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         var cancelable = true
         var canCancel = true
         var cancel: AyuBridgeNativeCallback? = nil
+        /// A bulletin with a spinner in the icon's place.
+        var spinner = false
     }
 
     /// The most rows `AlertDialog.Builder.setItems` shows (`MAX_ITEMS` in `Python/ui/alert.py`). Android has no
@@ -1147,7 +1149,56 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     /// were about 4,500 characters. The bound stays well inside one dispatch request and is the clipboard's.
     static let maximumAlertMessageBytes = 65_536
 
+    /// The longest a bulletin the plugin named (`id`) stays: Android's `Bulletin.make` takes any duration, and a
+    /// progress bulletin is shown "until hidden". One hour; the screen, an unload or the plugin's next bulletin end it sooner.
+    static let maximumNamedBulletinMilliseconds: Int64 = 3_600_000
+    private static let bulletinTextTag = 0x41595554
+
+    /// The two forms on a bulletin the plugin named when it showed it: `{id, hide: true}` removes it, `{id, text}`
+    /// replaces its text in place (the timer keeps running). Both do nothing once the bulletin is gone, as Android's
+    /// `Bulletin.hide()` and a `setText` on a layout that is no longer shown; neither needs a visible screen.
+    private func bulletinChange(_ arguments: [String: AyuBridgeValue], context: AyuBridgeAdapterContext) throws -> AyuBridgeProviderResult? {
+        guard arguments["kind"]?.string == "bulletin", let config = arguments["config"]?.object, let identifier = config["id"] else { return nil }
+        let keys = Set(config.keys)
+        guard keys == ["id", "hide"] || keys == ["id", "text"] else { return nil }
+        guard let token = identifier.string, UUID(uuidString: token) != nil else { throw Self.invalid() }
+        let owner = context.pluginID
+        if keys.contains("hide") {
+            guard config["hide"] == .bool(true) else { throw Self.invalid() }
+            return AyuBridgeProviderResult(.value(.null), rollback: {}, commit: { _ in
+                // After the `present` of an accepted `show`, which is queued on main as well.
+                DispatchQueue.main.async {
+                    guard self.isBulletin(token, owner: owner) else { return }
+                    self.cancelReservation(token); self.removePresentation(token)
+                }
+            })
+        }
+        guard let text = try Self.optionalText(config["text"], limit: 4096), !text.isEmpty else { throw Self.invalid() }
+        return AyuBridgeProviderResult(.value(.null), rollback: {}, commit: { _ in
+            DispatchQueue.main.async {
+                guard self.isBulletin(token, owner: owner), let label = self.bulletins[token]?.viewWithTag(Self.bulletinTextTag) as? UILabel else { return }
+                if let current = label.attributedText, current.length > 0, let attachment = current.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment {
+                    let value = NSMutableAttributedString(attachment: attachment)
+                    value.append(NSAttributedString(string: "  " + text))
+                    label.attributedText = value
+                } else {
+                    label.text = text
+                }
+                label.accessibilityLabel = text
+            }
+        })
+    }
+
+    /// Whether the token is a bulletin reservation of this plugin's current generation (never a dialog's).
+    private func isBulletin(_ token: String, owner: String) -> Bool {
+        self.lock.lock(); defer { self.lock.unlock() }
+        guard let reservation = self.reservations[token], reservation.owner == owner, reservation.bulletin,
+              self.ownerGenerations[owner] == reservation.generation else { return false }
+        return true
+    }
+
     private func preparePresentation(_ arguments: [String: AyuBridgeValue], context: AyuBridgeAdapterContext, expectedScreen: UUID? = nil, token suppliedToken: String? = nil) throws -> AyuBridgeProviderResult {
+        if suppliedToken == nil, let change = try self.bulletinChange(arguments, context: context) { return change }
         guard Set(arguments.keys) == ["kind", "config"], let kind = arguments["kind"]?.string,
                let config = arguments["config"]?.object, let screen = self.currentScreen() else { throw AyuBridgeFailure("screen_unavailable", "No explicit visible presentation context") }
         guard expectedScreen == nil || expectedScreen == screen.identity else { throw AyuBridgeFailure("screen_unavailable", "Original feedback screen expired") }
@@ -1166,6 +1217,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         var durationMilliseconds: Int64 = 3000
         var bulletinButton: AlertAction?
         var bulletinIcon: AyuPluginIcon?
+        var bulletinToken: String?, bulletinSpinner = false
         var progress: String?, progressValue: Int64 = 0, alertCancelable = true, canCancel = true
         var cancelSink: AyuBridgeNativeCallback?
         if kind == "alert" {
@@ -1216,12 +1268,23 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 guard !actions.isEmpty, title != nil || text != nil || config["items"] != nil else { throw Self.invalid() }
             }
         } else if kind == "bulletin" {
-            guard Set(config.keys).isSubset(of: ["style", "text", "fragment", "duration_ms", "button", "icon"]), let supplied = config["style"]?.string, ["simple", "success", "error"].contains(supplied),
+            guard Set(config.keys).isSubset(of: ["style", "text", "fragment", "duration_ms", "button", "icon", "id", "progress"]), let supplied = config["style"]?.string, ["simple", "success", "error"].contains(supplied),
                    let value = try Self.optionalText(config["text"], limit: 4096), !value.isEmpty else { throw Self.invalid() }
+            // A bulletin the plugin names can be hidden and retitled later (`bulletinChange`); the name is its token.
+            if let identifier = config["id"] {
+                guard suppliedToken == nil, let name = identifier.string, UUID(uuidString: name) != nil else { throw Self.invalid() }
+                guard !self.isCurrent(name, owner: context.pluginID) else { throw AyuBridgeFailure("invalid_state", "The bulletin is already pending or visible") }
+                bulletinToken = name
+            }
+            // Android's `RadialProgressView` in the icon's place: a spinner instead of an icon.
+            if let spinner = config["progress"] {
+                guard spinner == .bool(true), config["icon"] == nil else { throw Self.invalid() }
+                bulletinSpinner = true
+            }
             // A resource id the host has no icon for is refused, not shown blank.
             if let icon = config["icon"] { bulletinIcon = try AyuPluginResources.icon(resource: icon) }
             if let duration = config["duration_ms"] {
-                guard let milliseconds = duration.integer, (1...10_000).contains(milliseconds) else { throw Self.invalid() }
+                guard let milliseconds = duration.integer, (1...(bulletinToken == nil ? 10_000 : Self.maximumNamedBulletinMilliseconds)).contains(milliseconds) else { throw Self.invalid() }
                 durationMilliseconds = milliseconds
             }
             if let button = config["button"] {
@@ -1236,10 +1299,10 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             }
             title = nil; text = value; style = supplied
         } else { throw AyuBridgeFailure.unsupported("presentation kind") }
-        let token = suppliedToken ?? UUID().uuidString
+        let token = suppliedToken ?? bulletinToken ?? UUID().uuidString
         let generation = try self.reserve(token, owner: context.pluginID, bulletin: kind == "bulletin")
         let presentation = Presentation(token: token, owner: context.pluginID, generation: generation, screen: screen, kind: kind, title: title, text: text, style: style, actions: actions, durationMilliseconds: durationMilliseconds, button: bulletinButton, icon: bulletinIcon,
-                                        progress: progress, progressValue: progressValue, cancelable: alertCancelable, canCancel: canCancel, cancel: cancelSink)
+                                        progress: progress, progressValue: progressValue, cancelable: alertCancelable, canCancel: canCancel, cancel: cancelSink, spinner: bulletinSpinner)
         let result: AyuBridgeAdapterResult = kind == "alert" ? .instance(className: Self.dialog, state: ["token": .string(token)]) : .value(.null)
         return AyuBridgeProviderResult(result, rollback: { self.cancelReservation(token) }, commit: { reference in
             DispatchQueue.main.async { self.present(presentation, reference: reference) }
@@ -1601,7 +1664,8 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             let label = UILabel()
             label.text = presentation.text; label.numberOfLines = 0
             label.textColor = .white; label.font = .preferredFont(forTextStyle: .subheadline)
-            label.textAlignment = .center; label.isAccessibilityElement = true
+            label.textAlignment = presentation.spinner ? .natural : .center; label.isAccessibilityElement = true
+            label.tag = Self.bulletinTextTag
             if let image = presentation.icon?.image(color: .white) {
                 let attachment = NSTextAttachment()
                 attachment.image = image
@@ -1617,6 +1681,17 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             let surface: UIView = self.feedbackSurface() ?? presenter.view
             container.addSubview(label); Self.attach(bulletin: container, to: surface)
             label.translatesAutoresizingMaskIntoConstraints = false
+            if presentation.spinner {
+                let indicator = UIActivityIndicatorView(style: .medium)
+                indicator.color = .white
+                indicator.startAnimating()
+                container.addSubview(indicator)
+                indicator.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    indicator.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+                    indicator.centerYAnchor.constraint(equalTo: label.centerYAnchor)
+                ])
+            }
             let button: UIButton?
             if let action = presentation.button {
                 let control = UIButton(type: .system)
@@ -1639,7 +1714,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 button = control
             } else { button = nil }
             NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12), label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+                label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: presentation.spinner ? 46 : 12), label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
                 label.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
                 label.bottomAnchor.constraint(equalTo: button?.topAnchor ?? container.bottomAnchor, constant: -12)
             ])

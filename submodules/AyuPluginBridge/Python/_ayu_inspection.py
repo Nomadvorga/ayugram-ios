@@ -1072,25 +1072,70 @@ def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
             counts["missing_accesses"] += 1
             missing.setdefault((tables.label(base[1]), name, use), node.lineno)
 
+    def loop_names():
+        """Calls whose first argument is the variable of an enclosing ``for name in ("a", "b")``: the literals.
+
+        Only a loop over a literal list or tuple of strings whose variable nothing else in its body binds;
+        calls inside a nested function, lambda or class are left out (a parameter may shadow the name).
+        """
+        found = {}
+        for loop in nodes:
+            if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
+                    and isinstance(loop.iter, (ast.List, ast.Tuple)) and loop.iter.elts
+                    and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in loop.iter.elts)):
+                continue
+            calls, pending, rebound = [], list(loop.body), False
+            while pending and not rebound:
+                item = pending.pop()
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                    # The body may still rebind the name through ``nonlocal``/``global``: give the loop up.
+                    rebound = any(isinstance(inner, (ast.Nonlocal, ast.Global)) and loop.target.id in inner.names
+                                  for inner in ast.walk(item))
+                    continue
+                if isinstance(item, ast.Name) and item.id == loop.target.id and not isinstance(item.ctx, ast.Load):
+                    rebound = True
+                elif isinstance(item, ast.Call) and item.args and isinstance(item.args[0], ast.Name) \
+                        and item.args[0].id == loop.target.id:
+                    calls.append(item)
+                pending.extend(ast.iter_child_nodes(item))
+            if not rebound:
+                for call in calls:
+                    found[id(call)] = tuple(item.value for item in loop.iter.elts)
+        return found
+
+    looped = loop_names()
+
     def reflected(node):
-        """``Class.getDeclaredField("name")`` and its siblings on a class that is certain: the named member."""
+        """``Class.getDeclaredField("name")`` and its siblings on a class that is certain: the named member.
+
+        The name is a string literal, or the variable of a loop over string literals: every one of them is
+        looked up, and the ones the class lacks are reported unless the lookup is probed for, or the loop
+        finds at least one of them inside a ``try`` that absorbs the others (candidate names tried in turn).
+        """
         base, lookup = typeof(node.func.value), node.func.attr
         if (base is None or base[0] not in ("class", "instance")
                 or not tables.access(base[1], lookup, base[0] == "class")[0]):
             return  # an unknown receiver or a missing lookup: the attribute itself is counted or reported
         name = node.args[0] if node.args else None
-        literal = isinstance(name, ast.Constant) and isinstance(name.value, str)
-        found = tables.reflected(base[1], lookup, name.value) if literal else None
-        if found:
-            counts["verified"] += 1
-        elif found is None:
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            names = (name.value,)
+        else:
+            names = looped.get(id(node), ())
+        results = [tables.reflected(base[1], lookup, item) for item in names]
+        if not results or any(result is None for result in results):
             # The class is known but not which member is looked up: the curated net stays.
             unknown(lookup)
-        elif id(node) in guarded_nodes:
+        elif all(results):
+            counts["verified"] += 1
+        elif id(node) in guarded_nodes or len(names) > 1 and any(results) and id(node) in absorbed:
+            # Probed for, or one of several candidate names tried in turn inside a handler that absorbs the
+            # failed lookups (Android raises ``NoSuchFieldException`` for the others as well) while one is found.
             counts["guarded"] += 1
         else:
             counts["missing_accesses"] += 1
-            missing.setdefault((tables.label(tables.reflects(base[1])), name.value, "read"), node.lineno)
+            for item, result in zip(names, results):
+                if not result:
+                    missing.setdefault((tables.label(tables.reflects(base[1])), item, "read"), node.lineno)
 
     for node in nodes:
         if isinstance(node, ast.Attribute):

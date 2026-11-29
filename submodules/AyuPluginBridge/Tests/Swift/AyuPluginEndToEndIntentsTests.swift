@@ -326,7 +326,7 @@ final class AyuPluginEndToEndIntentsTests: XCTestCase {
                 intent.setType("application/json")
                 activity.startActivityForResult(intent, 7)
                 # Preflight resolves this receiver; the result class of get_last_fragment() is unknown to it.
-                ApplicationLoader.applicationContext.getContentResolver().delete(None, None, None)
+                ApplicationLoader.applicationContext.getContentResolver().call(None, None, None, None)
 
             def done(self, param):
                 pass
@@ -334,6 +334,6 @@ final class AyuPluginEndToEndIntentsTests: XCTestCase {
         // The mapped target is served; the unmapped one, the Android-only action and the provider write are named.
         XCTAssertEqual(Set(preview.plugin.blockers), ["OPERATION: hooks.java_method (hook_all_methods())",
                                                       "OPERATION: intents.android_only (Intent android.intent.action.CREATE_DOCUMENT)",
-                                                      "MEMBER: android.content.ContentResolver.delete"])
+                                                      "MEMBER: android.content.ContentResolver.call"])
     }
 }

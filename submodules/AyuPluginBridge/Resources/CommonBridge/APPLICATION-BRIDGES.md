@@ -263,9 +263,11 @@ a plugin works.
   span records deterministically. Value-only style spans are limited to
   `StyleSpan`, `UnderlineSpan`, `StrikethroughSpan`, `TypefaceSpan`,
   `ForegroundColorSpan` and `BackgroundColorSpan`, with only their explicitly
-  modeled span-base checks. `setText` on a `TextView` or `Button` draws these
-  spans in the label; `setHint` and every other text use flatten owned Java
-  String/Spannable values to plain text. Telegram-specific spans, Android
+  modeled span-base checks. The Python SDK serves the Android text containers
+  and spans itself and sends a spanned text once, in `setText` of a `TextView`,
+  `Button` or `EditText`, as `{"$text", "spans"}` (1 MiB of text, 65,536 spans);
+  the host adapters remain for direct `java.new` callers, whose spans a label
+  draws too. `setHint` and every other text use take plain text. Telegram-specific spans, Android
   layout/measurement and graphics are unsupported. Typed object arrays and casts
   check exact ownership and the bounded `View`/`ViewGroup`, `CharSequence`/`Spanned`
   and style-span relationships; arbitrary object arrays and Java covariance remain

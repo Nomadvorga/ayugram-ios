@@ -565,14 +565,14 @@ class PreflightTests(IntentCase):
                 "        context.startActivity(Intent.createChooser(intent, 'Share'))\n"
                 "        context.startActivityForResult(intent, 1)\n"
                 "        context.getContentResolver().openInputStream(None)\n"
-                "        context.getContentResolver().delete(None, None, None)\n"
+                "        context.getContentResolver().call(None, None, None, None)\n"
                 "        context.getPackageManager().getPackageInfo('a', 0).versionName\n"
                 "        context.getPackageManager().getInstalledPackages(0)\n"
                 "        intent.getSelector()\n")
         self.declare("org.telegram.messenger.ApplicationLoader", {"applicationContext": {"$handle": "context", "$class": CONTEXT}},
                      entry(static_fields=["applicationContext"], results={"applicationContext": CONTEXT}))
         self.assertEqual(self.blockers(IMPORTS + "from org.telegram.messenger import ApplicationLoader\n", body), [
-            ("MEMBER", "android.content.ContentResolver.delete"), ("MEMBER", "android.content.Intent.getSelector"),
+            ("MEMBER", "android.content.ContentResolver.call"), ("MEMBER", "android.content.Intent.getSelector"),
             ("MEMBER", "android.content.pm.PackageManager.getInstalledPackages")])
 
 

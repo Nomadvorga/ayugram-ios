@@ -35,6 +35,7 @@ enum AyuBridgeViewMembers {
         "setAlignmentMode": [gridLayout], "getAlignmentMode": [gridLayout],
         "setIndeterminate": [progressBar], "isIndeterminate": [progressBar],
         "setIndeterminateTintList": [progressBar], "setProgressBackgroundTintList": [progressBar],
+        "setProgressDrawable": [progressBar], "setHeight": [textView, button, editText, boldCursorEditText],
         "setAllCaps": [textView, button], "isAllCaps": [textView, button],
         "requestDisallowInterceptTouchEvent": ["android.widget.FrameLayout", linearLayout, "android.widget.ScrollView", "android.widget.HorizontalScrollView", gridLayout],
     ]
@@ -165,6 +166,15 @@ enum AyuBridgeViewMembers {
             // A ProgressBar of the default (circular) style is indeterminate only: Android ignores the call.
             guard fields["progress_mode"] == .string("horizontal") else { return Prepared(method: "setIncludeFontPadding", arguments: [], fields: [:]) }
             return Prepared(method: method, arguments: [.bool(indeterminate)], fields: ["m_indeterminate": .bool(indeterminate)])
+        case "setProgressDrawable":
+            guard fields["progress_mode"] == .string("horizontal") else { throw AyuBridgeFailure.unsupported("ProgressBar.setProgressDrawable of a circular bar") }
+            return Prepared(method: method, arguments: [try AyuBridgeLayerDrawables.progressLayers(args[0], resolve: resolve)])
+        case "setHeight":
+            // Android: the minimum and the maximum height in pixels are both the value.
+            guard let value = args[0].integer, Int32(exactly: value) != nil else {
+                throw AyuBridgeFailure("invalid_arguments", "Invalid text height")
+            }
+            return Prepared(method: method, arguments: [.integer(min(max(0, value), 100_000))], fields: ["m_min_height": .integer(value)])
         case "setIndeterminateTintList", "setProgressBackgroundTintList":
             return Prepared(method: method, arguments: [try self.tint(args[0], "ProgressBar." + method, resolve: resolve)])
         case "setBackgroundTintList":
@@ -234,6 +244,7 @@ enum AyuBridgeViewMembers {
     /// Runs before the base command switch; true when the command is one of this file's.
     @MainActor static func apply(_ command: AyuBridgeUI.Command, to view: AyuBridgeView) -> Bool {
         let args = command.arguments, members = view.members
+        members.willRestyleField(view, command: command.method)
         switch command.method {
         case "setIncludeFontPadding":
             break
@@ -319,6 +330,11 @@ enum AyuBridgeViewMembers {
                 indicator.color = members.indeterminateTint ?? members.defaultIndicatorColor
             }
             members.layoutIndeterminate(view)
+        case "setProgressDrawable":
+            members.setProgressLayers(args[0].array ?? [], view: view)
+        case "setHeight":
+            let height = CGFloat(args[0].integer ?? 0)
+            members.textMinimumHeight = height; members.textMaximumHeight = height; view.invalidateBridgeLayout()
         case "setProgressBackgroundTintList":
             view.progressBar?.trackTintColor = args[0].integer.map(self.color)
         case "setBackgroundStyle":
@@ -343,6 +359,7 @@ enum AyuBridgeViewMembers {
             members.updateLongPress(view)
         case "setProgress", "setMax":
             if members.indeterminate { view.progressBar?.setProgress(0, animated: false) }
+            members.layoutProgressLayers(view)
         default:
             if self.textCommands.contains(command.method) { members.restyleText(view, after: command.method) }
         }
@@ -359,6 +376,7 @@ enum AyuBridgeViewMembers {
         }
         members.layoutSelectableText(view)
         members.layoutIndeterminate(view)
+        members.layoutProgressLayers(view)
     }
 }
 
@@ -393,6 +411,10 @@ enum AyuBridgeViewMembers {
     var indeterminateTint: UIColor?
     var defaultIndicatorColor: UIColor?
     private var indeterminateBar: CALayer?
+    /// `ProgressBar.setProgressDrawable` (`AyuBridgeLayerDrawables`).
+    var progressLayers: AyuBridgeProgressLayers?
+    /// `TextView.setHeight`: the padded height is at most this.
+    var textMaximumHeight: CGFloat?
 
     // MARK: Text
 
@@ -401,8 +423,10 @@ enum AyuBridgeViewMembers {
     func restyleText(_ view: AyuBridgeView, after command: String = "") {
         if let field = view.textField {
             let size = field.font?.pointSize ?? UIFont.systemFontSize
-            if self.letterSpacing != 0 { field.defaultTextAttributes[.kern] = self.letterSpacing * size }
-            else { field.defaultTextAttributes[.kern] = nil }
+            // Assigning the default attributes restyles the whole text: only when the spacing changes.
+            let kern: CGFloat? = self.letterSpacing != 0 ? self.letterSpacing * size : nil
+            if field.defaultTextAttributes[.kern] as? CGFloat != kern { field.defaultTextAttributes[.kern] = kern }
+            self.restyleField(view, after: command)
         }
         guard let label = view.label else { return }
         var font: UIFont = label.font ?? .systemFont(ofSize: UIFont.labelFontSize)
@@ -451,6 +475,145 @@ enum AyuBridgeViewMembers {
         self.textIsStyled = true
         self.layoutSelectableText(view)
     }
+
+    // MARK: Spans of a field
+
+    /// The field's own font and colour while its text has spans. The spans live in the field's text storage, which
+    /// moves them as the text is edited, as Android's `Editable` does.
+    private(set) var fieldSpanBase: (font: UIFont, color: UIColor)?
+    private var fieldSnapshot: NSAttributedString?
+    private static let fieldStyleCommands: Set<String> = ["setTextColor", "setTextSize", "setTextSizeSP", "setTypefaceStyle"]
+
+    private func fieldRuns(_ view: AyuBridgeView) -> NSAttributedString? {
+        view.textView.map { $0.attributedText } ?? view.textField?.attributedText
+    }
+
+    private func setFieldRuns(_ text: NSAttributedString, _ view: AyuBridgeView) {
+        if let editor = view.textView {
+            let selection = editor.selectedRange
+            editor.attributedText = text
+            editor.selectedRange = NSRange(location: min(selection.location, text.length), length: 0)
+            view.invalidateBridgeLayout()
+        } else {
+            view.textField?.attributedText = text
+        }
+    }
+
+    /// A font or colour command sets the whole text of a field: its runs are kept to be put back.
+    func willRestyleField(_ view: AyuBridgeView, command: String) {
+        guard self.fieldSpanBase != nil, Self.fieldStyleCommands.contains(command) else { return }
+        guard !self.liveSpans.isEmpty, let current = self.fieldRuns(view) else {
+            self.fieldSnapshot = self.fieldRuns(view)
+            return
+        }
+        // The command rebuilds the text from what is under the live spans; they go back over the result.
+        let under = NSMutableAttributedString(attributedString: current)
+        self.liftedSpans = self.liveSpans.lift(from: under)
+        self.fieldSnapshot = under
+    }
+
+    // MARK: Spans of the live Editable (`ui.text_spans`)
+
+    let liveSpans = AyuBridgeFieldSpans()
+    private var liftedSpans: [(id: Int64, range: NSRange)] = []
+
+    private func editFieldRuns(_ view: AyuBridgeView, _ change: (NSMutableAttributedString) throws -> Void) throws {
+        if let editor = view.textView {
+            // In place: the editor keeps its layout, selection and scroll position.
+            editor.textStorage.beginEditing()
+            defer { editor.textStorage.endEditing() }
+            try change(editor.textStorage)
+        } else if let field = view.textField {
+            let runs = NSMutableAttributedString(attributedString: field.attributedText ?? NSAttributedString())
+            try change(runs)
+            field.attributedText = runs
+        }
+    }
+
+    func updateFieldSpans(_ update: AyuBridgeFieldSpanUpdate, _ view: AyuBridgeView) throws {
+        guard let font = view.textView?.font ?? view.textField?.font else { throw AyuBridgeFailure.unsupported(view.className + " spans of an Editable") }
+        if self.fieldSpanBase == nil, !update.set.isEmpty {
+            self.fieldSpanBase = (font, view.textView?.textColor ?? view.textField?.textColor ?? .label)
+        }
+        try self.editFieldRuns(view) { try self.liveSpans.apply(update, to: $0) }
+    }
+
+    /// The length of the field's text and where each live span is now.
+    func fieldSpanRanges(_ view: AyuBridgeView) throws -> AyuBridgeValue {
+        guard let runs = self.fieldRuns(view) else { throw AyuBridgeFailure.unsupported(view.className + " spans of an Editable") }
+        return .object([
+            "length": .integer(Int64(runs.length)),
+            "spans": .array(self.liveSpans.ranges(in: runs).map { .array([.integer($0.id), .integer(Int64($0.range.location)), .integer(Int64(NSMaxRange($0.range)))]) }),
+        ])
+    }
+
+    private func restyleField(_ view: AyuBridgeView, after command: String) {
+        let own: (font: UIFont?, color: UIColor?) = (view.textView?.font ?? view.textField?.font, view.textView?.textColor ?? view.textField?.textColor)
+        if command == "setText" {
+            // A new text is a new Editable: the spans set on the old one are gone with it.
+            self.liveSpans.reset()
+            let font = self.fieldSpanBase?.font ?? own.font ?? .systemFont(ofSize: 14)
+            let color = self.fieldSpanBase?.color ?? own.color ?? .label
+            guard !self.textSpans.isEmpty else {
+                // Plain text again: the field's own font and colour.
+                if self.fieldSpanBase != nil {
+                    self.fieldSpanBase = nil
+                    view.textView?.font = font; view.textView?.textColor = color
+                    view.textField?.font = font; view.textField?.textColor = color
+                }
+                return
+            }
+            let styled = NSMutableAttributedString(string: view.inputText, attributes: [.font: font, .foregroundColor: color])
+            AyuBridgeTextSpans.apply(self.textSpans, to: styled)
+            self.textSpans = []
+            self.fieldSpanBase = (font, color)
+            self.setFieldRuns(styled, view)
+            return
+        }
+        guard let old = self.fieldSpanBase, let snapshot = self.fieldSnapshot else { return }
+        self.fieldSnapshot = nil
+        // The command has set the whole text: what the spans changed goes back over the new font and colour.
+        let font = command == "setTextColor" ? old.font : own.font ?? old.font
+        let color = command == "setTextColor" ? own.color ?? old.color : old.color
+        let styled = NSMutableAttributedString(string: snapshot.string, attributes: [.font: font, .foregroundColor: color])
+        snapshot.enumerateAttributes(in: NSRange(location: 0, length: snapshot.length)) { attributes, range, _ in
+            if let run = attributes[.foregroundColor] as? UIColor, run != old.color { styled.addAttribute(.foregroundColor, value: run, range: range) }
+            for key in [NSAttributedString.Key.backgroundColor, .underlineStyle, .strikethroughStyle] {
+                if let value = attributes[key] { styled.addAttribute(key, value: value, range: range) }
+            }
+            if let run = attributes[.font] as? UIFont, run != old.font {
+                let traits = font.fontDescriptor.symbolicTraits.union(run.fontDescriptor.symbolicTraits.intersection([.traitBold, .traitItalic]))
+                let descriptor = font.fontDescriptor.withSymbolicTraits(traits) ?? font.fontDescriptor
+                let scale = old.font.pointSize > 0 ? run.pointSize / old.font.pointSize : 1
+                styled.addAttribute(.font, value: UIFont(descriptor: descriptor, size: font.pointSize * scale), range: range)
+            }
+        }
+        self.fieldSpanBase = (font, color)
+        self.setFieldRuns(styled, view)
+        if !self.liftedSpans.isEmpty {
+            let lifted = self.liftedSpans
+            self.liftedSpans = []
+            try? self.editFieldRuns(view) { self.liveSpans.put(lifted, on: $0) }
+        }
+    }
+
+    /// What is typed next to a span takes the field's own font and colour: the spans a `setText` brings do not grow.
+    func prepareTyping(_ view: AyuBridgeView) {
+        guard let base = self.fieldSpanBase else { return }
+        let attributes: [NSAttributedString.Key: Any] = [.font: base.font, .foregroundColor: base.color]
+        view.textView?.typingAttributes = attributes
+        if view.textView == nil { view.textField?.typingAttributes = attributes }
+    }
+
+    /// The runs of a spanned field after `range` of its text is replaced by `text`, for an edit the program makes.
+    func fieldRuns(_ view: AyuBridgeView, replacing range: NSRange, with text: String) -> NSAttributedString? {
+        guard let base = self.fieldSpanBase, let current = self.fieldRuns(view), NSMaxRange(range) <= current.length else { return nil }
+        let runs = NSMutableAttributedString(attributedString: current)
+        runs.replaceCharacters(in: range, with: NSAttributedString(string: text, attributes: [.font: base.font, .foregroundColor: base.color]))
+        return runs
+    }
+
+    func putFieldRuns(_ runs: NSAttributedString, _ view: AyuBridgeView) { self.setFieldRuns(runs, view) }
 
     /// A selectable TextView shows its text in a non-editable text view laid over the label,
     /// which keeps measuring; UILabel itself cannot select a range.

@@ -272,7 +272,7 @@ enum AyuBridgeDrawables {
 
 extension AyuBridgeJavaRuntime {
     /// Adapters of classes this file family adds to the standard registry.
-    static var memberAdapters: [AyuBridgeClassAdapter] { [gradientOrientation, shapeDrawable, rippleDrawable, stateListDrawable] }
+    static var memberAdapters: [AyuBridgeClassAdapter] { [gradientOrientation, shapeDrawable, rippleDrawable, stateListDrawable] + layerDrawableAdapters }
 
     static var stateListDrawable: AyuBridgeClassAdapter {
         AyuBridgeClassAdapter(name: "android.graphics.drawable.StateListDrawable",

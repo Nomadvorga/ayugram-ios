@@ -110,7 +110,7 @@ final class AyuMultilineEditTextTests: XCTestCase {
         XCTAssertEqual(delivered.map(\.id), ["before", "changed", "after"])
         XCTAssertEqual(delivered.last?.arguments.first, .string("a\nb\nc\nd"))
         ayuExpect(try await session.invoke(try await session.invoke(field, "getText"), "toString"), .string("a\nb\nc\nd"))
-        XCTAssertFalse(view.textView(editor, shouldChangeTextIn: NSRange(location: 0, length: 0), replacementText: String(repeating: "x", count: 70_000)))
+        XCTAssertFalse(view.textView(editor, shouldChangeTextIn: NSRange(location: 0, length: 0), replacementText: String(repeating: "x", count: AyuBridgeTextSpans.textByteLimit)))
     }
 
     func testATransparentBackgroundTintIsTheOnlyOneWithoutTheDefaultUnderline() async throws {

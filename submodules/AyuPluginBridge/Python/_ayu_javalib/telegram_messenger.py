@@ -259,6 +259,17 @@ class BotInlineKeyboard(_l.Object):
         return False
 
 
+class DownloadController(_l.Object):
+    """``DownloadController``: a name for hook targets only (``_ayu_xposed``); the app's downloads are not modelled."""
+
+    def __init__(self, *args):
+        raise _l.unsupported("DownloadController is made by the app")
+
+    @staticmethod
+    def __ayu_constructs__(arguments):
+        return False
+
+
 @_local_arguments
 class DialogObject(_Java):
     @staticmethod
@@ -2576,10 +2587,33 @@ class MessagesStorage(_Java):
 class MediaController(_Java):
     """``MediaController``: the audio player's current message and transport controls."""
     __ayu_requires__ = ("telegram.player",)
+    # Android's ``private MessageObject playingMessageObject``: what ``getPlayingMessageObject()`` returns.
+    __ayu_private_fields__ = {"playingMessageObject": lambda self: self.getPlayingMessageObject()}
 
     @staticmethod
     def getInstance():
         return MediaController()
+
+    @staticmethod
+    def getWaveform(path):
+        """``getWaveform(String path)`` -> the 63 waveform bytes of an Ogg Opus file, or null.
+
+        Android's native decoder: 100 peaks at 5 bits each. Null for a file it cannot open (another format,
+        an unreadable or absent path); the host also answers null for audio longer than 30 minutes.
+        """
+        import base64
+        if not isinstance(path, str):
+            raise TypeError("getWaveform takes a String path")
+        value = _call("telegram.media.waveform", {"path": path})
+        if value is None:
+            return None
+        try:
+            data = base64.b64decode(value, validate=True) if isinstance(value, str) else None
+        except ValueError:
+            data = None
+        if data is None or len(data) != 63:
+            raise _runtime_error("Host returned an invalid waveform")
+        return data
 
     def _player(self, action, **arguments):
         arguments["action"] = action
@@ -3049,6 +3083,7 @@ CLASSES = {
     PACKAGE + "R": R,
     PACKAGE + "DialogObject": DialogObject,
     PACKAGE + "BotInlineKeyboard": BotInlineKeyboard,
+    PACKAGE + "DownloadController": DownloadController,
     PACKAGE + "BotInlineKeyboard$BackgroundColor": BotInlineKeyboard.BackgroundColor,
     PACKAGE + "BotInlineKeyboard$ButtonBot": BotInlineKeyboard.ButtonBot,
     PACKAGE + "UserObject": UserObject,

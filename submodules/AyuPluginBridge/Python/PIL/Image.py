@@ -3,10 +3,15 @@
 Modes are ``L``, ``LA``, ``RGB`` and ``RGBA`` (eight bits per band, straight alpha). Palette
 (``P``), bilevel (``1``), CMYK, HSV and wider modes are not provided: asking for one raises
 ``UnsupportedAPI``. Files are read through the host's decoders (JPEG, PNG, GIF, WebP, BMP,
-TIFF; the first frame only) and written as PNG or JPEG.
+TIFF; a multi-frame file one frame at a time through ``seek``, with ``n_frames``, ``tell`` and the
+frame's ``info["duration"]``) and written as PNG, JPEG, BMP, TIFF or GIF (one frame, or an
+animation with ``save_all``/``append_images``/``duration``/``loop``), as WebP where the system
+has an encoder, or as a PDF of JPEG pages (``L`` and ``RGB``, ``save_all``/``append_images``/
+``resolution``), as Pillow writes those modes.
 """
 from __future__ import annotations
 
+from builtins import open as builtins_open
 import enum
 import math
 import os
@@ -67,7 +72,7 @@ _EXTENSIONS = {".png": "PNG", ".apng": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", "
                ".webp": "WEBP", ".gif": "GIF", ".bmp": "BMP", ".tif": "TIFF", ".tiff": "TIFF", ".ico": "ICO",
                ".pdf": "PDF", ".tga": "TGA", ".ppm": "PPM", ".icns": "ICNS"}
 _FORMATS = frozenset(_EXTENSIONS.values()) | {"MPO", "JPEG2000", "EPS", "DDS", "PCX", "SGI"}
-_WRITABLE = ("PNG", "JPEG", "WEBP")
+_WRITABLE = ("PNG", "JPEG", "WEBP", "BMP", "GIF", "TIFF")
 # Save parameters that change only the size or layout of the file, not its pixels.
 _HINTS = frozenset({"optimize", "progressive", "progression", "compress_level", "subsampling", "method", "bitmap_format"})
 # Save parameters that would change the file's content and are not implemented.
@@ -236,6 +241,9 @@ class Image:
     """An image whose pixels live in the host."""
     format = None
     format_description = None
+    # The file (a path, or its bytes) of an image opened with several frames, and the frame it shows.
+    _source = None
+    _frame = 0
 
     def __init__(self):
         raise TypeError("Use Image.new() or Image.open()")
@@ -376,13 +384,37 @@ class Image:
         return None
 
     def seek(self, frame):
-        if frame != 0:
-            if 0 < frame < self._frames:
-                raise _host.unsupported("a frame other than the first")
+        """Decode another frame of the file in place of the current one; the host holds one frame of the image at a time."""
+        if isinstance(frame, bool) or not isinstance(frame, int):
+            raise TypeError("frame must be an integer")
+        if frame == self._frame:
+            return
+        if not 0 <= frame < self._frames or self._source is None:
             raise EOFError("attempt to seek outside sequence")
+        from ayu_bridge import BridgeError
+        try:
+            handle, info = _ayu_images.decode(self._source, frame)
+        except BridgeError as error:
+            translated = _host.translate(error)
+            if translated is error:
+                raise
+            raise translated from None
+        previous = self._raw
+        self._handle = handle
+        previous.release()
+        self._frame = frame
+        self._timing(info)
 
     def tell(self):
-        return 0
+        return self._frame
+
+    def _timing(self, info):
+        """Pillow's ``info["duration"]`` (of the current frame, milliseconds) and ``info["loop"]``, where the file states them."""
+        for key in ("duration", "loop"):
+            if key in info:
+                self.info[key] = info[key]
+            else:
+                self.info.pop(key, None)
 
     def getbands(self):
         return tuple(self.mode)
@@ -682,6 +714,10 @@ class Image:
         format = format.upper()
         if format not in _FORMATS:
             raise KeyError(format)
+        if format == "PDF":
+            return _save_pdf(self, fp, filename, params)
+        if format == "GIF" and params.get("save_all"):
+            return _save_animation(self, fp, filename, params)
         refused = sorted(key for key, value in params.items() if key in _REFUSED and value not in (None, False))
         if format not in _WRITABLE:
             raise _host.unsupported("saving as " + format)
@@ -713,6 +749,108 @@ class Image:
                 raise
             raise translated from None
         fp.write(data)
+
+
+def _save_animation(image, fp, filename, params):
+    """``save(..., "GIF", save_all=True)``: every frame of the image and of ``append_images``, with
+    ``duration`` (one number or one per frame, milliseconds; a frame's own ``info["duration"]`` when
+    omitted) and ``loop`` (omitted: the file plays once). Equal neighbouring frames are not merged."""
+    known = {"save_all", "append_images", "duration", "loop"} | _HINTS
+    for key in sorted(set(params) - known):
+        if params[key] not in (None, False):
+            raise _host.unsupported("save(" + key + "=...) of an animated GIF")
+    duration, loop = params.get("duration"), params.get("loop")
+    if loop is not None and (isinstance(loop, bool) or not isinstance(loop, int)):
+        raise TypeError("loop must be an integer")
+    frames, durations = [], []
+    try:
+        for sequence in [image] + list(params.get("append_images") or []):
+            if not isinstance(sequence, Image):
+                raise TypeError("append_images must hold images")
+            for index in range(sequence.n_frames):
+                sequence.seek(index)
+                if isinstance(duration, (list, tuple)):
+                    value = duration[len(frames)]
+                elif duration is None:
+                    value = sequence.info.get("duration", 0)
+                else:
+                    value = duration
+                durations.append(int(value))
+                # A multi-frame source shows one frame at a time, so each of its frames is copied for the encoder.
+                frames.append(sequence._handle if sequence.n_frames == 1 else sequence.copy()._handle)
+        if filename is not None:
+            _ayu_images.encode_animation(frames, filename, durations, loop)
+            return
+        path = _ayu_images.temporary(".gif")
+        try:
+            _ayu_images.encode_animation(frames, path, durations, loop)
+            with builtins_open(path, "rb") as stream:
+                fp.write(stream.read())
+        finally:
+            _ayu_images.remove(path)
+    finally:
+        frames.clear()
+
+
+def _save_pdf(image, fp, filename, params):
+    """Pillow's PDF writer for ``L`` and ``RGB`` pages: each page is one JPEG (``DCTDecode``) that fills
+    a page of ``size * 72 / resolution`` points. ``save_all`` adds ``append_images``; every other
+    parameter that changes the file is refused, and so are modes Pillow would write as JPEG 2000."""
+    known = {"save_all", "append_images", "resolution", "quality"} | _HINTS
+    for key in sorted(set(params) - known):
+        if params[key] not in (None, False):
+            raise _host.unsupported("save(" + key + "=...) as PDF")
+    pages = [image]
+    appended = params.get("append_images") or []
+    if params.get("save_all"):
+        pages += list(appended)
+    resolution = params.get("resolution", 72.0)
+    if isinstance(resolution, bool) or not isinstance(resolution, (int, float)) or not resolution > 0:
+        raise ValueError("resolution must be a positive number")
+    quality = params.get("quality", 75)
+    if isinstance(quality, bool) or not isinstance(quality, int):
+        raise _host.unsupported("a quality that is not a number")
+    quality = max(0, min(100, quality))
+    objects = [b"", b""]
+
+    def add(body):
+        objects.append(body)
+        return len(objects)
+
+    kids = []
+    for page in pages:
+        if not isinstance(page, Image):
+            raise TypeError("append_images must hold images")
+        if page.mode not in ("L", "RGB"):
+            raise _host.unsupported("saving a " + page.mode + " image as PDF")
+        width, height = page.size
+        jpeg = _ayu_images.encode(page._handle, "JPEG", quality)
+        space = b"/DeviceGray" if page.mode == "L" else b"/DeviceRGB"
+        picture = add(b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent 8 "
+                      b"/Filter /DCTDecode /Length %d >>\nstream\n" % (width, height, space, len(jpeg)) + jpeg + b"\nendstream")
+        box = (width * 72.0 / resolution, height * 72.0 / resolution)
+        content = b"q %f 0 0 %f 0 0 cm /image Do Q\n" % box
+        stream = add(b"<< /Length %d >>\nstream\n" % len(content) + content + b"endstream")
+        kids.append(add(b"<< /Type /Page /Parent 2 0 R /MediaBox [ 0 0 %f %f ] /Resources << /ProcSet [ /PDF %s ] "
+                        b"/XObject << /image %d 0 R >> >> /Contents %d 0 R >>"
+                        % (box[0], box[1], b"/ImageB" if page.mode == "L" else b"/ImageC", picture, stream)))
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = b"<< /Type /Pages /Count %d /Kids [ %s ] >>" % (len(kids), b" ".join(b"%d 0 R" % kid for kid in kids))
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    start = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    for offset in offsets:
+        out += b"%010d 00000 n \n" % offset
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, start)
+    if filename is not None:
+        with builtins_open(filename, "wb") as stream:
+            stream.write(out)
+    else:
+        fp.write(bytes(out))
 
 
 # Factories
@@ -758,6 +896,10 @@ def open(fp, mode="r", formats=None):
     image.format = info.get("format")
     image._frames = info.get("frames", 1)
     image._orientation = info.get("orientation", 1)
+    image._timing(info)
+    if image._frames > 1:
+        # Later frames are decoded from the file when they are sought.
+        image._source = os.path.realpath(path) if isinstance(fp, (str, bytes, os.PathLike)) else bytes(data)
     if isinstance(fp, (str, os.PathLike)):
         image.filename = os.fsdecode(os.fspath(fp))
     return image

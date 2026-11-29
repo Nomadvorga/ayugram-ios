@@ -124,14 +124,18 @@ import UIKit
 
         // The label's own colour and size change under the spans, which stay.
         _ = try await host.invoke(text, "setTextColor", [.integer(-256)])
+        try await host.flush(text)
         checkSpans(base: 0xFFFFFF00)
         _ = try await host.invoke(text, "setTextSize", [.integer(0), .number(30)])
+        try await host.flush(text)
         checkSpans(base: 0xFFFFFF00)
         XCTAssertEqual((drawn(.font, 8) as? UIFont)?.pointSize, 30)
         _ = try await host.invoke(text, "setLetterSpacing", [.number(0.1)])
+        try await host.flush(text)
         checkSpans(base: 0xFFFFFF00)
         XCTAssertEqual(drawn(.kern, 0) as? CGFloat ?? 0, 3, accuracy: 0.01)
         _ = try await host.invoke(text, "setLetterSpacing", [.number(0)])
+        try await host.flush(text)
         checkSpans(base: 0xFFFFFF00)
 
         // The layout measures the drawn text.
@@ -140,6 +144,7 @@ import UIKit
 
         // Plain text has no spans, and the label's own colour and font are back.
         _ = try await host.invoke(text, "setText", [.string("ab cd")])
+        try await host.flush(text)
         XCTAssertEqual(label.text, "ab cd")
         XCTAssertNil(drawn(.backgroundColor, 3))
         XCTAssertEqual(argb(label.textColor), 0xFFFFFF00)
@@ -150,6 +155,475 @@ import UIKit
         // A field shows the plain text of a Spannable.
         let field = try await host.construct("android.widget.EditText")
         _ = try await host.invoke(field, "setText", [builder])
+    }
+
+    func testASeekBarMovesInWholeStepsAndItsListenerHearsWhoMovedIt() async throws {
+        let host = try await AyuMemberTestHost(registry: try AyuBridgeClassRegistry.standard.adding([AyuBridgeClassAdapter(name: "android.content.Context", constructor: { _, _ in [:] })]))
+        let context = try await host.construct("android.content.Context")
+        let bar = try await host.construct("android.widget.SeekBar", [context])
+        func read(_ name: String) async throws -> Int64? { try await host.invoke(bar, name).integer }
+        try await XCTAssertEqualAsync(try await read("getMax"), 100)
+        try await XCTAssertEqualAsync(try await read("getMin"), 0)
+        try await XCTAssertEqualAsync(try await read("getProgress"), 0)
+        let listener = try await host.proxy("android.widget.SeekBar$OnSeekBarChangeListener",
+                                            ["onProgressChanged": "changed", "onStartTrackingTouch": "start", "onStopTrackingTouch": "stop"])
+        _ = try await host.invoke(bar, "setOnSeekBarChangeListener", [listener])
+        // A new limit reports the progress, moved or not; a progress only when it changes, clamped to the limits.
+        _ = try await host.invoke(bar, "setMax", [.integer(10)])
+        _ = try await host.invoke(bar, "setProgress", [.integer(7)])
+        _ = try await host.invoke(bar, "setProgress", [.integer(7)])
+        _ = try await host.invoke(bar, "setProgress", [.integer(99), .bool(true)])
+        _ = try await host.invoke(bar, "incrementProgressBy", [.integer(-4)])
+        try await XCTAssertEqualAsync(try await read("getProgress"), 6)
+        let native = try await host.mount(bar, size: CGSize(width: 200, height: 60))
+        let slider = try XCTUnwrap(native.seekBar)
+        XCTAssertEqual(slider.frame.width, 200)
+        XCTAssertEqual([slider.minimumValue, slider.maximumValue, slider.value], [0, 10, 6])
+        // A drag: the thumb rests on whole steps and each new step is reported once, as the user's.
+        slider.userBegan()
+        slider.userMoved(to: 3.6)
+        slider.userMoved(to: 3.8)
+        slider.userMoved(to: 2.2)
+        slider.userEnded()
+        XCTAssertEqual(slider.value, 2)
+        try await XCTAssertEqualAsync(try await read("getProgress"), 2)
+        _ = try await host.invoke(bar, "setMin", [.integer(5)])
+        try await XCTAssertEqualAsync(try await read("getProgress"), 5)
+        let heard = await host.deliveredCallbacks(count: 10)
+        XCTAssertEqual(heard.map(\.id), ["changed", "changed", "changed", "changed", "start", "changed", "changed", "stop", "changed"])
+        XCTAssertEqual(heard.filter { $0.id == "changed" }.map { Array($0.arguments.suffix(2)) }, [
+            [.integer(0), .bool(false)], [.integer(7), .bool(false)], [.integer(10), .bool(false)], [.integer(6), .bool(false)],
+            [.integer(4), .bool(true)], [.integer(2), .bool(true)], [.integer(5), .bool(false)],
+        ])
+        XCTAssertEqual(heard.first?.arguments.first?["$handle"], bar["$handle"], "\(String(describing: heard.first))")
+
+        _ = try await host.invoke(bar, "setOnSeekBarChangeListener", [.null])
+        _ = try await host.invoke(bar, "setProgress", [.integer(9)])
+        let runnable = try await host.proxy("java.lang.Runnable", ["run": "run"])
+        let wrong = await host.failure { try await host.invoke(bar, "setOnSeekBarChangeListener", [runnable]) }
+        XCTAssertEqual(wrong, "UNSUPPORTED_API")
+        let text = await host.failure { try await host.invoke(bar, "setProgress", [.string("9")]) }
+        XCTAssertEqual(text, "INVALID_ARGUMENTS")
+        let plain = try await host.construct("android.widget.TextView")
+        let other = await host.failure { try await host.invoke(plain, "setOnSeekBarChangeListener", [listener]) }
+        XCTAssertEqual(other, "UNSUPPORTED_API")
+        let after = await host.deliveredCallbacks(count: 10, timeout: 0.2)
+        XCTAssertEqual(after.count, 9)
+    }
+
+    func testASwitchIsACompoundButtonWithItsTextAndAThumb() async throws {
+        let host = try await AyuMemberTestHost(registry: try AyuBridgeClassRegistry.standard.adding([AyuBridgeClassAdapter(name: "android.content.Context", constructor: { _, _ in [:] })]))
+        let context = try await host.construct("android.content.Context")
+        let toggle = try await host.construct("android.widget.Switch", [context])
+        _ = try await host.invoke(toggle, "setText", [.string("Wi-Fi")])
+        _ = try await host.invoke(toggle, "setChecked", [.bool(true)])
+        let listener = try await host.proxy("android.widget.CompoundButton$OnCheckedChangeListener", ["onCheckedChanged": "checked"])
+        _ = try await host.invoke(toggle, "setOnCheckedChangeListener", [listener])
+        let native = try await host.mount(toggle, size: CGSize(width: 240, height: 60))
+        let thumb = try XCTUnwrap(native.switchControl), text = try XCTUnwrap(native.checkBoxButton)
+        XCTAssertTrue(thumb.isOn)
+        XCTAssertEqual(text.title(for: .normal), "Wi-Fi")
+        XCTAssertNil(text.image(for: .normal))
+        // The thumb sits at the end of the row, after the text.
+        XCTAssertEqual(thumb.frame.maxX, native.bounds.width, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(text.frame.maxX, thumb.frame.minX)
+        let alone = try XCTUnwrap(native.label).sizeThatFits(.zero)
+        XCTAssertEqual(native.sizeThatFits(.zero).width, alone.width + 8 + thumb.bounds.width, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(native.sizeThatFits(.zero).height, thumb.bounds.height)
+        try await XCTAssertEqualAsync(try await host.invoke(toggle, "isChecked"), .bool(true))
+        // The user flips the thumb; the program sets it back; setting the same state says nothing.
+        thumb.isOn = false
+        native.perform(NSSelectorFromString("switchChanged"))
+        try await XCTAssertEqualAsync(try await host.invoke(toggle, "isChecked"), .bool(false))
+        _ = try await host.invoke(toggle, "setChecked", [.bool(true)])
+        _ = try await host.invoke(toggle, "setChecked", [.bool(true)])
+        try await host.flush(toggle)
+        XCTAssertTrue(thumb.isOn)
+        let heard = await host.deliveredCallbacks(count: 2)
+        XCTAssertEqual(heard.map { [$0.arguments.last ?? .null] }, [[.bool(false)], [.bool(true)]])
+        XCTAssertEqual(heard.first?.arguments.first?["$handle"], toggle["$handle"])
+    }
+
+    func testSetXMovesAViewFromWhereTheLayoutLeftItAndMeasureAnswersTheLayoutEngine() async throws {
+        let host = try await AyuMemberTestHost()
+        let root = try await host.construct("android.widget.FrameLayout")
+        let child = try await host.construct("android.view.View")
+        let params = try await host.construct("android.widget.FrameLayout$LayoutParams", [.integer(50), .integer(40)])
+        _ = try await host.invoke(params, "setMargins", [.integer(10), .integer(20), .integer(0), .integer(0)])
+        _ = try await host.invoke(root, "addView", [child, params])
+        _ = try await host.mount(root, size: CGSize(width: 300, height: 200))
+        func number(_ name: String) async throws -> Double? { try await host.invoke(child, name).number }
+        try await XCTAssertEqualAsync(try await number("getX"), 10)
+        _ = try await host.invoke(child, "setX", [.number(100)])
+        _ = try await host.invoke(child, "setY", [.number(5.5)])
+        try await XCTAssertEqualAsync(try await number("getX"), 100)
+        try await XCTAssertEqualAsync(try await number("getY"), 5.5)
+        try await XCTAssertEqualAsync(try await number("getTranslationX"), 90)
+        try await XCTAssertEqualAsync(try await number("getTranslationY"), -14.5)
+        _ = try await host.invoke(child, "setTranslationX", [.number(0)])
+        try await XCTAssertEqualAsync(try await number("getX"), 10)
+
+        // A panel that is not in any parent yet: its width given, its height asked.
+        let panel = try await host.construct("android.widget.LinearLayout")
+        _ = try await host.invoke(panel, "setOrientation", [.integer(1)])
+        _ = try await host.invoke(panel, "setPadding", [.integer(10), .integer(10), .integer(10), .integer(10)])
+        for line in ["one", self.words] {
+            let text = try await host.construct("android.widget.TextView")
+            _ = try await host.invoke(text, "setText", [.string(line)])
+            _ = try await host.invoke(panel, "addView", [text, try await host.construct("android.widget.LinearLayout$LayoutParams", [.integer(-1), .integer(-2)])])
+        }
+        func measured(_ width: Int64, _ height: Int64) async throws -> [Int64?] {
+            _ = try await host.invoke(panel, "measure", [.integer(width), .integer(height)])
+            return [try await host.invoke(panel, "getMeasuredWidth").integer, try await host.invoke(panel, "getMeasuredHeight").integer]
+        }
+        let exactly: Int64 = 1 << 30, atMost = Int64(Int32(bitPattern: 2 << 30))
+        let narrow = try await measured(exactly | 200, 0), wide = try await measured(exactly | 280, 0)
+        XCTAssertEqual([narrow[0], wide[0]], [200, 280])
+        XCTAssertGreaterThan(try XCTUnwrap(narrow[1]), try XCTUnwrap(wide[1]), "narrower text takes more lines")
+        XCTAssertGreaterThan(try XCTUnwrap(wide[1]), 40)
+        try await XCTAssertEqualAsync(try await measured(exactly | 200, atMost | 50), [200, 50])
+        try await XCTAssertEqualAsync(try await measured(exactly | 200, exactly | 333), [200, 333])
+        let free = try await measured(0, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(free[0]), 280)
+        try await XCTAssertEqualAsync(try await host.invoke(panel, "getWidth").integer, 0)
+        let bad = await host.failure { try await host.invoke(panel, "measure", [.integer(200)]) }
+        XCTAssertEqual(bad, "INVALID_ARGUMENTS")
+        // In a parent the layout decides: the measured size is the laid-out one.
+        _ = try await host.invoke(root, "addView", [panel, try await host.construct("android.widget.FrameLayout$LayoutParams", [.integer(120), .integer(-2)])])
+        try await XCTAssertEqualAsync(try await host.invoke(panel, "getMeasuredWidth").integer, 120)
+        try await XCTAssertEqualAsync(try await host.invoke(panel, "getMeasuredHeight").integer, try await host.invoke(panel, "getHeight").integer)
+    }
+
+    func testScrollWatchersHearTheirTreeOncePerTurn() async throws {
+        let host = try await AyuMemberTestHost()
+        let root = try await host.construct("android.widget.FrameLayout")
+        let scroll = try await host.construct("android.widget.ScrollView")
+        let content = try await host.construct("android.view.View")
+        let sibling = try await host.construct("android.view.View")
+        let stranger = try await host.construct("android.view.View")
+        _ = try await host.invoke(scroll, "addView", [content, try await host.construct("android.widget.FrameLayout$LayoutParams", [.integer(-1), .integer(1000)])])
+        _ = try await host.invoke(root, "addView", [scroll, try await host.construct("android.widget.FrameLayout$LayoutParams", [.integer(200), .integer(100)])])
+        _ = try await host.invoke(root, "addView", [sibling, try await host.construct("android.widget.FrameLayout$LayoutParams", [.integer(10), .integer(10)])])
+        let native = try await host.mount(root, size: CGSize(width: 300, height: 200))
+        let scrolling = try XCTUnwrap(native.bridgeChildren.first?.scrollingView)
+        func turn() async { await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } } }
+
+        // Nobody listens: nothing is sent.
+        scrolling.contentOffset = CGPoint(x: 0, y: 10)
+        await turn()
+        // A watcher anywhere in the tree hears a scroll in it; one in another tree does not.
+        _ = try await host.call("ui.scroll_watch", ["view": sibling, "callback": .object(["$callback": .string("sibling")])])
+        _ = try await host.call("ui.scroll_watch", ["view": scroll, "callback": .object(["$callback": .string("scroll")])])
+        _ = try await host.call("ui.scroll_watch", ["view": stranger, "callback": .object(["$callback": .string("stranger")])])
+        for offset in [20, 30, 40] { scrolling.contentOffset = CGPoint(x: 0, y: offset) }
+        await turn()
+        _ = try await host.invoke(scroll, "scrollTo", [.integer(0), .integer(300)])
+        try await host.flush(scroll)
+        await turn()
+        XCTAssertEqual(scrolling.contentOffset.y, 300)
+        // The same offset again is no scroll.
+        _ = try await host.invoke(scroll, "scrollTo", [.integer(0), .integer(300)])
+        try await host.flush(scroll)
+        await turn()
+        let heard = await host.deliveredCallbacks(count: 4)
+        XCTAssertEqual(heard.map(\.id).sorted(), ["scroll", "scroll", "sibling", "sibling"])
+        XCTAssertEqual(heard.first { $0.id == "scroll" }?.arguments, [scroll])
+        _ = try await host.call("ui.scroll_watch", ["view": scroll, "callback": .null])
+        _ = try await host.call("ui.scroll_watch", ["view": sibling, "callback": .null])
+        scrolling.contentOffset = CGPoint(x: 0, y: 5)
+        await turn()
+        let after = await host.deliveredCallbacks(count: 5, timeout: 0.2)
+        XCTAssertEqual(after.count, 4)
+        let bad = await host.failure { try await host.call("ui.scroll_watch", ["view": scroll]) }
+        XCTAssertEqual(bad, "INVALID_ARGUMENTS")
+    }
+
+    func testAFieldWithoutAKeyListenerTakesNoTypingAndKeepsItsText() async throws {
+        for multiline in [false, true] {
+            let host = try await AyuMemberTestHost()
+            let field = try await host.construct("android.widget.EditText")
+            if multiline { _ = try await host.invoke(field, "setInputType", [.integer(0x2_0001)]) }
+            _ = try await host.invoke(field, "setText", [.string("abc")])
+            let native = try await host.mount(field, size: CGSize(width: 200, height: 80))
+            func typed() -> Bool {
+                let end = NSRange(location: 3, length: 0)
+                if let editor = native.textView { return native.textView(editor, shouldChangeTextIn: end, replacementText: "x") }
+                return native.textField(try! XCTUnwrap(native.textField), shouldChangeCharactersIn: end, replacementString: "x")
+            }
+            XCTAssertEqual(native.textView != nil, multiline)
+            try await XCTAssertEqualAsync(try await host.call("ui.text_editable", ["view": field]), .bool(true))
+            XCTAssertTrue(typed())
+            try await XCTAssertEqualAsync(try await host.call("ui.text_editable", ["view": field, "editable": .bool(false)]), .bool(false))
+            try await XCTAssertEqualAsync(try await host.call("ui.text_editable", ["view": field]), .bool(false))
+            XCTAssertFalse(typed())
+            if let editor = native.textView {
+                XCTAssertFalse(editor.isEditable)
+                XCTAssertTrue(editor.isSelectable)
+            } else {
+                XCTAssertNotNil(native.textField?.inputView, "no keyboard for a field that takes no keys")
+                XCTAssertEqual(native.textField?.isEnabled, true)
+            }
+            // The program still sets the text, and disabling and enabling the view does not bring typing back.
+            _ = try await host.invoke(field, "setText", [.string("abcd")])
+            _ = try await host.invoke(field, "setEnabled", [.bool(false)])
+            _ = try await host.invoke(field, "setEnabled", [.bool(true)])
+            try await host.flush(field)
+            XCTAssertEqual(native.inputText, "abcd")
+            XCTAssertFalse(typed())
+            if let editor = native.textView { XCTAssertFalse(editor.isEditable) }
+            try await XCTAssertEqualAsync(try await host.call("ui.text_editable", ["view": field, "editable": .bool(true)]), .bool(true))
+            XCTAssertTrue(typed())
+            if let editor = native.textView { XCTAssertTrue(editor.isEditable) } else { XCTAssertNil(native.textField?.inputView) }
+        }
+        let host = try await AyuMemberTestHost()
+        let label = try await host.construct("android.widget.TextView")
+        let other = await host.failure { try await host.call("ui.text_editable", ["view": label]) }
+        XCTAssertEqual(other, "UNSUPPORTED_API")
+    }
+
+    private func spanned(_ text: String, _ spans: [[AyuBridgeValue]]) -> AyuBridgeValue {
+        .object(["$text": .string(text), "spans": .array(spans.map { .array($0) })])
+    }
+
+    private func argb(_ value: Any?) -> UInt32? {
+        guard let color = value as? UIColor else { return nil }
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        color.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        return UInt32((alpha * 255).rounded()) << 24 | UInt32((red * 255).rounded()) << 16 | UInt32((green * 255).rounded()) << 8 | UInt32((blue * 255).rounded())
+    }
+
+    func testASpannedTextOfTheSDKIsDrawnInALabelAndCheckedOnArrival() async throws {
+        let host = try await AyuMemberTestHost()
+        let text = try await host.construct("android.widget.TextView")
+        _ = try await host.invoke(text, "setTextSize", [.integer(0), .number(20)])
+        _ = try await host.invoke(text, "setText", [self.spanned("big small bold", [
+            [.integer(0), .integer(3), .string("relative_size"), .number(1.5)], [.integer(4), .integer(9), .string("absolute_size"), .integer(10)],
+            [.integer(10), .integer(14), .string("style"), .integer(1)], [.integer(0), .integer(3), .string("foreground"), .integer(-65536)],
+        ])])
+        let native = try await host.mount(text, size: CGSize(width: 300, height: 200))
+        let label = try XCTUnwrap(native.label)
+        func font(_ index: Int) -> UIFont? { label.attributedText?.attribute(.font, at: index, effectiveRange: nil) as? UIFont }
+        XCTAssertEqual(label.attributedText?.string, "big small bold")
+        XCTAssertEqual([0, 3, 4, 10].map { font($0)?.pointSize }, [30, 20, 10, 20])
+        XCTAssertEqual([3, 10].map { font($0)?.fontDescriptor.symbolicTraits.contains(.traitBold) }, [false, true])
+        XCTAssertEqual(self.argb(label.attributedText?.attribute(.foregroundColor, at: 0, effectiveRange: nil)), 0xFFFF0000)
+
+        // Every range and value is checked: nothing malformed is drawn.
+        let malformed: [AyuBridgeValue] = [
+            self.spanned("ab", [[.integer(0), .integer(3), .string("underline"), .null]]),
+            self.spanned("ab", [[.integer(1), .integer(1), .string("underline"), .null]]),
+            self.spanned("ab", [[.integer(0), .integer(2), .string("blink"), .null]]),
+            self.spanned("ab", [[.integer(0), .integer(2), .string("foreground"), .string("red")]]),
+            self.spanned("ab", [[.integer(0), .integer(2), .string("style"), .integer(7)]]),
+            self.spanned("ab", [[.integer(0), .integer(2), .string("underline")]]),
+            .object(["$text": .string("ab")]),
+            .object(["$text": .string("ab"), "spans": .array([]), "more": .null]),
+        ]
+        for value in malformed {
+            let code = await host.failure { try await host.invoke(text, "setText", [value]) }
+            XCTAssertEqual(code, "INVALID_ARGUMENTS", "\(value)")
+        }
+        // A text container holds 1 MiB of text; a plain string for a label may be as long.
+        let long = String(repeating: "a", count: AyuBridgeTextSpans.textByteLimit + 1)
+        let tooLong = await host.failure { try await host.invoke(text, "setText", [self.spanned(long, [[.integer(0), .integer(1), .string("underline"), .null]])]) }
+        XCTAssertEqual(tooLong, "RESOURCE_LIMIT")
+        let plainTooLong = await host.failure { try await host.invoke(text, "setText", [.string(long)]) }
+        XCTAssertEqual(plainTooLong, "RESOURCE_LIMIT")
+        _ = try await host.invoke(text, "setText", [.string(String(repeating: "word ", count: 40_000))])
+        try await host.flush(text)
+        XCTAssertEqual(label.text?.utf8.count, 200_000)
+        XCTAssertNil(label.attributedText?.attribute(.underlineStyle, at: 0, effectiveRange: nil))
+        // A source file with a span on every token: 600 KB of text and 20,000 spans in one request.
+        let token = String(repeating: "x", count: 29) + " "
+        let source = String(repeating: token, count: 20_000)
+        let started = Date()
+        var tokens: [[AyuBridgeValue]] = []
+        for index in 0..<20_000 {
+            let start = Int64(index * 30), tint: Int64 = index % 2 == 0 ? -65536 : -16776961
+            tokens.append([.integer(start), .integer(start + 29), .string("foreground"), .integer(tint)])
+        }
+        _ = try await host.invoke(text, "setText", [self.spanned(source, tokens)])
+        try await host.flush(text)
+        print("wave9 spans: 600 KB with 20,000 spans set in \(Date().timeIntervalSince(started)) s")
+        XCTAssertEqual(label.attributedText?.length, 600_000)
+        func color(_ index: Int) -> UInt32? { self.argb(label.attributedText?.attribute(.foregroundColor, at: index, effectiveRange: nil)) }
+        let gap: UInt32? = color(599_999)
+        XCTAssertEqual(color(0), 0xFFFF0000)
+        XCTAssertEqual(color(29), gap)
+        XCTAssertEqual(color(30), 0xFF0000FF)
+        XCTAssertEqual(color(599_970), 0xFF0000FF)
+        XCTAssertNotEqual(gap, 0xFF0000FF)
+        // Only `setText` takes one.
+        let hint = await host.failure { try await host.invoke(text, "setContentDescription", [self.spanned("ab", [])]) }
+        XCTAssertEqual(hint, "INVALID_ARGUMENTS")
+    }
+
+    func testAFieldKeepsTheSpansOfItsTextThroughRestylingTypingAndEdits() async throws {
+        let host = try await AyuMemberTestHost()
+        let field = try await host.construct("android.widget.EditText")
+        _ = try await host.invoke(field, "setTextColor", [.integer(-1)])
+        _ = try await host.invoke(field, "setTextSize", [.integer(0), .number(20)])
+        _ = try await host.invoke(field, "setText", [self.spanned("red plain\nbig", [
+            [.integer(0), .integer(3), .string("foreground"), .integer(-65536)], [.integer(4), .integer(9), .string("background"), .integer(-256)],
+            [.integer(10), .integer(13), .string("relative_size"), .number(2)],
+        ])])
+        let native = try await host.mount(field, size: CGSize(width: 300, height: 200))
+        let editor = try XCTUnwrap(native.textView, "a text with a line break makes the field multi-line")
+        func drawn(_ key: NSAttributedString.Key, _ index: Int) -> Any? { editor.attributedText.attribute(key, at: index, effectiveRange: nil) }
+        func size(_ index: Int) -> CGFloat? { (drawn(.font, index) as? UIFont)?.pointSize }
+        XCTAssertEqual(editor.text, "red plain\nbig")
+        XCTAssertEqual([0, 4].map { self.argb(drawn(.foregroundColor, $0)) }, [0xFFFF0000, 0xFFFFFFFF])
+        XCTAssertEqual([3, 4, 8, 9].map { self.argb(drawn(.backgroundColor, $0)) }, [nil, 0xFFFFFF00, 0xFFFFFF00, nil])
+        XCTAssertEqual([0, 10].map(size), [20, 40])
+
+        // The field's own colour and size change under the spans.
+        _ = try await host.invoke(field, "setTextColor", [.integer(-16711936)])
+        _ = try await host.invoke(field, "setTextSize", [.integer(0), .number(10)])
+        try await host.flush(field)
+        XCTAssertEqual([0, 4].map { self.argb(drawn(.foregroundColor, $0)) }, [0xFFFF0000, 0xFF00FF00])
+        XCTAssertEqual(self.argb(drawn(.backgroundColor, 4)), 0xFFFFFF00)
+        XCTAssertEqual([0, 10].map(size), [10, 20])
+
+        // What is typed takes the field's own colour, and an edit by the program moves the runs with the text.
+        XCTAssertTrue(native.textView(editor, shouldChangeTextIn: NSRange(location: 3, length: 0), replacementText: "x"))
+        XCTAssertEqual(self.argb(editor.typingAttributes[.foregroundColor]), 0xFF00FF00)
+        _ = try await host.call("ui.text_replace", ["view": field, "start": .integer(0), "end": .integer(0), "text": .string(">> "), "depth": .integer(0)])
+        XCTAssertEqual(editor.text, ">> red plain\nbig")
+        XCTAssertEqual([0, 3, 5, 6].map { self.argb(drawn(.foregroundColor, $0)) }, [0xFF00FF00, 0xFFFF0000, 0xFFFF0000, 0xFF00FF00])
+        XCTAssertEqual(self.argb(drawn(.backgroundColor, 7)), 0xFFFFFF00)
+
+        // Plain text has no spans, and the field's own colour and size are back.
+        _ = try await host.invoke(field, "setText", [.string("plain")])
+        try await host.flush(field)
+        XCTAssertEqual(editor.text, "plain")
+        XCTAssertNil(drawn(.backgroundColor, 4))
+        XCTAssertEqual(self.argb(drawn(.foregroundColor, 0)), 0xFF00FF00)
+        XCTAssertEqual(size(0), 10)
+
+        // A single-line field draws them too, and a command that is not about font or colour leaves them.
+        let other = try await AyuMemberTestHost()
+        let line = try await other.construct("android.widget.EditText")
+        _ = try await other.invoke(line, "setText", [self.spanned("ab cd", [[.integer(0), .integer(2), .string("foreground"), .integer(-65536)]])])
+        _ = try await other.invoke(line, "setGravity", [.integer(17)])
+        let single = try await other.mount(line, size: CGSize(width: 200, height: 60))
+        let input = try XCTUnwrap(single.textField)
+        XCTAssertNil(single.textView)
+        XCTAssertEqual(self.argb(input.attributedText?.attribute(.foregroundColor, at: 0, effectiveRange: nil)), 0xFFFF0000)
+        XCTAssertNotEqual(self.argb(input.attributedText?.attribute(.foregroundColor, at: 3, effectiveRange: nil)), 0xFFFF0000)
+    }
+
+    func testAFieldHoldsTheSpansOfItsLiveTextMovesThemWithEveryEditAndPutsBackWhatWasUnder() async throws {
+        let host = try await AyuMemberTestHost()
+        let field = try await host.construct("android.widget.EditText")
+        _ = try await host.invoke(field, "setTextColor", [.integer(-1)])
+        _ = try await host.invoke(field, "setTextSize", [.integer(0), .number(10)])
+        _ = try await host.invoke(field, "setText", [self.spanned("red one\ntwo one", [[.integer(0), .integer(3), .string("foreground"), .integer(-65536)]])])
+        let native = try await host.mount(field, size: CGSize(width: 300, height: 200))
+        let editor = try XCTUnwrap(native.textView)
+        func drawn(_ key: NSAttributedString.Key, _ index: Int) -> UInt32? { self.argb(editor.attributedText.attribute(key, at: index, effectiveRange: nil)) }
+        func state() async throws -> (length: Int64?, spans: [[Int64]]) {
+            let found = try await host.call("ui.text_spans", ["view": field]).object
+            return (found?["length"]?.integer, (found?["spans"]?.array ?? []).map { ($0.array ?? []).compactMap(\.integer) })
+        }
+        func update(_ set: [[AyuBridgeValue]], remove: [Int64] = []) async throws {
+            _ = try await host.call("ui.text_spans", ["view": field, "set": .array(set.map { .array($0) }), "remove": .array(remove.map { .integer($0) })])
+        }
+        var found = try await state()
+        XCTAssertEqual(found.length, 15)
+        XCTAssertEqual(found.spans, [])
+        try await update([[.integer(1), .integer(0), .integer(7), .string("background"), .integer(-256)],
+                          [.integer(2), .integer(12), .integer(15), .string("background"), .integer(-16711936)],
+                          [.integer(3), .integer(4), .integer(5), .string("mark"), .null]])
+        found = try await state()
+        XCTAssertEqual(found.spans, [[1, 0, 7], [2, 12, 15], [3, 4, 5]])
+        XCTAssertEqual([0, 6, 7, 12].map { drawn(.backgroundColor, $0) }, [0xFFFFFF00, 0xFFFFFF00, nil, 0xFF00FF00])
+        // What the text had under a span stays under it, and of two spans the later one is drawn.
+        XCTAssertEqual([0, 4].map { drawn(.foregroundColor, $0) }, [0xFFFF0000, 0xFFFFFFFF])
+        try await update([[.integer(4), .integer(2), .integer(5), .string("background"), .integer(-16711681)]])
+        XCTAssertEqual([1, 3, 5].map { drawn(.backgroundColor, $0) }, [0xFFFFFF00, 0xFF00FFFF, 0xFFFFFF00])
+
+        // An edit by the program and one by the user move the spans; a span whose text is deleted is gone.
+        _ = try await host.call("ui.text_replace", ["view": field, "start": .integer(0), "end": .integer(0), "text": .string(">> "), "depth": .integer(0)])
+        found = try await state()
+        XCTAssertEqual(found.spans, [[1, 3, 10], [2, 15, 18], [3, 7, 8], [4, 5, 8]])
+        XCTAssertTrue(native.textView(editor, shouldChangeTextIn: NSRange(location: 15, length: 3), replacementText: ""))
+        editor.textStorage.replaceCharacters(in: NSRange(location: 15, length: 3), with: "")
+        native.textViewDidChange(editor)
+        XCTAssertTrue(native.textView(editor, shouldChangeTextIn: NSRange(location: 0, length: 0), replacementText: "!"))
+        editor.textStorage.replaceCharacters(in: NSRange(location: 0, length: 0), with: NSAttributedString(string: "!", attributes: editor.typingAttributes))
+        native.textViewDidChange(editor)
+        found = try await state()
+        XCTAssertEqual(found.length, 16)
+        XCTAssertEqual(found.spans, [[1, 4, 11], [3, 8, 9], [4, 6, 9]])
+        XCTAssertNil(drawn(.backgroundColor, 0))
+
+        // A font command rebuilds the text under the spans and they go back over it.
+        _ = try await host.invoke(field, "setTextSize", [.integer(0), .number(20)])
+        try await host.flush(field)
+        XCTAssertEqual((editor.attributedText.attribute(.font, at: 5, effectiveRange: nil) as? UIFont)?.pointSize, 20)
+        XCTAssertEqual([4, 7, 10, 11].map { drawn(.backgroundColor, $0) }, [0xFFFFFF00, 0xFF00FFFF, 0xFFFFFF00, nil])
+        found = try await state()
+        XCTAssertEqual(found.spans, [[1, 4, 11], [3, 8, 9], [4, 6, 9]])
+
+        // Taking a span off shows what was under it; the removal and the new span are one request.
+        try await update([[.integer(5), .integer(13), .integer(16), .string("foreground"), .integer(-16776961)]], remove: [1, 4, 99])
+        XCTAssertEqual([4, 7].map { drawn(.backgroundColor, $0) }, [nil, nil])
+        XCTAssertEqual([4, 8, 13].map { drawn(.foregroundColor, $0) }, [0xFFFF0000, 0xFFFFFFFF, 0xFF0000FF])
+        found = try await state()
+        XCTAssertEqual(found.spans, [[3, 8, 9], [5, 13, 16]])
+
+        // A refused update changes nothing.
+        for set in [[AyuBridgeValue.integer(6), .integer(0), .integer(17), .string("underline"), .null], [.integer(5), .integer(0), .integer(1), .string("underline"), .null],
+                    [.integer(6), .integer(2), .integer(2), .string("underline"), .null], [.integer(6), .integer(0), .integer(1), .string("link"), .null],
+                    [.integer(6), .integer(0), .integer(1), .string("background"), .string("red")]] {
+            let refused = await host.failure { try await host.call("ui.text_spans", ["view": field, "set": .array([.array(set)]), "remove": .array([.integer(3)])]) }
+            XCTAssertEqual(refused, "INVALID_ARGUMENTS")
+        }
+        found = try await state()
+        XCTAssertEqual(found.spans, [[3, 8, 9], [5, 13, 16]])
+        let label = try await host.construct("android.widget.TextView")
+        let other = await host.failure { try await host.call("ui.text_spans", ["view": label]) }
+        XCTAssertEqual(other, "UNSUPPORTED_API")
+
+        // A new text is a new Editable.
+        _ = try await host.invoke(field, "setText", [.string("plain")])
+        found = try await state()
+        XCTAssertEqual(found.length, 5)
+        XCTAssertEqual(found.spans, [])
+    }
+
+    func testAMultiLineFieldAnswersTheLinesItDrawsAndALargeFieldSendsItsWatchersNoText() async throws {
+        let host = try await AyuMemberTestHost()
+        let field = try await host.construct("android.widget.EditText")
+        _ = try await host.invoke(field, "setText", [.string("one\n" + self.words + "\nlast")])
+        let native = try await host.mount(field, size: CGSize(width: 300, height: 400))
+        let editor = try XCTUnwrap(native.textView)
+        let found = try await self.layout(host, field)
+        XCTAssertEqual(found.width, 300)
+        XCTAssertEqual(Array(found.starts.prefix(2)), [0, 4])
+        XCTAssertGreaterThan(found.starts.count, 5)
+        XCTAssertEqual(found.starts.last, Int64(editor.textStorage.length))
+        XCTAssertEqual(found.starts.count, found.tops.count)
+        // Each line starts where the field puts the caret for its first character.
+        for (start, top) in zip(found.starts.dropLast(), found.tops) {
+            let position = try XCTUnwrap(editor.position(from: editor.beginningOfDocument, offset: Int(start)))
+            XCTAssertEqual(editor.caretRect(for: position).minY, CGFloat(top), accuracy: 2, "line at \(start)")
+        }
+        XCTAssertEqual(CGFloat(try XCTUnwrap(found.tops.last)), editor.sizeThatFits(CGSize(width: 300, height: CGFloat.greatestFiniteMagnitude)).height, accuracy: 2)
+
+        // Over 64 KiB a watcher delivery carries the edit without the text.
+        let watcher = try await host.proxy("android.text.TextWatcher", ["beforeTextChanged": "before", "onTextChanged": "changed", "afterTextChanged": "after"])
+        _ = try await host.invoke(field, "addTextChangedListener", [watcher])
+        let large = String(repeating: "x", count: 70_000), short = Int64(editor.textStorage.length)
+        try await self.replace(host, field, .integer(0), .null, large)
+        try await self.replace(host, field, .integer(5), .integer(6), "да")
+        let delivered = await host.deliveredCallbacks(count: 6)
+        XCTAssertEqual(delivered.map(\.id), ["before", "changed", "after", "before", "changed", "after"])
+        XCTAssertEqual(delivered[1].arguments, [.null, .integer(0), .integer(short), .integer(70_000), .integer(0), field])
+        XCTAssertEqual(delivered[2].arguments, [.null, .integer(0), field])
+        XCTAssertEqual(delivered[3].arguments, [.null, .integer(5), .integer(1), .integer(2), .integer(0), field])
+        XCTAssertEqual(delivered[5].arguments, [.null, .integer(0), field])
+        ayuExpect(try await host.call("ui.text_read", ["view": field]), .string("xxxxxдаx" + String(repeating: "x", count: 69_993)))
     }
 
     func testTextLayoutIsNullBeforeAWidthAndRefusedForTextThatDoesNotWrap() async throws {
@@ -326,4 +800,9 @@ import UIKit
         let code = await host.failure { try await host.call("window.keyboard.hide", ["view": try await host.construct("android.widget.EditText")]) }
         XCTAssertEqual(code, "UNSUPPORTED_API")
     }
+}
+
+/// `XCTAssertEqual` whose arguments are awaited before the call.
+private func XCTAssertEqualAsync<T: Equatable>(_ value: T, _ expected: T, file: StaticString = #filePath, line: UInt = #line) async throws {
+    XCTAssertEqual(value, expected, file: file, line: line)
 }

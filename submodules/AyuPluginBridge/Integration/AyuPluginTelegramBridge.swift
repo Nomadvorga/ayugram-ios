@@ -71,11 +71,15 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let filesPath = "telegram.files.path"
         static let filesLoad = "telegram.files.load"
         static let player = "telegram.player"
+        static let mediaWaveform = "telegram.media.waveform"
         /// Hook points of `Python/_ayu_xposed.py`: outside the `telegram.` namespace, routed here by name.
         static let hookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union([hooksURLOpen, hooksReactionSend, hooksMessageCopy, hooksCallStart])
         static let served: Set<String> = hookPoints.union([request, requestCancel, connection, hooksSet, hooksSendMessage, sendMessage,
-            editMessage, peer, messages, dialogs, screen, navigationOpen, filesPath, filesLoad, player])
+            editMessage, peer, messages, dialogs, screen, navigationOpen, filesPath, filesLoad, player, mediaWaveform])
     }
+
+    /// A voice message's waveform: 100 samples of 5 bits.
+    static let waveformBytes = 63
 
     struct Request {
         let account: Int64
@@ -333,6 +337,18 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
             return try self.loadFile(arguments, backend: backend, environment: environment)
         case Operation.player:
             return AyuBridgeProviderResult(.value(try self.player(arguments, backend: backend)))
+        case Operation.mediaWaveform:
+            // Android's `MediaController.getWaveform(path)`: the 63 bytes of an Ogg Opus file's waveform, or
+            // null for a file the decoder cannot open (not Opus, unreadable, absent).
+            try Self.closed(arguments, required: ["path"])
+            let path = try Self.text(arguments["path"], maxBytes: 4096, "path")
+            guard path.hasPrefix("/"), !path.utf8.contains(0) else { throw Self.invalid("Invalid path") }
+            var status = stat()
+            guard stat(path, &status) == 0, status.st_mode & S_IFMT == S_IFREG else { return AyuBridgeProviderResult(.value(.null)) }
+            let waveform: Data? = try self.wait(operation) { backend.audioWaveform(path: path, completion: $0) }
+            guard let waveform else { return AyuBridgeProviderResult(.value(.null)) }
+            guard waveform.count == Self.waveformBytes else { throw AyuBridgeFailure("invalid_state", "Telegram backend returned an invalid waveform") }
+            return AyuBridgeProviderResult(.value(.string(waveform.base64EncodedString())))
         case _ where AyuPluginTelegramAction.operations.contains(operation):
             let action = try self.action(operation, arguments)
             let account = try Self.account(arguments["account"], environment: environment)

@@ -146,8 +146,11 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 guard (bootstrap && owner == "$inspection") || (self.validID(owner) && (bootstrap || value.pluginID == owner)) else { throw AyuBridgeFailure("owner_mismatch", "Request owner does not match runtime context") }
                 // Only the operations that carry TL values get the larger envelope.
                 let carriesTL = value.operation.hasPrefix("telegram.")
-                guard requestBytes <= (carriesTL ? self.limits.telegramRequestBytes : self.limits.requestBytes) else { throw AyuBridgeFailure("resource_limit", "Request is too large") }
-                if carriesTL { self.responseLimit = self.limits.telegramResponseBytes }
+                // The text of a view is one text container (`AyuBridgeTextSpans.textByteLimit`): setting, reading and editing it get the larger envelope too.
+                let carriesText = value.operation == "ui.text_read" || value.operation == "ui.text_replace" ||
+                    (value.operation == "java.invoke" && value.arguments["name"]?.string == "setText")
+                guard requestBytes <= (carriesTL || carriesText ? self.limits.telegramRequestBytes : self.limits.requestBytes) else { throw AyuBridgeFailure("resource_limit", "Request is too large") }
+                if carriesTL || carriesText { self.responseLimit = self.limits.telegramResponseBytes }
                 self.commands &+= 1
                 let result = try self.perform(owner: owner, operation: value.operation, arguments: value.arguments)
                 let response = AyuBridgeResponse(id: id, result: result, error: nil)
@@ -555,6 +558,33 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 throw AyuBridgeFailure("invalid_arguments", "ui.text_commit takes a sequence number and a text or null")
             }
             return .bool(try DispatchQueue.main.sync { try self.ui.commitEdit(owner: owner, handle: target, sequence: sequence, text: arguments["text"]?.string) })
+        case "ui.scroll_watch":
+            // `ViewTreeObserver.addOnScrollChangedListener` through a view: one callback for the listeners registered through it.
+            guard Set(arguments.keys) == ["view", "callback"] else { throw AyuBridgeFailure("invalid_arguments", "ui.scroll_watch takes a view and a callback or null") }
+            let target = try self.handle(arguments["view"] ?? .null)
+            guard try self.remote(target, owner: owner).kind == "view" else { throw AyuBridgeFailure("invalid_arguments", "ui.scroll_watch takes a view") }
+            let callback = arguments["callback"] == .null ? nil : try self.callbackID(arguments["callback"] ?? .null, owner: owner, method: "")
+            try DispatchQueue.main.sync { try self.ui.setScrollWatcher(owner: owner, handle: target, callback: callback) }
+            return .null
+        case "ui.text_editable":
+            // `getKeyListener`/`setKeyListener` of a field: whether it has a key listener, after setting it when `editable` is given.
+            guard arguments["view"] != nil, Set(arguments.keys).isSubset(of: ["view", "editable"]), arguments["editable"] == nil || arguments["editable"]?.bool != nil else {
+                throw AyuBridgeFailure("invalid_arguments", "ui.text_editable takes a view and an optional boolean")
+            }
+            let target = try self.handle(arguments["view"] ?? .null)
+            guard Self.isEditTextClass(try self.remote(target, owner: owner).className) else { throw AyuBridgeFailure.unsupported("A key listener of a view that is not an EditText") }
+            return .bool(try DispatchQueue.main.sync { try self.ui.keyListener(owner: owner, handle: target, set: arguments["editable"]?.bool) })
+        case "ui.text_spans":
+            // The spans of the live `Editable` of an EditText: one coalesced change, or where they are now.
+            let target = try self.handle(arguments["view"] ?? .null)
+            guard Self.isEditTextClass(try self.remote(target, owner: owner).className) else { throw AyuBridgeFailure.unsupported("Spans of a view that is not an EditText") }
+            if Set(arguments.keys) == ["view"] {
+                return try DispatchQueue.main.sync { let view = try self.ui.currentView(owner: owner, handle: target); return try view.members.fieldSpanRanges(view) }
+            }
+            guard Set(arguments.keys) == ["view", "set", "remove"] else { throw AyuBridgeFailure("invalid_arguments", "ui.text_spans takes a view, or a view with set and remove") }
+            let update = try AyuBridgeFieldSpanUpdate(set: arguments["set"], remove: arguments["remove"])
+            try DispatchQueue.main.sync { let view = try self.ui.currentView(owner: owner, handle: target); try view.members.updateFieldSpans(update, view) }
+            return .null
         case "ui.text_layout":
             guard Set(arguments.keys) == ["view"] else { throw AyuBridgeFailure("invalid_arguments", "ui.text_layout takes one view") }
             let target = try self.handle(arguments["view"] ?? .null)
@@ -582,7 +612,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 return (remote.className, remote.fields)
             }
         case "client.call", "hooks.register", "hooks.unregister", "menus.register", "menus.unregister", "menus.add", "resources.resolve", "ui.present",
-             "plugins.list", "plugins.settings", "intents.launch", "hooks.url_open", "hooks.reaction_send", "hooks.message_copy", "hooks.call_start", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.override.bot_button_color",
+             "plugins.list", "plugins.settings", "intents.launch", "hooks.url_open", "hooks.reaction_send", "hooks.message_copy", "hooks.call_start", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.override.bot_button_color", "hooks.override.unviewed_downloads",
              "speech.speak", "speech.stop", "speech.language", "speech.speaking",
              "media.player.prepare", "media.player.start", "media.player.pause", "media.player.seek", "media.player.configure", "media.player.position", "media.player.release",
              "media.pool.load", "media.pool.play", "media.pool.stream", "media.pool.configure", "media.pool.unload", "media.pool.release",
@@ -667,7 +697,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 throw AyuBridgeFailure.unsupported("ProgressBar constructor")
             }
         }
-        if name == "android.widget.CheckBox",
+        if Self.isCompoundButtonClass(name),
            args.count != 1 || args[0].object?["$handle"] == nil {
             throw AyuBridgeFailure.unsupported("CheckBox constructor")
         }
@@ -683,7 +713,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             viewFields["progress_max"] = .integer(100)
             viewFields["progress"] = .integer(0)
         }
-        if name == "android.widget.CheckBox" { viewFields["checked"] = .bool(false) }
+        if Self.isCompoundButtonClass(name) { viewFields["checked"] = .bool(false) }
         if name == "android.widget.Button" { viewFields.merge(AyuBridgeButtonDefaults.fields) { $1 } }
         if let contextValue = args.first, contextValue != .null {
             let contextHandle = try self.handle(contextValue)
@@ -703,7 +733,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     }
 
     private func presentCustomDialog(owner: String, config: [String: AyuBridgeValue], generation: UUID) throws -> AyuBridgeValue {
-        guard Set(config.keys).isSubset(of: ["context", "title", "message", "view", "positive_button", "negative_button", "neutral_button", "cancelable", "fullscreen", "on_cancel"]),
+        guard Set(config.keys).isSubset(of: ["context", "title", "message", "view", "positive_button", "negative_button", "neutral_button", "cancelable", "fullscreen", "on_cancel", "on_show"]),
               config["view"] != nil else { throw AyuBridgeFailure.unsupported("alert configuration") }
         // `android.app.Dialog` with a full-screen theme: its content view only.
         let fullscreen = config["fullscreen"] != nil
@@ -720,6 +750,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         // Android's `OnCancelListener`: the user left a cancelable dialog on their own (here: a tap outside it).
         var cancelCallbackID: String?
         if let callback = config["on_cancel"], callback != .null { cancelCallbackID = try self.callbackID(callback, owner: owner, method: "onCancel") }
+        // Android's `OnShowListener`: sent once the dialog is on screen, also when it had to wait for another one.
+        var shownCallbackID: String?
+        if let callback = config["on_show"], callback != .null { shownCallbackID = try self.callbackID(callback, owner: owner, method: "onShow") }
         let token = UUID().uuidString
         try dialogHost.reserveDialogToken(token, pluginID: owner)
         let reference = try self.store(owner: owner, className: "org.telegram.ui.ActionBar.AlertDialog", kind: "adapter", fields: ["token": .string(token)])
@@ -749,7 +782,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         for key in ["neutral_button", "negative_button", "positive_button"] {
             if let id = config[key]?["on_click"]["$callback"].string { presentationCallbacks.append(id) }
         }
-        if let id = config["on_cancel"]?["$callback"].string { presentationCallbacks.append(id) }
+        for key in ["on_cancel", "on_show"] {
+            if let id = config[key]?["$callback"].string { presentationCallbacks.append(id) }
+        }
         self.sessions[owner]?.presented[token] = [viewHandle] + (reference["$handle"].string.map { [$0] } ?? [])
         do {
             try DispatchQueue.main.sync {
@@ -761,6 +796,11 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 if let cancelCallbackID {
                     controller.onCancel = { [weak self] in
                         self?.enqueueCallback(owner: owner, generation: generation, callbackID: cancelCallbackID, arguments: [reference])
+                    }
+                }
+                if let shownCallbackID {
+                    controller.onShown = { [weak self] in
+                        self?.enqueueCallback(owner: owner, generation: generation, callbackID: shownCallbackID, arguments: [reference])
                     }
                 }
                 self.ui.trackCustomDialog(owner: owner, controller: controller)
@@ -1281,6 +1321,32 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             }, callback: { try self.callbackID($0, owner: owner, method: $1) })
             return try DispatchQueue.main.sync { try AyuBridgeNumberPicker.perform(call, on: try self.ui.currentView(owner: owner, handle: handle)) }
         }
+        if remote.className == AyuBridgeSeekBar.className, AyuBridgeSeekBar.arity(of: method) != nil {
+            let call = try AyuBridgeSeekBar.prepare(method: method, args: arguments["args"]?.array ?? [], callback: { value, name in
+                let listener = try self.remote(self.handle(value), owner: owner)
+                guard listener.kind == "proxy", listener.className == AyuBridgeSeekBar.listenerName else {
+                    throw AyuBridgeFailure.unsupported("SeekBar.OnSeekBarChangeListener reference")
+                }
+                return try listener.fields[name].map { try self.callbackID($0, owner: owner, method: name) }
+            }, color: { value in
+                let tint = try self.remote(self.handle(value), owner: owner)
+                guard tint.kind == "adapter", tint.className == "android.content.res.ColorStateList", let color = tint.fields["color"]?.integer else {
+                    throw AyuBridgeFailure.unsupported("SeekBar tint ColorStateList")
+                }
+                return color
+            })
+            return try DispatchQueue.main.sync { try AyuBridgeSeekBar.perform(call, on: try self.ui.currentView(owner: owner, handle: handle)) }
+        }
+        if method == "measure" {
+            // `View.measure(widthMeasureSpec, heightMeasureSpec)`: the subtree is measured by the layout engine now.
+            let args = arguments["args"]?.array ?? []
+            guard args.count == 2, let width = args[0].integer, let height = args[1].integer,
+                  (Int64(Int32.min)...Int64(Int32.max)).contains(width), (Int64(Int32.min)...Int64(Int32.max)).contains(height) else {
+                throw AyuBridgeFailure("invalid_arguments", "View.measure takes two measure specs")
+            }
+            try DispatchQueue.main.sync { try self.ui.measure(owner: owner, handle: handle, widthSpec: Int32(width), heightSpec: Int32(height)) }
+            return .null
+        }
         if remote.className == AyuBridgeWebMembers.className, AyuBridgeWebMembers.members[method] != nil {
             // The web view is the state: the call runs on main and answers (or fails) like the Android member.
             let call = try AyuBridgeWebMembers.prepare(method: method, args: arguments["args"]?.array ?? [],
@@ -1491,7 +1557,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             return try self.store(owner: owner, className: "java.lang.String", kind: "adapter", fields: ["value": .string(text)])
         }
         if method == "isChecked" {
-            guard remote.className == "android.widget.CheckBox" else {
+            guard Self.isCompoundButtonClass(remote.className) else {
                 throw AyuBridgeFailure.unsupported(remote.className + ".isChecked")
             }
             guard (arguments["args"]?.array ?? []).isEmpty else {
@@ -1532,8 +1598,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         }
         if Self.readMethods.contains(method) || (Self.isScrollViewClass(remote.className) && Self.scrollReadMethods.contains(method)) {
             guard (arguments["args"]?.array ?? []).isEmpty else { throw AyuBridgeFailure("invalid_arguments", method + " takes no arguments") }
-            guard method != "getText" || ["android.widget.TextView", "android.widget.Button", "android.widget.CheckBox"].contains(remote.className) else { throw AyuBridgeFailure.unsupported(method) }
-            guard method != "getTextSize" || ["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox"].contains(remote.className) else { throw AyuBridgeFailure.unsupported(method) }
+            guard method != "getText" || ["android.widget.TextView", "android.widget.Button", "android.widget.CheckBox", "android.widget.Switch"].contains(remote.className) else { throw AyuBridgeFailure.unsupported(method) }
+            guard method != "getTextSize" || ["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox", "android.widget.Switch"].contains(remote.className) else { throw AyuBridgeFailure.unsupported(method) }
             if ["hasFocus", "getSelectionStart", "getSelectionEnd"].contains(method), !Self.isEditTextClass(remote.className) {
                 throw AyuBridgeFailure.unsupported(remote.className + "." + method)
             }
@@ -1762,7 +1828,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         guard validArity else { throw AyuBridgeFailure("invalid_arguments", "Wrong argument count for " + method) }
         try self.validateReferences(.array(args), owner: owner)
         if ["setText", "setTextColor", "setTextSize", "setHint", "setHintTextColor", "setSingleLine", "setMinLines"].contains(method),
-           !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox"].contains(remote.className) { throw AyuBridgeFailure.unsupported(method) }
+           !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox", "android.widget.Switch"].contains(remote.className) { throw AyuBridgeFailure.unsupported(method) }
         if ["setMaxLines", "setEllipsize", "setTextAlignment"].contains(method), !Self.isTextViewClass(remote.className),
            !(method == "setMaxLines" && Self.isEditTextClass(remote.className)) { throw AyuBridgeFailure.unsupported(method) }
         if method == "setTypeface", !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor"].contains(remote.className) { throw AyuBridgeFailure.unsupported(method) }
@@ -1772,7 +1838,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             throw AyuBridgeFailure.unsupported(remote.className + "." + method)
         }
         if ["setChecked", "setButtonTintList", "setOnCheckedChangeListener"].contains(method),
-           remote.className != "android.widget.CheckBox" {
+           !Self.isCompoundButtonClass(remote.className) {
             throw AyuBridgeFailure.unsupported(remote.className + "." + method)
         }
         if ["clearFocus", "hasFocus", "requestFocus"].contains(method), !Self.isEditTextClass(remote.className) { throw AyuBridgeFailure.unsupported(method) }
@@ -1938,8 +2004,13 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             // The host passes only the declared, revocable listener callback ID to UIKit.
         } else if method == "setText" {
             // A label draws the spans of a Spannable; a field and a check box show its plain text.
-            let spans = ["android.widget.TextView", "android.widget.Button"].contains(remote.className) ? try self.textSpans(args[0], owner: owner) : []
-            args = [.string(try self.textValue(args[0], owner: owner))] + (spans.isEmpty ? [] : [.array(spans)])
+            let drawsSpans = ["android.widget.TextView", "android.widget.Button"].contains(remote.className) || Self.isEditTextClass(remote.className)
+            if let spanned = try AyuBridgeTextSpans.spanned(args[0]) {
+                args = [.string(spanned.text)] + (drawsSpans && !spanned.spans.isEmpty ? [.array(spanned.spans)] : [])
+            } else {
+                let spans = drawsSpans ? try self.textSpans(args[0], owner: owner) : []
+                args = [.string(try self.textValue(args[0], owner: owner, limit: AyuBridgeTextSpans.textByteLimit))] + (spans.isEmpty ? [] : [.array(spans)])
+            }
         } else if method == "setHint" {
             args[0] = .string(try self.textValue(args[0], owner: owner))
         } else if method == "setContentDescription" {
@@ -2780,9 +2851,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     /// Materialize only the documented plain-text view of an owned Java
     /// CharSequence. Android span metadata remains a value model and is not
     /// rendered by UIKit; arbitrary host objects never become text.
-    private func textValue(_ value: AyuBridgeValue, owner: String) throws -> String {
+    private func textValue(_ value: AyuBridgeValue, owner: String, limit: Int = 65_536) throws -> String {
         if let text = value.string {
-            guard text.utf8.count <= 65_536 else { throw AyuBridgeFailure("resource_limit", "Text input exceeds quota") }
+            guard text.utf8.count <= limit else { throw AyuBridgeFailure("resource_limit", "Text input exceeds quota") }
             return text
         }
         guard let handle = value.object?["$handle"]?.string else {
@@ -3013,6 +3084,10 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 // A touch event exists only in what the host sends; a plugin cannot supply one.
                 guard !registerCallbacks, AyuBridgeTouch.isEvent(values) else { throw AyuBridgeFailure("invalid_arguments", "Malformed touch event") }
                 return
+            } else if values["$text"] != nil {
+                // A spanned text of the SDK: `setText` checks and takes it, nothing else does.
+                guard Set(values.keys) == ["$text", "spans"] else { throw AyuBridgeFailure("invalid_arguments", "Malformed spanned text") }
+                return
             } else if values.keys.contains(where: { $0.hasPrefix("$") }) { throw AyuBridgeFailure("invalid_arguments", "Unknown reserved wire tag") }
             for item in values.values { try self.validateReferences(item, owner: owner, depth: depth + 1, registerCallbacks: registerCallbacks) }
         } else if let values = value.array { for item in values { try self.validateReferences(item, owner: owner, depth: depth + 1, registerCallbacks: registerCallbacks) } }
@@ -3029,10 +3104,10 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         if requested == "android.widget.ImageView" { return Self.isImageViewClass(actual) }
         if requested == "android.view.ViewGroup" || requested == "android.view.ViewParent" { return Self.viewGroupClasses.contains(actual) }
         if requested == "android.widget.TextView" {
-            return ["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox"].contains(actual)
+            return ["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox", "android.widget.Switch"].contains(actual)
         }
         if requested == "android.widget.CompoundButton" {
-            return actual == "android.widget.CheckBox"
+            return Self.isCompoundButtonClass(actual)
         }
         if requested == "java.lang.CharSequence" {
             return ["java.lang.String", "android.text.SpannableString", "android.text.SpannableStringBuilder"].contains(actual)
@@ -3234,7 +3309,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         return width.intValue * height.intValue * 4
     }
 
-    private let operations = ["runtime.capabilities", "plugin.authorize", "plugin.activate", "plugin.deactivate", "settings.get", "settings.set", "settings.all", "settings.replace", "state.get", "state.set", "log.write", "java.member", "java.construct", "java.invoke", "java.get_field", "java.set_field", "java.get_private_field", "java.set_private_field", "java.array", "java.length", "java.get_item", "java.set_item", "java.cast", "java.proxy", "java.release", "objects.sync", "scheduler.schedule", "scheduler.cancel", "ui.mount", "ui.transaction", "ui.animate", "ui.layout_params", "ui.text_layout", "ui.text_read", "ui.text_replace", "ui.text_filters", "ui.text_commit", "host.metrics"]
+    private let operations = ["runtime.capabilities", "plugin.authorize", "plugin.activate", "plugin.deactivate", "settings.get", "settings.set", "settings.all", "settings.replace", "state.get", "state.set", "log.write", "java.member", "java.construct", "java.invoke", "java.get_field", "java.set_field", "java.get_private_field", "java.set_private_field", "java.array", "java.length", "java.get_item", "java.set_item", "java.cast", "java.proxy", "java.release", "objects.sync", "scheduler.schedule", "scheduler.cancel", "ui.mount", "ui.transaction", "ui.animate", "ui.layout_params", "ui.text_layout", "ui.text_read", "ui.text_replace", "ui.text_filters", "ui.text_commit", "ui.scroll_watch", "ui.text_editable", "ui.text_spans", "host.metrics"]
     private static let modules = [
         "base_plugin", "client_utils", "android_utils", "hook_utils", "java", "java.chaquopy", "jarray", "tlrpc",
         "ui", "ui.settings", "ui.alert", "ui.bulletin", "plugin_settings", "requests", "requests.exceptions", "zwylib",
@@ -3244,12 +3319,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "audioop",
         // The Pillow subset over the image service (Python/PIL, `image.*` operations).
         "PIL", "PIL.Image", "PIL.ImageChops", "PIL.ImageColor", "PIL.ImageDraw", "PIL.ImageEnhance", "PIL.ImageFilter",
-        "PIL.ImageFont", "PIL.ImageOps",
+        "PIL.ImageFont", "PIL.ImageOps", "PIL.ImageSequence",
         // Pure-Python distributions pinned in third-party/ayu-python/packages.lock.json.
         "bs4", "cachetools", "certifi", "humanize", "mpmath", "mutagen", "packaging", "soupsieve", "tinydb",
         "typing_extensions", "urllib3", "yaml",
     ]
-    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], "android.view.View$OnClickListener": ["onClick"], "android.view.View$OnTouchListener": ["onTouch"], "android.view.View$OnLongClickListener": ["onLongClick"], "android.view.View$OnFocusChangeListener": ["onFocusChange"], "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"], "android.widget.CompoundButton$OnCheckedChangeListener": ["onCheckedChanged"], "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate": ["didReceivedNotification"], "android.widget.NumberPicker$OnValueChangeListener": ["onValueChange"], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": ["onValueChange"]]
+    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], "android.view.View$OnClickListener": ["onClick"], "android.view.View$OnTouchListener": ["onTouch"], "android.view.View$OnLongClickListener": ["onLongClick"], "android.view.View$OnFocusChangeListener": ["onFocusChange"], "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"], "android.widget.CompoundButton$OnCheckedChangeListener": ["onCheckedChanged"], "android.widget.SeekBar$OnSeekBarChangeListener": ["onProgressChanged", "onStartTrackingTouch", "onStopTrackingTouch"], "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate": ["didReceivedNotification"], "android.widget.NumberPicker$OnValueChangeListener": ["onValueChange"], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": ["onValueChange"]]
     private static let arrayClasses = ["byte": "[B", "short": "[S", "char": "[C", "int": "[I", "long": "[J", "float": "[F", "double": "[D", "boolean": "[Z"]
     private static let arrayComponentNames = ["[B": "byte", "[S": "short", "[C": "char", "[I": "int",
         "[J": "long", "[F": "float", "[D": "double", "[Z": "boolean"]
@@ -3367,7 +3442,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         return String(data: (try? JSONEncoder().encode(manifest)) ?? Data(), encoding: .utf8) ?? "{}"
     }
 
-    private static let viewClasses: Set<String> = ["android.view.View", "android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.TextView", "android.widget.ImageView", "android.widget.ImageButton", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.ProgressBar", "android.widget.CheckBox", "android.widget.GridLayout", "android.widget.Button", "android.widget.NumberPicker", "org.telegram.ui.Components.NumberPicker", "android.webkit.WebView", "android.widget.RelativeLayout"]
+    /// `CompoundButton`: a `CheckBox` and a `Switch` share the text, the checked state and its listener.
+    private static func isCompoundButtonClass(_ name: String) -> Bool { name == "android.widget.CheckBox" || name == "android.widget.Switch" }
+    private static let viewClasses: Set<String> = ["android.view.View", "android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.TextView", "android.widget.ImageView", "android.widget.ImageButton", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.ProgressBar", "android.widget.CheckBox", "android.widget.Switch", "android.widget.SeekBar", "android.widget.GridLayout", "android.widget.Button", "android.widget.NumberPicker", "org.telegram.ui.Components.NumberPicker", "android.webkit.WebView", "android.widget.RelativeLayout"]
     private static let viewGroupClasses: Set<String> = ["android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.GridLayout", "android.widget.RelativeLayout"]
     private static let backgroundDrawableClasses: Set<String> = ["android.graphics.drawable.ColorDrawable", "android.graphics.drawable.GradientDrawable", "android.graphics.drawable.ShapeDrawable", "android.graphics.drawable.RippleDrawable", "android.graphics.drawable.StateListDrawable"]
     private static let layoutFields: Set<String> = ["width", "height", "x", "y", "gravity", "leftMargin", "topMargin", "rightMargin", "bottomMargin"]
@@ -3383,7 +3460,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "android.view.ViewGroup": [:], "android.view.ViewParent": [:],
         "android.view.ViewGroup$LayoutParams": ["MATCH_PARENT": .integer(-1), "WRAP_CONTENT": .integer(-2)],
         "android.widget.FrameLayout": [:], "android.widget.LinearLayout": ["HORIZONTAL": .integer(0), "VERTICAL": .integer(1)],
-        "android.widget.TextView": [:], "android.widget.Button": [:], "android.widget.ImageView": [:], "android.widget.ImageButton": [:], "android.widget.EditText": [:], "org.telegram.ui.Components.EditTextBoldCursor": [:], "android.widget.ScrollView": [:], "android.widget.HorizontalScrollView": [:], "android.widget.ProgressBar": [:], "android.widget.CheckBox": [:], "android.widget.CompoundButton": [:], "android.widget.CompoundButton$OnCheckedChangeListener": [:],
+        "android.widget.TextView": [:], "android.widget.Button": [:], "android.widget.ImageView": [:], "android.widget.ImageButton": [:], "android.widget.EditText": [:], "org.telegram.ui.Components.EditTextBoldCursor": [:], "android.widget.ScrollView": [:], "android.widget.HorizontalScrollView": [:], "android.widget.ProgressBar": [:], "android.widget.CheckBox": [:], "android.widget.Switch": [:], "android.widget.SeekBar": [:], "android.widget.SeekBar$OnSeekBarChangeListener": [:], "android.widget.CompoundButton": [:], "android.widget.CompoundButton$OnCheckedChangeListener": [:],
         "android.view.ViewPropertyAnimator": [:],
         "android.text.TextUtils": [:], "android.text.TextWatcher": [:],
         "android.text.InputType": ["TYPE_CLASS_TEXT": .integer(1), "TYPE_TEXT_VARIATION_PASSWORD": .integer(0x80), "TYPE_TEXT_FLAG_MULTI_LINE": .integer(0x2_0000), "TYPE_TEXT_FLAG_NO_SUGGESTIONS": .integer(0x8_0000)],
@@ -3407,13 +3484,13 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private static let otherWriteMethods: [String: Int] = ["setImageBitmap": 1, "setBackgroundDrawable": 1, "setMax": 1, "setProgress": 1, "setProgressTintList": 1, "setChecked": 1, "setButtonTintList": 1, "setOnCheckedChangeListener": 1,
         "setIncludeFontPadding": 1, "setLineSpacing": 2, "setLetterSpacing": 1, "setMinHeight": 1, "setMinWidth": 1, "setTextIsSelectable": 1, "setShadowLayer": 4,
         "setSelectAllOnFocus": 1, "setCursorVisible": 1, "setBackgroundTintList": 1, "setCursorColor": 1, "setCursorSize": 1, "setCursorWidth": 1, "setLineColors": 3, "setOnFocusChangeListener": 1, "setOnLongClickListener": 1, "setLongClickable": 1,
-        "setWeightSum": 1, "setAllCaps": 1, "requestDisallowInterceptTouchEvent": 1, "setColumnCount": 1, "setRowCount": 1, "setAlignmentMode": 1, "setIndeterminate": 1, "setIndeterminateTintList": 1, "setProgressBackgroundTintList": 1]
+        "setWeightSum": 1, "setAllCaps": 1, "requestDisallowInterceptTouchEvent": 1, "setColumnCount": 1, "setRowCount": 1, "setAlignmentMode": 1, "setIndeterminate": 1, "setIndeterminateTintList": 1, "setProgressBackgroundTintList": 1, "setProgressDrawable": 1, "setHeight": 1]
     /// Commands accepted by `AyuBridgeUI.apply`. Keep transaction input narrower
     /// than the general View method registry: direct-only methods such as
     /// requestFocus, setSelection, findViewById, post/postDelayed and setTag
     /// must never reach the UI command applier's fail-closed default branch.
     private static let transactionCommandMethods: Set<String> = [
-        "setAlpha", "setTranslationX", "setTranslationY", "setRotation", "setRotationX", "setRotationY",
+        "setAlpha", "setX", "setY", "setTranslationX", "setTranslationY", "setRotation", "setRotationX", "setRotationY",
         "setPivotX", "setPivotY", "setCameraDistance", "setScaleX", "setScaleY", "setVisibility", "setId",
         "setEnabled", "setClickable", "setFocusable", "setSelected", "setMinimumWidth", "setMinimumHeight",
         "setElevation", "setClipChildren", "setClipToOutline", "setOutlineProvider", "requestLayout", "invalidate",
@@ -3428,7 +3505,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource", "setColorFilter", "clearColorFilter", "unmount", "animate",
     ]
     private static let readMethods: Set<String> = ["getWidth", "getHeight", "getMeasuredWidth", "getMeasuredHeight", "getX", "getY", "getId", "getMinimumWidth", "getMinimumHeight", "getElevation", "getAlpha", "getRotation", "getRotationX", "getRotationY", "getPivotX", "getPivotY", "getCameraDistance", "getScaleX", "getScaleY", "getTranslationX", "getTranslationY", "getVisibility", "getOrientation", "getGravity", "getClipChildren", "getClipToOutline", "getOutlineProvider", "getBackground", "getContext", "getResources", "isEnabled", "isClickable", "isFocusable", "isSelected", "isShown", "hasFocus", "getSelectionStart", "getSelectionEnd", "getColorFilter", "isAttachedToWindow", "getText", "getContentDescription", "getPaddingLeft", "getPaddingTop", "getPaddingRight", "getPaddingBottom", "getParent", "getRootView", "getTag", "getChildCount", "getChildAt", "getLayoutParams", "isAllCaps", "getColumnCount", "getRowCount", "getAlignmentMode", "getTypeface", "getIncludeFontPadding", "getLineSpacingExtra", "getLineSpacingMultiplier", "getLetterSpacing", "getMinHeight", "getMinWidth", "isTextSelectable", "getShadowRadius", "getShadowDx", "getShadowDy", "getShadowColor", "getLocationOnScreen", "getLocationInWindow", "isCursorVisible", "getCursorColor", "isLongClickable", "getWeightSum", "isIndeterminate", "getTextSize"]
-    private static let writeMethods: [String: Int] = ["setAlpha": 1, "setTranslationX": 1, "setTranslationY": 1, "setRotation": 1, "setRotationX": 1, "setRotationY": 1, "setPivotX": 1, "setPivotY": 1, "setCameraDistance": 1, "setScaleX": 1, "setScaleY": 1, "setVisibility": 1, "setId": 1, "findViewById": 1, "setTag": 1, "setEnabled": 1, "setClickable": 1, "setFocusable": 1, "setSelected": 1, "setMinimumWidth": 1, "setMinimumHeight": 1, "setElevation": 1, "setClipChildren": 1, "setClipToOutline": 1, "setOutlineProvider": 1, "requestLayout": 0, "invalidate": 0, "post": 1, "postDelayed": 2, "performHapticFeedback": 1, "setBackgroundColor": 1, "setBackground": 1, "setText": 1, "setTextColor": 1, "setTextSize": 1, "setTypeface": 1, "setMaxLines": 1, "setEllipsize": 1, "setTextAlignment": 1, "setHint": 1, "setHintTextColor": 1, "setInputType": 1, "setScaleType": 1, "setSingleLine": 1, "setMinLines": 1, "setSelection": 1, "setColorFilter": 1, "clearColorFilter": 0, "setGravity": 1, "setOrientation": 1, "setPadding": 4, "setLayoutParams": 1, "setFrame": 4, "addView": 1, "removeView": 1, "removeAllViews": 0, "bringToFront": 0, "setOnClickListener": 1, "setOnTouchListener": 1, "addTextChangedListener": 1, "removeTextChangedListener": 1, "clearFocus": 0, "requestFocus": 0, "setContentDescription": 1, "setImageBase64": 1, "setImageDrawable": 1, "setImageResource": 1, "unmount": 0, "animate": 1]
+    private static let writeMethods: [String: Int] = ["setAlpha": 1, "setX": 1, "setY": 1, "setTranslationX": 1, "setTranslationY": 1, "setRotation": 1, "setRotationX": 1, "setRotationY": 1, "setPivotX": 1, "setPivotY": 1, "setCameraDistance": 1, "setScaleX": 1, "setScaleY": 1, "setVisibility": 1, "setId": 1, "findViewById": 1, "setTag": 1, "setEnabled": 1, "setClickable": 1, "setFocusable": 1, "setSelected": 1, "setMinimumWidth": 1, "setMinimumHeight": 1, "setElevation": 1, "setClipChildren": 1, "setClipToOutline": 1, "setOutlineProvider": 1, "requestLayout": 0, "invalidate": 0, "post": 1, "postDelayed": 2, "performHapticFeedback": 1, "setBackgroundColor": 1, "setBackground": 1, "setText": 1, "setTextColor": 1, "setTextSize": 1, "setTypeface": 1, "setMaxLines": 1, "setEllipsize": 1, "setTextAlignment": 1, "setHint": 1, "setHintTextColor": 1, "setInputType": 1, "setScaleType": 1, "setSingleLine": 1, "setMinLines": 1, "setSelection": 1, "setColorFilter": 1, "clearColorFilter": 0, "setGravity": 1, "setOrientation": 1, "setPadding": 4, "setLayoutParams": 1, "setFrame": 4, "addView": 1, "removeView": 1, "removeAllViews": 0, "bringToFront": 0, "setOnClickListener": 1, "setOnTouchListener": 1, "addTextChangedListener": 1, "removeTextChangedListener": 1, "clearFocus": 0, "requestFocus": 0, "setContentDescription": 1, "setImageBase64": 1, "setImageDrawable": 1, "setImageResource": 1, "unmount": 0, "animate": 1]
     private static func methods(for name: String) -> Set<String> {
         if name == "android.view.ViewPropertyAnimator" {
             return ["alpha", "translationX", "translationY", "scaleX", "scaleY", "rotation", "rotationX", "rotationY",
@@ -3442,9 +3519,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         result.formUnion(Self.otherWriteMethods.keys)
         if name == "android.widget.ProgressBar" { result.formUnion(Self.progressReadMethods) }
         else { result.subtract(Self.progressReadMethods); result.subtract(["setMax", "setProgress", "setProgressTintList"]) }
-        if name == "android.widget.CheckBox" { result.formUnion(["getText", "setText", "setTextSize", "setTextColor", "isChecked", "setChecked", "setButtonTintList", "setOnCheckedChangeListener"]) }
+        if Self.isCompoundButtonClass(name) { result.formUnion(["getText", "setText", "setTextSize", "setTextColor", "isChecked", "setChecked", "setButtonTintList", "setOnCheckedChangeListener"]) }
         else { result.subtract(["isChecked", "setChecked", "setButtonTintList", "setOnCheckedChangeListener"]) }
-        if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox"].contains(name) { result.subtract(["getText", "setText", "setTextSize", "getTextSize", "setTextColor", "setHint", "setHintTextColor", "setSingleLine", "setMinLines", "addTextChangedListener", "removeTextChangedListener"]) }
+        if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox", "android.widget.Switch"].contains(name) { result.subtract(["getText", "setText", "setTextSize", "getTextSize", "setTextColor", "setHint", "setHintTextColor", "setSingleLine", "setMinLines", "addTextChangedListener", "removeTextChangedListener"]) }
         if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor"].contains(name) { result.subtract(["setTypeface", "getTypeface"]) }
         if Self.isEditTextClass(name) { result.formUnion(["setInputType", "setSelection", "getSelectionStart", "getSelectionEnd"]) }
         if Self.isImageViewClass(name) { result.formUnion(["setColorFilter", "clearColorFilter", "getColorFilter", "setScaleType", "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource"]) }
@@ -3465,6 +3542,11 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         // The literals name the members for the static inventory; `AyuBridgeNumberPicker` holds their arities.
         let pickerMethods: Set<String> = ["setMinValue", "getMinValue", "setMaxValue", "getMaxValue", "setValue", "getValue", "setWrapSelectorWheel", "getWrapSelectorWheel",
                                           "setDisplayedValues", "setTextColor", "setOnValueChangedListener", "setFormatterSource", "setFormattedValues", "setItemCount", "getItemsCount"]
+        let seekBarMethods: Set<String> = ["setMax", "getMax", "setMin", "getMin", "setProgress", "getProgress", "incrementProgressBy", "setOnSeekBarChangeListener",
+                                           "setProgressTintList", "setProgressBackgroundTintList", "setThumbTintList"]
+        if name == AyuBridgeSeekBar.className { result.formUnion(seekBarMethods.filter { AyuBridgeSeekBar.arity(of: $0) != nil }) }
+        else { result.subtract(["setMin", "getMin", "incrementProgressBy", "setOnSeekBarChangeListener", "setThumbTintList"]) }
+        result.insert("measure")
         if AyuBridgeNumberPicker.isPickerClass(name) {
             result.formUnion(pickerMethods.filter { AyuBridgeNumberPicker.arity(of: $0, className: name) != nil })
         } else {

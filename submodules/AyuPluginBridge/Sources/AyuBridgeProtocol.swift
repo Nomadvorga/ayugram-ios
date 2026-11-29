@@ -230,7 +230,8 @@ public struct AyuPluginBridgeLimits: Sendable {
     public var arrayElementsPerPlugin = 65_536
     public var arrayBytesPerPlugin = 1_048_576
     public var pendingUICommands = 1024
-    public var pendingUIBytes = 1_048_576
+    /// Holds one `setText` of a full text container, whose request is bounded by `telegramRequestBytes`.
+    public var pendingUIBytes = 2_097_152
     public var decodedImageBytesPerPlugin = 8_388_608
     /// Callback ids one plugin has registered: a table entry here and a function kept alive in Python. One per
     /// listener of a live view, so it follows the view limit; ids of objects that died are forgotten.

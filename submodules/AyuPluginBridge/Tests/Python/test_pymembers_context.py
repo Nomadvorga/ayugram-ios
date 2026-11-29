@@ -402,7 +402,7 @@ class PreflightTests(ContextCase):
     def test_members_nothing_provides_stay_blockers(self):
         body = ("    def on_plugin_load(self):\n"
                 "        context = ApplicationLoader.applicationContext\n"
-                "        context.getContentResolver().insert(None, None)\n"
+                "        context.getContentResolver().bulkInsert(None, None)\n"
                 "        context.getFilesDir().vanished()\n"
                 "        context.getSharedPreferences('state', 0).edit().putDouble('a', 1.0)\n"
                 "        context.getSharedPreferences('state', 0).getDouble('a', 1.0)\n"
@@ -410,7 +410,7 @@ class PreflightTests(ContextCase):
                 "        context.getNoBackupFilesDir()\n"
                 "        context.MODE_PRIVATE = 1\n")
         self.assertEqual(self.blockers(self.IMPORTS, body, "MEMBER"), [
-            "android.content.ContentResolver.insert", "android.content.Context.MODE_PRIVATE (write)",
+            "android.content.ContentResolver.bulkInsert", "android.content.Context.MODE_PRIVATE (write)",
             "android.content.Context.getNoBackupFilesDir", "android.content.SharedPreferences$Editor.putDouble",
             "android.content.SharedPreferences.getDouble", "java.io.File.vanished", "java.lang.ClassLoader.defineClass"])
 

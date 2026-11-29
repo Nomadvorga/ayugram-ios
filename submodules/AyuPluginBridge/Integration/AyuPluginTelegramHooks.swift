@@ -329,13 +329,26 @@ extension AyuPluginTelegramBridge {
         return self.owners.values.contains { $0.callHook != nil }
     }
 
-    /// Before the app calls a user (`confirmed`: without asking first). Each hooking plugin is asked
-    /// once, in priority order, and may rewrite `confirmed`; `completion` gets the flag to go on
-    /// with, or nil when a plugin skipped the call. No answer or one of another shape changes nothing.
-    public func interceptStartCall(account: Int64, userID: Int64, isVideo: Bool, confirmed: Bool, completion: @escaping @Sendable (Bool?) -> Void) {
+    /// Before the app calls a user (`confirmed`: without asking first; `isEntry`: the tap that starts
+    /// the call, false once the person confirmed it). Each hooking plugin is asked once, in priority
+    /// order, and may rewrite `confirmed`; `completion` gets the flag to go on with, or nil when a
+    /// plugin skipped the call. No answer or one of another shape changes nothing.
+    public func interceptStartCall(account: Int64, userID: Int64, isVideo: Bool, confirmed: Bool, isEntry: Bool = true, completion: @escaping @Sendable (Bool?) -> Void) {
+        self.runCallChain(confirmed: confirmed, arguments: { [.integer(account), .integer(userID), .bool(isVideo), .bool($0), .string(isEntry ? "entry" : "confirmed")] }, completion: completion)
+    }
+
+    /// Before the app joins or creates a chat's voice chat (`invite`: the hash of a link that is
+    /// joined). Each hooking plugin is asked once, in priority order; `completion` gets false when
+    /// one skipped it. No answer or one of another shape changes nothing.
+    public func interceptStartGroupCall(account: Int64, chatID: Int64, start: AyuPluginTelegramGroupCallStart, invite: String?, completion: @escaping @Sendable (Bool) -> Void) {
+        let invite: AyuBridgeValue = invite.flatMap { $0.utf8.count <= Self.maximumURLBytes ? .string($0) : nil } ?? .null
+        self.runCallChain(confirmed: true, arguments: { _ in [.integer(account), .integer(chatID), .bool(false), .bool(true), .string(start.rawValue), invite] }, completion: { completion($0 != nil) })
+    }
+
+    private func runCallChain(confirmed: Bool, arguments: @escaping @Sendable (Bool) -> [AyuBridgeValue], completion: @escaping @Sendable (Bool?) -> Void) {
         let participants = self.participants { $0.callHook.map { ($0.priority, $0.callbackID) } }
         self.runChain(participants, state: confirmed, arguments: { current, _ in
-            [.integer(account), .integer(userID), .bool(isVideo), .bool(current)]
+            arguments(current)
         }, apply: { current, _, answer in
             guard let fields = answer.object, Set(fields.keys) == ["confirmed"], let value = fields["confirmed"] else { return .next(current) }
             if value == .null { return .cancel }

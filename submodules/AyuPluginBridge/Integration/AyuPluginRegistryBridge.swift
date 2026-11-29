@@ -31,10 +31,18 @@ public final class AyuPluginRegistryBridge: AyuPluginHostProvider, @unchecked Se
         /// `linkAlias` is the alias path of the row to show; empty for the page itself.
         public let openSettings: @MainActor @Sendable (_ pluginID: String, _ linkAlias: [String]) -> Void
         public let reloadSettings: @MainActor @Sendable (_ pluginID: String) -> Void
+        /// Shows the list of installed plugins (Android's `PluginsActivity`).
+        public let openManager: @MainActor @Sendable () -> Void
+        /// Shows the application's import screen for a plugin file (Android's `showInstallDialog`): the file is
+        /// inspected there, and installed only when the user asks for it on that screen.
+        public let openInstall: @MainActor @Sendable (_ file: URL) -> Void
         public init(canOpenSettings: @escaping @MainActor @Sendable () -> Bool,
                     openSettings: @escaping @MainActor @Sendable (_ pluginID: String, _ linkAlias: [String]) -> Void,
-                    reloadSettings: @escaping @MainActor @Sendable (_ pluginID: String) -> Void) {
+                    reloadSettings: @escaping @MainActor @Sendable (_ pluginID: String) -> Void,
+                    openManager: @escaping @MainActor @Sendable () -> Void = {},
+                    openInstall: @escaping @MainActor @Sendable (_ file: URL) -> Void = { _ in }) {
             self.canOpenSettings = canOpenSettings; self.openSettings = openSettings; self.reloadSettings = reloadSettings
+            self.openManager = openManager; self.openInstall = openInstall
         }
     }
 
@@ -76,6 +84,31 @@ public final class AyuPluginRegistryBridge: AyuPluginHostProvider, @unchecked Se
         guard operation == "plugins.settings" else {
             return AyuBridgeProviderResult(.value(try self.call(pluginID: pluginID, operation: operation, arguments: arguments)))
         }
+        if arguments["action"]?.string == "manager" {
+            guard arguments.count == 1 else { throw Self.invalid("Unknown plugins.settings argument") }
+            self.lock.lock(); let screens = self.screens; self.lock.unlock()
+            guard let screens else { throw AyuBridgeFailure.unsupported(operation) }
+            guard !Thread.isMainThread else { throw AyuBridgeFailure("wrong_thread", "Bridge dispatch cannot run on main") }
+            guard DispatchQueue.main.sync(execute: { screens.canOpenSettings() }) else {
+                throw AyuBridgeFailure("screen_unavailable", "No visible screen can show the plugin list")
+            }
+            return AyuBridgeProviderResult(.value(.null), commit: { _ in Task { @MainActor in screens.openManager() } })
+        }
+        if arguments["action"]?.string == "install" {
+            guard Set(arguments.keys) == ["action", "path"] else { throw Self.invalid("Unknown plugins.settings argument") }
+            // Only a file of the plugin storage, which is what the plugin can have written or read itself.
+            let file = try AyuPluginIntentBridge.sharedFile(arguments["path"] ?? .null)
+            guard (["plugin"] + AyuPluginService.packageExtensions).contains(file.pathExtension.lowercased()) else {
+                throw Self.invalid("The file is not a plugin file")
+            }
+            self.lock.lock(); let screens = self.screens; self.lock.unlock()
+            guard let screens else { throw AyuBridgeFailure.unsupported(operation) }
+            guard !Thread.isMainThread else { throw AyuBridgeFailure("wrong_thread", "Bridge dispatch cannot run on main") }
+            guard DispatchQueue.main.sync(execute: { screens.canOpenSettings() }) else {
+                throw AyuBridgeFailure("screen_unavailable", "No visible screen can show the plugin import")
+            }
+            return AyuBridgeProviderResult(.value(.null), commit: { _ in Task { @MainActor in screens.openInstall(file) } })
+        }
         guard let action = arguments["action"]?.string, let target = arguments["plugin_id"]?.string,
               !target.isEmpty, target.utf8.count <= 64 else { throw Self.invalid("plugins.settings needs an action and a plugin id") }
         self.lock.lock(); let screens = self.screens; let record = self.records.first { $0.id == target }; self.lock.unlock()
@@ -97,7 +130,7 @@ public final class AyuPluginRegistryBridge: AyuPluginHostProvider, @unchecked Se
             }
             return AyuBridgeProviderResult(.value(.null), commit: { _ in Task { @MainActor in screens.openSettings(target, alias) } })
         default:
-            throw Self.invalid("plugins.settings action must be reload or open")
+            throw Self.invalid("plugins.settings action must be reload, open, manager or install")
         }
     }
 
@@ -181,7 +214,9 @@ extension AyuPluginService {
         AyuPluginRegistryBridge.Screens(
             canOpenSettings: { Self.settingsPresenter() != nil },
             openSettings: { [weak self] pluginID, linkAlias in self?.openSettings(pluginID: pluginID, linkAlias: linkAlias) },
-            reloadSettings: { [weak self] pluginID in self?.reloadSettings(pluginID: pluginID) })
+            reloadSettings: { [weak self] pluginID in self?.reloadSettings(pluginID: pluginID) },
+            openManager: { [weak self] in self?.openManager() },
+            openInstall: { [weak self] file in self?.openInstall(file) })
     }
 
     /// The plugin manager's top screen while it is visible, otherwise the application's visible
@@ -191,6 +226,42 @@ extension AyuPluginService {
             if let controller = source?(), controller.viewIfLoaded?.window != nil, controller.presentedViewController == nil { return controller }
         }
         return nil
+    }
+
+    /// The plugin list: the one already in the visible stack of plugin screens, else a new one over the application.
+    func openManager() {
+        guard let presenter = Self.settingsPresenter() else { return }
+        if let navigation = presenter.navigationController, let manager = navigation.viewControllers.last(where: { $0 is AyuPluginManagerViewController }) {
+            if navigation.topViewController !== manager {
+                navigation.popToViewController(manager, animated: true)
+            }
+            return
+        }
+        if let navigation = presenter.navigationController, navigation.viewControllers.contains(where: {
+            $0 is AyuPluginDetailViewController || $0 is AyuPluginSettingsViewController
+        }) {
+            navigation.pushViewController(AyuPluginManagerViewController(service: self), animated: true)
+            return
+        }
+        let navigation = AyuPluginScreenNavigationController(rootViewController: AyuPluginManagerViewController(service: self))
+        navigation.overrideUserInterfaceStyle = presenter.overrideUserInterfaceStyle
+        presenter.present(navigation, animated: true)
+    }
+
+    /// The import screen of a plugin file, the one a `.plugin` attachment opens: it only inspects the file, and
+    /// Install, with the consent that follows it, is the user's own step there.
+    func openInstall(_ file: URL) {
+        guard let presenter = Self.settingsPresenter() else { return }
+        let detail = AyuPluginDetailViewController(sourceURL: file, service: self)
+        if let navigation = presenter.navigationController, navigation.viewControllers.contains(where: {
+            $0 is AyuPluginManagerViewController || $0 is AyuPluginDetailViewController || $0 is AyuPluginSettingsViewController
+        }) {
+            navigation.pushViewController(detail, animated: true)
+        } else {
+            let navigation = AyuPluginScreenNavigationController(rootViewController: detail)
+            navigation.overrideUserInterfaceStyle = presenter.overrideUserInterfaceStyle
+            presenter.present(navigation, animated: true)
+        }
     }
 
     /// The screen appears without its rows; they are serialized afterwards, as for a screen the user opens.

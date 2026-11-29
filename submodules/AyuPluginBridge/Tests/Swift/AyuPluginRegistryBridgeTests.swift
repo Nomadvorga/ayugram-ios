@@ -128,6 +128,82 @@ final class AyuPluginRegistryBridgeTests: XCTestCase {
         XCTAssertEqual(reloaded.value, ["alpha"], "A rejected call has no effect")
     }
 
+    func testTheManagerActionShowsThePluginListFromAVisibleScreen() async throws {
+        let registry = AyuPluginRegistryBridge()
+        let host = self.host(registry)
+        try await self.authorize(host)
+        let unbound = try await self.call(host, "plugins.settings", ["action": .string("manager")])
+        XCTAssertEqual(unbound["error"]["code"], .string("UNSUPPORTED_API"))
+
+        let visible = AyuTestBox(false)
+        let opened = AyuTestBox(0)
+        registry.bind(AyuPluginRegistryBridge.Screens(canOpenSettings: { XCTAssertTrue(Thread.isMainThread); return visible.value },
+            openSettings: { _, _ in XCTFail("The list is not a settings screen") }, reloadSettings: { _ in XCTFail("Nothing is reloaded") },
+            openManager: { XCTAssertTrue(Thread.isMainThread); opened.update { $0 += 1 } }))
+        let hidden = try await self.call(host, "plugins.settings", ["action": .string("manager")])
+        XCTAssertEqual(hidden["error"]["code"], .string("SCREEN_UNAVAILABLE"))
+        visible.value = true
+        let shown = try await self.call(host, "plugins.settings", ["action": .string("manager")])
+        XCTAssertEqual(shown["result"], .null)
+        await self.settle()
+        XCTAssertEqual(opened.value, 1)
+        // The list belongs to no plugin: an id with it is a malformed call, and nothing opens.
+        let extra = try await self.call(host, "plugins.settings", ["action": .string("manager"), "plugin_id": .string("alpha")])
+        XCTAssertEqual(extra["error"]["code"], .string("INVALID_ARGUMENTS"))
+        await self.settle()
+        XCTAssertEqual(opened.value, 1)
+    }
+
+    func testTheInstallActionShowsTheImportScreenForAFileOfThePluginStorage() async throws {
+        let registry = AyuPluginRegistryBridge()
+        let host = self.host(registry)
+        try await self.authorize(host)
+        let storage = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("AyuPluginFiles/registry-tests-" + UUID().uuidString, isDirectory: true)
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("registry-tests-" + UUID().uuidString, isDirectory: true)
+        for directory in [storage, outside] { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        defer { for directory in [storage, outside] { try? FileManager.default.removeItem(at: directory) } }
+        let update = storage.appendingPathComponent("link_guard_1_8_0.plugin"), notes = storage.appendingPathComponent("notes.txt")
+        let foreign = outside.appendingPathComponent("foreign.plugin"), link = storage.appendingPathComponent("link.plugin")
+        for file in [update, notes, foreign] { try Data("__id__ = \"sample\"\n".utf8).write(to: file) }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: foreign)
+        func install(_ path: String, _ rest: [String: AyuBridgeValue] = [:]) async throws -> AyuBridgeValue {
+            var arguments = rest
+            arguments["action"] = .string("install"); arguments["path"] = .string(path)
+            return try await self.call(host, "plugins.settings", arguments)
+        }
+
+        let unbound = try await install(update.path)
+        XCTAssertEqual(unbound["error"]["code"], .string("UNSUPPORTED_API"))
+        let visible = AyuTestBox(false)
+        let opened = AyuTestBox<[URL]>([])
+        registry.bind(AyuPluginRegistryBridge.Screens(canOpenSettings: { XCTAssertTrue(Thread.isMainThread); return visible.value },
+            openSettings: { _, _ in XCTFail("No settings screen") }, reloadSettings: { _ in XCTFail("Nothing is reloaded") },
+            openManager: { XCTFail("Not the list") },
+            openInstall: { file in XCTAssertTrue(Thread.isMainThread); opened.update { $0.append(file) } }))
+        let hidden = try await install(update.path)
+        XCTAssertEqual(hidden["error"]["code"], .string("SCREEN_UNAVAILABLE"))
+        visible.value = true
+
+        // Only a regular plugin file of the plugin storage: not one outside it (also behind a link), not another
+        // kind of file, not a missing one, and nothing else rides along.
+        for (path, code) in [(foreign.path, "UNSUPPORTED_API"), (link.path, "UNSUPPORTED_API"), (notes.path, "INVALID_ARGUMENTS"),
+                             (storage.appendingPathComponent("missing.plugin").path, "INVALID_ARGUMENTS"), (storage.path, "INVALID_ARGUMENTS"),
+                             ("link_guard_1_8_0.plugin", "INVALID_ARGUMENTS")] {
+            let refused = try await install(path)
+            XCTAssertEqual(refused["error"]["code"], .string(code), path)
+        }
+        let extra = try await install(update.path, ["plugin_id": .string("alpha")])
+        XCTAssertEqual(extra["error"]["code"], .string("INVALID_ARGUMENTS"))
+        await self.settle()
+        XCTAssertEqual(opened.value, [])
+
+        let shown = try await install(update.path)
+        XCTAssertEqual(shown["result"], .null)
+        await self.settle()
+        XCTAssertEqual(opened.value.map(\.lastPathComponent), ["link_guard_1_8_0.plugin"])
+        XCTAssertEqual(opened.value.first?.resolvingSymlinksInPath().path, update.resolvingSymlinksInPath().path)
+    }
+
     func testOpenNeedsAnEnabledPluginAndAVisibleScreen() async throws {
         let registry = AyuPluginRegistryBridge()
         let host = self.host(registry)

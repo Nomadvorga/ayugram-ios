@@ -202,8 +202,7 @@ class BuilderTests(DialogCase):
             with self.assertRaises(bridge.UnsupportedAPI):
                 builder.setView(object())
             for owner, name in ((builder, "setOnCancelListener"), (builder, "setOnBackButtonListener"), (builder, "setTopImage"),
-                                (builder, "setCancelable"), (builder.create(), "getButton"), (builder.create(), "getWindow"),
-                                (builder.create(), "setOnShowListener")):
+                                (builder, "setCancelable"), (builder.create(), "getButton"), (builder.create(), "getWindow")):
                 with self.subTest(name=name):
                     self.assertFalse(hasattr(owner, name))
                     with self.assertRaises(bridge.UnsupportedAPI):

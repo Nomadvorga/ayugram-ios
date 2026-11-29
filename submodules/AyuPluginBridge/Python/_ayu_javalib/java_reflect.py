@@ -390,9 +390,10 @@ def reflect(owner, member, arguments):
     if name not in methods and isinstance(owner, type):
         # A method only a hook point stands for (``_ayu_xposed``): it can be named and hooked, not called.
         import _ayu_xposed
-        if any(len(target.parameters) == len(types) for target in _ayu_xposed.mapped(_l.java_name(owner), name) or ()):
+        found = _ayu_xposed.overload(_l.java_name(owner), name, types)
+        if found is not None:
             method = Method._of(owner, name, True)
-            method._ayu_arity = len(types)
+            method._ayu_target = found
             return method
     if name not in methods or isinstance(owner, type) and not _accepts(owner, name, methods[name], len(types)):
         raise _l.NoSuchMethodException(f"{_owner_name(owner)}.{name} [{', '.join(map(_type_text, types))}]")

@@ -284,6 +284,12 @@ public struct AyuPluginTelegramHookedReaction: Sendable, Equatable {
     }
 }
 
+/// How a chat's voice chat is started where `interceptStartGroupCall` is asked; the raw value is the
+/// stage the plugin's dispatcher gets (`Python/_ayu_xposed.py`, `start_group_call`).
+public enum AyuPluginTelegramGroupCallStart: String, Sendable, CaseIterable {
+    case join, create, recreate
+}
+
 /// A behaviour of the app a plugin switches by hooking an Android method with a callback that
 /// only sets a constant (`Python/_ayu_xposed.py`, static overrides). The raw value is the host
 /// operation; the app reads `AyuPluginTelegramBridge.hasOverride` and never calls the plugin.
@@ -294,6 +300,8 @@ public enum AyuPluginStaticOverride: String, Sendable, CaseIterable {
     case boostCounterTap = "hooks.override.boost_counter_tap"
     /// `BotInlineKeyboard.ButtonBot.getColor` -> `NONE`: a bot's buttons under a message are drawn without their colour.
     case botButtonColor = "hooks.override.bot_button_color"
+    /// `DownloadController.hasUnviewedDownloads` -> true: the chat list keeps its downloads button.
+    case unviewedDownloads = "hooks.override.unviewed_downloads"
 }
 
 public enum AyuPluginTelegramSendDecision: Sendable, Equatable {
@@ -360,6 +368,10 @@ public protocol AyuPluginTelegramBackend: AnyObject, Sendable {
     /// backend which cannot tell is never read as "no failure".
     func fileLoadState(account: AyuPluginTelegramAccount, target: Data,
                        completion: @escaping @Sendable (Result<AyuPluginTelegramFileLoadState, AyuPluginTelegramBackendError>) -> Void)
+    /// The waveform of the Ogg Opus file at `path` as a voice message carries it (100 peaks of 5 bits, 63
+    /// bytes), or nil when the file is not one the decoder opens. Blocking work stays off the caller's queue;
+    /// the default refuses.
+    func audioWaveform(path: String, completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void)
     /// The state of the shared audio player after `action`.
     func player(action: AyuPluginTelegramPlayerAction,
                 completion: @escaping @Sendable (Result<AyuPluginTelegramPlayerState, AyuPluginTelegramBackendError>) -> Void)
@@ -395,6 +407,10 @@ public extension AyuPluginTelegramBackend {
     func fileLoadState(account: AyuPluginTelegramAccount, target: Data,
                        completion: @escaping @Sendable (Result<AyuPluginTelegramFileLoadState, AyuPluginTelegramBackendError>) -> Void) {
         completion(.failure(.unsupported("telegram.files.load status")))
+    }
+
+    func audioWaveform(path: String, completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.failure(.unsupported("telegram.media.waveform")))
     }
 }
 

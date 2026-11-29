@@ -23,6 +23,9 @@ implemented, so their use stays a blocker.
 allots the streams and plays. Deviations: a sound is loaded before ``load`` returns (Android loads
 in the background and refuses to play until then), only ``load(String, int)`` is implemented, and
 ``setLoop`` and ``setOnLoadCompleteListener`` are not defined, so their use stays a blocker.
+
+``android.media.MediaScannerConnection.scanFile`` publishes files through ``intents.launch``
+(kind ``publish``): see the class.
 """
 from __future__ import annotations
 
@@ -1145,7 +1148,77 @@ class MediaExtractor(Object):
         self._released, self._formats = True, None
 
 
+class OnScanCompletedListener(Object):
+    def onScanCompleted(self, path, uri):
+        raise NotImplementedError("MediaScannerConnection.OnScanCompletedListener.onScanCompleted is abstract")
+
+
+class MediaScannerConnection(Object):
+    """``MediaScannerConnection.scanFile``: makes a file of the plugin storage public ("Public files" in ``protocol.md``).
+
+    Android's scanner lists the file in the gallery or in Downloads. iOS has neither, so an image
+    or a video is added to the user's photo library and any other file is offered once in the
+    export sheet. The listener gets a URI for a published file and ``None`` for one that was not
+    (missing, outside the plugin storage, denied by the user, refused by the host's rate limit),
+    as Android reports a failed scan. The connection object (``connect``, ``scanFile(path, mime)``)
+    is not defined, so its use stays a blocker.
+    """
+
+    OnScanCompletedListener = OnScanCompletedListener
+
+    @staticmethod
+    def scanFile(context, paths, mimeTypes, callback):
+        import _ayu_intents
+        import _ayu_operations
+        import android_utils
+        from ayu_bridge import BridgeError, runtime
+        scope = runtime.require()
+        _ayu_operations.require(_ayu_intents.OPERATION, "MediaScannerConnection.scanFile")
+        listener = _listener(callback, "onScanCompleted", "MediaScannerConnection.OnScanCompletedListener")
+        if paths is None:
+            raise _l.NullPointerException("paths is null")
+        paths = [unbox(item) for item in paths]
+        types = [None] * len(paths) if mimeTypes is None else [unbox(item) for item in mimeTypes]
+        if len(types) < len(paths):
+            raise _l.ArrayIndexOutOfBoundsException(f"length={len(types)}; index={len(types)}")
+        reference = _ayu_intents._activity(context)[0]
+
+        def report(path, uri):
+            if listener is not None:
+                listener.onScanCompleted(path, uri)
+
+        def refuse(path, why):
+            android_utils.log(f"MediaScannerConnection.scanFile: {path} was not published: {why}")
+            android_utils.run_on_ui_thread(lambda: report(path, None))
+
+        for path, mime in zip(paths, types):
+            if not isinstance(path, str) or (mime is not None and not isinstance(mime, str)):
+                raise TypeError("MediaScannerConnection.scanFile takes String[] paths and mimeTypes")
+            if not os.path.isfile(path):
+                refuse(path, "no such file")
+                continue
+            if not any(path != directory and _ayu_intents._inside(path, directory) for _, directory in _ayu_intents._roots()):
+                refuse(path, "it is outside the plugin storage")
+                continue
+            request = {"kind": "publish", "context": reference, "path": os.path.realpath(path)}
+            if mime is not None:
+                request["mime_type"] = mime.lower()
+            handle = None
+            if listener is not None:
+                def deliver(wire, path=path):
+                    report(path, None if wire is None else runtime.jclass("android.net.Uri").parse(wire))
+                handle = request["callback"] = runtime.callback(deliver, once=True)
+            try:
+                runtime.call(_ayu_intents.OPERATION, request)
+            except BridgeError as error:
+                if handle is not None:
+                    scope.callbacks.pop(handle.callback_id, None)
+                refuse(path, str(error))
+
+
 CLASSES = _l.register({
+    "android.media.MediaScannerConnection": MediaScannerConnection,
+    "android.media.MediaScannerConnection$OnScanCompletedListener": OnScanCompletedListener,
     "android.media.MediaExtractor": MediaExtractor,
     "android.media.MediaFormat": MediaFormat,
     "android.media.SoundPool": SoundPool,

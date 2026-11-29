@@ -164,6 +164,10 @@ METHODS = {
     # ``MediaDataController.loadStickers`` and ``MediaController.setPlaylist``.
     "loadStickers": (("telegram.action.load_stickers",),),
     "setPlaylist": (("telegram.action.set_playlist",),),
+    # ``MediaScannerConnection.scanFile``: the photo library or the export sheet.
+    "scanFile": (("intents.launch",),),
+    # ``MediaController.getWaveform``: the host's Ogg Opus decoder.
+    "getWaveform": (("telegram.media.waveform",),),
     # ``SendMessagesHelper.sendReaction``: the request and the updates of its answer.
     "sendReaction": (("telegram.request", "telegram.action.process_updates"),),
     # ``MessagesController``: the chat list.
@@ -189,6 +193,7 @@ UNPROVIDED_MEMBERS = (
     "getCurrentFocus", "findFocus",                                         # the app's own focused view (Activity, View)
     "restartInput",                                                         # InputMethodManager
     "smoothScrollBy",                                                       # views
+    "addOnGlobalLayoutListener", "addOnPreDrawListener", "addOnDrawListener",  # ViewTreeObserver (scroll listeners alone are served)
     "getDeclaredField", "queryFinalized",                                   # reflection, SQLiteDatabase
     "quantize", "getpalette", "putpalette", "getexif", "getmask", "set_variation_by_axes",  # Pillow outside the PIL subset
 )

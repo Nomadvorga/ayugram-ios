@@ -439,6 +439,7 @@ _VIEW_CLASSES = (
     "android.widget.HorizontalScrollView", "android.widget.ProgressBar", "android.widget.CheckBox",
     "android.widget.GridLayout", "android.widget.Button", "android.widget.NumberPicker",
     "org.telegram.ui.Components.NumberPicker", "android.webkit.WebView", "android.widget.RelativeLayout",
+    "android.widget.Switch", "android.widget.SeekBar",
 )
 
 
@@ -1697,6 +1698,80 @@ def static_window_uses(tree):
     return sorted(found)
 
 
+# --- ViewTreeObserver ----------------------------------------------------------------------
+SCROLL_OPERATIONS = ("ui.scroll_watch",)
+
+
+class _OnScrollChangedListener(Object):
+    def onScrollChanged(self):
+        raise _l.missing_member(type(self), "onScrollChanged")
+
+
+def _scroll_changed(view):
+    """Something scrolled in the tree ``view`` is in: its listeners hear it in the order they were added."""
+    entry = _l.scoped_store("scroll_listeners").get(getattr(view, "_handle", None))
+    for listener in list(entry["listeners"]) if entry else ():
+        if isinstance(listener, _OnScrollChangedListener):
+            listener.onScrollChanged()
+        else:
+            listener()
+
+
+class ViewTreeObserver(Object):
+    """``View.getViewTreeObserver()``: the scroll listeners of the tree the view is in. A listener added through
+    a view follows that view into whatever tree it is put, as Android merges a detached view's observer into its
+    window's. The host tells of a scroll once per turn of its main loop. Layout, pre-draw, draw, focus and
+    touch-mode listeners are not served."""
+    OnScrollChangedListener = _OnScrollChangedListener
+
+    def __init__(self, *args):
+        raise _l.unsupported("ViewTreeObserver has no public constructor")
+
+    @classmethod
+    def _of(cls, view):
+        observer = object.__new__(cls)
+        observer._view = view
+        return observer
+
+    def isAlive(self):
+        return True
+
+    def _entry(self):
+        return _l.scoped_store("scroll_listeners").setdefault(self._view._handle, {"listeners": [], "callback": None})
+
+    def addOnScrollChangedListener(self, listener):
+        from ayu_bridge import runtime
+        if not isinstance(listener, _OnScrollChangedListener) and not callable(listener):
+            raise TypeError("addOnScrollChangedListener takes a ViewTreeObserver.OnScrollChangedListener")
+        entry = self._entry()
+        if entry["callback"] is None:
+            entry["callback"] = runtime.callback(_scroll_changed)
+        if not entry["listeners"]:
+            runtime.call("ui.scroll_watch", {"view": self._view, "callback": entry["callback"]})
+        entry["listeners"].append(listener)
+
+    def removeOnScrollChangedListener(self, victim):
+        from ayu_bridge import runtime
+        entry = self._entry()
+        for index, listener in enumerate(entry["listeners"]):
+            if listener is victim:
+                del entry["listeners"][index]
+                if not entry["listeners"]:
+                    runtime.call("ui.scroll_watch", {"view": self._view, "callback": None})
+                return
+
+
+def _view_tree_observer(view, *args):
+    if args:
+        raise TypeError("getViewTreeObserver takes no arguments")
+    from ayu_bridge import runtime
+    runtime.require()
+    return ViewTreeObserver._of(view)
+
+
+_view_tree_observer.__ayu_receiver__, _view_tree_observer.__ayu_requires__ = True, SCROLL_OPERATIONS
+
+
 # Members of the host's classes served here.
 HOST_MEMBERS = {
     "android.content.Context": {
@@ -1709,7 +1784,7 @@ HOST_MEMBERS = {
                                                 "hideKeyboard": _hide_keyboard},
     "android.content.res.Resources": {"getDisplayMetrics": _resources_display_metrics},
 }
-HOST_MEMBERS.update({name: {"getWindowToken": _view_window_token} for name in _VIEW_CLASSES})
+HOST_MEMBERS.update({name: {"getWindowToken": _view_window_token, "getViewTreeObserver": _view_tree_observer} for name in _VIEW_CLASSES})
 
 CLASSES = _l.register({
     "android.app.Dialog": Dialog,
@@ -1717,6 +1792,8 @@ CLASSES = _l.register({
     "android.view.KeyEvent": KeyEvent,
     "android.view.Display": Display,
     "android.view.View$OnSystemUiVisibilityChangeListener": _OnSystemUiVisibilityChangeListener,
+    "android.view.ViewTreeObserver": ViewTreeObserver,
+    "android.view.ViewTreeObserver$OnScrollChangedListener": _OnScrollChangedListener,
     "android.media.AudioManager": AudioManager,
     "android.media.AudioManager$OnAudioFocusChangeListener": _OnAudioFocusChangeListener,
     "android.content.pm.ActivityInfo": ActivityInfo,

@@ -1,9 +1,11 @@
 import AccountContext
 import AppLock
+import AudioWaveform
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
 import Display
 import Foundation
+import OpusBinding
 import PeerMessagesMediaPlaylist
 import SwiftSignalKit
 import TabBarUI
@@ -38,11 +40,13 @@ import UIKit
         // Hook points gated in this module: the message menu's Copy (`ayuPluginStoreCopiedMessageText`), the
         // taps on a sender's rank and boost badges (`ChatControllerImpl`'s `openRankInfo` and `openGroupBoostInfo`)
         // and a call to a user (`AccountContextImpl.requestCall`); the colour of a bot's button under a message is
-        // read in `ChatMessageActionButtonsNode` through TelegramCore's `ayuPluginBotButtonColor`.
-        AyuPluginTelegramAdapter.shared.setRoutedHookPoints(["hooks.message_copy", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.call_start", "hooks.override.bot_button_color"])
+        // read in `ChatMessageActionButtonsNode` through TelegramCore's `ayuPluginBotButtonColor`, and the chat
+        // list's downloads button in `ChatListController` through `ayuPluginForcesUnviewedDownloads`.
+        AyuPluginTelegramAdapter.shared.setRoutedHookPoints(["hooks.message_copy", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.call_start", "hooks.override.bot_button_color", "hooks.override.unviewed_downloads"])
         self.installPluginNavigator()
         self.installPluginPlayer()
         self.installPluginPlaylist()
+        AyuPluginTelegramAdapter.shared.setWaveformReader { path in Self.pluginWaveform(path: path) }
         bridge.bindScreen(screen: { [weak self] in self?.screen() }, presenter: { [weak self] in self?.visibleController()?.1 }, presentAlert: { [weak sharedContext] alert in
             sharedContext?.mainWindow?.presentNative(alert)
         }, openURL: { [weak self] screen, url in
@@ -168,6 +172,63 @@ import UIKit
                 }
             }
         }
+    }
+
+    /// `telegram.media.waveform`: Android's native `MediaController.getWaveform(path)` over the app's Ogg Opus
+    /// reader. 100 peaks of |pcm|, one per `total / 100` samples, are limited to 1.8 times their mean (at
+    /// least 2500) and packed at 5 bits each by the app's own `AudioWaveform.makeBitstream`, which is what a
+    /// recorded voice message carries. Nil for a file the reader does not open, one that fails to decode,
+    /// or one longer than the bound. Blocking, never on main; the file is decoded twice, because the reader
+    /// does not tell the total length that Android's `op_pcm_total` gives.
+    nonisolated private static func pluginWaveform(path: String) -> Data? {
+        // The longest audio decoded: 30 minutes at Opus's 48 kHz. Android has no bound.
+        let maximumSamples: Int64 = 30 * 60 * 48_000
+        let capacity = 1024 * 64
+        let buffer = UnsafeMutablePointer<Int16>.allocate(capacity: capacity)
+        defer { buffer.deallocate() }
+        guard let counter = OggOpusReader(path: path) else { return nil }
+        var total: Int64 = 0
+        while true {
+            let read = counter.read(buffer, bufSize: Int32(capacity))
+            if read < 0 { return nil }
+            if read == 0 { break }
+            total += Int64(read)
+            if total > maximumSamples {
+                NSLog("AyuPluginBridge: telegram.media.waveform refused a file longer than 30 minutes")
+                return nil
+            }
+        }
+        guard let reader = OggOpusReader(path: path) else { return nil }
+        let count = 100
+        let rate = max(1, total / Int64(count))
+        var peaks = [UInt16](repeating: 0, count: count)
+        var index = 0, peak: UInt16 = 0
+        var position: Int64 = 0
+        while true {
+            let read = reader.read(buffer, bufSize: Int32(capacity))
+            if read < 0 { return nil }
+            if read == 0 { break }
+            for offset in 0 ..< Int(read) {
+                let sample = UInt16(abs(Int32(buffer[offset])))
+                if sample > peak { peak = sample }
+                if position % rate == 0 {
+                    if index < count { peaks[index] = peak; index += 1 }
+                    peak = 0
+                }
+                position += 1
+            }
+        }
+        let sum = peaks.reduce(Int64(0)) { $0 + Int64($1) }
+        let limit = max(UInt16(2500), UInt16(Float(sum) * Float(1.8) / Float(count)))
+        // Scaled here as Android scales (a peak of 32768 does not fit the packer's Int16 samples); the app's
+        // packer then only lays the 5-bit values out.
+        var samples = Data(count: count * 2)
+        samples.withUnsafeMutableBytes { raw in
+            let values = raw.bindMemory(to: Int16.self)
+            for (offset, value) in peaks.enumerated() { values[offset] = Int16(min(31, Int32(min(value, limit)) * 31 / Int32(limit))) }
+        }
+        let bitstream = AudioWaveform(samples: samples, peak: 31).makeBitstream()
+        return bitstream.count == 63 ? bitstream : nil
     }
 
     private typealias PluginPlayerValue = (Account, SharedMediaPlayerItemPlaybackStateOrLoading, MediaManagerPlayerType)?

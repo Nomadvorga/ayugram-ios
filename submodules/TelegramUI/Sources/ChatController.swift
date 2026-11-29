@@ -1128,6 +1128,11 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                                     }
                                     self.present(textAlertController(context: self.context, updatedPresentationData: self.updatedPresentationData, title: nil, text: text, actions: [TextAlertAction(type: .defaultAction, title: self.presentationData.strings.VoiceChat_CreateNewVoiceChatStartNow, action: { [weak self] in
                                         if let self {
+                                            // Plugins that hook Android's `VoIPHelper` may skip the voice chat before anything of it is shown.
+                                            ayuPluginGateGroupCallStart(account: self.context.account, peerId: message.id.peerId, start: AyuPluginGroupCallStart.recreate) { [weak self] in
+                                            guard let self else {
+                                                return
+                                            }
                                             var dismissStatus: (() -> Void)?
                                             let statusController = OverlayStatusController(theme: self.presentationData.theme, type: .loading(cancelled: {
                                                 dismissStatus?()
@@ -1165,6 +1170,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                                             }, completed: {
                                                 dismissStatus?()
                                             }))
+                                            }
                                         }
                                     }), TextAlertAction(type: .genericAction, title: self.presentationData.strings.VoiceChat_CreateNewVoiceChatSchedule, action: { [weak self] in
                                         if let self {

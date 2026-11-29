@@ -709,6 +709,10 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                             return .hasUnseen
                         }
                     }
+                    // A plugin that makes Android's `DownloadController.hasUnviewedDownloads` answer true keeps the downloads button.
+                    if ayuPluginForcesUnviewedDownloads() {
+                        return .hasUnseen
+                    }
                     return .empty(hasDownloads: !recentDownloadItems.isEmpty)
                 }
             }

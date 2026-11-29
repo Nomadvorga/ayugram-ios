@@ -130,6 +130,7 @@ final class AyuBridgeUI: @unchecked Sendable {
             // This closure enqueues work; it never enters Python or waits on its queue.
             callback(owner, generation, callbackID, [.object(["$handle": .string(handle), "$class": .string(className)])] + arguments)
         }
+        view.scrollChanged = { [weak self] scrolled in self?.noteScroll(of: scrolled) }
         view.textWatcherCallback = { [callback = self.callback] callbackID, arguments in
             // The watched view closes the arguments: the SDK binds the watcher's `Editable` to it and does not pass it on.
             callback(owner, generation, callbackID, arguments + [.object(["$handle": .string(handle), "$class": .string(className)])])
@@ -192,8 +193,11 @@ final class AyuBridgeUI: @unchecked Sendable {
         }
         view.layoutBridgeHierarchy()
         switch method {
-        case "getWidth", "getMeasuredWidth": return .integer(Int64(view.bounds.width.rounded()))
-        case "getHeight", "getMeasuredHeight": return .integer(Int64(view.bounds.height.rounded()))
+        case "getMeasuredWidth", "getMeasuredHeight":
+            let size = view.bridgeMeasured.flatMap { $0.bounds == view.bounds.size ? $0.size : nil } ?? view.bounds.size
+            return .integer(Int64((method == "getMeasuredWidth" ? size.width : size.height).rounded()))
+        case "getWidth": return .integer(Int64(view.bounds.width.rounded()))
+        case "getHeight": return .integer(Int64(view.bounds.height.rounded()))
         case "getX": return .number(Double(view.frame.minX))
         case "getLocationOnScreen", "getLocationInWindow":
             // Android reports pixels; this bridge's density is 1. A detached hierarchy is measured from its root.
@@ -281,6 +285,14 @@ final class AyuBridgeUI: @unchecked Sendable {
     /// does not go back to a single-line field.
     /// Validate before queueing so unsupported cases fail synchronously.
     private func validateTextCommand(_ command: Command) throws {
+        if command.method == "setText", command.arguments.first?.string?.contains(where: \.isNewline) == true {
+            // `setTextValue` makes a field nobody made single-line multi-line for a text with line breaks.
+            if var metadata = self.viewMetadata[command.handle], AyuBridgeView.isEditTextClass(metadata.className), metadata.lineMode == .unspecified {
+                metadata.lineMode = .multiple
+                self.viewMetadata[command.handle] = metadata
+            }
+            return
+        }
         guard ["setSingleLine", "setMinLines", "setMaxLines", "setInputType"].contains(command.method) else { return }
         guard var metadata = self.viewMetadata[command.handle], metadata.owner == command.owner,
               metadata.generation == command.generation else {
@@ -352,6 +364,24 @@ final class AyuBridgeUI: @unchecked Sendable {
     }
 
     /// The view of a handle after every queued command was applied, for members that answer from main.
+    /// `View.measure`: the size the layout engine gives the subtree under two measure specs
+    /// (mode in the two top bits: 0 unspecified, 1 exactly, 2 at most).
+    @MainActor func measure(owner: String, handle: String, widthSpec: Int32, heightSpec: Int32) throws {
+        let view = try self.currentView(owner: owner, handle: handle)
+        func part(_ spec: Int32) -> (mode: UInt32, size: CGFloat) {
+            let bits = UInt32(bitPattern: spec)
+            return (bits >> 30, CGFloat(bits & 0x3FFF_FFFF))
+        }
+        let width = part(widthSpec), height = part(heightSpec)
+        guard width.mode < 3, height.mode < 3 else { throw AyuBridgeFailure("invalid_arguments", "Invalid measure spec") }
+        // The layout engine reads 0 as no limit.
+        let fit = view.sizeThatFits(CGSize(width: width.mode == 0 ? 0 : width.size, height: height.mode == 0 ? 0 : height.size))
+        func resolved(_ part: (mode: UInt32, size: CGFloat), _ fit: CGFloat) -> CGFloat {
+            part.mode == 1 ? part.size : part.mode == 2 ? min(fit, part.size) : fit
+        }
+        view.bridgeMeasured = (CGSize(width: resolved(width, fit.width), height: resolved(height, fit.height)), view.bounds.size)
+    }
+
     @MainActor func currentView(owner: String, handle: String, generation: UUID? = nil) throws -> AyuBridgeView {
         dispatchPrecondition(condition: .onQueue(.main))
         self.flush()
@@ -386,6 +416,52 @@ final class AyuBridgeUI: @unchecked Sendable {
             throw AyuBridgeFailure("invalid_handle", "Text field is unavailable")
         }
         return view
+    }
+
+    // MARK: ViewTreeObserver scroll listeners
+
+    /// The callback of the scroll listeners registered through one view, by that view's handle.
+    private var scrollWatchers: [String: String] = [:]
+    private var scrolledRoots: [ObjectIdentifier: AyuBridgeView] = [:]
+
+    @MainActor func setScrollWatcher(owner: String, handle: String, callback: String?) throws {
+        _ = try self.currentView(owner: owner, handle: handle)
+        self.scrollWatchers[handle] = callback
+    }
+
+    @MainActor private static func treeRoot(of view: AyuBridgeView) -> AyuBridgeView {
+        var root = view, node = view.superview
+        while let current = node {
+            if let bridge = current as? AyuBridgeView { root = bridge }
+            node = current.superview
+        }
+        return root
+    }
+
+    /// Something in a view tree scrolled. The listeners of that tree hear it once per turn of the main run loop,
+    /// however many offsets changed in it, and nothing is sent while nobody listens.
+    @MainActor private func noteScroll(of view: AyuBridgeView) {
+        guard !self.scrollWatchers.isEmpty else { return }
+        let root = Self.treeRoot(of: view)
+        let scheduled = !self.scrolledRoots.isEmpty
+        self.scrolledRoots[ObjectIdentifier(root)] = root
+        guard !scheduled else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let roots = self.scrolledRoots
+            self.scrolledRoots = [:]
+            for (handle, callback) in self.scrollWatchers.sorted(by: { $0.key < $1.key }) {
+                guard let anchor = self.views[handle] else { self.scrollWatchers[handle] = nil; continue }
+                if roots[ObjectIdentifier(Self.treeRoot(of: anchor))] != nil { anchor.callback?(callback, []) }
+            }
+        }
+    }
+
+    /// `TextView.setKeyListener`: without one a field takes no typing and stays selectable. Answers whether it has one.
+    @MainActor func keyListener(owner: String, handle: String, set editable: Bool?) throws -> Bool {
+        let view = try self.field(owner: owner, handle: handle)
+        if let editable { view.bridgeReadOnly = !editable; view.applyReadOnly() }
+        return !view.bridgeReadOnly
     }
 
     @MainActor func setEditFilter(owner: String, handle: String, callback: String?) throws {
@@ -522,6 +598,9 @@ final class AyuBridgeUI: @unchecked Sendable {
         defer { AyuBridgeViewMembers.didApply(command, to: view) }
         switch command.method {
         case "setAlpha": view.alpha = number(0)
+        // `View.setX`: the translation that puts the view there from where the layout last left it.
+        case "setX": view.translationX = number(0) - (view.center.x - view.bounds.width / 2); view.updateTransform()
+        case "setY": view.translationY = number(0) - (view.center.y - view.bounds.height / 2); view.updateTransform()
         case "setTranslationX": view.translationX = number(0); view.updateTransform()
         case "setTranslationY": view.translationY = number(0); view.updateTransform()
         case "setRotation":
@@ -661,6 +740,7 @@ final class AyuBridgeUI: @unchecked Sendable {
         case "setButtonTintColor":
             guard let button = view.checkBoxButton else { break }
             button.tintColor = args.first?.integer.map { Self.color(Double($0)) } ?? .systemBlue
+            view.switchControl?.onTintColor = args.first?.integer.map { Self.color(Double($0)) }
         case "setChecked":
             if let checked = args.first?.bool { view.setBridgeChecked(checked, notify: true) }
         case "setOnCheckedChangeListener":
@@ -1225,6 +1305,11 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     let indeterminateProgressBar: UIActivityIndicatorView?
     /// The wheel of a `NumberPicker` (Android's or Telegram's).
     let numberPicker: AyuBridgeNumberPickerView?
+    let seekBar: AyuBridgeSeekBarView?
+    /// The thumb of a `Switch`, at the end of its text (`checkBoxButton`).
+    let switchControl: UISwitch?
+    /// What `View.measure` answered, until the layout gives the view another size.
+    var bridgeMeasured: (size: CGSize, bounds: CGSize)?
     var progressMaximum: Int64 = 100
     var progressValue: Int64 = 0
     var bridgeChecked = false
@@ -1238,6 +1323,9 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     var textLayoutOptions = AyuBridgeTextLayoutOptions()
     var gravity = AyuBridgeViewGravity.defaultValue
     var bridgeEnabled = true
+    /// A field without a key listener: no typing, no keyboard; its text can still be selected and set.
+    var bridgeReadOnly = false
+    var scrollChanged: ((AyuBridgeView) -> Void)?
     var bridgeFocusable = false
     var bridgeSelected = false
     var textTypefaceStyle: Int64 = 0
@@ -1291,8 +1379,10 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
 
     init(owner: String, className: String, isIndeterminateProgressBar: Bool = false) {
         self.owner = owner; self.className = className
-        self.label = ["android.widget.TextView", "android.widget.CheckBox", AyuBridgeButtonDefaults.className].contains(className) ? AyuBridgeTextLabel() : nil
-        self.checkBoxButton = className == "android.widget.CheckBox" ? UIButton(type: .system) : nil
+        self.label = ["android.widget.TextView", "android.widget.CheckBox", "android.widget.Switch", AyuBridgeButtonDefaults.className].contains(className) ? AyuBridgeTextLabel() : nil
+        self.checkBoxButton = ["android.widget.CheckBox", "android.widget.Switch"].contains(className) ? UIButton(type: .system) : nil
+        self.switchControl = className == "android.widget.Switch" ? UISwitch() : nil
+        self.seekBar = className == AyuBridgeSeekBar.className ? AyuBridgeSeekBarView() : nil
         self.textField = className == AyuBridgeBoldCursorField.className ? AyuBridgeBoldCursorField() : AyuBridgeView.isEditTextClass(className) ? AyuBridgePlainField() : nil
         self.image = ["android.widget.ImageView", "android.widget.ImageButton"].contains(className) ? UIImageView() : nil
         self.scrollingView = AyuBridgeUI.isScrollViewClass(className) ? UIScrollView() : nil
@@ -1305,6 +1395,10 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             numberPicker.send = { [weak self] callbackID, arguments in self?.callback?(callbackID, arguments) }
             self.addSubview(numberPicker)
         }
+        if let seekBar = self.seekBar {
+            seekBar.send = { [weak self] callbackID, arguments in self?.callback?(callbackID, arguments) }
+            self.addSubview(seekBar)
+        }
         if let label = self.label {
             label.numberOfLines = 0
             // `TextAppearance.Material.Small`, the text appearance of a TextView without one: 14sp.
@@ -1315,11 +1409,17 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             checkBoxButton.contentHorizontalAlignment = .leading
             checkBoxButton.titleLabel?.font = UIFont.systemFont(ofSize: 15)
             checkBoxButton.setTitleColor(.label, for: .normal)
-            checkBoxButton.setImage(UIImage(systemName: "square"), for: .normal)
-            checkBoxButton.setImage(UIImage(systemName: "checkmark.square.fill"), for: .selected)
-            (checkBoxButton as AyuBridgeLegacyButtonInsets).setLegacyImageInsets(UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 8))
+            if let switchControl = self.switchControl {
+                // A tap on the text of a `Switch` toggles it too.
+                switchControl.addTarget(self, action: #selector(self.switchChanged), for: .valueChanged)
+            } else {
+                checkBoxButton.setImage(UIImage(systemName: "square"), for: .normal)
+                checkBoxButton.setImage(UIImage(systemName: "checkmark.square.fill"), for: .selected)
+                (checkBoxButton as AyuBridgeLegacyButtonInsets).setLegacyImageInsets(UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 8))
+            }
             checkBoxButton.addTarget(self, action: #selector(self.checkBoxTapped), for: .touchUpInside)
             self.addSubview(checkBoxButton)
+            if let switchControl = self.switchControl { self.addSubview(switchControl) }
         }
         if let textField = self.textField {
             textField.borderStyle = .none
@@ -1332,6 +1432,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         if let image = self.image { image.contentMode = .scaleAspectFit; self.addSubview(image) }
         if let scrollingView = self.scrollingView {
             scrollingView.clipsToBounds = true
+            scrollingView.delegate = self
             scrollingView.showsHorizontalScrollIndicator = false
             scrollingView.contentInsetAdjustmentBehavior = .never
             scrollingView.bounces = false
@@ -1495,7 +1596,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             throw AyuBridgeFailure("invalid_arguments", "Text range is outside the text")
         }
         let result = current.replacingCharacters(in: NSRange(location: from, length: to - from), with: text)
-        guard result.utf8.count <= 65_536 else { throw AyuBridgeFailure("resource_limit", "EditText text is too long") }
+        guard result.utf8.count <= AyuBridgeTextSpans.textByteLimit else { throw AyuBridgeFailure("resource_limit", "EditText text is too long") }
         let inserted = (text as NSString).length
         func moved(_ offset: Int) -> Int {
             if offset < from || (offset == from && from < to) { return offset }
@@ -1504,7 +1605,9 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         let selection = field.selectedTextRange.map {
             (field.offset(from: field.beginningOfDocument, to: $0.start), field.offset(from: field.beginningOfDocument, to: $0.end))
         }
+        let runs = self.members.fieldRuns(self, replacing: NSRange(location: from, length: to - from), with: text)
         self.setTextValue(result, notifyTextWatchers: true, depth: depth)
+        if let runs { self.members.putFieldRuns(runs, self) }
         if let selection, let first = field.position(from: field.beginningOfDocument, offset: moved(selection.0)),
            let last = field.position(from: field.beginningOfDocument, offset: moved(selection.1)) {
             field.selectedTextRange = field.textRange(from: first, to: last)
@@ -1513,6 +1616,11 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
 
     @MainActor func setTextValue(_ text: String, notifyTextWatchers: Bool, depth: Int = 0) {
         let previous = self.lastTextValue
+        if self.textField != nil, self.textView == nil, self.inputLineMode == .unspecified, text.contains(where: \.isNewline) {
+            // A field nobody made single-line keeps the lines of a text set on it, as Android's default `EditText` does.
+            self.inputLineMode = .multiple
+            self.makeMultiline()
+        }
         self.lastTextValue = text
         self.label?.text = self.displayedText(text)
         self.textField?.text = text
@@ -1652,7 +1760,17 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     /// A number field keeps the digits of what is typed or pasted, as `DigitsKeyListener` filters it.
     var takesDigitsOnly = false
 
+    func scrollViewDidScroll(_ scrollView: UIScrollView) { self.scrollChanged?(self) }
+
+    @MainActor func applyReadOnly() {
+        self.textView?.isEditable = self.bridgeEnabled && !self.bridgeReadOnly
+        self.textField?.inputView = self.bridgeReadOnly ? UIView() : nil
+        if self.textField?.isFirstResponder == true { self.textField?.reloadInputViews() }
+    }
+
     func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
+        if self.bridgeReadOnly { return false }
+        self.members.prepareTyping(self)
         if self.editFilterCallback != nil { self.holdEdit(range, string); return false }
         if self.takesDigitsOnly, !string.unicodeScalars.allSatisfy({ (48...57).contains($0.value) }) {
             let digits = String(string.unicodeScalars.filter { (48...57).contains($0.value) })
@@ -1664,7 +1782,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         }
         guard let swiftRange = Range(range, in: textField.text ?? "") else { return false }
         let candidate = (textField.text ?? "").replacingCharacters(in: swiftRange, with: string)
-        return candidate.utf8.count <= 65_536
+        return candidate.utf8.count <= AyuBridgeTextSpans.textByteLimit
     }
 
     @objc private func textFieldChanged(_ sender: UITextField) {
@@ -1691,7 +1809,8 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         editor.textColor = field.textColor
         editor.textAlignment = field.textAlignment
         editor.text = field.text
-        editor.isEditable = field.isEnabled
+        if self.members.fieldSpanBase != nil, let runs = field.attributedText { editor.attributedText = runs }
+        editor.isEditable = field.isEnabled && !self.bridgeReadOnly
         editor.isSelectable = field.isEnabled
         editor.autocorrectionType = field.autocorrectionType
         editor.spellCheckingType = field.spellCheckingType
@@ -1713,9 +1832,11 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+        if self.bridgeReadOnly { return false }
+        self.members.prepareTyping(self)
         if self.editFilterCallback != nil { self.holdEdit(range, text); return false }
         guard let swiftRange = Range(range, in: textView.text ?? "") else { return false }
-        return (textView.text ?? "").replacingCharacters(in: swiftRange, with: text).utf8.count <= 65_536
+        return (textView.text ?? "").replacingCharacters(in: swiftRange, with: text).utf8.count <= AyuBridgeTextSpans.textByteLimit
     }
 
     func textViewDidChange(_ textView: UITextView) {
@@ -1737,7 +1858,10 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     }
 
     @MainActor private func notifyTextWatchers(from oldText: String, to newText: String, depth: Int = 0) {
-        guard oldText != newText, oldText.utf8.count <= 65_536, newText.utf8.count <= 65_536 else { return }
+        guard oldText != newText else { return }
+        // A delivery carries the text up to 64 KiB. Over that it carries null and the SDK reads the field when the
+        // watcher asks for the text; the offsets and counts are sent either way.
+        let carried: (String) -> AyuBridgeValue = { $0.utf8.count <= 65_536 ? .string($0) : .null }
         // Compare Unicode scalars, then report Java's UTF-16 offsets. Comparing
         // raw UTF-16 units could put the edit boundary between a surrogate pair
         // when one supplementary character is replaced by another.
@@ -1761,12 +1885,12 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         let newUnitCount = newText.utf16.count
         let removed = oldUnitCount - prefixUnits - oldSuffixUnits
         let inserted = newUnitCount - prefixUnits - newSuffixUnits
-        let beforeArguments: [AyuBridgeValue] = [.string(oldText), .integer(Int64(prefixUnits)), .integer(Int64(removed)), .integer(Int64(inserted)), .integer(Int64(depth))]
-        let changedArguments: [AyuBridgeValue] = [.string(newText), .integer(Int64(prefixUnits)), .integer(Int64(removed)), .integer(Int64(inserted)), .integer(Int64(depth))]
+        let beforeArguments: [AyuBridgeValue] = [carried(oldText), .integer(Int64(prefixUnits)), .integer(Int64(removed)), .integer(Int64(inserted)), .integer(Int64(depth))]
+        let changedArguments: [AyuBridgeValue] = [carried(newText), .integer(Int64(prefixUnits)), .integer(Int64(removed)), .integer(Int64(inserted)), .integer(Int64(depth))]
         let watchers = self.textWatchers
         // Android dispatches each phase to every registered watcher before it
         // advances to the next phase.
-        for (method, arguments) in [("beforeTextChanged", beforeArguments), ("onTextChanged", changedArguments), ("afterTextChanged", [.string(newText), .integer(Int64(depth))])] {
+        for (method, arguments) in [("beforeTextChanged", beforeArguments), ("onTextChanged", changedArguments), ("afterTextChanged", [carried(newText), .integer(Int64(depth))])] {
             for watcher in watchers {
                 if let callback = watcher.callbacks[method] { self.textWatcherCallback?(callback, arguments) }
             }
@@ -2016,9 +2140,11 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.bridgeEnabled = enabled
         self.refreshBackgroundState()
         self.textField?.isEnabled = enabled
-        self.textView?.isEditable = enabled
+        self.textView?.isEditable = enabled && !self.bridgeReadOnly
         self.textView?.isSelectable = enabled
         self.checkBoxButton?.isEnabled = enabled
+        self.switchControl?.isEnabled = enabled
+        self.seekBar?.isEnabled = enabled
         self.numberPicker?.isUserInteractionEnabled = enabled
         self.tap?.isEnabled = enabled && self.bridgeClickable
     }
@@ -2027,6 +2153,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.bridgeChecked = checked
         self.refreshBackgroundState()
         self.checkBoxButton?.isSelected = checked
+        self.switchControl?.setOn(checked, animated: self.window != nil)
         self.checkBoxButton?.accessibilityValue = checked ? "Checked" : "Not checked"
         if notify, let callbackID = self.checkedChangeCallbackID {
             self.callback?(callbackID, [.bool(checked)])
@@ -2047,6 +2174,10 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         default:
             break
         }
+    }
+    @objc private func switchChanged() {
+        guard let switchControl = self.switchControl else { return }
+        self.setBridgeChecked(switchControl.isOn, notify: true)
     }
     @objc private func checkBoxTapped() {
         guard self.bridgeEnabled else { return }
@@ -2081,7 +2212,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             minimumWidth: max(0, self.bridgeMinimumWidth - horizontal), minimumHeight: max(0, self.bridgeMinimumHeight - vertical),
             textMinimumWidth: max(0, self.members.textMinimumWidth - horizontal),
             textMinimumHeight: self.members.textMinimumHeight.map { max(0, $0 - vertical) })
-        return CGSize(width: fit.width + horizontal, height: fit.height + vertical)
+        return CGSize(width: fit.width + horizontal, height: min(fit.height + vertical, self.members.textMaximumHeight ?? .greatestFiniteMagnitude))
     }
 
     private func contentSizeThatFits(_ size: CGSize, minimumWidth: CGFloat, minimumHeight: CGFloat,
@@ -2089,6 +2220,11 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         if let label = self.label {
             let fit = label.sizeThatFits(size)
             let textHeight = textMinimumHeight ?? CGFloat(self.textLayoutOptions.minimumHeight(lineHeight: Double(label.font.lineHeight)))
+            if let switchControl = self.switchControl {
+                // The text, a gap and the thumb; a `Switch` given more width keeps its thumb at the end.
+                let thumb = switchControl.bounds.size
+                return CGSize(width: max(fit.width + 8 + thumb.width, minimumWidth, textMinimumWidth), height: max(fit.height, textHeight, thumb.height, minimumHeight))
+            }
             return CGSize(width: max(fit.width, minimumWidth, textMinimumWidth), height: max(max(fit.height, textHeight), minimumHeight))
         }
         if let editor = self.textView {
@@ -2117,6 +2253,12 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         if let checkBoxButton = self.checkBoxButton {
             let fit = checkBoxButton.sizeThatFits(size)
             return CGSize(width: max(fit.width, minimumWidth), height: max(fit.height, minimumHeight))
+        }
+        if let seekBar = self.seekBar {
+            // A `SeekBar` has no width of its own: it takes what it is given, or Android's 48dp minimum.
+            let fit = seekBar.sizeThatFits(size)
+            let width = size.width.isFinite && size.width > 0 ? size.width : 48
+            return CGSize(width: max(width, minimumWidth), height: max(fit.height, minimumHeight))
         }
         if let numberPicker = self.numberPicker {
             let fit = numberPicker.sizeThatFits(size)
@@ -2231,6 +2373,12 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.progressBar?.frame = content
         self.indeterminateProgressBar?.frame = content
         self.numberPicker?.frame = content
+        self.seekBar?.frame = content
+        if let switchControl = self.switchControl {
+            let thumb = switchControl.bounds.size
+            switchControl.frame.origin = CGPoint(x: content.maxX - thumb.width, y: content.midY - thumb.height / 2)
+            self.checkBoxButton?.frame = CGRect(x: content.minX, y: content.minY, width: max(0, content.width - thumb.width - 8), height: content.height)
+        }
         self.buttonBackground?.layout(bounds: self.bounds)
         let children = self.bridgeChildren.filter { $0.visibility != 8 }
         var plans: [(view: AyuBridgeView, left: CGFloat, top: CGFloat, right: CGFloat, bottom: CGFloat, width: CGFloat, height: CGFloat)] = []
@@ -2393,6 +2541,8 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     private var contentHeight: NSLayoutConstraint?
     var onDismiss: (() -> Void)?
     private var didReportDismissal = false
+    /// Android's `OnShowListener`: reported once, when the dialog is on screen.
+    var onShown: (() -> Void)?
 
     /// Android's `Dialog` with a black full-screen theme: the content view alone covers the screen.
     let isFullscreen: Bool
@@ -2538,6 +2688,15 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             view.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -horizontal),
         ])
         return container
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        let report = self.onShown
+        self.onShown = nil
+        // A dialog its plugin closed while it was appearing was never shown to it.
+        guard !self.didReportDismissal, !self.closedUnderModal else { return }
+        report?()
     }
 
     override func viewDidDisappear(_ animated: Bool) {

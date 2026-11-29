@@ -126,8 +126,27 @@ class Plugin(_Java):
         return PluginsConstants.PYTHON
 
 
+def _is_plugin_file(name):
+    return isinstance(name, str) and name.lower().endswith((".plugin",) + _PACKAGE_EXTENSIONS)
+
+
+class PluginsEngine(_Java):
+    """``PluginsEngine``: what ``getPluginEngine`` answers, with its questions only.
+
+    ``isPlugin(file[, message])`` and ``getPluginPath(id)``. Loading, enabling, deleting and installing through
+    the engine are not defined: a plugin's code runs only after the user's consent in the application.
+    """
+    __ayu_requires__ = ("plugins.list",)
+
+    def isPlugin(self, file, messageObject=None):
+        return isinstance(file, messenger.File) and _is_plugin_file(file.getName())
+
+    def getPluginPath(self, id=None):
+        return PluginsController().getPluginPath(id)
+
+
 class PluginsController(_Java):
-    """``PluginsController``: the installed plugins and the settings screen of a plugin."""
+    """``PluginsController``: the installed plugins, the settings screen of a plugin and the import screen of a file."""
     __ayu_requires__ = ("plugins.list", "plugins.settings")
 
     @staticmethod
@@ -203,6 +222,31 @@ class PluginsController(_Java):
         found = self.plugins.get(self._id(plugin))
         return found is not None and found.isEnabled()
 
+    @staticmethod
+    def getPluginEngine(target=None):
+        """``getPluginEngine(File)`` (static: the engine that takes the file, by its name) and ``getPluginEngine(id)``."""
+        if target is None or target == "":
+            return None
+        if isinstance(target, messenger.File):
+            return PluginsEngine() if _is_plugin_file(target.getName()) else None
+        if not isinstance(target, str):
+            raise TypeError("getPluginEngine(File | String)")
+        return PluginsEngine() if PluginsController().plugins.get(target) is not None else None
+
+    def showInstallDialog(self, fragment, filePath=None, trusted=False):
+        """``showInstallDialog(fragment, filePath[, trusted])``: the application's import screen for the file.
+
+        The host inspects the file and shows it; installing, and the trust consent before the plugin first runs,
+        stay the user's steps on that screen. As on Android nothing happens without a fragment, without a path or
+        for a file no engine takes. The file must be a regular file of the plugin storage; the host refuses any
+        other. The overload that takes a ``MessageObject`` (an attachment the user has not opened) is not defined.
+        """
+        if filePath is not None and not isinstance(filePath, str):
+            raise _unsupported("PluginsController.showInstallDialog of a message attachment")
+        if fragment is None or not filePath or not _is_plugin_file(filePath):
+            return
+        _runtime().call("plugins.settings", {"action": "install", "path": filePath})
+
     def loadPluginSettings(self, pluginId=None):
         """Rebuild the settings rows of the calling plugin; the host refuses another plugin's id."""
         scope = _runtime().require()
@@ -218,6 +262,11 @@ class PluginsController(_Java):
         _runtime().call("plugins.settings", arguments)
 
 
+PluginsController.PluginsEngine = PluginsEngine
+# For the static inspection: what the plugin calls on the answer is checked against the engine's members.
+PluginsController.getPluginEngine.__ayu_returns__ = PluginsEngine
+
+
 class PluginSettingsActivity(_Java):
     """``PluginSettingsActivity(plugin[, targetSettingName])``: a settings screen to hand to ``presentFragment``."""
     __ayu_requires__ = ("plugins.list", "plugins.settings")
@@ -231,6 +280,18 @@ class PluginSettingsActivity(_Java):
 
     def _ayu_present(self, account):
         PluginsController.openPluginSettings(self._plugin, self._target)
+
+
+class PluginsActivity(_Java):
+    """``PluginsActivity()``: the list of installed plugins, a screen to hand to ``presentFragment``."""
+    __ayu_requires__ = ("plugins.settings",)
+
+    def __init__(self, *args):
+        if args:
+            raise TypeError("PluginsActivity takes no arguments")
+
+    def _ayu_present(self, account):
+        _runtime().call("plugins.settings", {"action": "manager"})
 
 
 class FeedAdController(messenger._l.Object):
@@ -249,7 +310,9 @@ CLASSES = {
     PACKAGE + "PluginsConstants": PluginsConstants,
     PACKAGE + "Plugin": Plugin,
     PACKAGE + "PluginsController": PluginsController,
+    PACKAGE + "PluginsController$PluginsEngine": PluginsEngine,
     PACKAGE + "ui.PluginSettingsActivity": PluginSettingsActivity,
+    PACKAGE + "ui.PluginsActivity": PluginsActivity,
 }
 CLASSES.update({PACKAGE + "PluginsConstants$" + name: value for name, value in vars(PluginsConstants).items()
                 if isinstance(value, type)})

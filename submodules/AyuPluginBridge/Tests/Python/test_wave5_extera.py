@@ -60,8 +60,8 @@ class PluginPathTests(HostCase):
         body = ("    def on_plugin_load(self):\n"
                 "        PluginsController.getInstance().getPluginPath('sample')\n")
         self.assertEqual(self.blockers(IMPORT, body), [])
-        body = body.replace("getPluginPath", "getPluginEngine")
-        self.assertEqual(self.blockers(IMPORT, body), [("MEMBER", PLUGINS + ".getPluginEngine")])
+        body = body.replace("getPluginPath", "deletePlugin")
+        self.assertEqual(self.blockers(IMPORT, body), [("MEMBER", PLUGINS + ".deletePlugin")])
 
 
 class AndroidAbsentNamesTests(HostCase):

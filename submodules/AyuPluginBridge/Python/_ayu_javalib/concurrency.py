@@ -2672,6 +2672,8 @@ _animator_of_float.__ayu_requires__ = _animator_of_int.__ayu_requires__ = SCHEDU
 _ANIMATED = {"alpha": ("setAlpha", "getAlpha"), "translationX": ("setTranslationX", "getTranslationX"),
              "translationY": ("setTranslationY", "getTranslationY"), "scaleX": ("setScaleX", "getScaleX"),
              "scaleY": ("setScaleY", "getScaleY"), "rotation": ("setRotation", "getRotation")}
+# The int properties of ``ObjectAnimator.ofInt``.
+_ANIMATED_INT = {"progress": ("setProgress", "getProgress")}
 
 
 class PropertyValuesHolder(_Java):
@@ -2695,12 +2697,15 @@ class ObjectAnimator(_FloatAnimator):
     """``ObjectAnimator.ofFloat(view, name, float...)`` over the view's own setter, one call per frame.
 
     Android only logs an unknown property and animates nothing; here every name outside ``_ANIMATED``
-    refuses. ``ofInt``, ``ofArgb`` and ``Property`` objects are not defined.
+    refuses. ``ofInt(view, name, int...)`` animates the names of ``_ANIMATED_INT`` (a ``ProgressBar``'s
+    ``progress``) the same way, with ``IntEvaluator``'s truncated values; a frame whose value is the one already
+    set makes no host call. ``ofArgb`` and ``Property`` objects are not defined.
     """
 
-    def __init__(self, target, name, values):
-        setter, getter = _ANIMATED[name]
-        super().__init__(values if len(values) > 1 else [0.0, values[0]])
+    def __init__(self, target, name, values, integer=False):
+        setter, getter = (_ANIMATED_INT if integer else _ANIMATED)[name]
+        super().__init__(values if len(values) > 1 else [0, values[0]] if integer else [0.0, values[0]], integer)
+        self._sent = None
         # Looked up now, so a member the host does not serve refuses here and not on a frame.
         self._setter = getattr(target, setter)
         # One value animates from the property's current value, read when the animation begins.
@@ -2714,6 +2719,15 @@ class ObjectAnimator(_FloatAnimator):
         if target is None:
             raise TypeError("ObjectAnimator.ofFloat needs a target")
         return ObjectAnimator(target, name, _keyframes(values, "ObjectAnimator.ofFloat"))
+
+    @staticmethod
+    def ofInt(target, propertyName, *values):
+        name = unbox(propertyName)
+        if type(name) is not str or name not in _ANIMATED_INT:
+            raise _unsupported(f"ObjectAnimator.ofInt does not animate {name!r}; served: {', '.join(_ANIMATED_INT)}")
+        if target is None:
+            raise TypeError("ObjectAnimator.ofInt needs a target")
+        return ObjectAnimator(target, name, _keyframes(values, "ObjectAnimator.ofInt", (int,)), integer=True)
 
     # The other properties of ofPropertyValuesHolder: animators used only for their values and setter.
     _others = ()
@@ -2729,12 +2743,18 @@ class ObjectAnimator(_FloatAnimator):
         return animator
 
     def _prepare(self):
+        self._sent = None
         if self._getter is not None:
-            self._values = [float(self._getter()), self._values[-1]]
+            start = self._getter()
+            self._values = [int(start) if self._integer else float(start), self._values[-1]]
         for other in self._others:
             other._prepare()
 
     def _set(self, value):
+        if self._integer:
+            if value == self._sent:
+                return
+            self._sent = value
         self._setter(value)
         for other in self._others:
             values = other._values

@@ -138,6 +138,7 @@ class AlertDialogBuilder:
         self._presented_cancelable = None
         self._on_dismiss = None
         self._on_cancel = None
+        self._on_show = None
         self._can_cancel = True
         self._progress = 0
 
@@ -306,6 +307,26 @@ class AlertDialogBuilder:
         self._on_cancel = listener
         return self
 
+    def set_on_show_listener(self, listener=None):
+        runtime.require(self._scope)
+        if listener is not None and not callable(listener):
+            raise TypeError("Dialog listener must be callable or None")
+        self._on_show = listener
+        return self
+
+    def _shown(self, dialog=None):
+        """The host reports the dialog on screen (Android's show message)."""
+        runtime.require(self._scope)
+        listener = self._on_show
+        if listener is None or not self._showing:
+            return
+        try:
+            listener(self)
+        except BridgeError:
+            raise
+        except Exception as error:
+            _log("Error in AlertDialog ShowListener: " + type(error).__name__)
+
     def _cancelled(self, dialog=None, which=None):
         """The user cancelled the dialog (Android: back or outside touch, or Stop in the spinner's prompt)."""
         runtime.require(self._scope)
@@ -409,6 +430,11 @@ class AlertDialogBuilder:
             config["on_cancel"] = self._cancelled
         if config.get("progress") != "spinner" and not self._effective_cancelable():
             config["cancelable"] = False
+        if self._on_show is not None:
+            # Only the host's custom-view dialog reports its appearance; the system alert has no such event.
+            if "view" not in config or "progress" in config:
+                raise UnsupportedAPI("A show listener requires a dialog with a custom view")
+            config["on_show"] = self._shown
         before = set(scope.callbacks)
         result = runtime.call("ui.present", {"kind": "alert", "config": config})
         self._callback_ids = set(scope.callbacks) - before

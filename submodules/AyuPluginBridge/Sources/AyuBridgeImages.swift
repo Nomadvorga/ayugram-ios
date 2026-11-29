@@ -18,6 +18,10 @@ public struct AyuBridgeImageLimits: Sendable {
     /// Images handed to a view that the main thread has not taken yet.
     public var pendingSnapshotsPerPlugin = 256
     public var drawCommands = 256
+    public var pdfDocumentsPerPlugin = 4
+    public var encodeFrames = 512
+    public var pdfPages = 2_000
+    public var pdfBytes = 67_108_864
     public var textBytes = 16_384
     public var pathPoints = 4_096
     public init() {}
@@ -70,13 +74,14 @@ public final class AyuBridgeImageService: @unchecked Sendable {
         "image.merge", "image.putalpha", "image.pixels.get", "image.pixels.put", "image.point", "image.stats",
         "image.crop", "image.resize", "image.transpose", "image.transform", "image.paste", "image.alpha_composite",
         "image.blend", "image.chop", "image.filter", "image.draw", "image.font.load", "image.font.measure",
-        "image.font.vary",
+        "image.font.vary", "image.pdf",
     ]
 
     public let limits: AyuBridgeImageLimits
     private let lock = NSLock()
     private var images: [String: [String: AyuBridgePixelImage]] = [:]
     var fonts: [String: [String: AyuBridgeImageFont]] = [:]
+    private var pdfs: [String: [String: AyuBridgePDFDocument]] = [:]
 
     public init(limits: AyuBridgeImageLimits = AyuBridgeImageLimits()) { self.limits = limits }
 
@@ -97,6 +102,7 @@ public final class AyuBridgeImageService: @unchecked Sendable {
         self.lock.lock(); defer { self.lock.unlock() }
         self.images.removeValue(forKey: owner)
         self.fonts.removeValue(forKey: owner)
+        self.pdfs.removeValue(forKey: owner)
         AyuBridgeImageSnapshots.shared.discard(service: ObjectIdentifier(self), owner: owner)
     }
 
@@ -116,29 +122,57 @@ public final class AyuBridgeImageService: @unchecked Sendable {
             try self.reserve(owner: owner, bytes: width * height * mode.bands)
             return self.store(AyuBridgePixelImage(mode: mode, width: width, height: height, color: color), owner: owner)
         case "image.decode":
-            try args.only(["path", "data", "bounds"])
+            try args.only(["path", "data", "bounds", "frame"])
             let data = try self.input(args)
+            // One frame per call: a multi-frame file is never decoded whole, so only the asked frame counts against the quota.
+            let frame = try args.optionalInt("frame") ?? 0
             if try args.bool("bounds", default: false) {
                 // The header only: nothing is decoded or stored, so the pixel quota does not apply.
-                let header = try AyuBridgeImageCodec.header(data)
-                return .object(["mode": .string(header.mode.rawValue), "width": .integer(Int64(header.width)), "height": .integer(Int64(header.height)),
-                                "format": .string(header.format), "orientation": .integer(Int64(header.orientation)), "frames": .integer(Int64(header.frames))])
+                let header = try AyuBridgeImageCodec.header(data, frame: frame)
+                var described: [String: AyuBridgeValue] = [
+                    "mode": .string(header.mode.rawValue), "width": .integer(Int64(header.width)), "height": .integer(Int64(header.height)),
+                    "format": .string(header.format), "orientation": .integer(Int64(header.orientation)), "frames": .integer(Int64(header.frames))]
+                if let duration = header.duration { described["duration"] = .integer(Int64(duration)) }
+                if let loop = header.loop { described["loop"] = .integer(Int64(loop)) }
+                return .object(described)
             }
-            let decoded = try AyuBridgeImageCodec.decode(data, limits: self.limits) { bytes in
+            let decoded = try AyuBridgeImageCodec.decode(data, frame: frame, limits: self.limits) { bytes in
                 try self.reserve(owner: owner, bytes: bytes)
             }
             var result = self.info(self.insert(decoded.image, owner: owner), decoded.image)
             result["format"] = .string(decoded.format)
             result["orientation"] = .integer(Int64(decoded.orientation))
             result["frames"] = .integer(Int64(decoded.frames))
+            if let duration = decoded.duration { result["duration"] = .integer(Int64(duration)) }
+            if let loop = decoded.loop { result["loop"] = .integer(Int64(loop)) }
             return .object(result)
         case "image.encode":
-            try args.only(["image", "format", "path", "quality"])
-            let image = try self.image(args, "image", owner: owner)
+            try args.only(["image", "images", "format", "path", "quality", "durations", "loop"])
             let format = try args.string("format")
             let quality = try args.optionalInt("quality") ?? 75
             guard (0...100).contains(quality) else { throw AyuBridgeFailure("invalid_arguments", "quality must be 0...100") }
-            let data = try AyuBridgeImageCodec.encode(image, format: format, quality: quality)
+            let data: Data
+            if arguments["images"] != nil {
+                // An animation: the frames are images the plugin already holds; only GIF is written this way.
+                guard arguments["image"] == nil, format == "GIF" else { throw AyuBridgeFailure.unsupported("image.encode of several frames as " + String(format.prefix(16))) }
+                let ids = try args.strings("images")
+                guard (1...self.limits.encodeFrames).contains(ids.count) else { throw AyuBridgeFailure("resource_limit", "Too many frames") }
+                let frames = try ids.map { try self.image($0, owner: owner) }
+                guard frames.allSatisfy({ $0.width == frames[0].width && $0.height == frames[0].height }) else {
+                    throw AyuBridgeFailure("invalid_arguments", "The frames of an animation have one size")
+                }
+                let durations = try arguments["durations"]?.array?.map { value -> Int in
+                    guard let duration = value.integer, (0...655_350).contains(duration) else { throw AyuBridgeFailure("invalid_arguments", "A frame lasts 0...655350 ms") }
+                    return Int(duration)
+                } ?? [Int](repeating: 0, count: frames.count)
+                guard durations.count == frames.count else { throw AyuBridgeFailure("invalid_arguments", "One duration per frame") }
+                let loop = try args.optionalInt("loop")
+                if let loop, !(0...65_535).contains(loop) { throw AyuBridgeFailure("invalid_arguments", "loop must be 0...65535") }
+                data = try AyuBridgeImageCodec.encodeAnimation(frames, durations: durations, loop: loop)
+            } else {
+                try args.only(["image", "format", "path", "quality"])
+                data = try AyuBridgeImageCodec.encode(try self.image(args, "image", owner: owner), format: format, quality: quality)
+            }
             let path = try args.path("path")
             do { try data.write(to: URL(fileURLWithPath: path), options: .atomic) } catch {
                 throw AyuBridgeFailure("io_error", "Cannot write the image file")
@@ -359,6 +393,57 @@ public final class AyuBridgeImageService: @unchecked Sendable {
             for command in prepared { renderer.draw(command, into: &image) }
             self.images[owner]?[id] = image
             return .null
+        case "image.pdf":
+            // One PdfDocument: {open} -> id, {document, page: [w, h]}, {document, commands}, {document, path} or {document, discard}.
+            if arguments["open"] != nil {
+                try args.only(["open"])
+                guard (self.pdfs[owner]?.count ?? 0) < self.limits.pdfDocumentsPerPlugin else { throw AyuBridgeFailure("resource_limit", "Too many open PDF documents") }
+                let id = UUID().uuidString
+                self.pdfs[owner, default: [:]][id] = try AyuBridgePDFDocument()
+                return .string(id)
+            }
+            let id = try args.string("document")
+            guard let document = self.pdfs[owner]?[id] else { throw AyuBridgeFailure("invalid_state", "The PDF document is closed") }
+            guard document.bytes <= self.limits.pdfBytes else {
+                self.pdfs[owner]?[id] = nil
+                throw AyuBridgeFailure("resource_limit", "The PDF document is too large")
+            }
+            if arguments["page"] != nil {
+                try args.only(["document", "page"])
+                let size = try args.ints("page", count: 2)
+                guard (1...14_400).contains(size[0]), (1...14_400).contains(size[1]) else { throw AyuBridgeFailure("invalid_arguments", "A PDF page is 1...14400 points") }
+                guard document.pages < self.limits.pdfPages else { throw AyuBridgeFailure("resource_limit", "Too many PDF pages") }
+                document.beginPage(width: size[0], height: size[1])
+                return .null
+            }
+            if arguments["commands"] != nil {
+                try args.only(["document", "commands"])
+                guard document.hasOpenPage else { throw AyuBridgeFailure("invalid_state", "The PDF document has no open page") }
+                guard var commands = arguments["commands"]?.array, commands.count <= self.limits.drawCommands else {
+                    throw AyuBridgeFailure("resource_limit", "Too many draw commands")
+                }
+                commands = try commands.map { try Self.resolved($0, resolve) }
+                let renderer = AyuBridgeImageRenderer(limits: self.limits, font: { try self.font($0, owner: owner) }, image: { try self.image($0, owner: owner) })
+                // Inks are stated for an RGBA target; a shader has no vector form here.
+                let target = AyuBridgePixelImage(mode: .rgba, width: 1, height: 1, color: [0, 0, 0, 0])
+                let prepared = try commands.map { try renderer.prepare($0, target: target) }
+                guard !prepared.contains(where: { $0.gradient != nil }) else { throw AyuBridgeFailure.unsupported("a shader on a PDF canvas") }
+                for command in prepared { document.draw(command) }
+                return .null
+            }
+            self.pdfs[owner]?[id] = nil
+            if arguments["discard"] != nil {
+                try args.only(["document", "discard"])
+                return .null
+            }
+            try args.only(["document", "path"])
+            let path = try args.path("path")
+            let pages = document.pages
+            let data = document.finish()
+            do { try data.write(to: URL(fileURLWithPath: path), options: .atomic) } catch {
+                throw AyuBridgeFailure("io_error", "Cannot write the PDF file")
+            }
+            return .object(["bytes": .integer(Int64(data.count)), "pages": .integer(Int64(pages))])
         case "image.font.load":
             try args.only(["path", "size", "index"])
             let size = try args.double("size")
@@ -622,13 +707,16 @@ enum AyuBridgeImageCodec {
         let format: String
         let orientation: Int
         let frames: Int
+        var duration: Int?
+        var loop: Int?
     }
 
     private static let formats: [String: String] = [
         "public.jpeg": "JPEG", "public.png": "PNG", "com.compuserve.gif": "GIF", "org.webmproject.webp": "WEBP",
         "com.microsoft.bmp": "BMP", "public.tiff": "TIFF",
     ]
-    private static let types: [String: String] = ["PNG": "public.png", "JPEG": "public.jpeg", "WEBP": "org.webmproject.webp"]
+    private static let types: [String: String] = ["PNG": "public.png", "JPEG": "public.jpeg", "WEBP": "org.webmproject.webp",
+                                                  "BMP": "com.microsoft.bmp", "GIF": "com.compuserve.gif", "TIFF": "public.tiff"]
 
     struct Header {
         let source: CGImageSource
@@ -638,13 +726,20 @@ enum AyuBridgeImageCodec {
         let height: Int
         let orientation: Int
         let frames: Int
+        /// How long the frame is shown, in milliseconds, where the format states it (GIF, APNG, animated WebP).
+        var duration: Int?
+        /// How often the animation repeats (0: forever), where the file states it.
+        var loop: Int?
     }
 
-    /// What the file says about its first frame; no pixel is decoded.
-    static func header(_ data: Data) throws -> Header {
+    /// What the file says about one frame (the first by default); no pixel is decoded.
+    static func header(_ data: Data, frame: Int = 0) throws -> Header {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), let type = CGImageSourceGetType(source) as String?,
-              let format = self.formats[type], CGImageSourceGetCount(source) >= 1,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let format = self.formats[type], CGImageSourceGetCount(source) >= 1 else {
+            throw AyuBridgeFailure("image_format", "Cannot identify the image")
+        }
+        guard frame >= 0, frame < CGImageSourceGetCount(source) else { throw AyuBridgeFailure("invalid_arguments", "The image has no such frame") }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, frame, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
               let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue, width > 0, height > 0 else {
             throw AyuBridgeFailure("image_format", "Cannot identify the image")
@@ -653,22 +748,36 @@ enum AyuBridgeImageCodec {
         let alpha = (properties[kCGImagePropertyHasAlpha] as? NSNumber)?.boolValue ?? false
         let gray = model == (kCGImagePropertyColorModelGray as String)
         let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-        return Header(source: source, format: format, mode: gray ? (alpha ? .la : .l) : (alpha ? .rgba : .rgb), width: width, height: height,
-                      orientation: (1...8).contains(orientation) ? orientation : 1, frames: CGImageSourceGetCount(source))
+        var header = Header(source: source, format: format, mode: gray ? (alpha ? .la : .l) : (alpha ? .rgba : .rgb), width: width, height: height,
+                            orientation: (1...8).contains(orientation) ? orientation : 1, frames: CGImageSourceGetCount(source))
+        let timing: [(dictionary: CFString, delay: CFString, clamped: CFString, loop: CFString)] = [
+            (kCGImagePropertyGIFDictionary, kCGImagePropertyGIFUnclampedDelayTime, kCGImagePropertyGIFDelayTime, kCGImagePropertyGIFLoopCount),
+            (kCGImagePropertyPNGDictionary, kCGImagePropertyAPNGUnclampedDelayTime, kCGImagePropertyAPNGDelayTime, kCGImagePropertyAPNGLoopCount),
+            (kCGImagePropertyWebPDictionary, kCGImagePropertyWebPUnclampedDelayTime, kCGImagePropertyWebPDelayTime, kCGImagePropertyWebPLoopCount),
+        ]
+        let container = CGImageSourceCopyProperties(source, nil) as? [CFString: Any]
+        for keys in timing {
+            if let own = properties[keys.dictionary] as? [CFString: Any], let seconds = (own[keys.delay] ?? own[keys.clamped]) as? NSNumber {
+                header.duration = Int((seconds.doubleValue * 1000).rounded())
+            }
+            if let whole = container?[keys.dictionary] as? [CFString: Any], let count = whole[keys.loop] as? NSNumber { header.loop = count.intValue }
+        }
+        return header
     }
 
-    static func decode(_ data: Data, limits: AyuBridgeImageLimits, reserve: (Int) throws -> Void) throws -> Decoded {
-        let header = try self.header(data)
+    static func decode(_ data: Data, frame: Int = 0, limits: AyuBridgeImageLimits, reserve: (Int) throws -> Void) throws -> Decoded {
+        let header = try self.header(data, frame: frame)
         guard header.width <= limits.sidePixels, header.height <= limits.sidePixels, header.width * header.height <= limits.pixelsPerImage else {
             throw AyuBridgeFailure("resource_limit", "Image is too large")
         }
         // The header decides the mode, so the quota is checked before any pixel is decoded.
         try reserve(header.width * header.height * header.mode.bands)
-        guard let image = CGImageSourceCreateImageAtIndex(header.source, 0, [kCGImageSourceShouldCache: false] as CFDictionary),
+        guard let image = CGImageSourceCreateImageAtIndex(header.source, frame, [kCGImageSourceShouldCache: false] as CFDictionary),
               image.width == header.width, image.height == header.height else {
             throw AyuBridgeFailure("image_format", "Cannot decode the image")
         }
-        return Decoded(image: try self.pixels(image, mode: header.mode), format: header.format, orientation: header.orientation, frames: header.frames)
+        return Decoded(image: try self.pixels(image, mode: header.mode), format: header.format, orientation: header.orientation, frames: header.frames,
+                       duration: header.duration, loop: header.loop)
     }
 
     /// Straight-alpha bytes of a decoded image in its own color space, so stored values survive.
@@ -738,8 +847,26 @@ enum AyuBridgeImageCodec {
         guard let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil) else {
             throw AyuBridgeFailure("io_error", "Cannot create the encoder")
         }
-        let options: [CFString: Any] = format == "PNG" ? [:] : [kCGImageDestinationLossyCompressionQuality: Double(quality) / 100]
+        // Quality means something to the lossy formats only; BMP, GIF, PNG and TIFF are written as the system writes them.
+        let options: [CFString: Any] = format == "JPEG" || format == "WEBP" ? [kCGImageDestinationLossyCompressionQuality: Double(quality) / 100] : [:]
         CGImageDestinationAddImage(destination, try self.cgImage(image), options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw AyuBridgeFailure("io_error", "Cannot encode the image") }
+        return data as Data
+    }
+
+    /// An animated GIF: one delay per frame in milliseconds and the loop count (nil: the file states none, so it plays once).
+    static func encodeAnimation(_ frames: [AyuBridgePixelImage], durations: [Int], loop: Int?) throws -> Data {
+        let data = NSMutableData()
+        guard self.canEncode("GIF"), let destination = CGImageDestinationCreateWithData(data, "com.compuserve.gif" as CFString, frames.count, nil) else {
+            throw AyuBridgeFailure("io_error", "Cannot create the encoder")
+        }
+        if let loop {
+            CGImageDestinationSetProperties(destination, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: loop]] as CFDictionary)
+        }
+        for (frame, duration) in zip(frames, durations) {
+            let delay = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: Double(duration) / 1000]] as CFDictionary
+            CGImageDestinationAddImage(destination, try self.cgImage(frame), delay)
+        }
         guard CGImageDestinationFinalize(destination) else { throw AyuBridgeFailure("io_error", "Cannot encode the image") }
         return data as Data
     }

@@ -365,15 +365,16 @@ does not pass the hooks of other plugins and does not touch Android's local list
 
 ### `hooks.call_start`
 
-Backs Xposed hooks on `org.telegram.ui.Components.voip.VoIPHelper.startCall(User, boolean, boolean, Activity,
-UserFull, AccountInstance, boolean)` (hook point `call.start`). Declared only by a host that asks where a call to
-a user starts.
+Backs Xposed hooks on the four `startCall` overloads of `org.telegram.ui.Components.voip.VoIPHelper` (a user with
+and without `confirmed`, a chat with and without `checkJoiner`) and on `showGroupCallAlert` (hook point
+`call.start`). Declared only by a host that asks where a call to a user starts and where a chat's voice chat is
+joined, created or scheduled.
 
 | | |
 |---|---|
 | Arguments | `{priority:int32, callback:$callback}` |
 | Result | null. One dispatcher per generation, replaced by a second call, as for `hooks.url_open` |
-| Callback | `(account:int, user_id:int, video:bool, confirmed:bool)` → `{confirmed:bool\|null}`, called before the call is placed or asked about |
+| Callback | `(account:int, peer_id:int, video:bool, confirmed:bool, stage:string[, invite:string\|null])` → `{confirmed:bool\|null}`, called before the call is placed or asked about. `stage` is `entry` (the tap) or `confirmed` (after the person agreed) for a user, and `join`, `create` or `recreate` for a chat, with `video` false, `confirmed` true and the hash of a joined link as `invite` |
 
 `confirmed` is whether the app goes on without asking: Android always asks first ("Call this user?") and calls the
 method again with `confirmed` set; this app asks only with its "Confirm calls" setting on, so the point is raised
@@ -384,9 +385,21 @@ video calls (false while the full user is not cached), the activity, the cached 
 result, or a replacement): `{confirmed: null}` places no call and asks nothing, `false` makes the app ask, `true`
 places the call. On the second raise only a skip is honoured. No answer within the hook timeout, or one of another
 shape, changes nothing. The point covers calls the person starts to a user (every screen goes through
-`AccountContext.requestCall`), not incoming calls, and not the voice chats of groups: `startCall(Chat, ...)`,
-`showGroupCallAlert` and a hook on all methods named `startCall` stay `hooks.java_method`. `VoIPHelper` itself is a
-name for hooks only: a plugin cannot place a call through it.
+`AccountContext.requestCall`), not incoming calls. On the `entry` raise the SDK first runs the hooks on the overload
+without `confirmed`, which Android enters and which calls the other; a skip there ends the call.
+
+A chat's voice chat or live stream is raised before anything of it is shown, and a skip leaves nothing behind
+(`{confirmed: null}`; any other answer goes on). The SDK runs the hooks in the order Android calls the methods:
+for `create` and `recreate` `showGroupCallAlert(fragment, chat, null, recreate, account)` (`recreate` is the chat's
+"voice chat ended" message, `create` the profile, the live stream screen and scheduling, which Android offers
+inside the same flow), then for every stage `startCall(chat, null, invite, createCall, activity, fragment,
+account)` and the overload it calls with `checkJoiner` null. Their arguments are read-only; the fragment is `None`
+(the bridge has no `BaseFragment` of the asking screen) and the activity is the application context. Differences
+from Android: a voice chat the app created is then joined through the same gate, so the hooks see a second
+`startCall` with `createCall` false where Android creates and joins inside one call; a join from a link, which
+Android sends straight to the longer overload, is raised on both. Conference calls (`joinConference`) are not
+raised. `VoIPHelper` itself is a name for hooks only: a plugin cannot place a call through it, and
+`hook_all_methods` on a name it lacks registers nothing and returns `None`, as Android's SDK does.
 
 ### `hooks.message_copy`
 
@@ -435,6 +448,18 @@ a button without a style answers `NONE` by itself, so the filtered hook is the s
 value or callback stays `hooks.java_method`. The SDK has the names only: `BotInlineKeyboard`, its `BackgroundColor`
 enum (`NONE`, `PRIMARY`, `SUCCESS`, `DANGER`) and `ButtonBot`, which cannot be constructed.
 
+### `hooks.override.unviewed_downloads`
+
+Backs an Xposed hook (before, after or replacement) on `org.telegram.messenger.DownloadController.hasUnviewedDownloads`
+that answers true. Arguments `{enabled:bool}`, result null: a flag per generation, never a call into Python. On
+Android the method keeps the downloads button of the chat list visible with its "done" icon; while a plugin holds
+the flag, this app's chat list shows its downloads button in the search field the same way when nothing is
+downloading or unseen (`ayuPluginForcesUnviewedDownloads` in TelegramCore, read by `ChatListController` where the
+button's state is decided), and a tap opens the Downloads tab of search as usual. The state is decided when the
+list of downloads changes or a chat list is opened, so a flag set later shows from then on. Any other value or
+callback stays `hooks.java_method`. The SDK has the name only: `DownloadController` cannot be constructed and has
+no other method.
+
 ### `hooks.override.admin_rank_tap`, `hooks.override.boost_counter_tap`
 
 Static overrides: each backs Xposed hooks on one Android method whose callback only sets a constant, and stands for
@@ -462,13 +487,14 @@ another value, as `hooks.java_method (<api>(): <target>: <reason>)`.
 
 `ChatMessageCell` itself is a name for hook targets only: it cannot be constructed and has no members.
 
-Two static overrides have no operation, because the iOS app already behaves like their constant. The SDK accepts
+Three static overrides have no operation, because the iOS app already behaves like their constant. The SDK accepts
 such a hook under the same rule (the callback must set exactly the constant; a before, after or replacing phase
-all do, the methods being pure getters) and asks nothing of the host:
+all do for the two getters; the touch handler must be answered before it runs) and asks nothing of the host:
 
 | Android target and constant | Why it holds on iOS |
 |---|---|
 | `org.telegram.ui.ActionBar.BaseFragment.isSupportEdgeToEdge` → `true` | Every screen lays out under the status bar and the home indicator. The fragment facade's own `isSupportEdgeToEdge()` answers `true` |
+| `org.telegram.ui.ArticleViewer$WindowView.handleTouchEvent(MotionEvent)` → `false` (before hook or replacement) | On Android the handler is only the left-to-right swipe back to the previous page of the browser's and Instant View's own page stack. This app's browser (`BrowserUI`) goes back by its button and has no such swipe (pinned in `Tests/Python/test_wave9_hooks.py`), so the plugin changes nothing visible. The swipe that closes the browser's sheet is another gesture and is deliberately not gated: the Android handler never closes the viewer. The class is a name for the hook only |
 | `com.exteragram.messenger.feed.ads.FeedAdController.isEnabled` → `false` | The news feed inserts no promotional posts (pinned on the feed's sources in `Tests/Python/test_hook_point_wiring.py`). The class is a name for the hook only |
 
 The opposite constant, or a callback that computes its answer, stays a `hooks.java_method` blocker.
@@ -682,6 +708,22 @@ posts `fileLoadProgressChanged(name, loaded, total)` while the downloaded part g
 `isLoadingFile(name)` is true in between. The ids are Android's (141, 142, 143). Limits: downloads the app or the
 user started raise nothing, and a host that refuses the status form reports no failure.
 
+### `telegram.media.waveform`
+
+Backs `MediaController.getWaveform(path)`, Android's native waveform of a voice file.
+
+| | |
+|---|---|
+| Arguments | `{path:string}`: an absolute path of at most 4,096 bytes |
+| Result | the waveform as base64 of exactly 63 bytes (100 peaks of 5 bits, the bytes of `documentAttributeAudio.waveform`), or null |
+| Errors | `invalid_arguments` for a path that is not absolute; `UNSUPPORTED_API` from a backend without a decoder |
+
+The host decodes the Ogg Opus file as Android does: one peak of |pcm| per `total / 100` samples, each limited to 1.8
+times the mean peak (at least 2500), scaled to 0..31 and packed 5 bits each, low bits first. Null is Android's answer
+for a file its decoder cannot open: a path that is not a regular file, any other format (MP3, AAC, WAV) and a stream
+that fails to decode. The host also answers null, with a log line, for audio longer than 30 minutes (Android has no
+bound). The work is done off the main thread and the call waits for it.
+
 ### `telegram.player`
 
 Backs `MediaController.getPlayingMessageObject`, `isMessagePaused`, `isPlayingMessage`, `pauseMessage`,
@@ -771,10 +813,29 @@ record, then `author` and `icon` as well, and fails with `resource_limit` if the
 
 ### `plugins.settings`
 
-Backs `PluginsController.loadPluginSettings`, `openPluginSettings` and `presentFragment(PluginSettingsActivity)`.
-Arguments `{action:"reload", plugin_id}` (re-serialize and redraw the settings rows; only the caller's own id is
-accepted) or `{action:"open", plugin_id, link_alias?:string}` (push the settings screen of an enabled plugin).
-Result `null`.
+Backs `PluginsController.loadPluginSettings`, `openPluginSettings`, `showInstallDialog`,
+`presentFragment(PluginSettingsActivity)` and `presentFragment(PluginsActivity())`. Arguments `{action:"reload", plugin_id}` (re-serialize and redraw the
+settings rows; only the caller's own id is accepted), `{action:"open", plugin_id, link_alias?:string}` (push the
+settings screen of an enabled plugin), `{action:"manager"}` (show the list of installed plugins) or
+`{action:"install", path}` (show the application's import screen for a plugin file). Result `null`.
+
+- `install`: `path` is an absolute path of a regular file inside the plugin storage (`Application Support/AyuPluginFiles`
+  or `Caches/AyuPluginFiles`, links resolved; any other file is `UNSUPPORTED_API`, a missing one or a directory
+  `invalid_arguments`) whose name ends with `.plugin`, `.elyx` or `.eaf` (`invalid_arguments`); no other argument.
+  Needs a visible screen (`screen_unavailable`). After the call returned the screen that a `.plugin` attachment
+  opens is pushed onto the stack of plugin screens or presented: it copies and inspects the file without running
+  it, and installing (an update needs the installed plugin turned off first) and the trust consent before the
+  plugin first runs are the user's own steps there. The plugin is not told what the user did.
+  `PluginsController.showInstallDialog(fragment, path[, trusted])` sends it; as on Android it does nothing without a
+  fragment, without a path, or for a file no engine takes, and the overload that takes a `MessageObject` is not
+  defined. `PluginsController.getPluginEngine(File | id)` answers a `PluginsEngine` for a file with one of those
+  extensions or for an installed plugin's id, else `None`; the engine has `isPlugin(file[, message])` and
+  `getPluginPath(id)` only. Loading, enabling, disabling and deleting plugins (`loadPluginFromFile`,
+  `setPluginEnabled`, `deletePlugin`, `init`, `shutdown`) are not defined.
+
+- `manager`: takes no other argument (`invalid_arguments`). Needs a visible screen as `open` does
+  (`screen_unavailable`). After the call returned, the plugin list that is already in the visible stack of plugin
+  screens comes to the top; else a new one is pushed onto that stack, or presented over the application.
 
 - `reload`: another plugin's id is `UNSUPPORTED_API`. The plugin's settings screens that are on screen serialize
   their rows again (the root page through `serialize_settings`, a sub-page through its `create_sub_fragment`
@@ -875,8 +936,8 @@ bytes; 256 draw commands a call; 16,384 bytes of text; 4,096 path segments. Exce
 | Operation | Arguments | Result and rules |
 |---|---|---|
 | `image.create` | `mode`, `width`, `height`, `color?` | New image filled with `color` (zeros by default) |
-| `image.decode` | `path` or `data` (base64), `bounds?` | First frame of a JPEG, PNG, GIF, WebP, BMP or TIFF, decoded by ImageIO without color management; the result adds `format`, `orientation` (EXIF 1...8, not applied) and `frames`. Mode comes from the file: gray or color, with alpha when the file has it. With `bounds: true` only the header is read: no `image` key, nothing is stored. An unreadable file fails with `io_error`, an unidentified one with `image_format` |
-| `image.encode` | `image`, `format` (`PNG`, `JPEG`, `WEBP`), `path`, `quality?` (0...100, default 75) | Writes the file atomically and returns `{bytes}`. PNG ignores `quality`. JPEG refuses an image with alpha (`invalid_arguments`). `WEBP` fails with `UNSUPPORTED_API` where ImageIO has no WebP encoder |
+| `image.decode` | `path` or `data` (base64), `bounds?`, `frame?` (default 0) | One frame of a JPEG, PNG, GIF, WebP, BMP or TIFF, decoded by ImageIO without color management; the result adds `format`, `orientation` (EXIF 1...8, not applied), `frames` and, where the file states them, `duration` (of that frame, milliseconds: GIF, APNG, animated WebP) and `loop` (0: forever). A frame of an animation is the whole picture at that moment (partial frames are drawn over the earlier ones, as the file's disposal says). A multi-frame file is never decoded whole: each call decodes the asked frame only (for a GIF ImageIO replays the frames before it, so walking n frames costs about n²/2 frame decodes), and only that frame counts against the pixel quota. `frame` outside the file is `invalid_arguments`. Mode comes from the file: gray or color, with alpha when the file has it. With `bounds: true` only the header is read: no `image` key, nothing is stored. An unreadable file fails with `io_error`, an unidentified one with `image_format` |
+| `image.encode` | `image`, `format` (`PNG`, `JPEG`, `WEBP`, `BMP`, `GIF`, `TIFF`), `path`, `quality?` (0...100, default 75); or `images` (1...512 ids of one size), `format: "GIF"`, `path`, `durations?` (milliseconds, one per frame, 0...655350), `loop?` (0...65535; absent: the file states none and plays once) | Writes the file atomically and returns `{bytes}`. The second form writes an animated GIF from images the plugin holds. Only JPEG and WebP use `quality`; BMP, PNG and TIFF are lossless and GIF is reduced to 256 colors by ImageIO. JPEG refuses an image with alpha (`invalid_arguments`). `WEBP` fails with `UNSUPPORTED_API` where ImageIO has no WebP encoder |
 | `image.release` | `images?`, `fonts?` (lists of at most 256 handles) | Frees them; unknown handles are ignored |
 | `image.copy` | `image` | A copy |
 | `image.convert` | `image`, `mode` | Pillow's `convert`: gray from color by ITU-R 601 luma, alpha added as 255 or dropped (color bands are kept as stored, not composited) |
@@ -903,6 +964,8 @@ bytes; 256 draw commands a call; 16,384 bytes of text; 4,096 path segments. Exce
 
 An image reaches a view only through `ImageView.setImageBitmap`/`setImageDrawable` with `{image}`: the host copies
 the pixels for that view, and the copy counts against the plugin's decoded-image quota.
+
+Frames and files of the `PIL` facade. An image opened from a multi-frame file keeps the file (its path, or its bytes when it was opened from a file object) and shows one frame: `n_frames`, `is_animated`, `tell()`, and `seek(n)`, which decodes frame n in place of the current one (the previous frame is released; a derived image, such as a `copy()`, has one frame), with `info["duration"]` of the current frame and `info["loop"]`. `seek` outside the file raises `EOFError`. `PIL.ImageSequence` is Pillow's `Iterator` and `all_frames` over them. So the host holds one decoded frame per open image, plus whatever copies the plugin keeps, all counted in its pixel quota: walking a 576x1024 GIF of 232 frames peaks at one 2.4 MB RGBA frame (two for the moment of a `seek`) and ImageIO's own working canvas, not 547 MB. Deviation from Pillow: the first frame of a GIF is `RGB` or `RGBA`, not `P`. `save` writes PNG, JPEG, BMP, TIFF and GIF; WebP only where the system has an encoder (`UNSUPPORTED_API` otherwise); an animated GIF with `save_all`, `append_images`, `duration` (one number or one per frame; a frame's own `info["duration"]` when omitted) and `loop` (equal neighbouring frames are not merged, as Pillow would); and a PDF of JPEG pages for `L` and `RGB` images (`save_all`, `append_images`, `resolution`). Any other parameter that would change the file is refused.
 
 Single-pixel access of the `PIL` facade (`load()`, `getpixel`, `putpixel`) does not cost a host call per pixel. The
 image keeps the rows it has touched in strips of at most one pixel transfer (`image.pixels.get`), changes them
