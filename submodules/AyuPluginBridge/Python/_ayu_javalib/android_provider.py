@@ -68,10 +68,74 @@ class Downloads(MediaColumns):
         return runtime.jclass("android.net.Uri").parse(Downloads._COLLECTION)
 
 
+class Media(MediaColumns):
+    """``MediaStore.Images.Media``: ``insertImage(resolver, bitmap, title, description)``, a picture for the gallery.
+
+    As Android writes it: a JPEG of quality 90 named by the title (``Image`` without one), so a transparent
+    bitmap lies over black. It is staged in the bridge's ``Pictures`` directory and published once (the
+    user's photo library, "Public files" in ``protocol.md``); the result is the row's URI text, or null when
+    it could not be written. The description is not stored, as on Android 10 and later. The collection
+    itself (queries, ``getBitmap``, ``EXTERNAL_CONTENT_URI``) is not provided.
+    """
+    __ayu_requires__ = ("intents.launch",)
+
+    def __init__(self, *arguments):
+        raise TypeError("android.provider.MediaStore$Images$Media has no public constructor")
+
+    @staticmethod
+    def insertImage(cr, source, title, description):
+        import os
+        import android_utils
+        from ayu_bridge import runtime
+        from . import android_bitmap, android_media, android_os, java_io
+        if cr is None:
+            raise _l.NullPointerException("cr is null")
+        if isinstance(source, str):
+            raise _l.unsupported("MediaStore.Images.Media.insertImage of an image path")
+        if source is not None and not isinstance(source, android_bitmap.Bitmap):
+            raise TypeError("MediaStore.Images.Media.insertImage takes a Bitmap")
+        title = "Image" if title is None or str(title) == "" else str(title)
+        stem = title.replace("/", "_").replace("\0", "_")
+        directory = android_os._shared_storage(android_os.Environment.DIRECTORY_PICTURES)
+        path, number = os.path.join(directory, stem + ".jpg"), 0
+        while os.path.exists(path):
+            number += 1
+            path = os.path.join(directory, f"{stem} ({number}).jpg")
+        try:
+            if source is None:
+                raise _l.NullPointerException("source is null")
+            stream = java_io.FileOutputStream(path)
+            try:
+                source.compress(android_bitmap.Bitmap.CompressFormat.JPEG, 90, stream)
+            finally:
+                stream.close()
+        except (OSError, _l.Throwable) as error:
+            android_utils.log(f"MediaStore: Failed to insert image: {error}")
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return None
+        rows = _l.scoped_store("media_store_images")
+        identifier = rows["next"] = rows.get("next", 1000) + 1
+        context = runtime.jclass("org.telegram.messenger.ApplicationLoader").applicationContext
+        android_media.MediaScannerConnection.scanFile(context, [path], ["image/jpeg"], None)
+        return f"content://media/external/images/media/{identifier}"
+
+
+class Images(Object):
+    __ayu_requires__ = ("intents.launch",)
+    Media = Media
+
+    def __init__(self, *arguments):
+        raise TypeError("android.provider.MediaStore$Images has no public constructor")
+
+
 class MediaStore(Object):
     VOLUME_EXTERNAL, VOLUME_EXTERNAL_PRIMARY = "external", "external_primary"
     MediaColumns = MediaColumns
     Downloads = Downloads
+    Images = Images
 
     def __init__(self, *arguments):
         raise TypeError("android.provider.MediaStore has no public constructor")
@@ -172,4 +236,6 @@ CLASSES = _l.register({
     "android.provider.MediaStore": MediaStore,
     "android.provider.MediaStore$MediaColumns": MediaColumns,
     "android.provider.MediaStore$Downloads": Downloads,
+    "android.provider.MediaStore$Images": Images,
+    "android.provider.MediaStore$Images$Media": Media,
 })

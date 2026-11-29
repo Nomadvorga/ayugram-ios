@@ -150,6 +150,13 @@ public enum AyuPluginTelegramNavigationTarget: Sendable, Equatable {
     case dialog(id: Int64, screen: Screen, messageID: Int32?)
     /// Android's `openByUserName(username, fragment, type)`.
     case username(String, type: Int32)
+    /// Android's `StickersAlert`: the app's own preview of a sticker set.
+    case stickerSet(StickerSet)
+
+    public enum StickerSet: Sendable, Equatable {
+        case id(Int64, accessHash: Int64)
+        case shortName(String)
+    }
 }
 
 public enum AyuPluginTelegramPlayerAction: Sendable, Equatable {
@@ -347,6 +354,15 @@ public protocol AyuPluginTelegramBackend: AnyObject, Sendable {
     /// Boxed `User`, `Chat`, `UserFull` or `ChatFull` rebuilt from the local cache, nil when not cached.
     func peer(account: AyuPluginTelegramAccount, kind: AyuPluginTelegramPeerKind, id: Int64,
               completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void)
+    /// The file of the peer's small profile photo (`kind` is `.user` or `.chat`), loaded through the application's own
+    /// avatar cache: the path once the file is whole, nil for a peer without a photo or one the cache does not
+    /// know. The default refuses.
+    func peerPhoto(account: AyuPluginTelegramAccount, kind: AyuPluginTelegramPeerKind, id: Int64,
+                   completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation
+    /// The file of the thumbnail `type` (a `PhotoSize.type`) of a boxed `Document`, for `telegram.peer_photo`
+    /// with `document`: the path once the file is whole, nil for a document without it. The default refuses.
+    func documentThumb(account: AyuPluginTelegramAccount, document: Data, type: String,
+                       completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation
     /// One entry per id, in order: the boxed `Message` rebuilt from the local store, or nil.
     func messages(account: AyuPluginTelegramAccount, dialogID: Int64, ids: [Int32],
                   completion: @escaping @Sendable (Result<[Data?], AyuPluginTelegramBackendError>) -> Void)
@@ -372,6 +388,11 @@ public protocol AyuPluginTelegramBackend: AnyObject, Sendable {
     /// bytes), or nil when the file is not one the decoder opens. Blocking work stays off the caller's queue;
     /// the default refuses.
     func audioWaveform(path: String, completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void)
+    /// Whether AyuGram's ghost mode is switched on in the app's settings; the default refuses.
+    func ghostModeActive() throws -> Bool
+    /// `telegram.stickers.fave`: adds the boxed sticker `Document` to the account's favourites, or removes it,
+    /// as the app's sticker menu does; returns once that is started. The default refuses.
+    func faveSticker(account: AyuPluginTelegramAccount, document: Data, remove: Bool) throws
     /// The state of the shared audio player after `action`.
     func player(action: AyuPluginTelegramPlayerAction,
                 completion: @escaping @Sendable (Result<AyuPluginTelegramPlayerState, AyuPluginTelegramBackendError>) -> Void)
@@ -399,6 +420,18 @@ public struct AyuPluginTelegramDialogEntry: Sendable, Equatable {
 }
 
 public extension AyuPluginTelegramBackend {
+    func peerPhoto(account: AyuPluginTelegramAccount, kind: AyuPluginTelegramPeerKind, id: Int64,
+                   completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation {
+        completion(.failure(.unsupported("telegram.peer_photo")))
+        return AyuPluginTelegramCancellation {}
+    }
+
+    func documentThumb(account: AyuPluginTelegramAccount, document: Data, type: String,
+                       completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation {
+        completion(.failure(.unsupported("telegram.peer_photo of a document")))
+        return AyuPluginTelegramCancellation {}
+    }
+
     func dialogs(account: AyuPluginTelegramAccount,
                  completion: @escaping @Sendable (Result<[AyuPluginTelegramDialogEntry], AyuPluginTelegramBackendError>) -> Void) {
         completion(.failure(.unsupported("telegram.dialogs")))
@@ -411,6 +444,12 @@ public extension AyuPluginTelegramBackend {
 
     func audioWaveform(path: String, completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void) {
         completion(.failure(.unsupported("telegram.media.waveform")))
+    }
+
+    func ghostModeActive() throws -> Bool { throw AyuPluginTelegramBackendError.unsupported("telegram.ghost_mode") }
+
+    func faveSticker(account: AyuPluginTelegramAccount, document: Data, remove: Bool) throws {
+        throw AyuPluginTelegramBackendError.unsupported("telegram.stickers.fave")
     }
 }
 

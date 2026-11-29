@@ -74,7 +74,7 @@ public final class AyuBridgeImageService: @unchecked Sendable {
         "image.merge", "image.putalpha", "image.pixels.get", "image.pixels.put", "image.point", "image.stats",
         "image.crop", "image.resize", "image.transpose", "image.transform", "image.paste", "image.alpha_composite",
         "image.blend", "image.chop", "image.filter", "image.draw", "image.font.load", "image.font.measure",
-        "image.font.vary", "image.pdf",
+        "image.font.vary", "image.pdf", "image.animation",
     ]
 
     public let limits: AyuBridgeImageLimits
@@ -499,6 +499,22 @@ public final class AyuBridgeImageService: @unchecked Sendable {
         return (token, bytes)
     }
 
+    public func size(owner: String, image id: String) throws -> (width: Int, height: Int) {
+        self.lock.lock(); defer { self.lock.unlock() }
+        let image = try self.image(id, owner: owner)
+        return (image.width, image.height)
+    }
+
+    /// Puts a picture of the same size in place of an image's pixels (`window.snapshot`).
+    public func replace(owner: String, image id: String, with picture: CGImage) throws {
+        self.lock.lock(); defer { self.lock.unlock() }
+        let image = try self.image(id, owner: owner)
+        guard picture.width == image.width, picture.height == image.height else {
+            throw AyuBridgeFailure("invalid_state", "The picture does not have the size of the image")
+        }
+        self.images[owner]?[id] = try AyuBridgeImageCodec.pixels(picture, mode: image.mode)
+    }
+
     /// Replaces references to host objects in a draw command by their state.
     private static func resolved(_ command: AyuBridgeValue, _ resolve: Resolver?) throws -> AyuBridgeValue {
         guard var fields = command.object else { return command }
@@ -781,7 +797,7 @@ enum AyuBridgeImageCodec {
     }
 
     /// Straight-alpha bytes of a decoded image in its own color space, so stored values survive.
-    private static func pixels(_ image: CGImage, mode: AyuBridgePixelImage.Mode) throws -> AyuBridgePixelImage {
+    static func pixels(_ image: CGImage, mode: AyuBridgePixelImage.Mode) throws -> AyuBridgePixelImage {
         let gray = mode.colorBands == 1
         let sourceModel = image.colorSpace?.model
         let space: CGColorSpace

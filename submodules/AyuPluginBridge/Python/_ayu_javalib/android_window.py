@@ -170,6 +170,28 @@ class KeyEvent(Object):
         return f"KeyEvent {{ action={self._action}, keyCode={self._code}, repeatCount={self._repeat} }}"
 
 
+class KeyCharacterMap(Object):
+    """``android.view.KeyCharacterMap``: its constants, and the question code asks before it shows on-screen
+    controls for a missing key. An iPhone reports no hardware key to a plugin, so no key is there."""
+    BUILT_IN_KEYBOARD, VIRTUAL_KEYBOARD = 0, -1
+    NUMERIC, PREDICTIVE, ALPHA, FULL, SPECIAL_FUNCTION = 1, 2, 3, 4, 5
+    MODIFIER_BEHAVIOR_CHORDED, MODIFIER_BEHAVIOR_CHORDED_OR_TOGGLED = 0, 1
+    HEX_INPUT, PICKER_DIALOG_INPUT = "\uef00", "\uef01"
+
+    def __init__(self, *args):
+        raise _l.unsupported("A KeyCharacterMap comes from KeyCharacterMap.load, which has no device to read here")
+
+    @staticmethod
+    def deviceHasKey(keyCode):
+        if type(_l.unbox(keyCode)) is not int:
+            raise TypeError("deviceHasKey takes a key code")
+        return False
+
+    @staticmethod
+    def deviceHasKeys(keyCodes):
+        return [KeyCharacterMap.deviceHasKey(code) for code in keyCodes]
+
+
 class _OnSystemUiVisibilityChangeListener(Object):
     """``View.OnSystemUiVisibilityChangeListener``."""
 
@@ -382,6 +404,96 @@ class _ActivityDecorView(_DecorBase):
 
     def getWindowToken(self):
         return _WindowToken._of(self._view)
+
+    @requires("window.snapshot")
+    def draw(self, canvas):
+        """Real, with a difference: what the screen shows of the application's window, the picture
+        ``PixelCopy`` gives, drawn at the canvas's origin (Android draws the views again in software).
+        Raises while the application lets nothing be copied."""
+        from . import android_bitmap as _b
+        if not isinstance(canvas, _b.Canvas) or isinstance(canvas, _b._PageCanvas):
+            raise _l.unsupported("A decor view draws into the Canvas of a Bitmap")
+        target = canvas._bitmap
+        if target is None:
+            raise _l.unsupported("Canvas without a bitmap")
+        width, height = self.getWidth(), self.getHeight()
+        if width <= 0 or height <= 0:
+            return
+        if canvas._matrix == _b._IDENTITY and not canvas._clips and (target.getWidth(), target.getHeight()) == (width, height):
+            _snapshot(target)
+            return
+        copy = _b.Bitmap.createBitmap(width, height, _b.Bitmap.Config.ARGB_8888)
+        try:
+            _snapshot(copy)
+            canvas.drawBitmap(copy, 0.0, 0.0, None)
+        finally:
+            copy.recycle()
+
+
+SNAPSHOT_OPERATIONS = ("window.snapshot",)
+
+
+def _snapshot(bitmap, source=None):
+    """The application's window as the screen shows it (or its part ``source``), scaled into ``bitmap``."""
+    arguments = {"image": bitmap._writable("draw")}
+    if source is not None:
+        arguments["source"] = list(source)
+    _runtime().call("window.snapshot", arguments)
+
+
+class _OnPixelCopyFinishedListener(Object):
+    def onPixelCopyFinished(self, copyResult):
+        raise _l.missing_member(type(self), "onPixelCopyFinished")
+
+
+class PixelCopy(Object):
+    """``android.view.PixelCopy`` of the application's window: what its screen shows, scaled into the
+    bitmap, one unit of the window per pixel when the bitmap has the decor view's size. A plugin's views
+    in the decor view are in the picture, as on Android; so are its overlay views and dialogs, which are
+    windows of their own on Android. The listener hears the result on the handler: ``SUCCESS``,
+    ``ERROR_SOURCE_NO_DATA`` while the application lets nothing be copied (no visible screen, protected
+    content), ``ERROR_TIMEOUT`` past the host's rate. A ``Surface``, a ``SurfaceView`` and a dialog's
+    window are not sources here."""
+    __ayu_requires__ = SNAPSHOT_OPERATIONS
+    SUCCESS, ERROR_UNKNOWN, ERROR_TIMEOUT, ERROR_SOURCE_NO_DATA, ERROR_SOURCE_INVALID, ERROR_DESTINATION_INVALID = range(6)
+    OnPixelCopyFinishedListener = _OnPixelCopyFinishedListener
+    _REFUSALS = {"SCREEN_UNAVAILABLE": 3, "RESOURCE_LIMIT": 2}
+
+    def __init__(self, *args):
+        raise _l.unsupported("android.view.PixelCopy has no public constructor")
+
+    @staticmethod
+    def request(source, *arguments):
+        """``request(Window, [Rect srcRect,] Bitmap dest, listener, Handler)``."""
+        from . import android_bitmap as _b
+        from ayu_bridge import BridgeError
+        if len(arguments) not in (3, 4):
+            raise TypeError("PixelCopy.request(Window, [Rect,] Bitmap, OnPixelCopyFinishedListener, Handler)")
+        rect = arguments[0] if len(arguments) == 4 else None
+        dest, listener, handler = arguments[-3:]
+        if not isinstance(source, Window) or source._dialog is not None:
+            raise _l.unsupported("PixelCopy copies the application's window only")
+        if dest is None:
+            raise _l.IllegalArgumentException("Bitmap cannot be null")
+        if not isinstance(dest, _b.Bitmap):
+            raise TypeError("PixelCopy.request needs a Bitmap")
+        if dest.isRecycled():
+            raise _l.IllegalArgumentException("Bitmap is recycled")
+        if not dest.isMutable():
+            raise _l.IllegalArgumentException("Bitmap is immutable")
+        if rect is not None and (rect.right <= rect.left or rect.bottom <= rect.top):
+            raise _l.IllegalArgumentException("sourceRect is empty")
+        finished = _listener(listener, "onPixelCopyFinished")
+        if finished is None or handler is None:
+            raise _l.NullPointerException("PixelCopy.request needs a listener and a Handler")
+        try:
+            _snapshot(dest, None if rect is None else (rect.left, rect.top, rect.right, rect.bottom))
+            result = PixelCopy.SUCCESS
+        except BridgeError as error:
+            result = PixelCopy._REFUSALS.get(str(error.code).upper())
+            if result is None:
+                raise
+        handler.post(lambda: finished(result))
 
 
 class _WindowToken(Object):
@@ -1662,9 +1774,36 @@ def static_window_uses(tree):
         if not changed:
             break
 
+    # Names are followed through the whole source. A function's own local that it only ever assigns something
+    # else (and that is no parameter of it) is not the window object another function calls by that name.
+    shadowed = set()
+    for definition in ast.walk(tree):
+        if not isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        own_nodes, pending = [], list(definition.body)
+        while pending:
+            item = pending.pop()
+            own_nodes.append(item)
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                pending.extend(ast.iter_child_nodes(item))
+        arguments = definition.args
+        taken = {item.arg for item in arguments.posonlyargs + arguments.args + arguments.kwonlyargs + [arguments.vararg, arguments.kwarg] if item}
+        taken |= {name for item in own_nodes if isinstance(item, (ast.Global, ast.Nonlocal)) for name in item.names}
+        stored, plain = {}, {}
+        for item in own_nodes:
+            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                stored[item.id] = stored.get(item.id, 0) + 1
+            elif isinstance(item, ast.Assign) and all(isinstance(target, ast.Name) for target in item.targets) and not kind(item.value):
+                for target in item.targets:
+                    plain[target.id] = plain.get(target.id, 0) + 1
+        local = {name for name, count in plain.items() if name not in taken and stored.get(name) == count}
+        shadowed.update(id(item) for item in own_nodes if isinstance(item, ast.Name) and item.id in local)
+
     found = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Attribute) or node.attr.startswith("_"):
+            continue
+        if id(node.value) in shadowed:
             continue
         entry = _KIND_MEMBERS.get(kind(node.value))
         if entry is not None and node.attr not in entry[0]:
@@ -1691,6 +1830,8 @@ def static_window_uses(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("getWindow", "getDecorView"):
             if kind(node) in ("window", "decor"):
                 found.add(node.func.attr + "()")
+        elif isinstance(node, ast.Attribute) and node.attr == "draw" and id(node.value) not in shadowed and kind(node.value) == "decor":
+            found.add("getDecorView().draw()")
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
               and node.func.attr == "hideSoftInputFromWindow" and node.func.attr not in functions):
             # ``InputMethodManager``: the receiver is a service object static inspection rarely names.
@@ -1785,12 +1926,18 @@ HOST_MEMBERS = {
     "android.content.res.Resources": {"getDisplayMetrics": _resources_display_metrics},
 }
 HOST_MEMBERS.update({name: {"getWindowToken": _view_window_token, "getViewTreeObserver": _view_tree_observer} for name in _VIEW_CLASSES})
+# ``ScrollView`` is a ``FrameLayout``: its nested ``LayoutParams`` is the one it inherits.
+HOST_MEMBERS.setdefault("android.widget.ScrollView", {})["LayoutParams"] = HostField(
+    lambda receiver: receiver._runtime.jclass("android.widget.FrameLayout$LayoutParams"))
 
 CLASSES = _l.register({
     "android.app.Dialog": Dialog,
     "android.view.Window": Window,
     "android.view.KeyEvent": KeyEvent,
+    "android.view.KeyCharacterMap": KeyCharacterMap,
     "android.view.Display": Display,
+    "android.view.PixelCopy": PixelCopy,
+    "android.view.PixelCopy$OnPixelCopyFinishedListener": _OnPixelCopyFinishedListener,
     "android.view.View$OnSystemUiVisibilityChangeListener": _OnSystemUiVisibilityChangeListener,
     "android.view.ViewTreeObserver": ViewTreeObserver,
     "android.view.ViewTreeObserver$OnScrollChangedListener": _OnScrollChangedListener,

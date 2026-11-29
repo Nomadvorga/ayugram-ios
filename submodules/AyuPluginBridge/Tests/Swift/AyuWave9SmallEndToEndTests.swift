@@ -179,4 +179,70 @@ final class AyuWave9SmallEndToEndTests: XCTestCase {
         XCTAssertEqual(stored("other_kind"), .string("no engine"))
         await stack.remove(id)
     }
+
+    /// An avatar placeholder through the real SDK, image service and host: Android's colour pair for the id as a
+    /// gradient in a circle with the letters, and Telegram's image view showing it with round corners.
+    func testAnAvatarPlaceholderIsDrawnAndShownInTelegramsImageView() async throws {
+        let stack = try AyuEndToEnd.shared()
+        stack.bindApplication()
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_avatar", """
+        from android.graphics import Bitmap, Canvas
+        from android.widget import FrameLayout
+        from base_plugin import BasePlugin
+        from org.telegram.messenger import ApplicationLoader
+        from org.telegram.tgnet import TLRPC
+        from org.telegram.ui.Components import AvatarDrawable, BackupImageView
+
+        \(AyuEndToEnd.recorder)
+
+
+        def near(pixel, color, slack=14):
+            return (pixel >> 24) & 255 > 240 and all(abs(((pixel >> shift) & 255) - ((color >> shift) & 255)) <= slack for shift in (16, 8, 0))
+
+
+        class AvatarPlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                user = TLRPC.TL_user()
+                user.id, user.first_name, user.last_name = 9, "John", "Smith"
+                self.user = user
+
+                def drawn():
+                    avatar = AvatarDrawable()
+                    avatar.setInfo(user)
+                    bitmap = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+                    avatar.setBounds(0, 0, 100, 100)
+                    avatar.draw(Canvas(bitmap))
+                    letters = sum(1 for x in range(20, 80) for y in range(35, 65, 3) if near(bitmap.getPixel(x, y), 0xFFFFFF, 30))
+                    plain = AvatarDrawable()
+                    plain.setInfo(9, "", "")
+                    empty = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+                    plain.setBounds(0, 0, 100, 100)
+                    plain.draw(Canvas(empty))
+                    blank = sum(1 for x in range(20, 80) for y in range(35, 65, 3) if near(empty.getPixel(x, y), 0xFFFFFF, 30))
+                    return [AvatarDrawable.getColorIndex(9), bitmap.getPixel(1, 1), near(bitmap.getPixel(50, 3), 0xB694F9),
+                            near(bitmap.getPixel(50, 96), 0x6C61DF), letters > 20, blank]
+
+                self.record("drawn", drawn)
+
+                def shown():
+                    context = ApplicationLoader.applicationContext
+                    avatar = AvatarDrawable()
+                    avatar.setInfo(0, user)
+                    view = BackupImageView(context)
+                    view.setRoundRadius(21)
+                    view.setForUserOrChat(user, avatar)
+                    view.setImage(None, "50_50", avatar, user)
+                    holder = FrameLayout(context)
+                    holder.addView(view, FrameLayout.LayoutParams(42, 42))
+                    self.set_setting("view", [view._handle, view._class_name])
+                    return [holder.getChildCount(), view.getClipToOutline()]
+
+                self.record("shown", shown)
+        """))
+        func stored(_ key: String) -> AyuBridgeValue { stack.stored(id, key) }
+        // 9 % 7 is the violet pair; the corner outside the circle is clear; letters are there for a name only.
+        XCTAssertEqual(stored("drawn"), .array([.integer(2), .integer(0), .bool(true), .bool(true), .bool(true), .integer(0)]), "\(stored("drawn"))")
+        XCTAssertEqual(stored("shown"), .array([.integer(1), .bool(true)]), "\(stored("shown"))")
+        await stack.remove(id)
+    }
 }

@@ -285,3 +285,11 @@ extension AyuPluginService {
 extension AyuPluginRegistryHostProvider: AyuPluginOverlayHost {
     @MainActor func bridgeOverlayParent(pluginID: String) -> UIView? { (self.base as? AyuPluginOverlayHost)?.bridgeOverlayParent(pluginID: pluginID) }
 }
+
+extension AyuPluginRegistryHostProvider: AyuPluginWindowSnapshotHost {
+    var bridgeWindowSnapshotAvailable: Bool { (self.base as? AyuPluginWindowSnapshotHost)?.bridgeWindowSnapshotAvailable == true }
+    @MainActor func bridgeWindowSnapshot(pluginID: String, source: CGRect?, size: CGSize) throws -> CGImage {
+        guard let base = self.base as? AyuPluginWindowSnapshotHost else { throw AyuBridgeFailure.unsupported("window.snapshot") }
+        return try base.bridgeWindowSnapshot(pluginID: pluginID, source: source, size: size)
+    }
+}

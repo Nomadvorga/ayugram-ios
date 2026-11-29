@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import XCTest
 @testable import AyuPluginBridge
 
@@ -11,12 +12,28 @@ private final class RecordingTelegramBackend: AyuPluginTelegramBackend, @uncheck
         let completion: @Sendable (AyuPluginTelegramRequestResult) -> Void
     }
     struct PeerRead: Equatable { let kind: AyuPluginTelegramPeerKind; let id: Int64 }
+    struct PhotoRead {
+        let peer: PeerRead
+        let completion: @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void
+    }
+    struct ThumbRead {
+        let document: Data
+        let type: String
+        let completion: @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void
+    }
     struct State {
+        var thumbReads: [ThumbRead] = []
+        var faved: [Bool] = []
+        var opensDialogs = false
+        var dialogsOpened: [String] = []
         var requests: [Request] = []
         var cancelled: [Int] = []
         var filters: [AyuPluginTelegramHookFilter] = []
         var peers: [String: Data] = [:]
         var peerReads: [PeerRead] = []
+        var photoReads: [PhotoRead] = []
+        var photoCancelled: [Int] = []
+        var stickerSets: [AyuPluginTelegramNavigationTarget.StickerSet] = []
         var messages: [Int32: Data] = [:]
         var messageReads: [[Int64]] = []
         var outgoing: [AyuPluginTelegramOutgoingMessage] = []
@@ -52,13 +69,35 @@ private final class RecordingTelegramBackend: AyuPluginTelegramBackend, @uncheck
         self.state.update { $0.peerReads.append(PeerRead(kind: kind, id: id)) }
         completion(.success(self.state.value.peers[kind.rawValue + ":" + String(id)]))
     }
+    func peerPhoto(account: AyuPluginTelegramAccount, kind: AyuPluginTelegramPeerKind, id: Int64,
+                   completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation {
+        var count = 0
+        self.state.update { $0.photoReads.append(PhotoRead(peer: PeerRead(kind: kind, id: id), completion: completion)); count = $0.photoReads.count }
+        let index = count - 1
+        return AyuPluginTelegramCancellation { [state] in state.update { $0.photoCancelled.append(index) } }
+    }
+    func documentThumb(account: AyuPluginTelegramAccount, document: Data, type: String,
+                       completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation {
+        self.state.update { $0.thumbReads.append(ThumbRead(document: document, type: type, completion: completion)) }
+        return AyuPluginTelegramCancellation {}
+    }
     func messages(account: AyuPluginTelegramAccount, dialogID: Int64, ids: [Int32], completion: @escaping @Sendable (Result<[Data?], AyuPluginTelegramBackendError>) -> Void) {
         self.state.update { $0.messageReads.append([dialogID] + ids.map(Int64.init)) }
         let stored = self.state.value.messages
         completion(.success(ids.map { stored[$0] }))
     }
     func navigate(account: AyuPluginTelegramAccount, target: AyuPluginTelegramNavigationTarget, completion: @escaping @Sendable (Result<Void, AyuPluginTelegramBackendError>) -> Void) {
-        completion(.failure(.unsupported("navigate")))
+        if case let .dialog(id, screen, messageID) = target, self.state.value.opensDialogs {
+            self.state.update { $0.dialogsOpened.append("\(id) \(screen.rawValue) \(messageID ?? 0)") }
+            completion(.success(()))
+            return
+        }
+        guard case let .stickerSet(set) = target else { completion(.failure(.unsupported("navigate"))); return }
+        self.state.update { $0.stickerSets.append(set) }
+        completion(.success(()))
+    }
+    func faveSticker(account: AyuPluginTelegramAccount, document: Data, remove: Bool) throws {
+        self.state.update { $0.faved.append(remove) }
     }
     func filePath(account: AyuPluginTelegramAccount, target: Data, cache: Bool, completion: @escaping @Sendable (Result<String, AyuPluginTelegramBackendError>) -> Void) {
         self.state.update { $0.fileTargets.append(target) }
@@ -161,6 +200,561 @@ final class AyuPluginEndToEndTelegramTests: XCTestCase {
         let bound = Set((try await AyuEndToEnd.capabilities(of: stack.service.host)["operations"].array ?? []).compactMap(\.string))
         XCTAssertTrue(bound.isSuperset(of: AyuPluginTelegramBridge.Operation.served), "\(AyuPluginTelegramBridge.Operation.served.subtracting(bound))")
         XCTAssertTrue(bound.contains("menus.add"))
+    }
+
+    /// `BackupImageView.setForUserOrChat`: the placeholder at once, the peer's photo when the backend has the file,
+    /// and a read still in flight is cancelled when the plugin is unloaded.
+    func testAStickerSetIsOpenedThroughTheAlertItsConstructorIsFoundFor() async throws {
+        let stack = try AyuEndToEnd.shared()
+        let (backend, _) = self.bind(stack)
+        defer { self.unbind(stack) }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_tg_sticker_set", """
+        from base_plugin import BasePlugin
+        from client_utils import get_last_fragment
+        from java import cast
+        from android.graphics.drawable import Drawable
+        from android_utils import run_on_ui_thread
+        from org.telegram.messenger import ImageLocation, MediaDataController, UserConfig
+        from org.telegram.tgnet import TLRPC
+        from org.telegram.ui.Components import BackupImageView, StickersAlert
+        \(AyuEndToEnd.recorder)
+
+
+        class StickerPlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                self.record("opened", self.open)
+                self.record("bound", self.bind)
+
+            def open(self):
+                fragment = get_last_fragment()
+                named = TLRPC.TL_inputStickerSetID()
+                named.id, named.access_hash = 77, -4611686018427387904
+                best = None
+                for c in StickersAlert.getClass().getConstructors():
+                    names = [p.getSimpleName() for p in c.getParameterTypes()]
+                    if len(names) >= 3 and "Context" in names[0] and "BaseFragment" in names[1] and "InputStickerSet" in names[2]:
+                        if best is None or len(names) < len(best.getParameterTypes()):
+                            best = c
+                args = [fragment.getParentActivity(), fragment, named]
+                for p in best.getParameterTypes()[3:]:
+                    args.append(False if p.getSimpleName() == "boolean" else None)
+                best.newInstance(*args).show()
+                short = TLRPC.TL_inputStickerSetShortName()
+                short.short_name = "Animals"
+                StickersAlert(fragment.getParentActivity(), fragment, short, None, None, False).show()
+                return [len(args), cast(Drawable, None) is None,
+                        MediaDataController.getInstance(UserConfig.selectedAccount).getStickerSetById(77) is None]
+
+            def bind(self):
+                document = TLRPC.TL_document()
+                document.id, document.access_hash, document.dc_id, document.mime_type = 500, 6, 2, "application/x-tgsticker"
+                document.file_reference = bytes([1, 2])
+                thumb = TLRPC.TL_photoSize()
+                thumb.type, thumb.w, thumb.h, thumb.size = "m", 320, 320, 4000
+                document.thumbs.add(thumb)
+                self.view = BackupImageView(get_last_fragment().getParentActivity())
+                self.view.setImage(ImageLocation.getForDocument(thumb, document), "100_100", cast(Drawable, None), document)
+                self.polls = 0
+                run_on_ui_thread(self.poll, 50)
+                return self.view.getImageReceiver().getBitmap() is None
+
+            def poll(self):
+                bitmap = self.view.getImageReceiver().getBitmap()
+                if bitmap is not None:
+                    self.record("thumb", lambda: [bitmap.getWidth(), bitmap.getHeight(), bitmap.getPixel(5, 5) & 0xFFFFFF])
+                    return
+                self.polls += 1
+                if self.polls < 150:
+                    run_on_ui_thread(self.poll, 50)
+        """))
+        XCTAssertEqual(stack.stored(id, "opened"), .array([.integer(6), .bool(true), .bool(true)]), "\(stack.stored(id, "opened"))")
+        XCTAssertEqual(backend.state.value.stickerSets, [.id(77, accessHash: -4611686018427387904), .shortName("Animals")])
+        // An animated sticker's still thumbnail: the host reads it from the document, the file loader is not asked.
+        XCTAssertEqual(stack.stored(id, "bound"), .bool(true), "\(stack.stored(id, "bound"))")
+        let asked = await self.wait { backend.state.value.thumbReads.count == 1 }
+        XCTAssertTrue(asked)
+        XCTAssertEqual(backend.state.value.thumbReads.map(\.type), ["m"])
+        XCTAssertEqual(backend.state.value.fileTargets.count, 0)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let picture = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format).pngData { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ayu-thumb-" + UUID().uuidString + ".png")
+        try picture.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        backend.state.value.thumbReads[0].completion(.success(file.path))
+        let thumb = await stack.waitForStored(id, "thumb")
+        XCTAssertEqual(thumb, .array([.integer(64), .integer(64), .integer(0x0000FF)]), "\(thumb)")
+        await stack.remove(id)
+    }
+
+    /// The calls of a sticker browser (chatstickers), in its order: sheet, history page, rows and grid, the
+    /// long-press menu and its four actions. The history answer is built in Python, not decoded from the wire.
+    func testAStickerBrowsersSheetPagingMenuAndActionsRun() async throws {
+        let stack = try AyuEndToEnd.shared()
+        let (backend, _) = self.bind(stack)
+        defer { self.unbind(stack) }
+        backend.state.update { $0.opensDialogs = true }
+        let colors = Dictionary(uniqueKeysWithValues: AyuPluginThemePalette.Slot.allCases.map { ($0, UInt32(0xFF80_8080)) })
+        stack.application.presentation.bind(palette: { AyuPluginThemePalette(isDark: false, isNight: false, colors: colors) }, language: nil)
+        defer { stack.application.presentation.bind(palette: nil, language: nil) }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_tg_sticker_browser", """
+        import time
+        from base_plugin import BasePlugin
+        from client_utils import get_last_fragment, get_messages_controller, send_request, RequestCallback
+        from android_utils import run_on_ui_thread
+        from java import dynamic_proxy, cast
+        from java.lang import Runnable, System
+        from android.view import View, Gravity, MotionEvent
+        from android.widget import LinearLayout, FrameLayout, TextView, ScrollView, ProgressBar
+        from android.graphics import Typeface, Color
+        from android.graphics.drawable import Drawable
+        from android.os import Bundle
+        from org.telegram.messenger import AndroidUtilities, FileLoader, ImageLocation, MediaDataController, UserConfig
+        from org.telegram.tgnet import TLRPC
+        from org.telegram.ui import ChatActivity
+        from org.telegram.ui.ActionBar import Theme, BottomSheet, AlertDialog
+        from org.telegram.ui.Components import BackupImageView
+        \(AyuEndToEnd.recorder)
+
+
+        def dp(v):
+            return AndroidUtilities.dp(v)
+
+
+        def click_listener(fn):
+            class _C(dynamic_proxy(View.OnClickListener)):
+                def onClick(self, v):
+                    fn()
+            return _C()
+
+
+        def long_click_listener(fn):
+            class _C(dynamic_proxy(View.OnLongClickListener)):
+                def onLongClick(self, v):
+                    fn()
+                    return True
+            return _C()
+
+
+        class BrowserPlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                self.items, self.ui = {}, {}
+                self.record("sheet", self.sheet)
+                self.record("request", self.request)
+                self.record("page", self.page)
+                self.record("rows", self.rows)
+                self.record("grid", self.grid)
+                self.record("animated", self.animated)
+                self.record("menu", self.menu)
+                self.record("fave", self.fave)
+                self.record("save", self.save)
+                self.record("jump", self.jump)
+
+            def sheet(self):
+                activity = get_last_fragment().getParentActivity()
+                root = LinearLayout(activity)
+                root.setOrientation(LinearLayout.VERTICAL)
+                root.setBackgroundColor(Theme.getColor(Theme.key_dialogBackground))
+                root.setLayoutParams(FrameLayout.LayoutParams(-1, -1))
+                wrap = LinearLayout(activity)
+                wrap.setOrientation(LinearLayout.VERTICAL)
+                handle = View(activity)
+                handle.setBackgroundDrawable(Theme.createRoundRectDrawable(dp(2), Theme.getColor(Theme.key_sheet_scrollUp)))
+                hlp = LinearLayout.LayoutParams(dp(34), dp(4))
+                hlp.gravity = Gravity.CENTER_HORIZONTAL
+                hlp.setMargins(0, dp(8), 0, 0)
+                wrap.addView(handle, hlp)
+                header = LinearLayout(activity)
+                header.setOrientation(LinearLayout.HORIZONTAL)
+                header.setGravity(Gravity.CENTER_VERTICAL)
+                header.setPadding(dp(18), dp(8), dp(10), dp(6))
+                title = TextView(activity)
+                title.setText("Stickers")
+                title.setTextSize(1, 19.0)
+                title.setTypeface(Typeface.DEFAULT_BOLD)
+                title.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                header.addView(title, LinearLayout.LayoutParams(0, -2, 1.0))
+                btn = TextView(activity)
+                btn.setText("x")
+                btn.setGravity(Gravity.CENTER)
+                btn.setClickable(True)
+                lp = LinearLayout.LayoutParams(dp(40), dp(40))
+                lp.setMargins(dp(2), 0, dp(2), 0)
+                btn.setOnClickListener(click_listener(lambda: self.ui["sheet"].dismiss()))
+
+                class _T(dynamic_proxy(View.OnTouchListener)):
+                    def onTouch(s, v, event):
+                        action = event.getAction()
+                        if action == MotionEvent.ACTION_DOWN:
+                            v.animate().scaleX(0.82).scaleY(0.82).setDuration(60).start()
+                        elif action in (MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL):
+                            v.animate().scaleX(1.0).scaleY(1.0).setDuration(90).start()
+                        return False
+                btn.setOnTouchListener(_T())
+                header.addView(btn, lp)
+                btn.setTextColor(Theme.getColor(Theme.key_featuredStickers_addButton))
+                wrap.addView(header)
+                root.addView(wrap)
+                status_row = LinearLayout(activity)
+                status_row.setOrientation(LinearLayout.HORIZONTAL)
+                status_row.setGravity(Gravity.CENTER_VERTICAL)
+                status_row.setPadding(dp(16), dp(2), dp(16), dp(2))
+                progress = ProgressBar(activity)
+                plp = LinearLayout.LayoutParams(dp(14), dp(14))
+                plp.setMargins(0, 0, dp(8), 0)
+                status_row.addView(progress, plp)
+                status_tv = TextView(activity)
+                status_tv.setTextSize(1, 12.0)
+                status_tv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+                status_row.addView(status_tv)
+                root.addView(status_row)
+                scroll = ScrollView(activity)
+
+                class ScrollGuard(dynamic_proxy(View.OnTouchListener)):
+                    def onTouch(s, v, event):
+                        action = event.getAction()
+                        if action == MotionEvent.ACTION_DOWN:
+                            v.getParent().requestDisallowInterceptTouchEvent(True)
+                        elif action in (MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL):
+                            v.getParent().requestDisallowInterceptTouchEvent(False)
+                        return False
+                scroll.setOnTouchListener(ScrollGuard())
+                content = LinearLayout(activity)
+                content.setOrientation(LinearLayout.VERTICAL)
+                content.setPadding(dp(10), dp(6), dp(10), dp(16))
+                scroll.addView(content)
+                root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1.0))
+                sheet = BottomSheet(activity, False)
+                sheet.setCustomView(root)
+                self.ui.update(activity=activity, content=content, sheet=sheet, status=status_tv, progress=progress, scroll=scroll)
+                try:
+                    sheet.show()
+                    shown = "shown"
+                except Exception as error:
+                    shown = str(error)[:18]
+                content.removeAllViews()
+                status_tv.setText("0")
+                progress.setVisibility(View.VISIBLE)
+                empty = TextView(activity)
+                empty.setText("none yet")
+                empty.setGravity(Gravity.CENTER)
+                empty.setPadding(0, dp(40), 0, dp(20))
+                content.addView(empty, LinearLayout.LayoutParams(-1, -2))
+                return shown
+
+            def request(self):
+                req = TLRPC.TL_messages_getHistory()
+                req.peer = get_messages_controller().getInputPeer(int(77))
+                req.offset_id, req.offset_date, req.add_offset, req.limit, req.max_id, req.min_id, req.hash = 0, 0, 0, 100, 0, 0, 0
+                send_request(req, RequestCallback(lambda response, error: None))
+                return type(req.peer).__name__
+
+            def sticker(self, identifier, mime, message_id):
+                doc = TLRPC.TL_document()
+                doc.id, doc.access_hash, doc.dc_id, doc.mime_type, doc.file_reference = identifier, 6, 2, mime, bytes([1])
+                attribute = TLRPC.TL_documentAttributeSticker()
+                attribute.alt = "s"
+                attribute.stickerset = TLRPC.TL_inputStickerSetID()
+                attribute.stickerset.id, attribute.stickerset.access_hash = 900, 901
+                doc.attributes.add(attribute)
+                thumb = TLRPC.TL_photoSize()
+                thumb.type, thumb.w, thumb.h, thumb.size = "m", 320, 320, 4000
+                doc.thumbs.add(thumb)
+                msg = TLRPC.TL_message()
+                msg.id, msg.date = message_id, 1700000000
+                msg.from_id = TLRPC.TL_peerUser()
+                msg.from_id.user_id = 9
+                msg.media = TLRPC.TL_messageMediaDocument()
+                msg.media.document = doc
+                return msg
+
+            def page(self):
+                response = TLRPC.TL_messages_messages()
+                for index, mime in enumerate(("image/webp", "application/x-tgsticker", "image/webp")):
+                    response.messages.add(self.sticker(500 + min(index, 1), mime, 40 - index))
+                text = TLRPC.TL_message()
+                text.id, text.message = 30, "plain"
+                response.messages.add(text)
+                messages = response.getClass().getField("messages").get(response)
+                seen = []
+                for i in range(messages.size()):
+                    msg = messages.get(i)
+                    media = getattr(msg, "media", None)
+                    doc = getattr(media, "document", None) if media is not None else None
+                    attrs = getattr(doc, "attributes", None) if doc is not None else None
+                    if attrs is None:
+                        seen.append("skip")
+                        continue
+                    found = None
+                    for j in range(attrs.size()):
+                        a = attrs.get(j)
+                        if "Sticker" in type(a).__name__ and hasattr(a, "stickerset"):
+                            found = a
+                            break
+                    entry = self.items.get(int(doc.id))
+                    if entry is not None:
+                        entry["count"] += 1
+                        continue
+                    sset = getattr(found, "stickerset", None)
+                    mime = str(getattr(doc, "mime_type", "") or "")
+                    fid = getattr(msg, "from_id", None)
+                    self.items[int(doc.id)] = {
+                        "doc": doc, "doc_id": int(doc.id), "set_id": int(getattr(sset, "id", 0) or 0),
+                        "set_hash": int(getattr(sset, "access_hash", 0) or 0), "emoji": str(getattr(found, "alt", "") or ""),
+                        "sender_id": int(getattr(fid, "user_id", 0) or 0), "date": int(getattr(msg, "date", 0) or 0),
+                        "msg_id": int(getattr(msg, "id", 0) or 0), "count": 1,
+                        "animated": ("tgs" in mime) or ("webm" in mime) or ("video" in mime)}
+                    seen.append([int(doc.id), self.items[int(doc.id)]["set_id"], self.items[int(doc.id)]["animated"]])
+                return seen + [self.items[500]["count"], self.items[501]["count"]]
+
+            def bind(self, iv, entry):
+                doc = entry["doc"]
+                thumbs = getattr(doc, "thumbs", None)
+                thumb = None
+                if thumbs is not None and thumbs.size() > 0:
+                    thumb = FileLoader.getClosestPhotoSizeWithSize(thumbs, 320)
+                if entry["animated"] and thumb is not None:
+                    loc = ImageLocation.getForDocument(thumb, doc)
+                else:
+                    loc = ImageLocation.getForDocument(doc)
+                iv.setImage(loc, "100_100", cast(Drawable, None), doc)
+
+            def name(self, sender_id):
+                user = get_messages_controller().getUser(sender_id)
+                if user is not None:
+                    return f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}".strip()
+                return str(sender_id)
+
+            def rows(self):
+                activity, content = self.ui["activity"], self.ui["content"]
+                content.removeAllViews()
+                self.ui["progress"].setVisibility(View.GONE)
+                titles = []
+                for idx, entry in enumerate(self.items.values()):
+                    if idx:
+                        divider = View(activity)
+                        divider.setBackgroundColor(Theme.getColor(Theme.key_divider))
+                        dlp = LinearLayout.LayoutParams(-1, 1)
+                        dlp.setMargins(dp(80), 0, 0, 0)
+                        content.addView(divider, dlp)
+                    row = LinearLayout(activity)
+                    row.setOrientation(LinearLayout.HORIZONTAL)
+                    row.setGravity(Gravity.CENTER_VERTICAL)
+                    row.setPadding(dp(4), dp(6), dp(4), dp(6))
+                    stack = FrameLayout(activity)
+                    ghost = BackupImageView(activity)
+                    self.bind(ghost, entry)
+                    ghost.setAlpha(0.5)
+                    glp = FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER_VERTICAL)
+                    glp.setMargins(dp(20), 0, 0, 0)
+                    stack.addView(ghost, glp)
+                    iv = BackupImageView(activity)
+                    self.bind(iv, entry)
+                    stack.addView(iv, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER_VERTICAL))
+                    row.addView(stack, LinearLayout.LayoutParams(dp(84), dp(68)))
+                    col = LinearLayout(activity)
+                    col.setOrientation(LinearLayout.VERTICAL)
+                    clp = LinearLayout.LayoutParams(0, -2, 1.0)
+                    clp.setMargins(dp(12), 0, dp(6), 0)
+                    title = TextView(activity)
+                    sset = MediaDataController.getInstance(UserConfig.selectedAccount).getStickerSetById(entry["set_id"])
+                    title.setText(str(sset.set.title) if sset is not None else (entry["emoji"] or "Sticker"))
+                    title.setTextSize(1, 15.0)
+                    title.setTypeface(Typeface.DEFAULT_BOLD)
+                    title.setSingleLine(True)
+                    col.addView(title)
+                    sub = TextView(activity)
+                    when = time.strftime("%d.%m.%Y %H:%M", time.localtime(entry["date"]))
+                    sub.setText(f"{self.name(entry['sender_id'])} · {when} · ×{entry['count']}")
+                    sub.setSingleLine(True)
+                    col.addView(sub)
+                    row.addView(col, clp)
+                    row.setOnClickListener(click_listener(lambda: None))
+                    row.setOnLongClickListener(long_click_listener(lambda: None))
+                    content.addView(row, LinearLayout.LayoutParams(-1, -2))
+                    titles.append(str(sub.getText())[:1])
+                    self.ui["row"] = row
+                return [content.getChildCount(), titles]
+
+            def grid(self):
+                activity, content = self.ui["activity"], self.ui["content"]
+                content.removeAllViews()
+                row_layout = LinearLayout(activity)
+                row_layout.setOrientation(LinearLayout.HORIZONTAL)
+                content.addView(row_layout, LinearLayout.LayoutParams(-1, -2))
+                for entry in self.items.values():
+                    lp = LinearLayout.LayoutParams(0, dp(92), 1.0)
+                    lp.setMargins(dp(3), dp(3), dp(3), dp(3))
+                    frame = FrameLayout(activity)
+                    frame.setBackgroundDrawable(Theme.createRoundRectDrawable(dp(10), Theme.getColor(Theme.key_graySection)))
+                    iv = BackupImageView(activity)
+                    self.bind(iv, entry)
+                    ilp = FrameLayout.LayoutParams(-1, -1)
+                    ilp.setMargins(dp(8), dp(8), dp(8), dp(8))
+                    frame.addView(iv, ilp)
+                    badge = TextView(activity)
+                    badge.setText(f"×{entry['count']}")
+                    badge.setTextSize(1, 11.0)
+                    badge.setTextColor(Color.WHITE)
+                    badge.setBackgroundDrawable(Theme.createRoundRectDrawable(dp(9), Theme.getColor(Theme.key_featuredStickers_addButton)))
+                    badge.setPadding(dp(6), dp(1), dp(6), dp(1))
+                    blp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END)
+                    blp.setMargins(0, dp(2), dp(2), 0)
+                    frame.addView(badge, blp)
+                    frame.setOnClickListener(click_listener(lambda: None))
+                    frame.setOnLongClickListener(long_click_listener(lambda: None))
+                    row_layout.addView(frame, lp)
+                for _ in range(2):
+                    lp = LinearLayout.LayoutParams(0, dp(92), 1.0)
+                    lp.setMargins(dp(3), dp(3), dp(3), dp(3))
+                    row_layout.addView(View(activity), lp)
+                return row_layout.getChildCount()
+
+            def animated(self):
+                content, plugin = self.ui["content"], self
+
+                class _After(dynamic_proxy(Runnable)):
+                    def run(s):
+                        content.setAlpha(0.0)
+                        content.animate().alpha(1.0).setDuration(160).start()
+                        plugin.set_setting("faded", True)
+                content.animate().alpha(0.0).setDuration(110).withEndAction(_After()).start()
+                return "started"
+
+            def menu(self):
+                activity = self.ui["activity"]
+                builder = AlertDialog.Builder(activity)
+                builder.setTitle("s")
+                container = LinearLayout(activity)
+                container.setOrientation(LinearLayout.VERTICAL)
+                container.setPadding(0, dp(8), 0, dp(8))
+                for text in ("Open", "Fave", "Save", "Jump"):
+                    tv = TextView(activity)
+                    tv.setText(text)
+                    tv.setTextSize(1, 16.0)
+                    tv.setPadding(dp(22), dp(12), dp(22), dp(12))
+                    tv.setClickable(True)
+                    tv.setOnClickListener(click_listener(lambda: None))
+                    container.addView(tv, LinearLayout.LayoutParams(-1, -2))
+                builder.setView(container)
+                builder.setNegativeButton("Cancel", None)
+                try:
+                    dialog = builder.show()
+                except Exception as error:
+                    return str(error)[:18]
+                dialog.dismiss()
+                return "dismissed"
+
+            def fave(self):
+                MediaDataController.getInstance(UserConfig.selectedAccount).addRecentSticker(
+                    MediaDataController.TYPE_FAVE, None, self.items[500]["doc"], int(System.currentTimeMillis() / 1000), False)
+                return "sent"
+
+            def save(self):
+                loader = FileLoader.getInstance(UserConfig.selectedAccount)
+                path = loader.getPathToAttach(self.items[500]["doc"], True)
+                if path is None or not path.exists():
+                    loader.loadFile(self.items[500]["doc"], "chat_stickers", 0, 0)
+                    return "loading"
+                return "there"
+
+            def jump(self):
+                self.ui["sheet"].dismiss()
+                args = Bundle()
+                args.putLong("user_id", 77)
+                args.putInt("message_id", self.items[500]["msg_id"])
+                get_last_fragment().presentFragment(ChatActivity(args))
+                return "opened"
+        """))
+        // The test runner has no window, so the sheet and the menu are built and their presentation is refused;
+        // on screen they are the bottom sheet and the alert that `AyuPluginEndToEndSheetTests` and the dialog tests cover.
+        for (stage, expected) in [("sheet", AyuBridgeValue.string("SCREEN_UNAVAILABLE")), ("request", .string("TL_inputPeerUser")),
+                                  ("page", .array([.array([.integer(500), .integer(900), .bool(false)]), .array([.integer(501), .integer(900), .bool(true)]),
+                                                   .string("skip"), .integer(1), .integer(2)])),
+                                  ("rows", .array([.integer(3), .array([.string("9"), .string("9")])])), ("grid", .integer(4)), ("animated", .string("started")),
+                                  ("menu", .string("SCREEN_UNAVAILABLE")), ("fave", .string("sent")), ("save", .string("loading")), ("jump", .string("opened"))] {
+            XCTAssertEqual(stack.stored(id, stage), expected, "\(stage): \(stack.stored(id, stage))")
+        }
+        XCTAssertEqual(backend.state.value.requests.count, 1)
+        XCTAssertEqual(backend.state.value.faved, [false])
+        XCTAssertEqual(backend.state.value.dialogsOpened, ["77 chat 40"])
+        // The animated sticker's thumbnail is read by the host (row, its ghost and the grid cell wait for one read each).
+        XCTAssertEqual(Set(backend.state.value.thumbReads.map(\.type)), ["m"])
+        let faded = await stack.waitForStored(id, "faded")
+        XCTAssertEqual(faded, .bool(true))
+        await stack.remove(id)
+    }
+
+    func testAPeerPhotoReplacesThePlaceholderAndUnloadCancelsTheReadInFlight() async throws {
+        let stack = try AyuEndToEnd.shared()
+        let (backend, _) = self.bind(stack)
+        defer { self.unbind(stack) }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let picture = UIGraphicsImageRenderer(size: CGSize(width: 48, height: 32), format: format).pngData { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 48, height: 32))
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("ayu-avatar-" + UUID().uuidString + ".png")
+        try picture.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_tg_peer_photo", """
+        from android_utils import run_on_ui_thread
+        from base_plugin import BasePlugin
+        from org.telegram.messenger import ApplicationLoader
+        from org.telegram.tgnet import TLRPC
+        from org.telegram.ui.Components import AvatarDrawable, BackupImageView
+        \(AyuEndToEnd.recorder)
+
+
+        def person(identifier, photo):
+            user = TLRPC.TL_user()
+            user.id, user.first_name = identifier, "John"
+            if photo:
+                user.photo = TLRPC.TL_userProfilePhoto()
+                user.photo.photo_id = photo
+            return user
+
+
+        class PhotoPlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                context = ApplicationLoader.applicationContext
+                self.views = [BackupImageView(context) for _ in range(3)]
+                for view, user in zip(self.views, (person(9, 77), person(10, 78), person(11, 0))):
+                    avatar = AvatarDrawable()
+                    avatar.setInfo(user)
+                    view.setForUserOrChat(user, avatar)
+                self.record("before", lambda: [view.getImageReceiver().getBitmap() is None for view in self.views])
+                self.polls = 0
+                run_on_ui_thread(self.poll, 50)
+
+            def poll(self):
+                bitmap = self.views[0].getImageReceiver().getBitmap()
+                if bitmap is not None:
+                    self.record("photo", lambda: [bitmap.getWidth(), bitmap.getHeight(), bitmap.getPixel(5, 5) & 0xFFFFFF,
+                                                  self.views[1].getImageReceiver().getBitmap() is None])
+                    return
+                self.polls += 1
+                if self.polls < 150:
+                    run_on_ui_thread(self.poll, 50)
+        """))
+        XCTAssertEqual(stack.stored(id, "before"), .array([.bool(true), .bool(true), .bool(true)]), "\(stack.stored(id, "before"))")
+        // The peer without a photo is not asked for.
+        let asked = await self.wait { backend.state.value.photoReads.count == 2 }
+        XCTAssertTrue(asked)
+        XCTAssertEqual(backend.state.value.photoReads.map(\.peer), [.init(kind: .user, id: 9), .init(kind: .user, id: 10)])
+        backend.state.value.photoReads[0].completion(.success(file.path))
+        let photo = await stack.waitForStored(id, "photo")
+        XCTAssertEqual(photo, .array([.integer(48), .integer(32), .integer(0xFF0000), .bool(true)]), "\(photo)")
+        XCTAssertEqual(backend.state.value.photoCancelled, [])
+        await stack.remove(id)
+        let cancelled = await self.wait { backend.state.value.photoCancelled == [1] }
+        XCTAssertTrue(cancelled, "\(backend.state.value.photoCancelled)")
+        // An answer after the unload goes nowhere.
+        backend.state.value.photoReads[1].completion(.success(file.path))
     }
 
     func testRequestsReachTheBackendAsTLAndAnswersAreDecodedByTheSDK() async throws {

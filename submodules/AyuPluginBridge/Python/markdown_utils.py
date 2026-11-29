@@ -2,6 +2,10 @@
 
 Unlike text_formatting.Markdown, this API rejects unclosed delimiters and
 supports numeric custom emoji targets: ``[emoji](12345)``.
+
+One deliberate difference from Android's ``markdown_utils.py``: its UTF-16 pass assumes entities never
+overlap, so an entity nested in another (``*a _b_*``) is moved to the end of the outer one, possibly past
+the text. Here a nested entity keeps the range of its own text.
 """
 from __future__ import annotations
 
@@ -122,5 +126,7 @@ def parse_markdown(markdown: str) -> ParsedMessage:
         else:
             stack.append((marker, len(message)))
     if stack:
-        raise ValueError("Found unclosed markdown elements")
+        # Android's text, which plugins show to the user (``str(error)`` in a reply or a bulletin).
+        opened = ", ".join(f"'{marker}' at message offset {start}" for marker, start in stack)
+        raise ValueError(f"Found unclosed markdown elements: {opened}")
     return ParsedMessage(message, tuple(sorted(entities, key=lambda entity: entity.offset)))

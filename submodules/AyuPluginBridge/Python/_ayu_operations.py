@@ -34,7 +34,8 @@ SERVICES = {"getSystemService(vibrator)": HAPTICS, "getSystemService(window)": O
             "getSystemService(notification)": NOTIFICATIONS, "getSystemService(power)": (("window.keep_screen_on",),)}
 # The other ways to a window it labels (``android_window.static_window_uses``).
 WINDOW_USES = {"getWindowManager()": OVERLAYS, "getWindow()": WINDOW, "getDecorView()": WINDOW,
-               "hideSoftInputFromWindow()": (("window.keyboard.hide",),)}
+               "hideSoftInputFromWindow()": (("window.keyboard.hide",),),
+               "getDecorView().draw()": (("window.snapshot",),)}
 # Fields the ``hooks.register`` send hook carries; a hook that touches any other needs the typed one,
 # which carries these. No host can tell a hook the remaining Android fields.
 FALLBACK_SEND_FIELDS = frozenset({"peer", "message", "caption"})
@@ -151,6 +152,11 @@ METHODS = {
     "deleteMessages": (("telegram.action.delete_messages",),),
     "markDialogAsRead": (("telegram.action.read_dialog",),),
     "readAllDialogs": (("telegram.action.read_all_dialogs",),),
+    "markReactionsAsRead": (("telegram.action.read_reactions",),),
+    "markMessageReactionsAsRead": (("telegram.action.read_reactions",),),
+    "markStoriesAsReadFromServer": (("telegram.action.read_stories",),),
+    # AyuGram's ``AyuGhostController.isGhostModeActive``: the app's ghost-mode switch.
+    "isGhostModeActive": (("telegram.ghost_mode",),),
     "processUpdates": (("telegram.action.process_updates",),),
     "putUser": (("telegram.action.store_peers",),),
     "putUsers": (("telegram.action.store_peers",),),

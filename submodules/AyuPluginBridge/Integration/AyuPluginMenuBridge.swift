@@ -284,3 +284,10 @@ public final class AyuPluginMenuHostProvider: AyuPluginHostProvider, AyuPluginSe
 extension AyuPluginMenuHostProvider: AyuPluginOverlayHost {
     @MainActor public func bridgeOverlayParent(pluginID: String) -> UIView? { self.application.bridgeOverlayParent(pluginID: pluginID) }
 }
+
+extension AyuPluginMenuHostProvider: AyuPluginWindowSnapshotHost {
+    public var bridgeWindowSnapshotAvailable: Bool { self.application.bridgeWindowSnapshotAvailable }
+    @MainActor public func bridgeWindowSnapshot(pluginID: String, source: CGRect?, size: CGSize) throws -> CGImage {
+        try self.application.bridgeWindowSnapshot(pluginID: pluginID, source: source, size: size)
+    }
+}

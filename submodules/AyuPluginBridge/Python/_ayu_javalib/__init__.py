@@ -27,7 +27,7 @@ PROVIDER_MODULES = (
     "android_intents", "android_media", "android_speech", "android_exif", "android_view", "android_window", "android_webkit",
     "android_provider", "android_tone", "android_decoder", "android_notifications",
     "concurrency", "telegram_tl", "telegram_messenger", "telegram_images", "telegram_events", "telegram_ui", "telegram_sheets",
-    "telegram_quote",
+    "telegram_quote", "telegram_avatars", "telegram_stickers",
     "exteragram",
 )
 # Same grammar and length bound as the native class registry.
@@ -92,6 +92,29 @@ def unbox(value):
         return value
     plain = _boxes.get(kind)
     return value if plain is None else plain(value)
+
+
+# Android's superclasses of the host's view classes, nearest first. The host does not publish a hierarchy, and
+# ``isinstance(view, ViewGroup)`` has to answer what it answers on Android.
+_GROUP = ("android.view.ViewGroup", "android.view.View")
+_FRAME = ("android.widget.FrameLayout",) + _GROUP
+_LINEAR = ("android.widget.LinearLayout",) + _GROUP
+_TEXT = ("android.widget.TextView", "android.view.View")
+_COMPOUND = ("android.widget.CompoundButton", "android.widget.Button") + _TEXT
+_EDIT = ("android.widget.EditText",) + _TEXT
+ANDROID_SUPERCLASSES = {
+    "android.view.ViewGroup": ("android.view.View",),
+    "android.widget.FrameLayout": _GROUP, "android.widget.LinearLayout": _GROUP, "android.widget.RelativeLayout": _GROUP,
+    "android.widget.GridLayout": _GROUP, "android.widget.ScrollView": _FRAME, "android.widget.HorizontalScrollView": _FRAME,
+    "android.widget.RadioGroup": _LINEAR, "android.widget.NumberPicker": _LINEAR, "org.telegram.ui.Components.NumberPicker": _LINEAR,
+    "android.widget.TextView": ("android.view.View",), "android.widget.Button": _TEXT, "android.widget.EditText": _TEXT,
+    "org.telegram.ui.Components.EditTextBoldCursor": _EDIT, "android.widget.CheckBox": _COMPOUND, "android.widget.Switch": _COMPOUND,
+    "android.widget.RadioButton": _COMPOUND, "android.widget.ImageView": ("android.view.View",),
+    "android.widget.ImageButton": ("android.widget.ImageView", "android.view.View"),
+    "org.telegram.ui.Components.BackupImageView": ("android.view.View",), "android.widget.ProgressBar": ("android.view.View",),
+    "android.widget.SeekBar": ("android.widget.AbsSeekBar", "android.widget.ProgressBar", "android.view.View"),
+    "android.webkit.WebView": ("android.widget.AbsoluteLayout",) + _GROUP,
+}
 
 
 class HostField:

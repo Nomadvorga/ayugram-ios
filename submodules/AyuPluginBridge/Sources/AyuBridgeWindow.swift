@@ -657,6 +657,8 @@ struct AyuBridgeOverlayParameters: Equatable, Sendable {
         var decorHandle: String?
         weak var container: AyuBridgeOverlayContainer?
         var dialogs: [String: WeakDialog] = [:]
+        /// When this generation asked for its last window snapshots (`AyuBridgeWindowSnapshot.perSecond`).
+        var snapshots: [CFTimeInterval] = []
     }
     struct WeakDialog { weak var controller: AyuBridgeWindowDialogController? }
 

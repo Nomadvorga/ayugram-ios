@@ -57,6 +57,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     let intents = AyuPluginIntentBridge()
     private let lock = NSLock()
     private var accounts: [Int64: AyuPluginAccountSnapshot] = [:]
+    private let applicationIdentity = UUID()
     private var selected: Int64?
     private var ownerGenerations: [String: UUID] = [:]
     private struct SendHook { let owner: String; let callbackID: String; let priority: Int; let order: UInt64 }
@@ -97,6 +98,10 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     @MainActor private var presenterSource: (() -> UIViewController?)?
     /// Stands for the application's window where none can exist (a test runner without a window scene).
     @MainActor var windowStandIn: UIView?
+    /// The application's picture of its window for plugins (`window.snapshot`): nil until the app binds one, and
+    /// the operation is declared only while it is bound. See `bindWindowSnapshot`.
+    @MainActor private var windowSnapshotSource: ((UIView, CGRect?, CGSize) throws -> CGImage)?
+    private var windowSnapshotBound = false
     /// The application's window as plugins measure it (`window.metrics`, `Configuration`, the bar heights) and
     /// draw over it: the window of the bound presenter. One definition, so those sizes cannot disagree.
     @MainActor private func applicationWindow() -> UIView? { self.windowStandIn ?? self.presenterSource?()?.viewIfLoaded?.window }
@@ -172,6 +177,16 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         self.localeIdentifierSource = localeIdentifier
         self.lock.lock(); self.urlRouteBound = openURL != nil; self.lock.unlock()
         self.lock.lock(); self.closeRouteBound = closeScreen != nil; self.lock.unlock()
+    }
+
+    /// Lets plugins copy the window that shows the bound screen (`PixelCopy`, `getDecorView().draw`). `source` gets
+    /// that window, the part asked for in points (nil: all) and the size of the picture in pixels. It must throw
+    /// `screen_unavailable` while a secret chat or copy-protected content is on screen, send no screenshot notice,
+    /// and take the picture with `AyuBridgeWindowSnapshot.capture` only. Bind before any plugin loads: the SDK
+    /// refuses to load a plugin while the host's operations differ from what running plugins were given.
+    @MainActor public func bindWindowSnapshot(_ source: ((UIView, CGRect?, CGSize) throws -> CGImage)?) {
+        self.windowSnapshotSource = source
+        self.lock.lock(); self.windowSnapshotBound = source != nil; self.lock.unlock()
     }
 
     /// Lock/background/account transitions remove only bridge-owned UI. No
@@ -395,12 +410,14 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 }
                 self.lock.unlock()
                 guard valid, let reservation,
-                      let current = self.screenSource?(), current.identity == reservation.screen.identity,
+                      let current = self.screenSource?(),
+                      // The application context names no screen: the link opens from the one that is visible now.
+                      current.identity == reservation.screen.identity || reservation.screen.identity == self.applicationIdentity,
                       current.accountIndex == reservation.screen.accountIndex else { return }
                 // Telegram opens a link in its own navigation, below the manager's modal screens: a chat or a page
                 // opened from a plugin's settings would not be seen. Android pushes it over the settings; here they close.
                 AyuPluginScreenNavigationController.closeAll(animated: true)
-                self.urlOpenerSource?(reservation.screen, reservation.url)
+                self.urlOpenerSource?(current, reservation.url)
             }
         })
     }
@@ -507,7 +524,18 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         return DispatchQueue.main.sync { self.screenSource?() }
     }
 
+    /// The state of `ApplicationLoader.applicationContext` taken while no screen was visible. Android's application
+    /// context exists for as long as the process: this one names no screen and stands for the visible one at each use.
+    private func applicationState() throws -> [String: AyuBridgeValue] {
+        ["screenIdentity": .string(self.applicationIdentity.uuidString), "accountIndex": .integer(try self.account(nil).index)]
+    }
+
     private func screen(state: [String: AyuBridgeValue]) throws -> AyuPluginScreenSnapshot {
+        if state["screenIdentity"]?.string == self.applicationIdentity.uuidString {
+            guard let screen = self.currentScreen() else { throw AyuBridgeFailure("screen_unavailable", "No screen is visible") }
+            _ = try self.account(.integer(screen.accountIndex))
+            return screen
+        }
         guard let screen = self.currentScreen(), state["screenIdentity"]?.string == screen.identity.uuidString,
               state["accountIndex"]?.integer == screen.accountIndex else { throw AyuBridgeFailure("screen_unavailable", "Screen context expired or is not visible") }
         _ = try self.account(.integer(screen.accountIndex))
@@ -666,8 +694,8 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         let contextAdapter = AyuBridgeClassAdapter(name: Self.context, methods: [
             "getResources": { state, args, _ in
                 guard args.isEmpty else { throw Self.invalid() }
-                let screen = try self.screen(state: state)
-                return .instance(className: Self.resourceManager, state: screen.state)
+                // Resources are the application's: only the configuration, read from the window, needs a screen.
+                return .instance(className: Self.resourceManager, state: state)
             }
         ], results: ["getResources": Self.resourceManager], validateState: { state in try Self.validateIdentityState(state, identity: "screenIdentity") })
         let resourcesAdapter = AyuBridgeClassAdapter(name: Self.resourceManager, methods: [
@@ -839,7 +867,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         let applicationLoaderAdapter = AyuBridgeClassAdapter(name: Self.applicationLoader,
             staticFields: ["applicationContext": { _ in
                 guard let screen = self.currentScreen() else {
-                    throw AyuBridgeFailure("screen_unavailable", "No visible context for applicationContext")
+                    return .instance(className: Self.context, state: try self.applicationState())
                 }
                 _ = try self.account(.integer(screen.accountIndex))
                 return .instance(className: Self.context, state: screen.state)
@@ -1750,5 +1778,19 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         let dialogs = tokens.compactMap { self.dialogs.removeValue(forKey: $0) }
         for dialog in dialogs { self.take(dialog) }
         for token in tokens { self.removePresentation(token) }
+    }
+}
+
+extension AyuPluginApplicationBridge: AyuPluginWindowSnapshotHost {
+    public var bridgeWindowSnapshotAvailable: Bool {
+        self.lock.lock(); defer { self.lock.unlock() }
+        return self.windowSnapshotBound
+    }
+
+    @MainActor public func bridgeWindowSnapshot(pluginID: String, source: CGRect?, size: CGSize) throws -> CGImage {
+        guard let take = self.windowSnapshotSource, let window = self.bridgeOverlayParent(pluginID: pluginID) else {
+            throw AyuBridgeFailure("screen_unavailable", "No visible application window")
+        }
+        return try take(window, source, size)
     }
 }

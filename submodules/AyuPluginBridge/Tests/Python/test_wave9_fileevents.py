@@ -69,7 +69,7 @@ class FileEventTests(TelegramCase):
 
     def test_ids_are_androids(self):
         self.assertEqual({key: value for key, value in events.HOST_MEMBERS[CENTER].items() if key != "getInstance"},
-                         {"updateInterfaces": 3, "dialogsNeedReload": 4, "fileLoadProgressChanged": 141, "fileLoaded": 142,
+                         {"updateInterfaces": 3, "dialogsNeedReload": 4, "dialogsUnreadCounterChanged": 147, "fileLoadProgressChanged": 141, "fileLoaded": 142,
                           "fileLoadFailed": 143})
 
     def statuses(self):
@@ -791,3 +791,217 @@ class StagedDownloadTests(_intents.IntentCase):
             self.assertEqual(stream.read(), b"%PDF-1.4 synthetic")
         self.assertTrue(again["path"].endswith("/Download/report_ab12cd.pdf") or again["path"].endswith("/Download/report_ab12cd (1).pdf"))
         self.assertNotIn("mime_type", again)
+
+
+class AnimatedDrawableTests(TelegramCase):
+    """``ImageDecoder.decodeDrawable`` of an animated file and the drawable's ``image.animation`` calls."""
+    from _ayu_javalib import android_bitmap as _bitmap
+    operations = tuple(TelegramCase.operations) + tuple(_bitmap._REQUIRES) + ("image.animation",)
+
+    def setUp(self):
+        super().setUp()
+        inner = self.host.perform
+        self.sent = []
+
+        def perform(request):
+            if request["operation"] != "image.animation":
+                return inner(request)
+            arguments = request["arguments"]
+            self.sent.append(arguments)
+            if "open" in arguments:
+                return {"animation": "A-1", "frames": 232, "width": 576, "height": 1024, "repeat": -1, "duration_ms": 7733}
+            return True if "running" in arguments else None
+        self.host.perform = perform
+
+    def test_the_drawable_is_a_handle_and_python_hears_of_runs_only(self):
+        scope = self.load()
+        heard = []
+
+        class Listener:
+            def onAnimationStart(self, drawable):
+                heard.append(("start", drawable))
+
+            def onAnimationEnd(self, drawable):
+                heard.append(("end", drawable))
+
+        with tempfile.TemporaryDirectory() as folder, bridge.runtime.context(scope):
+            path = os.path.join(folder, "tomato.gif")
+            with open(path, "wb") as stream:
+                stream.write(b"GIF89a")
+            jclass = bridge.runtime.jclass
+            decoder, File = jclass("android.graphics.ImageDecoder"), jclass("java.io.File")
+            drawable = decoder.decodeDrawable(decoder.createSource(File(path)))
+            self.assertIs(type(drawable), jclass("android.graphics.drawable.AnimatedImageDrawable"))
+            self.assertEqual((drawable.getIntrinsicWidth(), drawable.getIntrinsicHeight(), drawable.getRepeatCount()), (576, 1024, -1))
+            self.assertEqual(drawable.to_bridge(), {"animation": "A-1"})
+            drawable.setRepeatCount(0)
+            drawable.start()
+            self.assertTrue(drawable.isRunning())
+            drawable.stop()
+            with self.assertRaises(Exception):
+                drawable.setRepeatCount(-2)
+            listener = Listener()
+            drawable.registerAnimationCallback(listener)
+            drawable.registerAnimationCallback(Listener())
+            self.assertTrue(drawable.unregisterAnimationCallback(listener))
+            self.assertFalse(drawable.unregisterAnimationCallback(listener))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                decoder.createSource(path)
+            with self.assertRaises(Exception) as missing:
+                decoder.decodeDrawable(decoder.createSource(File(path + ".absent")))
+            self.assertIn("ENOENT", str(missing.exception))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                decoder.decodeDrawable(decoder.createSource(File(path)), object())
+        opened, repeat, start, running, stop, callbacks = self.sent
+        self.assertEqual(opened, {"open": os.path.realpath(path)})
+        self.assertEqual((repeat, start, running, stop), ({"animation": "A-1", "repeat": 0}, {"animation": "A-1", "start": True},
+                                                          {"animation": "A-1", "running": True}, {"animation": "A-1", "stop": True}))
+        # One pair of callbacks however many listeners: the host calls them once per run.
+        self.assertEqual(set(callbacks["callbacks"]), {"start", "end"})
+        for name in ("start", "end"):
+            bridge.invoke_callback_json(json.dumps({"version": 1, "plugin_id": scope.plugin_id, "arguments": [],
+                                                    "callback_id": callbacks["callbacks"][name]["$callback"]}))
+        self.assertEqual([(name, item is drawable) for name, item in heard], [("start", True), ("end", True)])
+
+
+READ_BODY = '''
+    def on_plugin_load(self):
+        self.log = []
+        for update in ("TL_updateNewMessage", "TL_updateNewChannelMessage", "TL_updateShortMessage", "TL_updateShortChatMessage",
+                       "TL_updateMessageReactions", "TL_updates", "TL_updatesCombined"):
+            self.add_hook(update)
+
+    def on_update_hook(self, update_name, account, update):
+        msg = update.message
+        dialog_id, msg_id = msg.peer_id.user_id, msg.id
+        run_on_ui_thread(lambda: self._mark_read(account, dialog_id, msg_id))
+        return HookResult()
+
+    def _ghost(self, account):
+        try:
+            from com.radolyn.ayugram.controllers import AyuGhostController
+            return AyuGhostController.getInstance(account)
+        except Exception:
+            return None
+
+    def _mark_read(self, account, dialog_id, msg_id):
+        mc = get_messages_controller()
+        gc = self._ghost(account)
+        self.log.append(("ghost", None if gc is None else bool(gc.isGhostModeActive())))
+        self.log.append(("dialogs", hasattr(mc, "dialogs")))
+        mc.markDialogAsRead(dialog_id, msg_id, msg_id, 0, False, 0, 0, True, 0)
+        nc = NotificationCenter.getInstance(mc.currentAccount)
+        nc.postNotificationName(NotificationCenter.dialogsUnreadCounterChanged)
+        nc.postNotificationName(NotificationCenter.dialogsNeedReload)
+        req = TLRPC.TL_messages_readHistory()
+        req.peer = mc.getInputPeer(dialog_id)
+        req.max_id = msg_id
+        send_request(req, RequestCallback(lambda r, e: None))
+        mc.markReactionsAsRead(dialog_id, 0)
+        mc.getMessagesStorage().markMessageReactionsAsRead(dialog_id, 0, msg_id)
+        req = TLRPC.TL_messages_readReactions()
+        req.peer = mc.getInputPeer(dialog_id)
+        req.flags |= 1
+        req.top_msg_id = msg_id
+        send_request(req, RequestCallback(lambda r, e: None))
+        mc.getStoriesController().markStoriesAsReadFromServer(dialog_id, 999999999)
+        cls = find_class("org.telegram.tgnet.tl.TL_stories$TL_stories_readStories")
+        req = cls()
+        req.peer = mc.getInputPeer(dialog_id)
+        req.max_id = 999999999
+        send_request(req, RequestCallback(lambda r, e: None))
+        self.log.append("done")
+'''
+READ_IMPORTS = ("from base_plugin import HookResult\n"
+                "from client_utils import get_messages_controller, send_request, RequestCallback\n"
+                "from android_utils import run_on_ui_thread\nfrom org.telegram.tgnet import TLRPC\n"
+                "from org.telegram.messenger import NotificationCenter\nfrom hook_utils import find_class\n")
+READ_OPERATIONS = ("telegram.action.read_dialog", "telegram.action.read_reactions", "telegram.action.read_stories", "telegram.ghost_mode")
+
+
+class AutoReadTests(TelegramCase):
+    """The reads of an "auto read" plugin, from the update hook to the host calls (synthetic plugin)."""
+    operations = tuple(TelegramCase.operations) + READ_OPERATIONS
+
+    def setUp(self):
+        super().setUp()
+        events._centers.clear()
+        inner = self.host.perform
+
+        def perform(request):
+            if request["operation"] not in READ_OPERATIONS:
+                return inner(request)
+            self.host.calls.append((request["operation"], request["arguments"]))
+            return self.host.results.get(request["operation"])
+        self.host.perform = perform
+        self.host.capabilities["classes"].append(CENTER)
+        self.host.capabilities.setdefault("members", {"version": 1, "classes": {}})["classes"][CENTER] = {
+            "constructor": False, "fields": [], "writable_fields": [], "methods": ["addObserver", "removeObserver"],
+            "results": {"getGlobalInstance": CENTER}, "static_fields": ["activeAccountChanged"],
+            "static_methods": ["getGlobalInstance"]}
+
+    def test_an_incoming_message_is_read_through_the_narrow_actions(self):
+        import _ayu_javalib
+        from test_telegram_host import text_message, user
+        from _ayu_javalib import telegram_tl as tl
+        self.host.peers[("user", 42)] = user().to_bridge()
+        self.host.results["telegram.ghost_mode"] = True
+        self.host.results["telegram.request"] = 7
+        scope = self.load(body=READ_BODY, imports=READ_IMPORTS)
+        config = self.host.last("telegram.hooks.set")
+        self.assertEqual((len(config["updates"]), len(config["containers"])), (3, 4))
+        update = _ayu_javalib.local_class("org.telegram.tgnet.tl.TL_update$TL_updateNewMessage")()
+        update.message = text_message(message_id=77, text="incoming")
+        self.assertEqual(self.fire(scope, config["on_update"], 0, update.to_bridge()), {"strategy": 0, "update": None})
+        timers = [item["arguments"] for item in self.host.requests if item["operation"] == "scheduler.schedule"]
+        self.assertEqual((timers[-1]["queue"], timers[-1]["delay_ms"]), ("main", 0))
+        del self.host.calls[:]
+        result = self.fire(scope, timers[-1]["callback"])
+        self.assertFalse(isinstance(result, dict) and result.get("error"), result)
+        self.assertEqual(scope.instance.log, [("ghost", True), ("dialogs", False), "done"])
+        calls = [(name, arguments) for name, arguments in self.host.calls if name in READ_OPERATIONS or name == "telegram.request"]
+        self.assertEqual([name for name, _ in calls], [
+            "telegram.ghost_mode", "telegram.action.read_dialog", "telegram.request", "telegram.action.read_reactions",
+            "telegram.action.read_reactions", "telegram.request", "telegram.action.read_stories", "telegram.request"])
+        self.assertEqual(calls[0][1], {})
+        self.assertEqual(calls[1][1], {"account": 0, "dialog_id": 42, "max_id": 77})
+        self.assertEqual(calls[3][1], {"account": 0, "dialog_id": 42, "message_id": 0})
+        self.assertEqual(calls[4][1], {"account": 0, "dialog_id": 42, "message_id": 77})
+        self.assertEqual(calls[6][1], {"account": 0, "dialog_id": 42, "max_id": 999999999})
+        sent = [type(tl.from_bridge(arguments["request"])).__name__ for name, arguments in calls if name == "telegram.request"]
+        self.assertEqual(sent, ["TL_messages_readHistory", "TL_messages_readReactions", "TL_stories_readStories"])
+
+    def test_refusals_and_what_sends_nothing(self):
+        from _ayu_javalib import telegram_messenger as messenger
+        import _ayu_operations
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            controller = client.get_messages_controller()
+            storage, stories = controller.getMessagesStorage(), controller.getStoriesController()
+            self.assertIs(type(storage), messenger.MessagesStorage)
+            del self.host.calls[:]
+            storage.markMessageReactionsAsRead(42, 0, 0)       # no such row on Android
+            stories.markStoriesAsReadFromServer(42, 0)         # Math.max keeps what is stored
+            self.assertEqual([name for name, _ in self.host.calls if name in READ_OPERATIONS], [])
+            for call in (lambda: controller.markReactionsAsRead(-1001, 5), lambda: storage.markMessageReactionsAsRead(-1001, 5, 9)):
+                with self.assertRaises(bridge.UnsupportedAPI) as raised:
+                    call()
+                self.assertIn("topic", str(raised.exception))
+            ghost = bridge.runtime.jclass("com.radolyn.ayugram.controllers.AyuGhostController")
+            self.assertIs(ghost, messenger.AyuGhostController)
+            self.host.results["telegram.ghost_mode"] = False
+            self.assertIs(ghost.getInstance(0).isGhostModeActive(), False)
+            self.host.results["telegram.ghost_mode"] = "yes"
+            with self.assertRaises(bridge.ProtocolError):
+                ghost.getInstance(0).isGhostModeActive()
+            # A host without the setting is a client that is not AyuGram: the plugin's guard takes over.
+            bridge.runtime.capabilities["operations"].remove("telegram.ghost_mode")
+            with self.assertRaises(bridge.UnsupportedAPI):
+                ghost.getInstance(0)
+            for operation, call in (("telegram.action.read_reactions", lambda: controller.markReactionsAsRead(42, 0)),
+                                    ("telegram.action.read_stories", lambda: stories.markStoriesAsReadFromServer(42, 5))):
+                bridge.runtime.capabilities["operations"].remove(operation)
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    call()
+        self.assertEqual(_ayu_operations.METHODS["markReactionsAsRead"], (("telegram.action.read_reactions",),))
+        self.assertEqual(_ayu_operations.METHODS["isGhostModeActive"], (("telegram.ghost_mode",),))

@@ -5,7 +5,17 @@ import XCTest
 
 /// A backend whose only file is at `path`: a download is accepted and the test decides when the file appears.
 private final class FileEventsBackend: AyuPluginTelegramBackend, @unchecked Sendable {
-    let operations: Set<String> = AyuPluginTelegramBridge.Operation.served
+    let operations: Set<String> = AyuPluginTelegramBridge.Operation.served.union([
+        AyuPluginTelegramAction.readDialogOperation, AyuPluginTelegramAction.readReactionsOperation, AyuPluginTelegramAction.readStoriesOperation])
+    let actions = AyuTestBox<[AyuPluginTelegramAction]>([])
+    let ghost = AyuTestBox(false)
+
+    func perform(account: AyuPluginTelegramAccount, action: AyuPluginTelegramAction,
+                 completion: @escaping @Sendable (Result<Int32?, AyuPluginTelegramBackendError>) -> Void) {
+        self.actions.update { $0.append(action) }
+        DispatchQueue.global().async { completion(.success(nil)) }
+    }
+    func ghostModeActive() throws -> Bool { self.ghost.value }
     let sendMessageParameters: Set<String> = AyuPluginTelegramBridge.sendMessageParameters
     let sendHookMutableFields: Set<String> = []
     let path: String
@@ -547,6 +557,95 @@ final class AyuWave9FileEventsTests: XCTestCase {
     }
 }
 
+/// The reads of an "auto read" plugin: the dialog, its reactions (all, and one message's), a peer's stories,
+/// and AyuGram's ghost-mode switch, each as its own narrow operation.
+@MainActor final class AyuWave9ReadActionsTests: XCTestCase {
+    private static let plugin = """
+    from base_plugin import BasePlugin
+    from client_utils import get_messages_controller
+    from org.telegram.messenger import NotificationCenter
+
+
+    class ReadPlugin(BasePlugin):
+        def ghost(self, account):
+            try:
+                from com.radolyn.ayugram.controllers import AyuGhostController
+                return AyuGhostController.getInstance(account)
+            except Exception:
+                return None
+
+        def on_plugin_load(self):
+            mc = get_messages_controller()
+            log = []
+            controller = self.ghost(mc.currentAccount)
+            log.append(None if controller is None else bool(controller.isGhostModeActive()))
+            mc.markDialogAsRead(77, 9, 9, 0, False, 0, 0, True, 0)
+            center = NotificationCenter.getInstance(mc.currentAccount)
+            center.postNotificationName(NotificationCenter.dialogsUnreadCounterChanged)
+            center.postNotificationName(NotificationCenter.dialogsNeedReload)
+            mc.markReactionsAsRead(77, 0)
+            storage = mc.getMessagesStorage()
+            storage.markMessageReactionsAsRead(77, 0, 9)
+            storage.markMessageReactionsAsRead(77, 0, 0)
+            stories = mc.getStoriesController()
+            stories.markStoriesAsReadFromServer(77, 999999999)
+            stories.markStoriesAsReadFromServer(77, 0)
+            for call in (lambda: mc.markReactionsAsRead(77, 5), lambda: storage.markMessageReactionsAsRead(77, 5, 9)):
+                try:
+                    call()
+                    log.append("served")
+                except Exception as error:
+                    log.append("topic" in str(error))
+            log.append(NotificationCenter.dialogsUnreadCounterChanged)
+            log.append(hasattr(mc, "dialogs"))
+            self.set_setting("read", log)
+    """
+
+    func testEachReadReachesTheBackendAsItsOwnAction() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication(dialogID: 77, telegram: AyuPluginTelegramScreen(kind: .chat, dialogID: 77))
+        let backend = FileEventsBackend(path: "/dev/null")
+        backend.ghost.value = true
+        AyuPluginTelegramBridge.shared.bind(backend: backend)
+        defer {
+            AyuPluginTelegramBridge.shared.bind(backend: nil)
+            stack.unbindApplication()
+        }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_reads", Self.plugin))
+        let read = await stack.waitForStored(id, "read")
+        XCTAssertEqual(read, .array([.bool(true), .bool(true), .bool(true), .integer(147), .bool(false)]))
+        // A message id of 0 (no row on Android) and a story id of 0 (`Math.max` changes nothing) send nothing.
+        XCTAssertEqual(backend.actions.value, [.readDialog(dialogID: 77, maxID: 9), .readReactions(dialogID: 77, messageID: 0),
+                                               .readReactions(dialogID: 77, messageID: 9), .readStories(dialogID: 77, maxID: 999_999_999)])
+
+        func ask(_ operation: String, _ arguments: [String: AyuBridgeValue]) async -> String {
+            do {
+                let answer = try await stack.host(id, operation, arguments)
+                return String(decoding: try AyuBridgeJSON.encode(answer), as: UTF8.self)
+            } catch { return (error as? AyuBridgeFailure)?.code ?? "\(error)" }
+        }
+        let active = await ask("telegram.ghost_mode", [:])
+        XCTAssertEqual(active, "true")
+        backend.ghost.value = false
+        let inactive = await ask("telegram.ghost_mode", [:])
+        XCTAssertEqual(inactive, "false")
+        let extra = await ask("telegram.ghost_mode", ["account": .integer(0)])
+        XCTAssertEqual(extra, "INVALID_ARGUMENTS")
+        let negative = await ask("telegram.action.read_reactions", ["account": .integer(0), "dialog_id": .integer(77), "message_id": .integer(-1)])
+        XCTAssertEqual(negative, "INVALID_ARGUMENTS")
+        let noStory = await ask("telegram.action.read_stories", ["account": .integer(0), "dialog_id": .integer(77), "max_id": .integer(0)])
+        XCTAssertEqual(noStory, "INVALID_ARGUMENTS")
+        let noDialog = await ask("telegram.action.read_stories", ["account": .integer(0), "dialog_id": .integer(0), "max_id": .integer(5)])
+        XCTAssertEqual(noDialog, "INVALID_ARGUMENTS")
+        XCTAssertEqual(backend.actions.value.count, 4)
+        // A backend without the setting keeps the protocol's default: the plugin sees a client that is not AyuGram.
+        AyuPluginTelegramBridge.shared.bind(backend: SilentLoadBackend())
+        let refused = await ask("telegram.ghost_mode", [:])
+        XCTAssertEqual(refused, "UNSUPPORTED_API")
+        await stack.remove(id)
+    }
+}
+
 /// `MediaScannerConnection.scanFile`: an image goes to the photo library (a stand-in here), any
 /// other file to the export sheet, and the listener learns which files were published.
 @MainActor final class AyuWave9PublicFilesTests: XCTestCase {
@@ -1010,5 +1109,179 @@ final class AyuWave9FileEventsTests: XCTestCase {
         XCTAssertEqual(document.pageCount, 3)
         XCTAssertEqual(document.page(at: 2)?.bounds(for: .mediaBox).width ?? 0, 4 * 72.0 / 150, accuracy: 0.001)
         await stack.remove(id)
+    }
+}
+
+/// Animated drawables: one shared file per plugin, a decoder per running drawable, frames timed
+/// by a clock the test steps by hand, and nothing left after a drawable ends or the plugin goes.
+@MainActor final class AyuWave9AnimatedImageTests: XCTestCase {
+    /// The hand-made GIF of `AyuWave9ImageFramesTests`: red 100 ms, a green block 250 ms, a blue pixel 50 ms; loops forever.
+    static let gif = "R0lGODlhBAAEAPEAAP8AAAD/AAAA/////yH/C05FVFNDQVBFMi4wAwEAAAAh+QQECgAAACwAAAAABAAEAAACCgQIECBAgAABAgUAIfkEBBkAAAAsAQABAAIAAgAAAgNMmBQAIfkEBAUAAAAsAAAAAAEAAQAAAgJUAQA7"
+
+    private final class Screen: AyuBridgeAnimationTarget {
+        var frames: [Int] = []
+        /// Which frame an image is: 0 all red, 1 with the green block, 2 with the blue pixel as well.
+        func showAnimationFrame(_ image: CGImage) {
+            var pixels = [UInt8](repeating: 0, count: 64)
+            let context = CGContext(data: &pixels, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            context?.draw(image, in: CGRect(x: 0, y: 0, width: 4, height: 4))
+            let corner = pixels[2] > 128, middle = pixels[(1 * 4 + 1) * 4 + 1] > 128
+            self.frames.append(corner ? 2 : middle ? 1 : 0)
+        }
+    }
+
+    func testDelaysFollowTheFileWithTheBrowsersClampAndRunsEndOnTheLastFrame() {
+        XCTAssertEqual(AyuBridgeAnimationTimeline.delay(0), 0.1)
+        XCTAssertEqual(AyuBridgeAnimationTimeline.delay(0.01), 0.1)
+        XCTAssertEqual(AyuBridgeAnimationTimeline.delay(0.02), 0.02)
+        // Android clamps GIF frames only (`adjustFrameDuration`).
+        XCTAssertEqual(AyuBridgeAnimationTimeline.delay(0.01, gif: false), 0.01)
+        XCTAssertEqual(AyuBridgeAnimationTimeline.delay(0, gif: false), 0)
+        let timeline = AyuBridgeAnimationTimeline(delays: [0.1, 0.25, 0.05])
+        func at(_ time: Double, _ repeats: Int) -> String { let position = timeline.position(elapsed: time, repeatCount: repeats); return "\(position.frame)\(position.ended ? "!" : "")" }
+        XCTAssertEqual([0, 0.099, 0.1, 0.349, 0.35, 0.399, 0.4, 9].map { at($0, 0) }, ["0", "0", "1", "1", "2", "2", "2!", "2!"])
+        XCTAssertEqual([0.4, 0.5, 0.79, 0.8].map { at($0, 1) }, ["0", "1", "2", "2!"])
+        XCTAssertEqual([0.4, 4.05, 400.36].map { at($0, -1) }, ["0", "0", "2"])
+    }
+
+    func testDrawablesShareTheFileAreTimedByTheClockAndLeaveNothingBehind() throws {
+        let service = AyuBridgeAnimatedImages()
+        service.usesDisplayLink = false
+        let clock = AyuTestBox(100.0)
+        service.now = { clock.value }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ayu-animation-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("three.gif").path
+        try XCTUnwrap(Data(base64Encoded: Self.gif)).write(to: URL(fileURLWithPath: path))
+        let events = AyuTestBox<[String]>([])
+        func call(_ arguments: [String: AyuBridgeValue], owner: String = "plugin") throws -> AyuBridgeValue {
+            try service.perform(owner: owner, arguments: arguments) { value in
+                let name = value.string ?? "?"
+                return AyuBridgeNativeCallback(id: name, sink: { _ in events.update { $0.append(name) } })
+            }
+        }
+        func step(_ time: Double) { clock.value = 100 + time; service.tick(); service.waitForDecoders() }
+        let opened = try call(["open": .string(path)])
+        XCTAssertEqual([opened["frames"], opened["width"], opened["height"], opened["repeat"], opened["duration_ms"]],
+                       [.integer(3), .integer(4), .integer(4), .integer(-1), .integer(400)])
+        let first = try XCTUnwrap(opened["animation"].string), second = try XCTUnwrap(try call(["open": .string(path)])["animation"].string)
+        XCTAssertEqual(service.usage(owner: "plugin"), .init(animations: 2, running: 0, sources: 1, decoderBytes: 0))
+        let screen = Screen(), other = Screen()
+        service.attach(screen, animation: first)
+        service.attach(other, animation: second)
+        XCTAssertEqual(screen.frames, [0], "a view shows the first frame before the drawable starts")
+        _ = try call(["animation": .string(first), "callbacks": .object(["start": .string("start"), "end": .string("end")])])
+        _ = try call(["animation": .string(first), "repeat": .integer(0)])
+        _ = try call(["animation": .string(first), "start": .bool(true)])
+        _ = try call(["animation": .string(first), "start": .bool(true)])
+        XCTAssertEqual(try call(["animation": .string(first), "running": .bool(true)]), .bool(true))
+        XCTAssertEqual(service.usage(owner: "plugin"), .init(animations: 2, running: 1, sources: 1, decoderBytes: 3 * 64))
+        for time in [0, 0.05, 0.1, 0.2, 0.34, 0.36, 0.39] { step(time) }
+        XCTAssertEqual(screen.frames, [0, 0, 1, 2], "one hand-over per frame, however often the clock ticks")
+        // The second drawable starts later and runs on its own time over the same file.
+        _ = try call(["animation": .string(second), "start": .bool(true)])
+        step(0.4)
+        XCTAssertEqual(screen.frames.last, 2, "the last frame stays")
+        XCTAssertEqual(try call(["animation": .string(first), "running": .bool(true)]), .bool(false))
+        XCTAssertEqual(events.value, ["start", "end"], "once per run")
+        step(0.52)
+        step(0.8)
+        XCTAssertEqual(other.frames, [0, 0, 1, 0], "started at 0.39 s: first frame; 0.52: the second; 0.8: it has looped")
+        XCTAssertEqual(service.usage(owner: "plugin").running, 1)
+        // Starting again runs it again from the first frame.
+        _ = try call(["animation": .string(first), "start": .bool(true)])
+        step(0.85)
+        XCTAssertEqual(screen.frames.last, 0)
+        _ = try call(["animation": .string(first), "stop": .bool(true)])
+        XCTAssertEqual(events.value, ["start", "end", "start", "end"])
+        // Quota, other owners, and unload.
+        service.limits.runningPerPlugin = 1
+        XCTAssertThrowsError(try call(["animation": .string(first), "start": .bool(true)])) { XCTAssertEqual(($0 as? AyuBridgeFailure)?.code, "RESOURCE_LIMIT") }
+        XCTAssertThrowsError(try call(["animation": .string(first), "start": .bool(true)], owner: "stranger")) { XCTAssertEqual(($0 as? AyuBridgeFailure)?.code, "INVALID_HANDLE") }
+        XCTAssertFalse(service.owns(owner: "stranger", animation: first))
+        // A running drawable whose view is gone stops decoding at the next tick and is forgotten at the next open.
+        service.limits.runningPerPlugin = 32
+        let third = try XCTUnwrap(try call(["open": .string(path)])["animation"].string)
+        var gone: Screen? = Screen()
+        service.attach(try XCTUnwrap(gone), animation: third)
+        _ = try call(["animation": .string(third), "start": .bool(true)])
+        XCTAssertEqual(service.usage(owner: "plugin"), .init(animations: 3, running: 2, sources: 1, decoderBytes: 6 * 64))
+        gone = nil
+        step(0.95)
+        XCTAssertEqual(service.usage(owner: "plugin").running, 1)
+        let still = folder.appendingPathComponent("one.png").path
+        let one = AyuBridgePixelImage(mode: .rgb, width: 2, height: 2, color: [1, 2, 3])
+        try AyuBridgeImageCodec.encode(one, format: "PNG", quality: 75).write(to: URL(fileURLWithPath: still))
+        XCTAssertEqual(service.usage(owner: "plugin").animations, 3)
+        XCTAssertEqual(try call(["open": .string(path)])["frames"], .integer(3))
+        XCTAssertEqual(service.usage(owner: "plugin").animations, 3, "the drawable without views made room for the new one")
+        XCTAssertEqual(try call(["open": .string(still)]), .object(["frames": .integer(1), "width": .integer(2), "height": .integer(2)]))
+        service.removeAll(owner: "plugin")
+        XCTAssertEqual(service.usage(owner: "plugin"), .init(animations: 0, running: 0, sources: 0, decoderBytes: 0))
+        let shown = screen.frames.count
+        step(1.5)
+        XCTAssertEqual(screen.frames.count, shown, "nothing is shown after the plugin is gone")
+    }
+
+    private static let plugin = """
+    import os
+    from base_plugin import BasePlugin
+    from client_utils import get_last_fragment
+    from hook_utils import find_class
+
+    ImageView = find_class("android.widget.ImageView")
+    File = find_class("java.io.File")
+    try:
+        ImageDecoder = find_class("android.graphics.ImageDecoder")
+    except:
+        ImageDecoder = None
+
+
+    class TomatoPlugin(BasePlugin):
+        def on_plugin_load(self):
+            activity = get_last_fragment().getParentActivity()
+            seen = []
+            for name in ("three.gif", "three.gif", "one.png"):
+                image = ImageView(activity)
+                source = ImageDecoder.createSource(File(os.path.join("FOLDER", name)))
+                drawable = ImageDecoder.decodeDrawable(source)
+                if hasattr(drawable, 'setRepeatCount'):
+                    drawable.setRepeatCount(0)
+                image.setImageDrawable(drawable)
+                running = None
+                if hasattr(drawable, 'start'):
+                    drawable.start()
+                    running = drawable.isRunning()
+                seen.append([type(drawable).__name__, drawable.getIntrinsicWidth(), drawable.getIntrinsicHeight(), running])
+            self.views = seen
+            self.set_setting("seen", seen)
+    """
+
+    func testThePluginsFlowDecodesSetsAndStartsADrawablePerView() async throws {
+        let stack = try AyuEndToEnd.shared()
+        _ = stack.bindApplication()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ayu-tomato-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try XCTUnwrap(Data(base64Encoded: Self.gif)).write(to: folder.appendingPathComponent("three.gif"))
+        let one = AyuBridgePixelImage(mode: .rgb, width: 2, height: 2, color: [1, 2, 3])
+        try AyuBridgeImageCodec.encode(one, format: "PNG", quality: 75).write(to: folder.appendingPathComponent("one.png"))
+        defer {
+            stack.unbindApplication()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_tomato", Self.plugin.replacingOccurrences(of: "FOLDER", with: folder.path)))
+        let seen = await stack.waitForStored(id, "seen")
+        let animated: AyuBridgeValue = .array([.string("AnimatedImageDrawable"), .integer(4), .integer(4), .bool(true)])
+        XCTAssertEqual(seen, .array([animated, animated, .array([.string("BitmapDrawable"), .integer(2), .integer(2), .null])]))
+        let usage = AyuBridgeAnimatedImages.shared.usage(owner: id)
+        XCTAssertEqual([usage.animations, usage.sources], [2, 1], "two drawables over one decoded file")
+        // Each run is 0.4 s on the real clock and then frees its decoder.
+        let deadline = Date().addingTimeInterval(5)
+        while AyuBridgeAnimatedImages.shared.usage(owner: id).running > 0, Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(AyuBridgeAnimatedImages.shared.usage(owner: id).running, 0)
+        await stack.remove(id)
+        XCTAssertEqual(AyuBridgeAnimatedImages.shared.usage(owner: id), .init(animations: 0, running: 0, sources: 0, decoderBytes: 0))
     }
 }

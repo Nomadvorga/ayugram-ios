@@ -7,6 +7,7 @@ import Display
 import Foundation
 import OpusBinding
 import PeerMessagesMediaPlaylist
+import StickerPackPreviewUI
 import SwiftSignalKit
 import TabBarUI
 import TelegramCore
@@ -168,6 +169,16 @@ import UIKit
                         }
                         completion(.success(()))
                         self.openPluginUsername(name, type: type, accountID: accountID)
+                    }
+                }
+            case let .stickerSet(set):
+                Queue.mainQueue().async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.openPluginStickerSet(set, accountID: accountID) else {
+                            completion(.failure(.screenUnavailable))
+                            return
+                        }
+                        completion(.success(()))
                     }
                 }
             }
@@ -395,6 +406,22 @@ import UIKit
         guard self.active, !self.locked, let (rootID, root) = self.root(), rootID == accountID, accountID == self.primaryID,
               let context = self.accountContexts[accountID], let navigationController = root as? NavigationController else { return nil }
         return (context, navigationController)
+    }
+
+    /// The preview `t.me/addstickers/<name>` opens, over the screen that is on top; it loads the set itself
+    /// and shows its own "not found" state.
+    private func openPluginStickerSet(_ set: AyuPluginTelegramNavigationTarget.StickerSet, accountID: AccountRecordId) -> Bool {
+        guard let (context, navigationController) = self.pluginNavigationContext(accountID: accountID),
+              let top = navigationController.viewControllers.last as? ViewController else { return false }
+        let reference: StickerPackReference
+        switch set {
+        case let .id(id, accessHash): reference = .id(id: id, accessHash: accessHash)
+        case let .shortName(name): reference = .name(name)
+        }
+        navigationController.view.endEditing(true)
+        top.present(StickerPackScreen(context: context, mainStickerPack: reference, stickerPacks: [reference], parentNavigationController: navigationController),
+                    in: .window(.root))
+        return true
     }
 
     private func openPluginPeer(_ peer: EnginePeer, accountID: AccountRecordId, profile: Bool, messageID: Int32?) -> Bool {

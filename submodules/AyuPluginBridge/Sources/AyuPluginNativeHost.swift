@@ -597,6 +597,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 }
             }
             return try self.store(owner: owner, className: request.className, kind: "layout", fields: request.fields)
+        case AyuBridgeWindowSnapshot.operation:
+            guard self.windowOperations.contains(operation) else { throw AyuBridgeFailure.unsupported(operation) }
+            return try AyuBridgeWindowSnapshot.perform(arguments, owner: owner, generation: session.generation, provider: self.provider, images: self.images)
         case _ where operation.hasPrefix("window."):
             // Dialog windows, the application's decor view and the window service's overlays (`AyuBridgeWindow.swift`).
             guard self.windowOperations.contains(operation) else { throw AyuBridgeFailure.unsupported(operation) }
@@ -605,6 +608,10 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             guard self.audioOperations.contains(operation) else { throw AyuBridgeFailure.unsupported(operation) }
             return try AyuBridgeAudio.shared.perform(operation, arguments, owner: owner,
                                                     callback: { try self.adapterContext(owner: owner, generation: session.generation).callback($0) })
+        case AyuBridgeAnimatedImages.operation:
+            // Animated drawables: decoded and timed by the host, shown by image views (`AyuBridgeAnimatedImages.swift`).
+            return try AyuBridgeAnimatedImages.shared.perform(owner: owner, arguments: arguments,
+                                                             callback: { try self.adapterContext(owner: owner, generation: session.generation).callback($0) })
         case _ where operation.hasPrefix("image."):
             // Pixel work runs here, on the host worker. A draw command may name a Paint or Path the plugin owns.
             return try self.images.perform(owner: owner, operation: operation, arguments: arguments) { reference in
@@ -674,8 +681,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         }
         if name.hasSuffix("$LayoutParams") {
             let isLinearParams = name == "android.widget.LinearLayout$LayoutParams"
-            guard args.count == 2 || (isLinearParams && args.count == 3) else {
-                throw AyuBridgeFailure("invalid_arguments", "LayoutParams requires width and height, with optional LinearLayout weight")
+            let isFrameParams = name == "android.widget.FrameLayout$LayoutParams"
+            guard args.count == 2 || ((isLinearParams || isFrameParams) && args.count == 3) else {
+                throw AyuBridgeFailure("invalid_arguments", "LayoutParams requires width and height, with optional LinearLayout weight or FrameLayout gravity")
             }
             let width = try self.number(args[0]); let height = try self.number(args[1])
             guard [width, height].allSatisfy({ $0 >= 0 || $0 == -1 || $0 == -2 }) else { throw AyuBridgeFailure("invalid_arguments", "Invalid layout size") }
@@ -684,6 +692,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 let weight = args.count == 3 ? try self.number(args[2]) : 0
                 guard weight.isFinite, (0...100_000).contains(weight) else { throw AyuBridgeFailure("invalid_arguments", "Invalid LinearLayout weight") }
                 fields["weight"] = .number(weight)
+            }
+            if isFrameParams, args.count == 3, let gravity = try AyuBridgeLayoutParams.gravity(args[2]) {
+                fields["gravity"] = .integer(gravity)
             }
             return try self.store(owner: owner, className: name, kind: "layout", fields: fields)
         }
@@ -862,7 +873,10 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     }
 
     /// The window operations exist where the provider gives the application's window.
-    private var windowOperations: [String] { self.provider is AyuPluginOverlayHost ? AyuBridgeWindowOperations.operations : [] }
+    private var windowOperations: [String] {
+        guard self.provider is AyuPluginOverlayHost else { return [] }
+        return AyuBridgeWindowOperations.operations + (AyuBridgeWindowSnapshot.isServed(by: self.provider) ? [AyuBridgeWindowSnapshot.operation] : [])
+    }
     private var audioOperations: [String] { AyuBridgeAudio.operations }
 
     /// What the window operations (`AyuBridgeWindow.swift`) take from this host's state. Worker-only.
@@ -1842,7 +1856,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             throw AyuBridgeFailure.unsupported(remote.className + "." + method)
         }
         if ["clearFocus", "hasFocus", "requestFocus"].contains(method), !Self.isEditTextClass(remote.className) { throw AyuBridgeFailure.unsupported(method) }
-        if method == "setScaleType", !Self.isImageViewClass(remote.className) { throw AyuBridgeFailure.unsupported(method) }
+        if ["setScaleType", "setAdjustViewBounds", "getAdjustViewBounds"].contains(method), !Self.isImageViewClass(remote.className) { throw AyuBridgeFailure.unsupported(method) }
         if method == "setOrientation", remote.className != "android.widget.LinearLayout" { throw AyuBridgeFailure.unsupported(method) }
         if ["setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource"].contains(method), !Self.isImageViewClass(remote.className) { throw AyuBridgeFailure.unsupported(method) }
         if method == "addView" || method == "removeView" {
@@ -1975,8 +1989,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         } else if method == "addTextChangedListener" || method == "removeTextChangedListener" {
             // The worker validates owner, interface, and callback tokens. UIKit
             // receives only opaque callback IDs and a listener handle.
-        } else if method == "setOnClickListener" || method == "setOnTouchListener" {
-            if args[0] != .null { args[0] = .object(["$callback": .string(try self.callbackID(args[0], owner: owner, method: method == "setOnClickListener" ? "onClick" : "onTouch"))]) }
+        } else if method == "setOnClickListener" || method == "setOnTouchListener" || method == "setOnKeyListener" {
+            if args[0] != .null { args[0] = .object(["$callback": .string(try self.callbackID(args[0], owner: owner, method: method == "setOnClickListener" ? "onClick" : method == "setOnKeyListener" ? "onKey" : "onTouch"))]) }
         } else if method == "setChecked" {
             guard args[0].bool != nil else { throw AyuBridgeFailure("invalid_arguments", "Expected checked boolean") }
         } else if method == "performHapticFeedback" {
@@ -2131,7 +2145,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             args = [mode.map(AyuBridgeValue.string) ?? .null]
         } else if method == "setEnabled" {
             guard args[0].bool != nil else { throw AyuBridgeFailure("invalid_arguments", "Expected enabled boolean") }
-        } else if method == "setFocusable" || method == "setSelected" {
+        } else if method == "setFocusable" || method == "setFocusableInTouchMode" || method == "setSelected" || method == "setAdjustViewBounds" {
             guard args[0].bool != nil else { throw AyuBridgeFailure("invalid_arguments", "Expected boolean view state") }
         } else if method == "setClickable" {
             guard args[0].bool != nil else { throw AyuBridgeFailure("invalid_arguments", "Expected clickable boolean") }
@@ -2190,6 +2204,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             let otherCost = self.objects.filter { $0.key != handle && $0.value.owner == owner }.values.reduce(0) { $0 + Int($1.fields["image_cost"]?.number ?? 0) }
             guard cost <= self.limits.decodedImageBytesPerPlugin - otherCost else { throw AyuBridgeFailure("resource_limit", "Plugin image memory quota exceeded") }
             self.objects[handle]?.fields["image_cost"] = .integer(Int64(cost))
+        } else if method == "setImageDrawable", let animation = args[0].object, Set(animation.keys) == ["animation"], let id = animation["animation"]?.string {
+            // An AnimatedImageDrawable crosses as `{"animation": id}`; its frames have their own quota (`image.animation`).
+            guard AyuBridgeAnimatedImages.shared.owns(owner: owner, animation: id) else { throw AyuBridgeFailure("invalid_handle", "Unknown animation for this plugin") }
+            self.objects[handle]?.fields.removeValue(forKey: "image_cost")
+            nativeMethod = "setImageAnimation"
+            args = [.string(id)]
         } else if method == "setImageBitmap" || method == "setImageDrawable", args[0] != .null {
             // A Bitmap or BitmapDrawable of the image service crosses as `{"image": id}`.
             guard let image = args[0].object, Set(image.keys) == ["image"], let id = image["image"]?.string else {
@@ -2804,6 +2824,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         self.provider.detach(pluginID: owner)
         AyuBridgeAudio.shared.detach(owner: owner)
         self.images.removeAll(owner: owner)
+        AyuBridgeAnimatedImages.shared.removeAll(owner: owner)
         DispatchQueue.main.sync { self.ui.remove(owner: owner) }
     }
     private func store(owner: String, className: String, kind: String, fields: [String: AyuBridgeValue] = [:]) throws -> AyuBridgeValue {
@@ -3084,6 +3105,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 // A touch event exists only in what the host sends; a plugin cannot supply one.
                 guard !registerCallbacks, AyuBridgeTouch.isEvent(values) else { throw AyuBridgeFailure("invalid_arguments", "Malformed touch event") }
                 return
+            } else if let key = values["$key_event"]?.object {
+                // The Enter key of a field for a view's `OnKeyListener`: only the host sends one.
+                guard !registerCallbacks, values.count == 1, Set(key.keys) == ["action", "code"], key["action"]?.integer != nil, key["code"]?.integer != nil else {
+                    throw AyuBridgeFailure("invalid_arguments", "Malformed key event")
+                }
+                return
             } else if values["$text"] != nil {
                 // A spanned text of the SDK: `setText` checks and takes it, nothing else does.
                 guard Set(values.keys) == ["$text", "spans"] else { throw AyuBridgeFailure("invalid_arguments", "Malformed spanned text") }
@@ -3324,7 +3351,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "bs4", "cachetools", "certifi", "humanize", "mpmath", "mutagen", "packaging", "soupsieve", "tinydb",
         "typing_extensions", "urllib3", "yaml",
     ]
-    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], "android.view.View$OnClickListener": ["onClick"], "android.view.View$OnTouchListener": ["onTouch"], "android.view.View$OnLongClickListener": ["onLongClick"], "android.view.View$OnFocusChangeListener": ["onFocusChange"], "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"], "android.widget.CompoundButton$OnCheckedChangeListener": ["onCheckedChanged"], "android.widget.SeekBar$OnSeekBarChangeListener": ["onProgressChanged", "onStartTrackingTouch", "onStopTrackingTouch"], "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate": ["didReceivedNotification"], "android.widget.NumberPicker$OnValueChangeListener": ["onValueChange"], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": ["onValueChange"]]
+    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], "android.view.View$OnClickListener": ["onClick"], "android.view.View$OnTouchListener": ["onTouch"], "android.view.View$OnKeyListener": ["onKey"], "android.view.View$OnLongClickListener": ["onLongClick"], "android.view.View$OnFocusChangeListener": ["onFocusChange"], "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"], "android.widget.CompoundButton$OnCheckedChangeListener": ["onCheckedChanged"], "android.widget.SeekBar$OnSeekBarChangeListener": ["onProgressChanged", "onStartTrackingTouch", "onStopTrackingTouch"], "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate": ["didReceivedNotification"], "android.widget.NumberPicker$OnValueChangeListener": ["onValueChange"], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": ["onValueChange"]]
     private static let arrayClasses = ["byte": "[B", "short": "[S", "char": "[C", "int": "[I", "long": "[J", "float": "[F", "double": "[D", "boolean": "[Z"]
     private static let arrayComponentNames = ["[B": "byte", "[S": "short", "[C": "char", "[I": "int",
         "[J": "long", "[F": "float", "[D": "double", "[Z": "boolean"]
@@ -3444,7 +3471,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
 
     /// `CompoundButton`: a `CheckBox` and a `Switch` share the text, the checked state and its listener.
     private static func isCompoundButtonClass(_ name: String) -> Bool { name == "android.widget.CheckBox" || name == "android.widget.Switch" }
-    private static let viewClasses: Set<String> = ["android.view.View", "android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.TextView", "android.widget.ImageView", "android.widget.ImageButton", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.ProgressBar", "android.widget.CheckBox", "android.widget.Switch", "android.widget.SeekBar", "android.widget.GridLayout", "android.widget.Button", "android.widget.NumberPicker", "org.telegram.ui.Components.NumberPicker", "android.webkit.WebView", "android.widget.RelativeLayout"]
+    private static let viewClasses: Set<String> = ["android.view.View", "android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.TextView", "android.widget.ImageView", "android.widget.ImageButton", "org.telegram.ui.Components.BackupImageView", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.ProgressBar", "android.widget.CheckBox", "android.widget.Switch", "android.widget.SeekBar", "android.widget.GridLayout", "android.widget.Button", "android.widget.NumberPicker", "org.telegram.ui.Components.NumberPicker", "android.webkit.WebView", "android.widget.RelativeLayout"]
     private static let viewGroupClasses: Set<String> = ["android.widget.FrameLayout", "android.widget.LinearLayout", "android.widget.ScrollView", "android.widget.HorizontalScrollView", "android.widget.GridLayout", "android.widget.RelativeLayout"]
     private static let backgroundDrawableClasses: Set<String> = ["android.graphics.drawable.ColorDrawable", "android.graphics.drawable.GradientDrawable", "android.graphics.drawable.ShapeDrawable", "android.graphics.drawable.RippleDrawable", "android.graphics.drawable.StateListDrawable"]
     private static let layoutFields: Set<String> = ["width", "height", "x", "y", "gravity", "leftMargin", "topMargin", "rightMargin", "bottomMargin"]
@@ -3460,7 +3487,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "android.view.ViewGroup": [:], "android.view.ViewParent": [:],
         "android.view.ViewGroup$LayoutParams": ["MATCH_PARENT": .integer(-1), "WRAP_CONTENT": .integer(-2)],
         "android.widget.FrameLayout": [:], "android.widget.LinearLayout": ["HORIZONTAL": .integer(0), "VERTICAL": .integer(1)],
-        "android.widget.TextView": [:], "android.widget.Button": [:], "android.widget.ImageView": [:], "android.widget.ImageButton": [:], "android.widget.EditText": [:], "org.telegram.ui.Components.EditTextBoldCursor": [:], "android.widget.ScrollView": [:], "android.widget.HorizontalScrollView": [:], "android.widget.ProgressBar": [:], "android.widget.CheckBox": [:], "android.widget.Switch": [:], "android.widget.SeekBar": [:], "android.widget.SeekBar$OnSeekBarChangeListener": [:], "android.widget.CompoundButton": [:], "android.widget.CompoundButton$OnCheckedChangeListener": [:],
+        "android.widget.TextView": [:], "android.widget.Button": [:], "android.widget.ImageView": [:], "android.widget.ImageButton": [:], "org.telegram.ui.Components.BackupImageView": [:], "android.widget.EditText": [:], "org.telegram.ui.Components.EditTextBoldCursor": [:], "android.widget.ScrollView": [:], "android.widget.HorizontalScrollView": [:], "android.widget.ProgressBar": [:], "android.widget.CheckBox": [:], "android.widget.Switch": [:], "android.widget.SeekBar": [:], "android.widget.SeekBar$OnSeekBarChangeListener": [:], "android.widget.CompoundButton": [:], "android.widget.CompoundButton$OnCheckedChangeListener": [:],
         "android.view.ViewPropertyAnimator": [:],
         "android.text.TextUtils": [:], "android.text.TextWatcher": [:],
         "android.text.InputType": ["TYPE_CLASS_TEXT": .integer(1), "TYPE_TEXT_VARIATION_PASSWORD": .integer(0x80), "TYPE_TEXT_FLAG_MULTI_LINE": .integer(0x2_0000), "TYPE_TEXT_FLAG_NO_SUGGESTIONS": .integer(0x8_0000)],
@@ -3475,7 +3502,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "org.telegram.ui.Components.NumberPicker": [:], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": [:],
         "android.webkit.WebView": ["VISIBLE": .integer(0), "INVISIBLE": .integer(4), "GONE": .integer(8)],
         "java.lang.Class": [:], "java.lang.reflect.Method": [:], "java.lang.reflect.Array": [:], "[B": [:], "[S": [:], "[C": [:], "[I": [:], "[J": [:], "[F": [:], "[D": [:], "[Z": [:],
-        "java.lang.Runnable": [:], "android.view.View$OnClickListener": [:], "android.view.View$OnTouchListener": [:], "android.view.View$OnLongClickListener": [:], "android.view.View$OnFocusChangeListener": [:]
+        "java.lang.Runnable": [:], "android.view.View$OnClickListener": [:], "android.view.View$OnTouchListener": [:], "android.view.View$OnKeyListener": [:], "android.view.View$OnLongClickListener": [:], "android.view.View$OnFocusChangeListener": [:]
     ]
     private static let scrollReadMethods: Set<String> = ["getScrollX", "getScrollY", "isFillViewport"]
     private static let progressReadMethods: Set<String> = ["getMax", "getProgress"]
@@ -3492,7 +3519,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private static let transactionCommandMethods: Set<String> = [
         "setAlpha", "setX", "setY", "setTranslationX", "setTranslationY", "setRotation", "setRotationX", "setRotationY",
         "setPivotX", "setPivotY", "setCameraDistance", "setScaleX", "setScaleY", "setVisibility", "setId",
-        "setEnabled", "setClickable", "setFocusable", "setSelected", "setMinimumWidth", "setMinimumHeight",
+        "setEnabled", "setClickable", "setFocusable", "setFocusableInTouchMode", "setSelected", "setMinimumWidth", "setMinimumHeight",
         "setElevation", "setClipChildren", "setClipToOutline", "setOutlineProvider", "requestLayout", "invalidate",
         "clearFocus", "setBackgroundColor", "setBackground", "setBackgroundDrawable", "setFillViewport",
         "setVerticalScrollBarEnabled", "setHorizontalScrollBarEnabled", "setClipToPadding", "setOverScrollMode",
@@ -3501,11 +3528,11 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "setTextSize", "setTypeface", "setInputType", "setScaleType", "setHint", "setHintTextColor",
         "setSingleLine", "setMinLines", "setMaxLines", "setEllipsize", "setTextAlignment", "setGravity",
         "setOrientation", "setPadding", "setLayoutParams", "setFrame", "addView", "removeView", "removeAllViews",
-        "bringToFront", "setOnClickListener", "setOnTouchListener", "addTextChangedListener", "removeTextChangedListener",
+        "bringToFront", "setOnClickListener", "setOnTouchListener", "setOnKeyListener", "setAdjustViewBounds", "addTextChangedListener", "removeTextChangedListener",
         "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource", "setColorFilter", "clearColorFilter", "unmount", "animate",
     ]
-    private static let readMethods: Set<String> = ["getWidth", "getHeight", "getMeasuredWidth", "getMeasuredHeight", "getX", "getY", "getId", "getMinimumWidth", "getMinimumHeight", "getElevation", "getAlpha", "getRotation", "getRotationX", "getRotationY", "getPivotX", "getPivotY", "getCameraDistance", "getScaleX", "getScaleY", "getTranslationX", "getTranslationY", "getVisibility", "getOrientation", "getGravity", "getClipChildren", "getClipToOutline", "getOutlineProvider", "getBackground", "getContext", "getResources", "isEnabled", "isClickable", "isFocusable", "isSelected", "isShown", "hasFocus", "getSelectionStart", "getSelectionEnd", "getColorFilter", "isAttachedToWindow", "getText", "getContentDescription", "getPaddingLeft", "getPaddingTop", "getPaddingRight", "getPaddingBottom", "getParent", "getRootView", "getTag", "getChildCount", "getChildAt", "getLayoutParams", "isAllCaps", "getColumnCount", "getRowCount", "getAlignmentMode", "getTypeface", "getIncludeFontPadding", "getLineSpacingExtra", "getLineSpacingMultiplier", "getLetterSpacing", "getMinHeight", "getMinWidth", "isTextSelectable", "getShadowRadius", "getShadowDx", "getShadowDy", "getShadowColor", "getLocationOnScreen", "getLocationInWindow", "isCursorVisible", "getCursorColor", "isLongClickable", "getWeightSum", "isIndeterminate", "getTextSize"]
-    private static let writeMethods: [String: Int] = ["setAlpha": 1, "setX": 1, "setY": 1, "setTranslationX": 1, "setTranslationY": 1, "setRotation": 1, "setRotationX": 1, "setRotationY": 1, "setPivotX": 1, "setPivotY": 1, "setCameraDistance": 1, "setScaleX": 1, "setScaleY": 1, "setVisibility": 1, "setId": 1, "findViewById": 1, "setTag": 1, "setEnabled": 1, "setClickable": 1, "setFocusable": 1, "setSelected": 1, "setMinimumWidth": 1, "setMinimumHeight": 1, "setElevation": 1, "setClipChildren": 1, "setClipToOutline": 1, "setOutlineProvider": 1, "requestLayout": 0, "invalidate": 0, "post": 1, "postDelayed": 2, "performHapticFeedback": 1, "setBackgroundColor": 1, "setBackground": 1, "setText": 1, "setTextColor": 1, "setTextSize": 1, "setTypeface": 1, "setMaxLines": 1, "setEllipsize": 1, "setTextAlignment": 1, "setHint": 1, "setHintTextColor": 1, "setInputType": 1, "setScaleType": 1, "setSingleLine": 1, "setMinLines": 1, "setSelection": 1, "setColorFilter": 1, "clearColorFilter": 0, "setGravity": 1, "setOrientation": 1, "setPadding": 4, "setLayoutParams": 1, "setFrame": 4, "addView": 1, "removeView": 1, "removeAllViews": 0, "bringToFront": 0, "setOnClickListener": 1, "setOnTouchListener": 1, "addTextChangedListener": 1, "removeTextChangedListener": 1, "clearFocus": 0, "requestFocus": 0, "setContentDescription": 1, "setImageBase64": 1, "setImageDrawable": 1, "setImageResource": 1, "unmount": 0, "animate": 1]
+    private static let readMethods: Set<String> = ["getWidth", "getHeight", "getMeasuredWidth", "getMeasuredHeight", "getX", "getY", "getId", "getMinimumWidth", "getMinimumHeight", "getElevation", "getAlpha", "getRotation", "getRotationX", "getRotationY", "getPivotX", "getPivotY", "getCameraDistance", "getScaleX", "getScaleY", "getTranslationX", "getTranslationY", "getVisibility", "getOrientation", "getGravity", "getClipChildren", "getClipToOutline", "getOutlineProvider", "getBackground", "getContext", "getResources", "isEnabled", "isClickable", "isFocusable", "isFocusableInTouchMode", "isSelected", "isShown", "hasFocus", "getSelectionStart", "getSelectionEnd", "getColorFilter", "getAdjustViewBounds", "isAttachedToWindow", "getText", "getContentDescription", "getPaddingLeft", "getPaddingTop", "getPaddingRight", "getPaddingBottom", "getParent", "getRootView", "getTag", "getChildCount", "getChildAt", "getLayoutParams", "isAllCaps", "getColumnCount", "getRowCount", "getAlignmentMode", "getTypeface", "getIncludeFontPadding", "getLineSpacingExtra", "getLineSpacingMultiplier", "getLetterSpacing", "getMinHeight", "getMinWidth", "isTextSelectable", "getShadowRadius", "getShadowDx", "getShadowDy", "getShadowColor", "getLocationOnScreen", "getLocationInWindow", "isCursorVisible", "getCursorColor", "isLongClickable", "getWeightSum", "isIndeterminate", "getTextSize"]
+    private static let writeMethods: [String: Int] = ["setAlpha": 1, "setX": 1, "setY": 1, "setTranslationX": 1, "setTranslationY": 1, "setRotation": 1, "setRotationX": 1, "setRotationY": 1, "setPivotX": 1, "setPivotY": 1, "setCameraDistance": 1, "setScaleX": 1, "setScaleY": 1, "setVisibility": 1, "setId": 1, "findViewById": 1, "setTag": 1, "setEnabled": 1, "setClickable": 1, "setFocusable": 1, "setFocusableInTouchMode": 1, "setSelected": 1, "setMinimumWidth": 1, "setMinimumHeight": 1, "setElevation": 1, "setClipChildren": 1, "setClipToOutline": 1, "setOutlineProvider": 1, "requestLayout": 0, "invalidate": 0, "post": 1, "postDelayed": 2, "performHapticFeedback": 1, "setBackgroundColor": 1, "setBackground": 1, "setText": 1, "setTextColor": 1, "setTextSize": 1, "setTypeface": 1, "setMaxLines": 1, "setEllipsize": 1, "setTextAlignment": 1, "setHint": 1, "setHintTextColor": 1, "setInputType": 1, "setScaleType": 1, "setSingleLine": 1, "setMinLines": 1, "setSelection": 1, "setColorFilter": 1, "clearColorFilter": 0, "setGravity": 1, "setOrientation": 1, "setPadding": 4, "setLayoutParams": 1, "setFrame": 4, "addView": 1, "removeView": 1, "removeAllViews": 0, "bringToFront": 0, "setOnClickListener": 1, "setOnTouchListener": 1, "setOnKeyListener": 1, "setAdjustViewBounds": 1, "addTextChangedListener": 1, "removeTextChangedListener": 1, "clearFocus": 0, "requestFocus": 0, "setContentDescription": 1, "setImageBase64": 1, "setImageDrawable": 1, "setImageResource": 1, "unmount": 0, "animate": 1]
     private static func methods(for name: String) -> Set<String> {
         if name == "android.view.ViewPropertyAnimator" {
             return ["alpha", "translationX", "translationY", "scaleX", "scaleY", "rotation", "rotationX", "rotationY",
@@ -3524,8 +3551,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor", "android.widget.CheckBox", "android.widget.Switch"].contains(name) { result.subtract(["getText", "setText", "setTextSize", "getTextSize", "setTextColor", "setHint", "setHintTextColor", "setSingleLine", "setMinLines", "addTextChangedListener", "removeTextChangedListener"]) }
         if !["android.widget.TextView", "android.widget.Button", "android.widget.EditText", "org.telegram.ui.Components.EditTextBoldCursor"].contains(name) { result.subtract(["setTypeface", "getTypeface"]) }
         if Self.isEditTextClass(name) { result.formUnion(["setInputType", "setSelection", "getSelectionStart", "getSelectionEnd"]) }
-        if Self.isImageViewClass(name) { result.formUnion(["setColorFilter", "clearColorFilter", "getColorFilter", "setScaleType", "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource"]) }
-        if !Self.isImageViewClass(name) { result.subtract(["setColorFilter", "clearColorFilter", "getColorFilter", "setScaleType", "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource"]) }
+        if Self.isImageViewClass(name) { result.formUnion(["setColorFilter", "clearColorFilter", "getColorFilter", "setScaleType", "setAdjustViewBounds", "getAdjustViewBounds", "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource"]) }
+        if !Self.isImageViewClass(name) { result.subtract(["setColorFilter", "clearColorFilter", "getColorFilter", "setScaleType", "setAdjustViewBounds", "getAdjustViewBounds", "setImageBase64", "setImageBitmap", "setImageDrawable", "setImageResource"]) }
         if !self.viewGroupClasses.contains(name) { result.subtract(["setClipChildren", "getClipChildren"]) }
         if Self.isScrollViewClass(name) { result.subtract(["setClipChildren", "getClipChildren"]) }
         if !Self.isTextViewClass(name) { result.subtract(Self.isEditTextClass(name) ? ["setEllipsize"] : ["setMaxLines", "setEllipsize"]) }
@@ -3584,7 +3611,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     }
 
     private static func isImageViewClass(_ name: String) -> Bool {
-        name == "android.widget.ImageView" || name == "android.widget.ImageButton"
+        name == "android.widget.ImageView" || name == "android.widget.ImageButton" || name == "org.telegram.ui.Components.BackupImageView"
     }
 
     private static func isScrollViewClass(_ name: String) -> Bool {

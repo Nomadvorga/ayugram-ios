@@ -257,6 +257,12 @@ class JavaClass:
 
     def __call__(self, *args, **kwargs):
         self._runtime.require(self._scope)
+        declared = self._runtime.capabilities["proxy_interfaces"].get(self._name)
+        if declared is not None and len(declared) == 1 and len(args) == 1 and not kwargs and callable(args[0]) and not isinstance(args[0], type):
+            # Chaquopy: a functional interface called with a Python callable is an object of the interface.
+            import java
+            function = args[0]
+            return type("FunctionalProxy", (java.dynamic_proxy(self),), {declared[0]: lambda self, *arguments: function(*arguments)})()
         return self._runtime.call("java.construct", {"class_name": self._name,
                                                      "args": list(args), "kwargs": kwargs})
 
@@ -274,11 +280,12 @@ class JavaClass:
         return f"<declared Java class {self._name}>"
 
     def __instancecheck__(self, instance):
-        """``isinstance(x, HostClass)``: a host object of exactly this class, or a Python-local object that
-        declares the class among its Java types (``__ayu_java_types__``). The host's class hierarchy is not
-        published, so a host object of a subclass is not recognised."""
+        """``isinstance(x, HostClass)``: a host object of this class or, for a view, of a class Android derives
+        from it (``_ayu_javalib.ANDROID_SUPERCLASSES``), or a Python-local object that declares the class among its
+        Java types (``__ayu_java_types__``). The host publishes no hierarchy: a subclass outside that table is
+        not recognised."""
         if isinstance(instance, RemoteObject):
-            return instance._class_name == self._name
+            return instance._class_name == self._name or self._name in _ayu_javalib.ANDROID_SUPERCLASSES.get(instance._class_name, ())
         return self._name in getattr(type(instance), "__ayu_java_types__", ())
 
 
@@ -518,6 +525,13 @@ class Runtime:
                 if set(value) != {"$motion_event"}:
                     raise ProtocolError("Malformed touch event")
                 return _ayu_javalib.local_class("android.view.MotionEvent")._from_wire(value["$motion_event"])
+            if "$key_event" in value:
+                # The Enter key of a field, for a view's OnKeyListener: a local value.
+                fields = value["$key_event"]
+                if set(value) != {"$key_event"} or not isinstance(fields, dict) or set(fields) != {"action", "code"} or \
+                        not all(type(item) is int for item in fields.values()):
+                    raise ProtocolError("Malformed key event")
+                return _ayu_javalib.local_class("android.view.KeyEvent")(fields["action"], fields["code"])
             if any(key.startswith("$") for key in value):
                 raise ProtocolError("Unknown reserved response value")
             return {key: self.decode(item, depth + 1, retain) for key, item in value.items()}
@@ -728,7 +742,9 @@ class Runtime:
         delay = _ayu_javalib.unbox(delay)
         if not isinstance(queue, str) or type(delay) not in (int, float) or delay < 0 or not math.isfinite(delay):
             raise ValueError("Invalid queue or delay")
-        reference = self.callback(function, once=True)
+        # A Runnable has no result: what the function returns (``run_on_ui_thread(builder.show)`` answers the
+        # builder) is dropped instead of failing the delivery as a value that cannot cross the bridge.
+        reference = self.callback(lambda *arguments: (function(*arguments), None)[1], once=True)
         try:
             token = self.call("scheduler.schedule", {"queue": queue, "delay_ms": delay, "callback": reference})
             if not isinstance(token, str) or not token:

@@ -103,6 +103,23 @@ thread that is blocked in this very call.
 the time limit); then `requestEditMessage` is started and the call returns. `params` and a spoiler on a replaced
 attachment are refused by name.
 
+**`telegram.peer_photo`.** `ayuPluginPeerPhotoPath` (`TelegramCore/Sources/AyuPlugins/AyuPluginPeerPhoto.swift`):
+the cached peer's `smallProfileImage` resource, fetched with `fetchedMediaResource(.avatar(peer:resource:))` and
+answered as the media box's path once `resourceData` is complete, the calls `AvatarNode`'s `peerAvatarImageData`
+makes. Nil for a peer that is not cached or has no photo, and for a failed fetch. The signal is disposed when the
+bridge cancels the read.
+The `document` form goes to `documentThumb` → `ayuPluginDocumentThumbPath` (same file): the boxed `Document` is
+parsed as the application parses it, the preview representation whose `CloudDocumentSizeMediaResource.sizeSpec` is
+the asked type is fetched with a standalone media reference (an expired file reference is not renewed) and its
+media-box path is answered when the file is whole. `telegram.navigation.open` with `sticker_set` is
+`AyuPluginTelegramNavigationTarget.stickerSet`, which `TelegramUI/Sources/AyuPluginApplicationBinding.swift`
+presents as `StickerPackScreen` in the root window over the top controller of the account's navigation.
+
+**`telegram.stickers.fave`.** `faveSticker` → `ayuPluginFaveSticker`
+(`TelegramCore/Sources/AyuPlugins/AyuPluginFaveSticker.swift`): the boxed `Document` is parsed as the application
+parses it, must be a sticker, and goes to `_internal_toggleStickerSaved`, the call behind
+`TelegramEngine.Stickers.toggleStickerSaved`. The signal is started and not waited for.
+
 **`telegram.peer`, `telegram.messages`.** One Postbox transaction, no request. A negative dialog id, or a `chat`
 id, names the channel with that id if it is cached, else the basic group. A service message is `null` in the
 result of `telegram.messages` (`messageService` and its actions are not rebuilt); it is never returned as a wrong

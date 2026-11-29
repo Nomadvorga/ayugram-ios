@@ -620,6 +620,10 @@ def _read_object(stream, constructor, depth, expected=None):
         for size in instance.__dict__.get("sizes") or ():
             if isinstance(size, TLObject):
                 size.__dict__["_ayu_photo"] = instance
+    elif any(base.__name__ == "Document" for base in cls.__mro__):
+        # Android's ``Document.TLdeserialize`` fills the custom field plugins read the file name from.
+        from . import telegram_messenger
+        instance.file_name_fixed = telegram_messenger.FileLoader.getDocumentFileName(instance)
     return instance
 
 

@@ -509,7 +509,16 @@ lookup as registering nothing. A class Android has and this bridge does not prov
 ### `telegram.send_message`
 
 Backs `client_utils.send_message`, `send_text`, `send_photo`, `send_document`, `send_video`, `send_audio`, the
-`AccountClient` forms and `SendMessagesHelper.sendMessage(SendMessageParams)`.
+`AccountClient` forms, `SendMessagesHelper.sendMessage(SendMessageParams)` and the private static
+`SendMessagesHelper.prepareSendingDocumentInternal`, which plugins reach through `getDeclaredMethods()` and
+`Method.invoke`. That one has Android's 28 parameters of this version (`getParameterTypes()` names them, a type the
+bridge does not model by its name alone) and its results: 1 without a path or for a missing or empty file, else
+0 after one `telegram.send_message` with `attach.kind` `document` (`audio` for mp3, m4a, flac, opus, ogg) carrying
+the path, caption, entities, replies, `notify`, schedule, effect, `invert_media`, `payStars` and `monoForumPeer` it
+was given. `mime` plays no part with a path (Android uses it for a content `Uri` only); `docType[0]` is written as
+Android writes it. Refused with `UNSUPPORTED_API`: a content `Uri`, an edit, an album (`groupId[0]` not 0),
+`SendMessageChatArguments`, and a GIF or WebP without `forceDocument` (Android sends an animation or a sticker).
+A decoded `TLRPC.Document` has `file_name_fixed` filled as Android's `Document.TLdeserialize` fills it.
 
 Arguments `{account:int, params:object}`; result `null` once the message is queued for sending (delivery is
 asynchronous, as on Android). `params` holds only the `SendMessageParams` fields that differ from the Android SDK
@@ -626,6 +635,40 @@ bases and raises `UNSUPPORTED_API` for a concrete subclass (`TL_channel`); the s
 `UserObject`, `DialogObject`, `MessageObject` and `FileLoader` raise for any host object; the input-peer builders
 replace a snapshot by the cached object of their own account, or raise when it is not cached.
 
+### `telegram.peer_photo`
+
+Backs `BackupImageView.setForUserOrChat` and `setImage` of a peer's photo location (`_ayu_javalib/telegram_avatars.py`).
+
+Arguments `{account:int, kind:"user"|"chat", id:int64, callback}`. Result: a request id, at once. The callback gets
+one argument: the path of the peer's small profile photo once the application's avatar cache holds the whole file
+(fetched as the application's own avatar views fetch it), or `null` for a peer without a photo, one the cache does
+not know, or a fetch that failed. `{cancel:id}` drops a request. At most 16 requests are in flight per plugin
+(`RESOURCE_LIMIT` beyond); unload cancels them and their callbacks. No image bytes cross the bridge: the SDK
+decodes the file with `image.decode` and gives the bitmap to the view. The SDK keeps the last 64 photos per plugin
+generation and asks once per photo while views wait for it; a view that was given something else meanwhile is not
+changed by a late answer.
+
+A second form, `{account:int, document:{tl}, thumb:string, callback}`, reads one thumbnail of a `Document` (`thumb`
+is the `PhotoSize.type`, such as `"m"`): the callback gets the path once the media store holds the whole file, or
+`null` for a document without that thumbnail or a fetch that failed. It backs `BackupImageView.setImage` of
+`ImageLocation.getForDocument(photoSize, document)` with the document as the parent object (the still preview of an
+animated or video sticker), which `telegram.files.*` cannot name. It shares the request ids, the bound of 16 and
+`{cancel:id}` with the first form; the SDK starts at most 8 image downloads of both kinds at a time per plugin and
+keeps the rest waiting, and gives a thumbnail up after 30 seconds.
+
+### `telegram.stickers.fave`
+
+Backs `MediaDataController.addRecentSticker(TYPE_FAVE, parentObject, document, date, remove)`.
+
+Arguments `{account:int, document:{tl}, remove:bool}`. Result `null` once the change is started; nothing is waited
+for and no outcome is reported, as on Android. The application adds the sticker to the account's favourites the way
+its sticker menu does (`toggleStickerSaved`): its own list changes first, the oldest favourite leaves when the
+account's limit (the premium one for a premium account) is reached, and the server follows through the
+saved-stickers synchronization; `remove` takes the sticker out. `invalid_arguments` for a document that is not a
+sticker. The SDK returns without a call for a document without a sticker attribute and for `TYPE_GREETINGS`, as
+Android does, and refuses every other list (`TYPE_IMAGE` recent stickers included). Android's own "added to
+favourites" bulletin is not shown.
+
 ### `telegram.messages`
 
 Backs `MessagesStorage.getMessage`. Arguments `{account:int, dialog_id:int64, ids:[int]}` with 1 to 100 ids. Result:
@@ -681,6 +724,12 @@ account does not know; a username is resolved through the app's own resolver and
 bot, group or channel; any other value opens the chat. The SDK sends the call only for a fragment that is on screen
 and raises for a `Browser.Progress` argument.
 
+A third form, `{account:int, sticker_set:{id:int64, access_hash:int64} | {short_name:string}}`, backs
+`StickersAlert(...).show()` (`_ayu_javalib/telegram_stickers.py`): the application presents its own sticker set
+screen (what `t.me/addstickers/<name>` opens) over the screen that is on top. That screen loads the set, shows a
+missing one as it does for a link, and adds or removes the set at the user's tap; the plugin hears nothing of it
+and cannot close it. `SCREEN_UNAVAILABLE` without a Telegram screen of that account.
+
 ### `telegram.files.path`
 
 Backs `FileLoader.getPathToMessage` and `getPathToAttach`. Arguments `{account:int, target:{tl}, cache:bool}` where
@@ -707,6 +756,16 @@ posts `fileLoadProgressChanged(name, loaded, total)` while the downloaded part g
 `fileLoadFailed(name, 0)` when the host reports a failure and `fileLoadFailed(name, 1)` after `cancelLoadFile`;
 `isLoadingFile(name)` is true in between. The ids are Android's (141, 142, 143). Limits: downloads the app or the
 user started raise nothing, and a host that refuses the status form reports no failure.
+
+### `telegram.ghost_mode`
+
+Backs AyuGram Android's `com.radolyn.ayugram.controllers.AyuGhostController`: `getInstance(account)` and
+`isGhostModeActive()`, nothing else. Arguments `{}`; the result is a bool: the master switch of the app's own
+ghost mode, one setting for every account (Android's controller is per account). A host without the operation is a
+client that is not AyuGram: `getInstance` raises, as the import does on exteraGram, and a plugin's guard takes its
+"not AyuGram" branch. The app applies ghost mode itself to what a plugin sends: while it hides read receipts
+(story views, for stories) a read made with `telegram.action.read_dialog` stays on the device, and a raw
+`messages.readHistory`, `channels.readHistory` or `stories.readStories` completes with `400 AYU_GHOST_DROPPED`.
 
 ### `telegram.media.waveform`
 
@@ -752,7 +811,9 @@ what a deletion removes for whom, how cached peers are merged).
 | Operation | Arguments | Backs | Effect |
 |---|---|---|---|
 | `telegram.action.delete_messages` | `{account, dialog_id:int64, ids:[int], revoke:bool}`; 1 to 100 distinct positive ids; `dialog_id` 0 for no dialog | `deleteMessages` (every overload) | Deletes the cloud messages `ids` of the dialog, for this account only or, with `revoke` (Android's `forAll`), for everyone; in a channel always for everyone. With `dialog_id` 0 (Android's `dialogId == 0`) the ids are account-wide ids of messages outside channels (private chats, basic groups, Saved Messages): each stored one is removed from its own chat, and every id is sent to the server in `messages.deleteMessages`, which names no chat. An id that is not stored is removed on the server only |
-| `telegram.action.read_dialog` | `{account, dialog_id:int64, max_id:int}` | `markDialogAsRead` | Marks incoming messages up to the stored message `max_id` as read; `invalid_arguments` when that message is not stored |
+| `telegram.action.read_dialog` | `{account, dialog_id:int64, max_id:int}` | `markDialogAsRead` | Marks incoming messages up to the stored message `max_id` as read. An update hook runs before its update is applied, so an id above the newest stored message of the dialog is accepted and the read is applied once that message is stored (looked for over the next few seconds, then dropped and logged); `invalid_arguments` for any other id that is not stored |
+| `telegram.action.read_reactions` | `{account, dialog_id:int64, message_id:int}`; `message_id` 0 or a positive id | `markReactionsAsRead(dialogId, 0)` (0), `MessagesStorage.markMessageReactionsAsRead(dialogId, 0, messageId)` | With 0, every reaction of the dialog becomes seen and `messages.readReactions` is queued, the reaction half of the app's "mark all reactions as read" (poll votes are untouched, as on Android). With an id, the reactions of that one stored message become seen on this device and the dialog's counter drops by one; nothing is sent, as on Android, and a message that is not stored or has no unseen reaction changes nothing. Topics (`topicId` other than 0) are refused by the SDK |
+| `telegram.action.read_stories` | `{account, dialog_id:int64, max_id:int}`; positive | `StoriesController.markStoriesAsReadFromServer` (through `MessagesController.getStoriesController()`, which provides this member only) | Records on this device that the peer's stories are read up to `max_id` (never lowering what is stored), as the app does when the server reports a read made on another device; nothing is sent |
 | `telegram.action.read_all_dialogs` | `{account, folder_id:int32}` | `MessagesStorage.readAllDialogs` | Marks every dialog that has unread messages as read, forum topics included: the main list (`folder_id` 0), the archive (1), both (negative); any other folder holds nothing. A dialog with no unread message that is only marked unread keeps its mark |
 | `telegram.action.process_updates` | `{account, updates:{tl Updates}}` | `processUpdates` | Processes the container as if the server had sent it, update hooks included |
 | `telegram.action.store_peers` | `{account, users:[{tl User}], chats:[{tl Chat}]}`; at most 200 each, not both empty | `putUser`, `putUsers`, `putChat`, `putChats` | Merges the objects into the peer cache as the users and chats of a response are merged (a `min` object does not replace a full one); `fromCache` has no meaning here |

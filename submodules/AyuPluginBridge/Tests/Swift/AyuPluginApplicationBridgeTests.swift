@@ -25,6 +25,12 @@ import UIKit
         func set(_ screen: AyuPluginScreenSnapshot) { self.lock.lock(); self.storage = screen; self.lock.unlock() }
         func get() -> AyuPluginScreenSnapshot { self.lock.lock(); defer { self.lock.unlock() }; return self.storage }
     }
+    private final class OptionalScreenBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: AyuPluginScreenSnapshot?
+        func set(_ screen: AyuPluginScreenSnapshot?) { self.lock.lock(); self.storage = screen; self.lock.unlock() }
+        func get() -> AyuPluginScreenSnapshot? { self.lock.lock(); defer { self.lock.unlock() }; return self.storage }
+    }
     private final class ScreenProbe: @unchecked Sendable {
         private let lock = NSLock()
         private var reads = 0
@@ -627,6 +633,48 @@ import UIKit
         pending.commit(.null)
         await self.flushMain()
         XCTAssertTrue(presenter.view.subviews.isEmpty)
+    }
+
+    func testTheApplicationContextExistsWithoutAScreenAndOnlyItsScreenMembersWait() async throws {
+        let provider = AyuPluginApplicationBridge()
+        provider.updateAccounts([AyuPluginAccountSnapshot(index: 0, identity: UUID(), userID: 12)], selected: 0)
+        let visible = OptionalScreenBox()
+        let opened = URLBox()
+        provider.bindScreen(screen: { visible.get() }, presenter: { nil }, openURL: { _, url in opened.append(url) })
+        let host = self.host(provider, registry: try provider.classRegistry())
+        try await self.authorize(host)
+        let loader: AyuBridgeValue = .object(["class_name": .string("org.telegram.messenger.ApplicationLoader")])
+        let browser: AyuBridgeValue = .object(["class_name": .string("org.telegram.messenger.browser.Browser")])
+        let toastClass: AyuBridgeValue = .object(["class_name": .string("android.widget.Toast")])
+
+        // No screen (the application is inactive, locked or covered): the context is still there.
+        let member = try await self.call(host, "java.member", ["target": loader, "name": .string("applicationContext")])
+        let context = member["result"]["value"]
+        XCTAssertEqual(context["$class"], .string("android.content.Context"))
+        let resources = try await self.invoke(host, context, "getResources")
+        XCTAssertEqual(resources["result"]["$class"], .string("android.content.res.Resources"))
+        // What shows something or reads the window answers at the call.
+        let configuration = try await self.invoke(host, resources["result"], "getConfiguration")
+        XCTAssertEqual(configuration["error"]["code"], .string("SCREEN_UNAVAILABLE"))
+        let toast = try await self.invoke(host, toastClass, "makeText", args: [context, .string("Hidden")])
+        XCTAssertEqual(toast["error"]["code"], .string("SCREEN_UNAVAILABLE"))
+        // A link is queued and its visibility is checked when it is due, as for any context: nothing opens.
+        let link = try await self.invoke(host, browser, "openUrl", args: [context, .string("https://example.org/hidden")])
+        XCTAssertEqual(link["result"], .null)
+        await self.flushMain()
+        XCTAssertEqual(opened.values(), [])
+
+        // The same object stands for the screen that is visible when it is used.
+        visible.set(AyuPluginScreenSnapshot(identity: UUID(), accountIndex: 0))
+        let shown = try await self.invoke(host, toastClass, "makeText", args: [context, .string("Shown")])
+        XCTAssertEqual(shown["result"]["$class"], .string("android.widget.Toast"))
+        let openedLink = try await self.invoke(host, browser, "openUrl", args: [context, .string("https://example.org/shown")])
+        XCTAssertEqual(openedLink["result"], .null)
+        await self.flushMain()
+        XCTAssertEqual(opened.values(), ["https://example.org/shown"])
+        visible.set(nil)
+        let again = try await self.invoke(host, toastClass, "makeText", args: [context, .string("Hidden again")])
+        XCTAssertEqual(again["error"]["code"], .string("SCREEN_UNAVAILABLE"))
     }
 
     func testUnboundApplicationFailsClosedAndDoesNotInventClients() async throws {

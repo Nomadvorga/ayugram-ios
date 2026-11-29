@@ -4,10 +4,11 @@ The host adapts the global centre only. ``NotificationCenter.getInstance(account
 per-account centre that delivers plugin posts to plugin observers, synchronously on the posting
 thread like Android.
 
-Only ids in ``_SERVED`` exist. On Android the app's screens observe ``dialogsNeedReload`` and
-``updateInterfaces`` to re-read data that is already stored; the iOS views are reactive and show
-stored data without being told, so a post of these ids has no app-side effect to reproduce and
-the only observers left are plugin ones. An id whose observers expect events the app originates
+Only ids in ``_SERVED`` exist. On Android the app's screens observe ``dialogsNeedReload``,
+``dialogsUnreadCounterChanged`` and ``updateInterfaces`` to re-read data that is already stored; the
+iOS views are reactive and show stored data without being told, so a post of these ids has no app-side
+effect to reproduce and the only observers left are plugin ones: an observer hears plugin posts, never
+the app's own (Android posts all three itself as well). An id whose observers expect events the app originates
 (``didReceiveNewMessages``...) has no constant here and stays a preflight blocker.
 
 ``fileLoaded``, ``fileLoadFailed`` and ``fileLoadProgressChanged`` are raised for the downloads a plugin
@@ -28,7 +29,7 @@ _CENTER = "org.telegram.messenger.NotificationCenter"
 _MAX_ACCOUNTS = 16
 # Android's values (``NotificationCenter.java`` counts from 1 in declaration order).
 _FILE_PROGRESS, _FILE_LOADED, _FILE_FAILED = 141, 142, 143
-_SERVED = {"updateInterfaces": 3, "dialogsNeedReload": 4, "fileLoadProgressChanged": _FILE_PROGRESS,
+_SERVED = {"updateInterfaces": 3, "dialogsNeedReload": 4, "dialogsUnreadCounterChanged": 147, "fileLoadProgressChanged": _FILE_PROGRESS,
            "fileLoaded": _FILE_LOADED, "fileLoadFailed": _FILE_FAILED}
 _IDS = frozenset(_SERVED.values())
 _POLL_MS = 250

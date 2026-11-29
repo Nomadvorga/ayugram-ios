@@ -626,6 +626,111 @@ import UIKit
         ayuExpect(try await host.call("ui.text_read", ["view": field]), .string("xxxxxдаx" + String(repeating: "x", count: 69_993)))
     }
 
+    func testFocusFlagsAreTheViewsOwnAndAFieldWithoutThemTakesNoFocus() async throws {
+        let host = try await AyuMemberTestHost()
+        let field = try await host.construct("android.widget.EditText")
+        let label = try await host.construct("android.widget.TextView")
+        let group = try await host.construct("android.widget.FrameLayout")
+        func flags(_ view: AyuBridgeValue) async throws -> AyuBridgeValue {
+            .array([try await host.invoke(view, "isFocusable"), try await host.invoke(view, "isFocusableInTouchMode")])
+        }
+        // Android's defaults: a field has both, any other view neither.
+        ayuExpect(try await flags(field), .array([.bool(true), .bool(true)]))
+        ayuExpect(try await flags(label), .array([.bool(false), .bool(false)]))
+        ayuExpect(try await flags(group), .array([.bool(false), .bool(false)]))
+        // Focusable in touch mode makes a view focusable; not focusable clears both; focusable alone gives back one.
+        _ = try await host.invoke(label, "setFocusableInTouchMode", [.bool(true)])
+        ayuExpect(try await flags(label), .array([.bool(true), .bool(true)]))
+        _ = try await host.invoke(label, "setFocusableInTouchMode", [.bool(false)])
+        ayuExpect(try await flags(label), .array([.bool(true), .bool(false)]))
+        _ = try await host.invoke(field, "setFocusable", [.bool(false)])
+        ayuExpect(try await flags(field), .array([.bool(false), .bool(false)]))
+        _ = try await host.invoke(field, "setFocusable", [.bool(true)])
+        ayuExpect(try await flags(field), .array([.bool(true), .bool(false)]))
+
+        _ = try await host.invoke(group, "addView", [field])
+        let native = try await host.mount(group, size: CGSize(width: 200, height: 80))
+        let fieldView = try XCTUnwrap(native.bridgeChildren.first)
+        let input = try XCTUnwrap(fieldView.textField)
+        // A field that is not focusable in touch mode refuses the tap and `requestFocus`, also through its parent.
+        XCTAssertFalse(fieldView.textFieldShouldBeginEditing(input))
+        XCTAssertFalse(input.becomeFirstResponder())
+        ayuExpect(try await host.invoke(field, "requestFocus"), .bool(false))
+        ayuExpect(try await host.invoke(group, "requestFocus"), .bool(false))
+        _ = try await host.invoke(field, "setFocusableInTouchMode", [.bool(true)])
+        try await host.flush(field)
+        XCTAssertTrue(fieldView.textFieldShouldBeginEditing(input))
+        // A container made focusable in touch mode takes the focus itself, as Android's does before its descendants.
+        _ = try await host.invoke(group, "setFocusableInTouchMode", [.bool(true)])
+        ayuExpect(try await host.invoke(group, "requestFocus"), .bool(true))
+        _ = try await host.invoke(group, "setFocusable", [.bool(false)])
+        ayuExpect(try await host.invoke(group, "requestFocus"), .bool(false))
+        let malformed = await host.failure { try await host.invoke(field, "setFocusableInTouchMode", [.integer(1)]) }
+        XCTAssertEqual(malformed, "INVALID_ARGUMENTS")
+    }
+
+    func testAnImageViewThatAdjustsItsBoundsKeepsThePicturesAspectInTheDimensionTheLayoutLeavesIt() async throws {
+        let host = try await AyuMemberTestHost()
+        let column = try await host.construct("android.widget.LinearLayout")
+        _ = try await host.invoke(column, "setOrientation", [.integer(1)])
+        // width, height of the LayoutParams, and whether the view adjusts its bounds.
+        let cases: [(Int64, Int64, Bool)] = [(-1, -2, true), (100, -2, true), (-2, 40, true), (-2, -2, true), (-1, -2, false), (-1, 60, true)]
+        var views: [AyuBridgeValue] = []
+        for (width, height, adjust) in cases {
+            let image = try await host.construct("android.widget.ImageView")
+            if adjust { _ = try await host.invoke(image, "setAdjustViewBounds", [.bool(true)]) }
+            ayuExpect(try await host.invoke(image, "getAdjustViewBounds"), .bool(adjust))
+            _ = try await host.invoke(column, "addView", [image, try await host.construct("android.widget.LinearLayout$LayoutParams", [.integer(width), .integer(height)])])
+            views.append(image)
+        }
+        let native = try await host.mount(column, size: CGSize(width: 300, height: 2000))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let picture = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 300), format: format).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 600, height: 300))
+        }
+        for child in native.bridgeChildren {
+            child.image?.image = picture
+            child.invalidateBridgeLayout()
+        }
+        native.layoutBridgeHierarchy()
+        let sizes = native.bridgeChildren.map(\.bounds.size)
+        // Matched width: the height follows it. A fixed width or height: the other follows. Both wrapped: the
+        // picture shrinks into the width. Without the flag the picture's own height stays.
+        XCTAssertEqual(sizes, [CGSize(width: 300, height: 150), CGSize(width: 100, height: 50), CGSize(width: 80, height: 40),
+                               CGSize(width: 300, height: 150), CGSize(width: 300, height: 300), CGSize(width: 300, height: 60)])
+        XCTAssertEqual(native.bridgeChildren[0].image?.contentMode, .scaleAspectFit, "Android sets FIT_CENTER with the flag")
+        let label = try await host.construct("android.widget.TextView")
+        let other = await host.failure { try await host.invoke(label, "setAdjustViewBounds", [.bool(true)]) }
+        XCTAssertEqual(other, "UNSUPPORTED_API")
+        let malformed = await host.failure { try await host.invoke(views[0], "setAdjustViewBounds", [.integer(1)]) }
+        XCTAssertEqual(malformed, "INVALID_ARGUMENTS")
+    }
+
+    func testAKeyListenerHearsTheEnterKeyOfASingleLineFieldDownThenUp() async throws {
+        let host = try await AyuMemberTestHost()
+        let field = try await host.construct("android.widget.EditText")
+        let listener = try await host.proxy("android.view.View$OnKeyListener", ["onKey": "key"])
+        _ = try await host.invoke(field, "setOnKeyListener", [listener])
+        let native = try await host.mount(field, size: CGSize(width: 200, height: 60))
+        let input = try XCTUnwrap(native.textField)
+        XCTAssertTrue(native.textFieldShouldReturn(input))
+        let delivered = await host.deliveredCallbacks(count: 2)
+        XCTAssertEqual(delivered.map(\.id), ["key", "key"])
+        for (index, action) in [Int64(0), 1].enumerated() {
+            XCTAssertEqual(delivered[index].arguments, [field, .integer(66), .object(["$key_event": .object(["action": .integer(action), "code": .integer(66)])])])
+        }
+        // Without a listener the key reaches nobody.
+        _ = try await host.invoke(field, "setOnKeyListener", [.null])
+        try await host.flush(field)
+        XCTAssertNil(native.keyCallback)
+        XCTAssertTrue(native.textFieldShouldReturn(input))
+        // Any view takes a listener, as on Android; only a field has a key to report.
+        let group = try await host.construct("android.widget.FrameLayout")
+        _ = try await host.invoke(group, "setOnKeyListener", [listener])
+    }
+
     func testTextLayoutIsNullBeforeAWidthAndRefusedForTextThatDoesNotWrap() async throws {
         let host = try await AyuMemberTestHost()
         let text = try await host.construct("android.widget.TextView")
@@ -795,6 +900,93 @@ import UIKit
         XCTAssertEqual(malformed, "INVALID_ARGUMENTS")
     }
 
+    private final class SnapshotProvider: AyuPluginHostProvider, AyuPluginOverlayHost, AyuPluginWindowSnapshotHost, @unchecked Sendable {
+        let window: UIView
+        var available = true, refuses = false
+        init(window: UIView) { self.window = window }
+        var capabilities: [String] { [] }
+        func call(pluginID: String, operation: String, arguments: [String: AyuBridgeValue]) throws -> AyuBridgeValue {
+            throw AyuBridgeFailure.unsupported(operation)
+        }
+        func detach(pluginID: String) {}
+        @MainActor func bridgeOverlayParent(pluginID: String) -> UIView? { self.window }
+        var bridgeWindowSnapshotAvailable: Bool { self.available }
+        @MainActor func bridgeWindowSnapshot(pluginID: String, source: CGRect?, size: CGSize) throws -> CGImage {
+            if self.refuses { throw AyuBridgeFailure("screen_unavailable", "Protected content is on screen") }
+            return try ayuTestWindowPicture(self.window, source: source, size: size)
+        }
+    }
+
+    private func snapshotWindow() -> UIView {
+        let window = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 200))
+        window.backgroundColor = UIColor(red: 1, green: 0, blue: 0, alpha: 1)
+        let corner = UIView(frame: CGRect(x: 50, y: 100, width: 50, height: 100))
+        corner.backgroundColor = UIColor(red: 0, green: 0, blue: 1, alpha: 1)
+        window.addSubview(corner)
+        return window
+    }
+
+    func testAWindowSnapshotFillsThePluginsOwnImageOneUnitPerPixelAndIsRefusedPastItsRate() async throws {
+        let host = try await AyuMemberTestHost(provider: SnapshotProvider(window: self.snapshotWindow()))
+        func image(_ width: Int64, _ height: Int64) async throws -> AyuBridgeValue {
+            try await host.call("image.create", ["mode": .string("RGBA"), "width": .integer(width), "height": .integer(height)])["image"]
+        }
+        func pixel(_ image: AyuBridgeValue, _ x: Int64, _ y: Int64) async throws -> [UInt8] {
+            let found = try await host.call("image.pixels.get", ["image": image, "box": .array([x, y, x + 1, y + 1].map(AyuBridgeValue.integer))])
+            return [UInt8](try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(found["data"].string))))
+        }
+        let (red, blue): ([UInt8], [UInt8]) = ([255, 0, 0, 255], [0, 0, 255, 255])
+        let operations = try await AyuEndToEnd.capabilities(of: host.host)["operations"].array ?? []
+        XCTAssertTrue(operations.contains(.string("window.snapshot")))
+        XCTAssertFalse(AyuBridgeWindowOperations.operations.contains("window.snapshot"))
+
+        let full = try await image(100, 200)
+        ayuExpect(try await host.call("window.snapshot", ["image": full]), .null)
+        try await XCTAssertEqualAsync(try await pixel(full, 49, 99), red)
+        try await XCTAssertEqualAsync(try await pixel(full, 50, 100), blue)
+        try await XCTAssertEqualAsync(try await pixel(full, 99, 199), blue)
+        try await XCTAssertEqualAsync(try await pixel(full, 99, 99), red)
+
+        // A smaller bitmap takes the window scaled, as PixelCopy scales; a source rectangle is that part.
+        let half = try await image(50, 100)
+        ayuExpect(try await host.call("window.snapshot", ["image": half]), .null)
+        try await XCTAssertEqualAsync(try await pixel(half, 23, 48), red)
+        try await XCTAssertEqualAsync(try await pixel(half, 26, 51), blue)
+        let part = try await image(10, 10)
+        ayuExpect(try await host.call("window.snapshot", ["image": part, "source": .array([50, 100, 100, 200].map(AyuBridgeValue.integer))]), .null)
+        try await XCTAssertEqualAsync(try await pixel(part, 0, 0), blue)
+        try await XCTAssertEqualAsync(try await pixel(part, 9, 9), blue)
+
+        let empty = await host.failure { try await host.call("window.snapshot", ["image": part, "source": .array([5, 5, 5, 9].map(AyuBridgeValue.integer))]) }
+        XCTAssertEqual(empty, "INVALID_ARGUMENTS")
+        let stranger = await host.failure { try await host.call("window.snapshot", ["image": .string("no-such-image")]) }
+        XCTAssertEqual(stranger, "INVALID_HANDLE")
+
+        XCTAssertEqual(AyuBridgeWindowSnapshot.perSecond, 4)
+        ayuExpect(try await host.call("window.snapshot", ["image": part]), .null)
+        let fifth = await host.failure { try await host.call("window.snapshot", ["image": part]) }
+        XCTAssertEqual(fifth, "RESOURCE_LIMIT")
+    }
+
+    func testARefusedSnapshotLeavesTheImageAndAHostWithoutASourceDoesNotDeclareIt() async throws {
+        let provider = SnapshotProvider(window: self.snapshotWindow())
+        provider.refuses = true
+        let host = try await AyuMemberTestHost(provider: provider)
+        let image = try await host.call("image.create", ["mode": .string("RGBA"), "width": .integer(4), "height": .integer(4)])["image"]
+        let refused = await host.failure { try await host.call("window.snapshot", ["image": image]) }
+        XCTAssertEqual(refused, "SCREEN_UNAVAILABLE")
+        let found = try await host.call("image.pixels.get", ["image": image, "box": .array([0, 0, 4, 4].map(AyuBridgeValue.integer))])
+        XCTAssertEqual(Data(base64Encoded: try XCTUnwrap(found["data"].string)), Data(count: 64))
+
+        provider.refuses = false
+        provider.available = false
+        let undeclared = await host.failure { try await host.call("window.snapshot", ["image": image]) }
+        XCTAssertEqual(undeclared, "UNSUPPORTED_API")
+        let operations = try await AyuEndToEnd.capabilities(of: host.host)["operations"].array ?? []
+        XCTAssertFalse(operations.contains(.string("window.snapshot")))
+        XCTAssertTrue(operations.contains(.string("window.decor")))
+    }
+
     func testAHostWithoutAWindowDoesNotDeclareIt() async throws {
         let host = try await AyuMemberTestHost()
         let code = await host.failure { try await host.call("window.keyboard.hide", ["view": try await host.construct("android.widget.EditText")]) }
@@ -805,4 +997,20 @@ import UIKit
 /// `XCTAssertEqual` whose arguments are awaited before the call.
 private func XCTAssertEqualAsync<T: Equatable>(_ value: T, _ expected: T, file: StaticString = #filePath, line: UInt = #line) async throws {
     XCTAssertEqual(value, expected, file: file, line: line)
+}
+
+/// The runner has no screen, so a test draws its stand-in window in process. The application copies its
+/// window through the render server only (`AyuBridgeWindowSnapshot.capture`).
+@MainActor func ayuTestWindowPicture(_ view: UIView, source: CGRect?, size: CGSize) throws -> CGImage {
+    let part = (source ?? view.bounds).intersection(view.bounds)
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    format.preferredRange = .standard
+    let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+        context.cgContext.scaleBy(x: size.width / part.width, y: size.height / part.height)
+        context.cgContext.translateBy(x: -part.minX, y: -part.minY)
+        view.layer.render(in: context.cgContext)
+    }
+    return try XCTUnwrap(image.cgImage)
 }

@@ -9,6 +9,7 @@ import Foundation
 /// its deactivate barrier, so an owner entry never outlives its generation.
 public final class AyuPluginTelegramBridge: @unchecked Sendable {
     public static let shared = AyuPluginTelegramBridge()
+    let peerPhotos = AyuPluginPeerPhotos()
 
     public struct Limits: Sendable {
         /// Decoded size of a TL value the SDK sends.
@@ -64,6 +65,7 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let sendMessage = "telegram.send_message"
         static let editMessage = "telegram.edit_message"
         static let peer = "telegram.peer"
+        static let peerPhoto = "telegram.peer_photo"
         static let messages = "telegram.messages"
         static let dialogs = "telegram.dialogs"
         static let screen = "telegram.screen"
@@ -72,10 +74,13 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let filesLoad = "telegram.files.load"
         static let player = "telegram.player"
         static let mediaWaveform = "telegram.media.waveform"
+        static let ghostMode = "telegram.ghost_mode"
+        static let stickersFave = "telegram.stickers.fave"
         /// Hook points of `Python/_ayu_xposed.py`: outside the `telegram.` namespace, routed here by name.
         static let hookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union([hooksURLOpen, hooksReactionSend, hooksMessageCopy, hooksCallStart])
         static let served: Set<String> = hookPoints.union([request, requestCancel, connection, hooksSet, hooksSendMessage, sendMessage,
-            editMessage, peer, messages, dialogs, screen, navigationOpen, filesPath, filesLoad, player, mediaWaveform])
+            editMessage, peer, peerPhoto, messages, dialogs, screen, navigationOpen, filesPath, filesLoad, player, mediaWaveform, ghostMode,
+            stickersFave])
     }
 
     /// A voice message's waveform: 100 samples of 5 bits.
@@ -292,6 +297,9 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
             let id = try Self.integer(arguments["id"], 1...Int64.max, "id")
             let data: Data? = try self.wait(operation) { backend.peer(account: account, kind: kind, id: id, completion: $0) }
             return AyuBridgeProviderResult(.value(try self.outbound(data, what: operation)))
+        case Operation.peerPhoto:
+            return try self.peerPhotos.prepare(owner: pluginID, arguments: arguments, context: context, backend: backend, environment: environment,
+                                               document: try arguments["document"].map { try self.inbound($0, "document") })
         case Operation.messages:
             try Self.closed(arguments, required: ["account", "dialog_id", "ids"])
             let account = try Self.account(arguments["account"], environment: environment)
@@ -337,6 +345,18 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
             return try self.loadFile(arguments, backend: backend, environment: environment)
         case Operation.player:
             return AyuBridgeProviderResult(.value(try self.player(arguments, backend: backend)))
+        case Operation.stickersFave:
+            // Android's `MediaDataController.addRecentSticker(TYPE_FAVE, ...)`: started, not waited for.
+            try Self.closed(arguments, required: ["account", "document", "remove"])
+            let account = try Self.account(arguments["account"], environment: environment)
+            let document = try self.inbound(arguments["document"], "document")
+            let remove = try Self.bool(arguments["remove"], "remove")
+            do { try backend.faveSticker(account: account, document: document, remove: remove) } catch { throw Self.failure(error) }
+            return AyuBridgeProviderResult(.value(.null))
+        case Operation.ghostMode:
+            // AyuGram Android's `AyuGhostController.isGhostModeActive()`: the app's own ghost-mode switch.
+            try Self.closed(arguments, required: [])
+            do { return AyuBridgeProviderResult(.value(.bool(try backend.ghostModeActive()))) } catch { throw Self.failure(error) }
         case Operation.mediaWaveform:
             // Android's `MediaController.getWaveform(path)`: the 63 bytes of an Ogg Opus file's waveform, or
             // null for a file the decoder cannot open (not Opus, unreadable, absent).
@@ -370,6 +390,7 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         let (filter, backend) = self.refreshFilterLocked()
         self.lock.unlock()
         for request in (state?.requests ?? [:]).values { request.cancellation?.cancel() }
+        self.peerPhotos.detach(pluginID: pluginID)
         for answer in waiting.values { answer.fire(nil) }
         if let filter { backend?.hookFilterDidChange(filter) }
     }
@@ -579,6 +600,21 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
     }
 
     private static func navigationTarget(_ arguments: [String: AyuBridgeValue]) throws -> AyuPluginTelegramNavigationTarget {
+        if let set = arguments["sticker_set"] {
+            try Self.closed(arguments, required: ["account", "sticker_set"])
+            guard case let .object(fields) = set else { throw Self.invalid("sticker_set must be an object") }
+            if fields["short_name"] != nil {
+                try Self.closed(fields, required: ["short_name"])
+                let name = try Self.text(fields["short_name"], maxBytes: 64, "short_name")
+                guard !name.isEmpty, name.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "_") }) else {
+                    throw Self.invalid("short_name must be a sticker set name")
+                }
+                return .stickerSet(.shortName(name))
+            }
+            try Self.closed(fields, required: ["id", "access_hash"])
+            let whole = Int64.min...Int64.max
+            return .stickerSet(.id(try Self.integer(fields["id"], whole, "id"), accessHash: try Self.integer(fields["access_hash"], whole, "access_hash")))
+        }
         if arguments["username"] != nil {
             try Self.closed(arguments, required: ["account", "username", "type"])
             let username = try Self.text(arguments["username"], maxBytes: 64, "username")

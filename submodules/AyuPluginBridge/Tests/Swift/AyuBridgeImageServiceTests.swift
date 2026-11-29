@@ -507,7 +507,7 @@ final class AyuBridgeImageServiceTests: XCTestCase {
         let capabilities = try dispatch("inspector", "runtime.capabilities", [:], plugin: "$runtime")
         let declared = Set((capabilities["operations"].array ?? []).compactMap(\.string))
         XCTAssertTrue(Set(AyuBridgeImageService.operations).isSubset(of: declared))
-        XCTAssertEqual(AyuBridgeImageService.operations.count, 27)
+        XCTAssertEqual(AyuBridgeImageService.operations.count, 28)
         let modules = Set((capabilities["modules"].array ?? []).compactMap(\.string))
         XCTAssertTrue(modules.isSuperset(of: ["PIL", "PIL.Image", "PIL.ImageDraw", "PIL.ImageFont", "PIL.ImageFilter", "PIL.ImageOps", "PIL.ImageEnhance", "PIL.ImageChops", "PIL.ImageColor"]))
 

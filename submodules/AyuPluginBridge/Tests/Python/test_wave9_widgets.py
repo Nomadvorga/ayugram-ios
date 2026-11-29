@@ -820,3 +820,444 @@ class SpannedTextTests(window.Case):
                 fits._spans.append([text.ForegroundColorSpan(-65536), index * 6 + 4, index * 6 + 5, 33])
             field.setText(fits)
             self.assertEqual(len(self.host.set[0][1][0]["spans"]), 25_000)
+
+
+import test_telegram_host as telegram_host
+
+
+class ReflectedDocumentSendTests(telegram_host.TelegramCase):
+    """``SendMessagesHelper.prepareSendingDocumentInternal`` as a file editor plugin reaches it: by name among the
+    declared methods, with the arguments built from its parameter types."""
+
+    def reach(self, path, dialog):
+        import os
+        from client_utils import get_account_instance
+        from java import jarray, jint, jlong
+        from java.lang import Integer as JInteger
+        from org.telegram.messenger import SendMessagesHelper
+        methods = SendMessagesHelper.getClass().getDeclaredMethods()
+        target, use_uri = None, False
+        for m in methods:
+            if m.getName() == "prepareSendingDocumentInternal":
+                params = m.getParameterTypes()
+                if len(params) > 1 and "android.net.Uri" in str(params[1]):
+                    use_uri = True
+                target = m
+                break
+        self.assertIsNotNone(target)
+        self.assertFalse(use_uri)
+        target.setAccessible(True)
+        mime = "text/x-python" if os.path.splitext(path)[1].lower() in (".py", ".plugin") else "text/plain"
+        params = target.getParameterTypes()
+        base_args = [get_account_instance(), path, path, None, mime, jlong(int(dialog)), None, None, None, None, None,
+                     None, jarray(jlong)([0]), True, None, True]
+        args = [arg for i, arg in enumerate(base_args) if i < len(params)]
+        for i in range(len(args), len(params)):
+            pname = params[i].getName()
+            if pname == 'boolean':
+                args.append(False)
+            elif pname == 'int':
+                args.append(jint(0))
+            elif pname == 'long':
+                args.append(0)
+            elif pname in ('float', 'double'):
+                args.append(0.0)
+            elif pname == 'java.lang.String':
+                args.append(None)
+            elif pname == 'java.lang.Integer':
+                args.append(jint(0))
+            elif pname == 'int[]':
+                args.append(jarray(jint)([0]))
+            elif pname == 'long[]':
+                args.append(jarray(jlong)([0]))
+            elif 'java.lang.Integer' in pname and '[' in pname:
+                args.append(jarray(JInteger)([0]))
+            else:
+                args.append(None)
+        return target, params, args
+
+    def test_the_private_document_send_is_found_by_reflection_and_sends_the_file_through_the_send_route(self):
+        import os
+        import tempfile
+        scope = self.load()
+        directory = tempfile.mkdtemp(prefix="ayu-reflected-send-")
+        path = os.path.join(directory, "edited_source.py")
+        with open(path, "wb") as stream:
+            stream.write(b"print(1)\n")
+        with bridge.runtime.context(scope):
+            target, params, args = self.reach(path, -1001234567890)
+            # Android's signature of this version: 28 parameters, an int result.
+            self.assertEqual([item.getName() for item in params[:6]],
+                             ["org.telegram.messenger.AccountInstance", "java.lang.String", "java.lang.String", "android.net.Uri", "java.lang.String", "long"])
+            self.assertEqual((len(params), params[12].getName(), params[18].getName(), params[27].getName(), target.getReturnType().getName()),
+                             (28, "[J", "[Ljava.lang.Integer;", "int", "int"))
+            self.assertEqual(len(args), 28)
+            before = len(self.host.requests)
+            self.assertEqual(target.invoke(None, *args), 0)
+            sent = [item for item in self.host.requests[before:] if item["operation"] == "telegram.send_message"]
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["arguments"]["params"], {"peer": -1001234567890, "path": path, "caption": "", "attach": {"kind": "document"}})
+            # The kind Android groups documents by is written back.
+            self.assertEqual(args[18][0], 0)
+            # Android answers 1 for a file that is missing or empty, and sends nothing.
+            before = len(self.host.requests)
+            empty = os.path.join(directory, "empty.txt")
+            open(empty, "wb").close()
+            for missing in (os.path.join(directory, "none.txt"), empty, None, ""):
+                again = list(args)
+                again[1] = again[2] = missing
+                self.assertEqual(target.invoke(None, *again), 1)
+            self.assertEqual([item for item in self.host.requests[before:] if item["operation"] == "telegram.send_message"], [])
+            # A caption, a silent send and a schedule are the message's.
+            more = list(args)
+            more[14], more[15], more[16] = "edited", False, 1800000000
+            self.assertEqual(target.invoke(None, *more), 0)
+            self.assertEqual(self.host.last("telegram.send_message")["params"],
+                             {"peer": -1001234567890, "path": path, "caption": "edited", "notify": False, "scheduleDate": 1800000000,
+                              "attach": {"kind": "document"}})
+            # What it cannot do as Android does is refused.
+            gif = os.path.join(directory, "a.gif")
+            with open(gif, "wb") as stream:
+                stream.write(b"GIF89a")
+            for change in ({1: gif, 2: gif}, {12: [5]}, {11: object()}, {20: object()}):
+                refused = list(args)
+                for index, value in change.items():
+                    refused[index] = value
+                with self.assertRaises(bridge.UnsupportedAPI, msg=str(change)):
+                    target.invoke(None, *refused)
+            with self.assertRaises(TypeError):
+                target.invoke(None, *args[:27])
+
+
+OPEN_BODY = '''    def on_plugin_load(self):
+        self.seen, self.opened = [], []
+        self.add_on_send_message_hook()
+
+    def on_send_message_hook(self, account, params):
+        message_text = params.message.strip()
+        if not message_text.lower().startswith(".openfile"):
+            return HookResult()
+        if not hasattr(params, 'replyToMsg') or not params.replyToMsg:
+            self.seen.append("reply needed")
+            return HookResult(strategy=HookStrategy.CANCEL)
+        replied_message = params.replyToMsg
+        if not replied_message.isDocument():
+            self.seen.append("not a document")
+            return HookResult(strategy=HookStrategy.CANCEL)
+        document = replied_message.getDocument()
+        if not document:
+            self.seen.append("no document")
+            return HookResult(strategy=HookStrategy.CANCEL)
+        file_name = getattr(document, 'file_name_fixed', None) or "file.txt"
+        file_extension = os.path.splitext(file_name)[1].lower()
+        if file_extension not in (".py", ".txt") and not (getattr(document, 'mime_type', '').startswith('text/') or 'json' in getattr(document, 'mime_type', '')):
+            self.seen.append("unsupported " + file_extension)
+            return HookResult(strategy=HookStrategy.CANCEL)
+        pg_file_loader = FileLoader.getInstance(account)
+        file_path_obj = pg_file_loader.getPathToMessage(replied_message.messageOwner)
+        if not file_path_obj or not os.path.exists(file_path_obj.toString()):
+            self.seen.append("not on device")
+            return HookResult(strategy=HookStrategy.CANCEL)
+        file_path = file_path_obj.toString()
+        pg_reply_to_msg_id = replied_message.messageOwner.id if replied_message.messageOwner else 0
+        with open(file_path, 'rb') as f:
+            self.opened.append((file_path, params.peer, pg_reply_to_msg_id, file_name, f.read().decode('utf-8')))
+        return HookResult(strategy=HookStrategy.CANCEL)
+'''
+OPEN_IMPORTS = "import os\nfrom base_plugin import HookResult, HookStrategy\nfrom org.telegram.messenger import FileLoader\n"
+
+
+class OpenRepliedFileTests(telegram_host.TelegramCase):
+    """``.openfile`` sent as a reply to a document: the send hook finds the file of the replied message on disk."""
+
+    def document_message(self, name, mime, message_id=77):
+        R = telegram_host.R
+        message = telegram_host.text_message(message_id, "")
+        message.media = R.TL_messageMediaDocument()
+        document = message.media.document = R.TL_document()
+        document.id, document.access_hash, document.file_reference, document.mime_type, document.size, document.dc_id = 9, 1, b"", mime, 9, 2
+        attribute = R.TL_documentAttributeFilename()
+        attribute.file_name = name
+        document.attributes = [attribute]
+        message.media.flags |= 1
+        message.flags |= 512
+        return message
+
+    def test_the_command_as_a_reply_reads_the_downloaded_file_of_the_replied_document(self):
+        import os
+        import tempfile
+        scope = self.load(body=OPEN_BODY, imports=OPEN_IMPORTS)
+        plugin = scope.instance
+        registered = self.host.last("telegram.hooks.send_message")
+        directory = tempfile.mkdtemp(prefix="ayu-open-reply-")
+        path = os.path.join(directory, "2_9.py")
+        with open(path, "wb") as stream:
+            stream.write("print('привет')\n".encode("utf-8"))
+        replied = self.document_message("source.py", "text/x-python")
+        self.host.results["telegram.files.path"] = path
+        result = self.fire(scope, registered["callback"], 0, {"peer": -500, "message": " .openfile ", "replyToMsg": replied.to_bridge()})
+        self.assertEqual((plugin.seen, result["strategy"]), ([], 1))
+        self.assertEqual(plugin.opened, [(path, -500, 77, "source.py", "print('привет')\n")])
+        self.assertEqual(self.host.last("telegram.files.path"), {"account": 0, "target": replied.to_bridge(), "cache": False})
+        # Not downloaded: the host answers where the file would be, and the plugin says it is not on the device.
+        self.host.results["telegram.files.path"] = os.path.join(directory, "missing.py")
+        self.fire(scope, registered["callback"], 0, {"peer": -500, "message": ".openfile", "replyToMsg": replied.to_bridge()})
+        # Without a reply, and with a reply that is no document or no text file.
+        self.fire(scope, registered["callback"], 0, {"peer": -500, "message": ".openfile"})
+        self.fire(scope, registered["callback"], 0, {"peer": -500, "message": ".openfile", "replyToMsg": telegram_host.text_message(5).to_bridge()})
+        self.fire(scope, registered["callback"], 0, {"peer": -500, "message": ".openfile",
+                                                      "replyToMsg": self.document_message("photo.bin", "application/octet-stream").to_bridge()})
+        self.assertEqual(plugin.seen, ["not on device", "reply needed", "not a document", "unsupported .bin"])
+        self.assertEqual(self.fire(scope, registered["callback"], 0, {"peer": -500, "message": "hello"}), {"strategy": 0, "params": None})
+
+
+FEED_READER = '''
+import xml.etree.ElementTree as ET
+try:
+    from android_utils import OnKeyListener as _OnKeyListener
+except ImportError:
+    _OnKeyListener = None
+try:
+    from android_utils import OnSeekBarChangeListener as _OnSeekBarChangeListener
+except Exception:
+    _OnSeekBarChangeListener = None
+
+def parse(data):
+    root = ET.fromstring(data)
+    return [root.tag, root.find("channel"), root.findall("item")]
+
+def find_button(root):
+    return root.addView(None)
+
+def attach(activity):
+    decor = activity.getWindow().getDecorView()
+    return find_button(decor)
+
+def painted(activity):
+    root = activity.getWindow().getDecorView()
+    return root.find("x")
+'''
+
+
+class RunnableHost(window.WindowHost):
+    def __init__(self):
+        super().__init__()
+        self.capabilities["classes"] += ["java.lang.Runnable", "android.view.View$OnKeyListener", "android.text.TextWatcher"]
+        self.capabilities["classes"] += [name for name in (TEXT, EDIT, "android.widget.ScrollView", "android.widget.FrameLayout", "android.view.ViewGroup",
+                                                             "android.view.View") if name not in self.capabilities["classes"]]
+        self.capabilities["proxy_interfaces"].update({"java.lang.Runnable": ["run"], "android.view.View$OnKeyListener": ["onKey"],
+                                                      "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"]})
+
+
+class ReaderShapeTests(window.Case):
+    """What an RSS reader plugin leans on besides its views: ``Runnable(fn)``, key events, guarded SDK imports."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = RunnableHost()
+        sys.modules["_ayu_host"].dispatch = self.host.dispatch
+
+    def test_a_functional_interface_called_with_a_callable_is_an_object_of_it(self):
+        scope, seen = self.load(), []
+        with bridge.runtime.context(scope):
+            from java.lang import Runnable
+            task = Runnable(lambda: seen.append("ran"))
+            task.run()
+            task()
+            self.assertEqual(seen, ["ran", "ran"])
+            # It crosses as a proxy of the interface, like a dynamic_proxy subclass.
+            bridge.runtime.encode(task)
+            proxy = next(item for item in reversed(self.host.requests) if item["operation"] == "java.proxy")["arguments"]
+            self.assertEqual((proxy["interfaces"], list(proxy["callbacks"])), (["java.lang.Runnable"], ["run"]))
+            # Only a callable makes one, and only an interface of one method: anything else is the host's to refuse.
+            before = len(self.host.requests)
+            for call in (lambda: Runnable(), lambda: Runnable(1), lambda: jclass("android.text.TextWatcher")(lambda: None)):
+                try:
+                    call()
+                except Exception:
+                    pass
+            self.assertEqual([item["operation"] for item in self.host.requests[before:]], ["java.construct"] * 3)
+        import _ayu_members
+        tables = _ayu_members.Tables(dict(self.host.capabilities, members={"version": 1, "classes": {}}))
+        self.assertIs(tables.construct("java.lang.Runnable", (...,)), True)
+        self.assertIsNot(tables.construct("java.lang.Runnable", ()), True)
+        self.assertIsNot(tables.construct("android.text.TextWatcher", (...,)), True)
+
+    def test_the_enter_key_the_host_sends_is_a_key_event_and_no_hardware_key_is_there(self):
+        scope, seen = self.load(), []
+        with bridge.runtime.context(scope):
+            from android.view import KeyCharacterMap, KeyEvent
+            listener = type("Keys", (dynamic_proxy(jclass("android.view.View$OnKeyListener")),),
+                            {"onKey": lambda self, view, code, event: seen.append((code, event.getAction(), event.getKeyCode())) or True})()
+            bridge.runtime.encode(listener)
+            callback = next(item for item in reversed(self.host.requests) if item["operation"] == "java.proxy")["arguments"]["callbacks"]["onKey"]
+            for action in (0, 1):
+                window.ui.invoke("sample", callback, [None, 66, {"$key_event": {"action": action, "code": 66}}])
+            self.assertEqual(seen, [(KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_DOWN, 66), (66, KeyEvent.ACTION_UP, 66)])
+            with self.assertRaises(bridge.ProtocolError):
+                window.ui.invoke("sample", callback, [None, 66, {"$key_event": {"action": 0}}])
+            self.assertEqual((KeyCharacterMap.deviceHasKey(KeyEvent.KEYCODE_BACK), KeyCharacterMap.deviceHasKeys([4, 82]), KeyCharacterMap.VIRTUAL_KEYBOARD),
+                             (False, [False, False], -1))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                KeyCharacterMap()
+        self.assertIsInstance(javalib.host_member("android.widget.ScrollView", "LayoutParams")[0], javalib.HostField)
+
+    def test_a_host_view_is_an_instance_of_the_classes_android_derives_it_from(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            group, view, text = jclass("android.view.ViewGroup"), jclass("android.view.View"), jclass(TEXT)
+            scroll, frame, field = self.view("android.widget.ScrollView"), self.view("android.widget.FrameLayout"), self.view(EDIT)
+            self.assertEqual([isinstance(item, group) for item in (scroll, frame, field, self.view(TEXT))], [True, True, False, False])
+            self.assertEqual([isinstance(item, view) for item in (scroll, frame, field)], [True, True, True])
+            self.assertEqual([isinstance(scroll, jclass("android.widget.FrameLayout")), isinstance(frame, jclass("android.widget.ScrollView")),
+                              isinstance(field, text), isinstance(frame, text), isinstance("x", view)], [True, False, True, False, False])
+
+    def test_a_guarded_import_android_lacks_and_a_local_of_another_kind_are_no_blockers(self):
+        tree = ast.parse(FEED_READER)
+        # ``root`` is the decor view in ``find_button`` and ``painted`` and an XML element in ``parse``.
+        self.assertEqual(android_window.static_window_uses(tree), ["getDecorView()", "getDecorView().find", "getWindow()"])
+        self.assertEqual(android_window.static_window_uses(ast.parse(FEED_READER.replace('root.find("x")', "root.addView(None)"))),
+                         ["getDecorView()", "getWindow()"])
+        report = json.loads(bridge.inspect_plugin_json(fixtures.source(imports=FEED_READER)))
+        self.assertEqual(report["unsupported_sdk_symbols"], {})
+        unguarded = json.loads(bridge.inspect_plugin_json(fixtures.source(imports="from android_utils import OnKeyListener\n")))
+        self.assertEqual(unguarded["unsupported_sdk_symbols"], {"android_utils": ["OnKeyListener"]})
+
+
+SNAPSHOT = "window.snapshot"
+IMAGE_OPERATIONS = ["image.create", "image.decode", "image.encode", "image.release", "image.copy", "image.convert", "image.crop", "image.resize",
+                    "image.transform", "image.pixels.get", "image.pixels.put", "image.draw", "image.alpha_composite"]
+PICKER = """
+from java import jclass
+from client_utils import get_last_fragment
+Bitmap = jclass("android.graphics.Bitmap")
+Canvas = jclass("android.graphics.Canvas")
+PixelCopy = jclass("android.view.PixelCopy")
+def capture(listener, handler):
+    window = get_last_fragment().getParentActivity().getWindow()
+    decor = window.getDecorView()
+    bmp = Bitmap.createBitmap(decor.getWidth(), decor.getHeight(), Bitmap.Config.ARGB_8888)
+    try:
+        PixelCopy.request(window, bmp, listener, handler)
+    except Exception:
+        decor.draw(Canvas(bmp))
+"""
+
+
+class SnapshotHost(window.WindowHost):
+    def __init__(self):
+        super().__init__()
+        self.capabilities["operations"] += [SNAPSHOT] + IMAGE_OPERATIONS
+        self.snapshots, self.draws, self.images, self.refusal = [], [], {}, None
+
+    def perform(self, request):
+        operation, arguments = request["operation"], request["arguments"]
+        if operation == SNAPSHOT:
+            if self.refusal:
+                raise bridge.BridgeError(self.refusal, "refused")
+            self.snapshots.append(arguments)
+            return None
+        if operation == "image.create":
+            name = f"image-{len(self.images)}"
+            self.images[name] = (arguments["width"], arguments["height"])
+            return {"image": name, "mode": arguments["mode"], "width": arguments["width"], "height": arguments["height"]}
+        if operation == "image.draw":
+            self.draws.append(arguments)
+            return None
+        if operation == "image.release":
+            return None
+        return super().perform(request)
+
+
+class WindowSnapshotTests(window.Case):
+    """``PixelCopy`` of the application's window and ``getDecorView().draw``: one host picture, into the plugin's bitmap."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = SnapshotHost()
+        sys.modules["_ayu_host"].dispatch = self.host.dispatch
+
+    def test_a_copy_goes_into_the_bitmap_and_the_listener_hears_of_it_on_the_handler(self):
+        scope, heard, posted = self.load(), [], []
+        handler = type("Handler", (), {"post": lambda self, task: posted.append(task)})()
+        with bridge.runtime.context(scope):
+            Bitmap, PixelCopy, Rect = jclass("android.graphics.Bitmap"), jclass("android.view.PixelCopy"), jclass("android.graphics.Rect")
+            activity = self.context().getWindow()
+            bitmap = Bitmap.createBitmap(390, 844, Bitmap.Config.ARGB_8888)
+            listener = type("Copied", (dynamic_proxy(PixelCopy.OnPixelCopyFinishedListener),),
+                            {"onPixelCopyFinished": lambda self, result: heard.append(result)})()
+            PixelCopy.request(activity, bitmap, listener, handler)
+            self.assertEqual((self.host.snapshots, heard, len(posted)), ([{"image": "image-0"}], [], 1))
+            posted.pop()()
+            self.assertEqual(heard, [PixelCopy.SUCCESS])
+            PixelCopy.request(activity, Rect(10, 20, 110, 220), bitmap, heard.append, handler)
+            self.assertEqual(self.host.snapshots[-1], {"image": "image-0", "source": [10, 20, 110, 220]})
+
+            # What the application refuses is a result, as on Android; anything else is raised.
+            for code, result in (("SCREEN_UNAVAILABLE", PixelCopy.ERROR_SOURCE_NO_DATA), ("RESOURCE_LIMIT", PixelCopy.ERROR_TIMEOUT)):
+                self.host.refusal = code
+                del posted[:], heard[:]
+                PixelCopy.request(activity, bitmap, heard.append, handler)
+                posted.pop()()
+                self.assertEqual(heard, [result])
+            self.host.refusal = "INVALID_HANDLE"
+            with self.assertRaises(bridge.BridgeError):
+                PixelCopy.request(activity, bitmap, heard.append, handler)
+            self.host.refusal = None
+
+            before = len(self.host.snapshots)
+            dialog = jclass("android.app.Dialog")(self.context())
+            for call, error in ((lambda: PixelCopy.request(activity, None, heard.append, handler), java_lang.IllegalArgumentException),
+                                (lambda: PixelCopy.request(activity, Rect(5, 5, 5, 9), bitmap, heard.append, handler), java_lang.IllegalArgumentException),
+                                (lambda: PixelCopy.request(activity, bitmap, None, handler), java_lang.NullPointerException),
+                                (lambda: PixelCopy.request(activity, bitmap, heard.append, None), java_lang.NullPointerException),
+                                (lambda: PixelCopy.request(dialog.getWindow(), bitmap, heard.append, handler), bridge.UnsupportedAPI),
+                                (lambda: PixelCopy.request(self.view(), bitmap, heard.append, handler), bridge.UnsupportedAPI),
+                                (lambda: PixelCopy(), bridge.UnsupportedAPI)):
+                with self.assertRaises(error):
+                    call()
+            bitmap.recycle()
+            with self.assertRaises(java_lang.IllegalArgumentException):
+                PixelCopy.request(activity, bitmap, heard.append, handler)
+            self.assertEqual(len(self.host.snapshots), before)
+
+    def test_drawing_the_decor_view_is_the_same_picture_through_the_canvas(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            Bitmap, Canvas = jclass("android.graphics.Bitmap"), jclass("android.graphics.Canvas")
+            decor = self.context().getWindow().getDecorView()
+            same = Bitmap.createBitmap(390, 844, Bitmap.Config.ARGB_8888)
+            decor.draw(Canvas(same))
+            self.assertEqual((self.host.snapshots, self.host.draws), ([{"image": "image-0"}], []))
+            # Another size, or a moved canvas: the window's picture is drawn at the canvas's origin, unscaled.
+            small = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+            canvas = Canvas(small)
+            canvas.translate(5, 7)
+            decor.draw(canvas)
+            self.assertEqual(self.host.snapshots[-1], {"image": "image-2"})
+            self.assertEqual(self.host.images["image-2"], (390, 844))
+            command = self.host.draws[-1]["commands"][0]
+            self.assertEqual((self.host.draws[-1]["image"], command["op"], command["source"]), ("image-1", "image", "image-2"))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                decor.draw(Canvas())
+
+    def test_only_a_host_that_gives_the_picture_passes_a_plugin_that_copies_the_screen(self):
+        self.assertEqual(android_window.static_window_uses(ast.parse(PICKER)), ["getDecorView()", "getDecorView().draw()", "getWindow()"])
+        self.assertEqual(operations.WINDOW_USES["getDecorView().draw()"], ((SNAPSHOT,),))
+        self.assertEqual(javalib.missing_operations("android.view.PixelCopy", self.host.capabilities["operations"]), ())
+
+        def blockers():
+            report = json.loads(bridge.preflight_plugin_json(fixtures.source(imports=PICKER)))
+            return [(item["code"], item["detail"]) for item in report["blockers"]]
+
+        self.assertEqual(blockers(), [])
+        self.host.capabilities["operations"].remove(SNAPSHOT)
+        bridge.runtime.capabilities = None
+        self.assertEqual(blockers(), [("CLASS", "android.view.PixelCopy"), ("OPERATION", SNAPSHOT + " (getDecorView().draw())")])
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            Bitmap = jclass("android.graphics.Bitmap")
+            with self.assertRaises(bridge.UnsupportedAPI):
+                self.context().getWindow().getDecorView().draw(jclass("android.graphics.Canvas")(Bitmap.createBitmap(390, 844, Bitmap.Config.ARGB_8888)))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                jclass("android.view.PixelCopy")

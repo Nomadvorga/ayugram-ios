@@ -36,7 +36,9 @@ _MODULE_ALIASES = {"java.chaquopy": "java"}
 # Names Android's SDK (plugins-pysdk, exteraGram 13.2.2) lacks as well: the import raises ImportError
 # there too, so one a handler absorbs runs the same fallback on both platforms and blocks nothing.
 # ``AyuState`` is AyuGram Android only: exteraGram has no ``com.radolyn`` package at all.
-ANDROID_ABSENT = frozenset({"ui.dialogs", "client_utils.get_current_fragment", "com.radolyn.ayugram.AyuState"})
+ANDROID_ABSENT = frozenset({"ui.dialogs", "client_utils.get_current_fragment", "com.radolyn.ayugram.AyuState",
+                            # Not in the plugin SDK's android_utils: a guarded import falls back to the plugin's own proxy class there too.
+                            "android_utils.OnKeyListener", "android_utils.OnSeekBarChangeListener"})
 # Members exteraGram 13.2.2 lacks as well: reading one raises AttributeError there too, so a handler
 # that absorbs it, a blanket one included, runs the same fallback on both platforms.
 ANDROID_ABSENT_MEMBERS = frozenset("org.telegram.ui.ActionBar.Theme." + key for key in (

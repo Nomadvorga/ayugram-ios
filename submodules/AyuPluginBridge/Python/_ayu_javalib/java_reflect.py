@@ -263,7 +263,13 @@ class Method(AccessibleObject):
 
     @staticmethod
     def _type(name):
-        return _l.Class._of(name) if name in _l._PRIMITIVES else _l.Class.forName(name)
+        if name in _l._PRIMITIVES:
+            return _l.Class._of(name)
+        try:
+            return _l.Class.forName(name)
+        except _l.ClassNotFoundException:
+            # A type of a declared signature that the bridge does not model (an array, an app class): its name.
+            return _l.Class._of(name)
 
     def getParameterTypes(self):
         declared = self._signature()
@@ -285,7 +291,9 @@ class Constructor(_l.Object):
     """The public no-argument constructor of a Python-local class, as ``Class.getConstructor()`` finds it.
 
     Constructors with parameters are not modelled: one Python ``__init__`` stands for all of a class's
-    Java overloads, so which parameter types exist cannot be answered and asking for them is refused.
+    Java overloads, so which parameter types exist cannot be answered and asking for them is refused,
+    except for a class that lists Android's constructors itself (``__ayu_java_constructors__``, what
+    ``Class.getConstructors()`` answers): each of those takes as many arguments as it has parameters.
     """
 
     def __init__(self, *args):
@@ -305,14 +313,21 @@ class Constructor(_l.Object):
         if not callable_without_arguments:
             raise _l.NoSuchMethodException(_owner_name(owner) + ".<init> []")
         found = object.__new__(cls)
-        found._owner, found._accessible = owner, False
+        found._owner, found._accessible, found._types = owner, False, ()
+        return found
+
+    @classmethod
+    def _declared(cls, owner, types):
+        """One of the constructors a local class lists as ``__ayu_java_constructors__`` (parameter type names)."""
+        found = object.__new__(cls)
+        found._owner, found._accessible, found._types = owner, False, tuple(types)
         return found
 
     def newInstance(self, *arguments):
-        if arguments:
+        if len(arguments) != len(self._types):
             raise _l.IllegalArgumentException("wrong number of arguments")
         try:
-            return self._owner()
+            return self._owner(*arguments)
         except _l.Throwable as error:
             raise InvocationTargetException(error) from error
 
@@ -329,22 +344,22 @@ class Constructor(_l.Object):
         return _owner_name(self._owner)
 
     def getParameterCount(self):
-        return 0
+        return len(self._types)
 
     def getParameterTypes(self):
-        return []
+        return [Method._type(name) for name in self._types]
 
     def getModifiers(self):
         return _l.Modifier.PUBLIC
 
     def __eq__(self, other):
-        return type(other) is Constructor and other._owner is self._owner
+        return type(other) is Constructor and other._owner is self._owner and other._types == self._types
 
     def __hash__(self):
         return hash(_owner_name(self._owner))
 
     def toString(self):
-        return "public " + _owner_name(self._owner) + "()"
+        return "public " + _owner_name(self._owner) + "(" + ",".join(name.replace("$", ".") for name in self._types) + ")"
 
 
 def constructor(owner, parameter_types, declared):
@@ -352,6 +367,19 @@ def constructor(owner, parameter_types, declared):
     if parameter_types:
         raise _l.unsupported("Constructors with parameters are not known to Python-local reflection")
     return Constructor._of(owner, declared)
+
+
+def constructors(owner):
+    """``Class.getConstructors()``: the constructors a local class lists, else its no-argument one."""
+    if not isinstance(owner, type):
+        raise _l.unsupported("The constructors of a host class are not known to Python-local reflection")
+    listed = vars(owner).get("__ayu_java_constructors__")
+    if listed is not None:
+        return [Constructor._declared(owner, types) for types in listed]
+    try:
+        return [Constructor._of(owner, False)]
+    except _l.NoSuchMethodException:
+        raise _l.unsupported("The constructors of " + _owner_name(owner) + " are not known to Python-local reflection") from None
 
 
 def _accepts(cls, name, static, count):

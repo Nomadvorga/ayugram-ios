@@ -1929,6 +1929,18 @@ class MessagesController(_Java):
         self._action("read_dialog", "markDialogAsRead", dialog_id=_int(dialogId, 64, "dialogId"),
                      max_id=_int(maxPositiveId, 32, "maxPositiveId"))
 
+    def markReactionsAsRead(self, dialogId, topicId):
+        """Every reaction of the dialog becomes seen, here and on the server (``messages.readReactions``)."""
+        if _int(topicId, 64, "topicId"):
+            raise _unsupported("MessagesController.markReactionsAsRead of a topic is not implemented")
+        self._action("read_reactions", "markReactionsAsRead", dialog_id=_int(dialogId, 64, "dialogId"), message_id=0)
+
+    def getMessagesStorage(self):
+        return _client().get_messages_storage(self.currentAccount)
+
+    def getStoriesController(self):
+        return StoriesController(self.currentAccount)
+
     def addDialogToFolder(self, dialogIds, folderId, pinnedNum, *rest):
         """Both Android overloads: ``(dialogId, folderId, pinnedNum, taskId)`` and
         ``(dialogIds, folderId, pinnedNum, peers, taskId)``.
@@ -2499,6 +2511,68 @@ class SendMessagesHelper(_Java):
         _call("telegram.send_message", {"account": self.currentAccount,
                                          "params": client._send_wire(values, None)})
 
+    def prepareSendingDocumentInternal(accountInstance, path, originalPath, uri, mime, dialogId, replyToMsg, replyToTopMsg, storyItem,
+                                       quote, entities, editingMessageObject, groupId, isGroupFinal, caption, notify, scheduleDate,
+                                       scheduleRepeatPeriod, docType, forceDocument, sendMessageChatArguments, effectId, invertMedia,
+                                       payStars, monoForumPeerId, suggestionParams, pollSendParams, pollIndex):
+        """Android's private static that sends one file as a document; plugins reach it through reflection.
+
+        As there: 1 without a path or for a missing or empty file, else the file goes through ``sendMessage`` with
+        the caption, entities, replies and send options it was given, and the answer is 0. ``mime`` only names the
+        extension of a content ``Uri`` there, so with a path it plays no part; ``docType[0]`` is set to the kind
+        Android groups by. Refused: a content ``Uri``, an edit, an album (a nonzero ``groupId[0]``), and a GIF or a
+        WebP without ``forceDocument``, which Android sends as an animation or a sticker.
+        """
+        (path, dialogId, isGroupFinal, notify, scheduleDate, scheduleRepeatPeriod, forceDocument, effectId, invertMedia, payStars,
+         monoForumPeerId, pollIndex) = (unbox(item) for item in (
+            path, dialogId, isGroupFinal, notify, scheduleDate, scheduleRepeatPeriod, forceDocument, effectId, invertMedia, payStars,
+            monoForumPeerId, pollIndex))
+        name = "SendMessagesHelper.prepareSendingDocumentInternal"
+        if not isinstance(accountInstance, AccountInstance):
+            raise TypeError(name + " takes an AccountInstance")
+        if path is not None and not isinstance(path, str) or type(dialogId) is not int or \
+                not all(type(item) is bool for item in (isGroupFinal, notify, forceDocument, invertMedia)) or \
+                not all(type(item) is int for item in (scheduleDate, scheduleRepeatPeriod, effectId, payStars, monoForumPeerId, pollIndex)):
+            raise TypeError(name + ": an argument is not of its Java type")
+        if not path:
+            if uri is None:
+                return 1
+            raise _unsupported(name + " of a content Uri")
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            return 1
+        if editingMessageObject is not None:
+            raise _unsupported(name + " editing a message")
+        if sendMessageChatArguments is not None:
+            raise _unsupported("SendMessageChatArguments are not forwarded")
+        if groupId is not None and unbox(groupId[0]) != 0:
+            raise _unsupported(name + " as part of an album")
+        extension = os.path.splitext(path)[1][1:].lower()
+        audio = extension in ("mp3", "m4a", "flac", "opus", "ogg")
+        if extension in ("gif", "webp") and not forceDocument:
+            raise _unsupported(name + " of a GIF or a WebP without forceDocument: Android sends an animation or a sticker")
+        if docType is not None:
+            docType[0] = -1 if extension == "webp" else 2 if audio else \
+                1 if extension in ("jpg", "jpeg", "png", "gif", "bmp", "heic", "mp4") else 0
+        params = {"peer": dialogId, "path": path, "caption": "" if caption is None else str(caption), "entities": entities,
+                  "replyToMsg": replyToMsg, "replyToTopMsg": replyToTopMsg, "replyToStoryItem": storyItem, "replyQuote": quote,
+                  "notify": notify, "scheduleDate": scheduleDate, "scheduleRepeatPeriod": scheduleRepeatPeriod,
+                  "effect_id": effectId, "invert_media": invertMedia, "payStars": payStars, "monoForumPeer": monoForumPeerId,
+                  "suggestionParams": suggestionParams}
+        if pollSendParams is not None:
+            params.update(pollSendParams=pollSendParams, pollIndex=pollIndex)
+        _call("telegram.send_message", {"account": accountInstance.currentAccount,
+                                         "params": _client()._send_wire(params, None, {"kind": "audio" if audio else "document"})})
+        return 0
+
+    prepareSendingDocumentInternal.__ayu_java_signature__ = (
+        ("org.telegram.messenger.AccountInstance", "java.lang.String", "java.lang.String", "android.net.Uri", "java.lang.String", "long",
+         "org.telegram.messenger.MessageObject", "org.telegram.messenger.MessageObject", "org.telegram.tgnet.tl.TL_stories$StoryItem",
+         "org.telegram.ui.ChatActivity$ReplyQuote", "java.util.ArrayList", "org.telegram.messenger.MessageObject", "[J", "boolean",
+         "java.lang.CharSequence", "boolean", "int", "int", "[Ljava.lang.Integer;", "boolean",
+         "org.telegram.messenger.SendMessagesHelper$SendMessageChatArguments", "long", "boolean", "long", "long",
+         "org.telegram.messenger.MessageSuggestionParams", "org.telegram.ui.Components.poll.PollSendParams", "int"), "int")
+    prepareSendingDocumentInternal = staticmethod(prepareSendingDocumentInternal)
+
     def sendReaction(self, messageObject, visibleReactions, addedReaction, big, addToRecent, parentFragment, callback):
         """``sendReaction`` called by a plugin: Android's ``messages.sendReaction`` request, then its updates.
 
@@ -2582,6 +2656,63 @@ class MessagesStorage(_Java):
             raise _unsupported("MessagesStorage.readAllDialogs needs host operation " + operation)
         _dialog_cache.clear()
         _call(operation, {"account": self.currentAccount, "folder_id": _int(folderId, 32, "folderId")})
+
+
+    def markMessageReactionsAsRead(self, dialogId, topicId, messageId):
+        """The reactions of one stored message become seen on this device; nothing is sent, as on Android."""
+        operation = "telegram.action.read_reactions"
+        if operation not in _runtime().capabilities["operations"]:
+            raise _unsupported("MessagesStorage.markMessageReactionsAsRead needs host operation " + operation)
+        if _int(topicId, 64, "topicId"):
+            raise _unsupported("MessagesStorage.markMessageReactionsAsRead of a topic is not implemented")
+        dialog, message = _int(dialogId, 64, "dialogId"), _int(messageId, 32, "messageId")
+        if message <= 0:
+            # Android's table of unread reactions has no such row. The host's 0 means the whole dialog.
+            return
+        _dialog_cache.clear()
+        _call(operation, {"account": self.currentAccount, "dialog_id": dialog, "message_id": message})
+
+
+class StoriesController(_Java):
+    """``org.telegram.ui.Stories.StoriesController``: only the read mark the server reports."""
+    __ayu_requires__ = ("telegram.action.read_stories",)
+
+    def __init__(self, account):
+        self.__dict__["currentAccount"] = _account(account)
+
+    def markStoriesAsReadFromServer(self, dialogId, maxStoryId):
+        """Records that the stories of a peer are read up to ``maxStoryId``; nothing is sent, as on Android."""
+        operation = "telegram.action.read_stories"
+        if operation not in _runtime().capabilities["operations"]:
+            raise _unsupported("StoriesController.markStoriesAsReadFromServer needs host operation " + operation)
+        dialog, story = _int(dialogId, 64, "dialogId"), _int(maxStoryId, 32, "maxStoryId")
+        if story <= 0:
+            return  # ``Math.max`` with what is stored: nothing changes
+        _call(operation, {"account": self.currentAccount, "dialog_id": dialog, "max_id": story})
+
+
+class AyuGhostController(_Java):
+    """AyuGram's ``com.radolyn.ayugram.controllers.AyuGhostController``: whether ghost mode is on.
+
+    Served from the app's own ghost-mode switch, which is one setting for every account. A host without it
+    answers like a client that is not AyuGram: ``getInstance`` fails, as the import does on exteraGram.
+    """
+    __ayu_requires__ = ("telegram.ghost_mode",)
+
+    def __init__(self, account):
+        self.__dict__["currentAccount"] = _account(account)
+
+    @staticmethod
+    def getInstance(num):
+        if "telegram.ghost_mode" not in _runtime().capabilities["operations"]:
+            raise _unsupported("AyuGhostController needs host operation telegram.ghost_mode")
+        return AyuGhostController(num)
+
+    def isGhostModeActive(self):
+        result = _call("telegram.ghost_mode", {})
+        if type(result) is not bool:
+            raise _runtime_error("Host returned an invalid ghost mode state")
+        return result
 
 
 class MediaController(_Java):
@@ -2798,6 +2929,44 @@ class MediaDataController(_Java):
         if not isinstance(name, str):
             raise TypeError("name must be a string")
         return _sticker_sets.get((self.currentAccount, name.lower()))
+
+    def addRecentSticker(self, type, parentObject, document, date, remove):
+        """``TYPE_FAVE``: the sticker joins the account's favourites, or leaves them with ``remove``.
+
+        As Android does, the application changes its own list at once (the oldest favourite leaves when the
+        account's limit is reached) and tells the server afterwards; a document that is not a sticker, and
+        ``TYPE_GREETINGS``, change nothing. Android's own "added to favourites" bulletin is not shown. The
+        recent stickers (``TYPE_IMAGE``) and the other lists are not served.
+        """
+        operation = "telegram.stickers.fave"
+        type, date = _int(type, 32, "type"), _int(date, 32, "date")
+        if remove.__class__ is not bool:
+            raise TypeError("remove must be a boolean")
+        if document is None:
+            raise _l.NullPointerException("document is null")
+        if not isinstance(document, TLRPC.Document):
+            raise TypeError("MediaDataController.addRecentSticker needs a TLRPC.Document")
+        if not 0 <= type <= self.TYPE_PREMIUM_STICKERS:
+            raise _l.ArrayIndexOutOfBoundsException(f"length=8; index={type}")
+        if type == self.TYPE_GREETINGS or not any(isinstance(item, TLRPC.TL_documentAttributeSticker) for item in document.attributes):
+            return
+        if type != self.TYPE_FAVE:
+            raise _unsupported("MediaDataController.addRecentSticker serves TYPE_FAVE only")
+        if operation not in _runtime().capabilities["operations"]:
+            raise _unsupported("MediaDataController.addRecentSticker needs host operation " + operation)
+        _call(operation, {"account": self.currentAccount, "document": document, "remove": remove})
+
+    def getStickerSetById(self, id):
+        """The set of that id stored by ``putStickerSet``, else null.
+
+        Android also answers the installed sets it has loaded; the application's installed sets are not read
+        here, so a set no plugin stored is a miss, which Android's callers already handle (a set not yet loaded).
+        """
+        id = _int(id, 64, "id")
+        for (account, _), found in _sticker_sets.items():
+            if account == self.currentAccount and found.set is not None and found.set.id == id:
+                return found
+        return None
 
 
 # --- Utilities and build constants ----------------------------------------------
@@ -3096,6 +3265,8 @@ CLASSES = {
     PACKAGE + "SendMessagesHelper$SendMessageParams": SendMessageParams,
     PACKAGE + "MessagesStorage": MessagesStorage,
     PACKAGE + "MediaController": MediaController,
+    "org.telegram.ui.Stories.StoriesController": StoriesController,
+    "com.radolyn.ayugram.controllers.AyuGhostController": AyuGhostController,
     PACKAGE + "MediaDataController": MediaDataController,
     PACKAGE + "Utilities": Utilities,
     PACKAGE + "BuildVars": BuildVars,

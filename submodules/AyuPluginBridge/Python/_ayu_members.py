@@ -569,6 +569,10 @@ class Tables:
         """
         reference = self._plain(reference)
         if isinstance(reference, str):
+            functional = (self._capabilities.get("proxy_interfaces") or {}).get(reference)
+            if functional is not None and len(functional) == 1 and arguments is not None and len(arguments) == 1 and arguments[0] is ...:
+                # Chaquopy: a functional interface called with a callable is an object of it (``Runnable(fn)``).
+                return True
             entry = self.host_members.get(reference)
             return None if entry is None else entry["constructor"]
         table = local(reference)

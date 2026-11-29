@@ -414,7 +414,14 @@ in the source. Normal cooldown feedback uses the adapted `BulletinFactory`; the
 `android_utils.get_context`, `Toast.makeText().show()` and
 `ApplicationLoader.applicationContext` are bounded host shims: the context is the
 visible fragment descriptor, never an Android Application copy, and a Toast becomes a
-native bulletin. No device, visual, FPS or runtime acceptance is claimed.
+native bulletin. While no Telegram screen is visible (the application is inactive or
+locked, another screen covers it) `applicationContext` still answers, as Android's
+application context exists with the process: that object names no screen and stands
+for the one that is visible when it is used. Its data members (`getPackageName`,
+directories, `getSharedPreferences`, `getSystemService`, notifications, `getResources`)
+work at any time; a member that shows something (`startActivity`, a Toast, a dialog,
+`getConfiguration`, which reads the window) answers `SCREEN_UNAVAILABLE` at the call,
+and `Browser.openUrl` queued without a screen opens nothing. No device, visual, FPS or runtime acceptance is claimed.
 
 The legacy `AyuGroupMentionsAdapter.swift` file remains in the tree but is not
 referenced by the native catalog or by the send path. It must not be expanded; the
@@ -509,3 +516,23 @@ For the native and general routes:
 
 No device run, plugin runtime run, frame recording, visual acceptance or FPS
 measurement has been performed. Build success proves compilation only.
+
+## Window snapshot (`window.snapshot`): bridge side built, application source NOT bound
+
+`PixelCopy` and `getDecorView().draw` need a picture of the window. The bridge serves the operation only after
+`AyuPluginApplicationBridge.bindWindowSnapshot` and nothing in the application calls it yet, so the app's capabilities
+do not list it and plugins that copy the screen stay blocked. The source to write in `TelegramUI`
+(`AyuPluginApplicationBinding`), bound before any plugin loads:
+
+1. Refuse with `AyuBridgeFailure("screen_unavailable", ...)` unless the screen is known to hold nothing the
+   application keeps out of captures. That is not one flag today: capture protection is set per media node
+   (`setLayerDisableScreenshots` in `TransformImageNode`, `ChatMessageInteractiveMediaNode`, the gallery footer, the
+   context controller, Instant View), secret chats are told of screenshots through `ScreenCaptureDetection`, and
+   protected text is ordinary text. At least: the visible chat's peer is a secret chat or has copy protection, any
+   visible message is copy-protected, or a gallery, story, view-once or context preview is presented above the chat.
+   When in doubt, refuse.
+2. Send no screenshot notice.
+3. Otherwise return `AyuBridgeWindowSnapshot.capture(window, source:size:)` and nothing else (`drawHierarchy` only).
+
+Unverified until a device run: that `drawHierarchy` leaves secure layers out, and its cost on main.
+

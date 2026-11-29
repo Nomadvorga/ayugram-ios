@@ -697,6 +697,27 @@ class Canvas(Object):
             self._draw(command, paint, needs_paint=False)
 
 
+class _DrawableMeta(type(Object)):
+    def __instancecheck__(cls, instance):
+        if type.__instancecheck__(cls, instance):
+            return True
+        if cls is not Drawable:
+            return False
+        # Every drawable class, the host's or a local one, is named ``…Drawable``; their hierarchy is not modelled.
+        name = getattr(instance, "_class_name", None) if type(instance).__name__ == "RemoteObject" else _l.java_name(type(instance))
+        return isinstance(name, str) and name.endswith("Drawable")
+
+
+class Drawable(Object, metaclass=_DrawableMeta):
+    """``android.graphics.drawable.Drawable``, the abstract type: ``cast(Drawable, value)`` and ``isinstance``.
+
+    It cannot be built and has no members of its own; a drawable is one of the concrete classes.
+    """
+
+    def __init__(self, *arguments):
+        raise _l.InstantiationException("android.graphics.drawable.Drawable is abstract")
+
+
 class BitmapDrawable(Object):
     """A drawable that shows one bitmap. ``ImageView.setImageDrawable`` accepts it; a view background does not."""
     __ayu_requires__ = _REQUIRES
@@ -947,7 +968,155 @@ class PdfDocument(Object):
         self._data = None
 
 
+class AnimationCallback(Object):
+    """``Animatable2.AnimationCallback``: told once when a run starts and once when it ends."""
+
+    def onAnimationStart(self, drawable):
+        return None
+
+    def onAnimationEnd(self, drawable):
+        return None
+
+
+class AnimatedImageDrawable(Object):
+    """An animated image decoded by ``ImageDecoder.decodeDrawable`` ("Animated images" in ``protocol.md``).
+
+    The host decodes and times the frames and the image views show them; Python hears of a
+    run's start and end only. ``ImageView.setImageDrawable`` accepts it; a background does not.
+    """
+    __ayu_requires__ = ("image.animation",)
+    REPEAT_INFINITE = -1
+
+    def __init__(self, *args):
+        raise _l.unsupported("AnimatedImageDrawable(): decode one with ImageDecoder.decodeDrawable")
+
+    @classmethod
+    def _of(cls, info):
+        drawable = object.__new__(cls)
+        drawable._id, drawable._width, drawable._height = info["animation"], info["width"], info["height"]
+        drawable._repeat, drawable._callbacks, drawable._wired = info["repeat"], [], False
+        return drawable
+
+    def to_bridge(self):
+        return {"animation": self._id}
+
+    def getIntrinsicWidth(self):
+        return self._width
+
+    def getIntrinsicHeight(self):
+        return self._height
+
+    def setRepeatCount(self, repeatCount):
+        repeatCount = int(repeatCount)
+        if repeatCount < -1:
+            raise IllegalArgumentException(f"invalid value passed to setRepeatCount{repeatCount}")
+        _call("image.animation", {"animation": self._id, "repeat": repeatCount})
+        self._repeat = repeatCount
+
+    def getRepeatCount(self):
+        return self._repeat
+
+    def start(self):
+        _call("image.animation", {"animation": self._id, "start": True})
+
+    def stop(self):
+        _call("image.animation", {"animation": self._id, "stop": True})
+
+    def isRunning(self):
+        return bool(_call("image.animation", {"animation": self._id, "running": True}))
+
+    def _fire(self, method):
+        for callback in list(self._callbacks):
+            getattr(callback, method)(self)
+
+    def registerAnimationCallback(self, callback):
+        if callback is None:
+            return
+        if not callable(getattr(callback, "onAnimationEnd", None)) or not callable(getattr(callback, "onAnimationStart", None)):
+            raise TypeError("Expected an Animatable2.AnimationCallback")
+        self._callbacks.append(callback)
+        if not self._wired:
+            from ayu_bridge import runtime
+            # The registered functions hold this drawable, so it lives as long as the host may call it.
+            _call("image.animation", {"animation": self._id, "callbacks": {
+                "start": runtime.callback(lambda *ignored: self._fire("onAnimationStart")),
+                "end": runtime.callback(lambda *ignored: self._fire("onAnimationEnd"))}})
+            self._wired = True
+
+    def unregisterAnimationCallback(self, callback):
+        if callback not in self._callbacks:
+            return False
+        self._callbacks.remove(callback)
+        return True
+
+    def clearAnimationCallbacks(self):
+        self._callbacks.clear()
+
+
+class ImageDecoderSource(Object):
+    def __init__(self, path):
+        self._path = path
+
+
+class ImageDecoder(Object):
+    """``android.graphics.ImageDecoder`` for files: an animated file becomes an ``AnimatedImageDrawable``,
+    any other image the ordinary ``BitmapDrawable`` or ``Bitmap``. Sources other than a ``File`` and
+    header listeners are not provided."""
+    __ayu_requires__ = _REQUIRES + ("image.animation",)
+    Source = ImageDecoderSource
+
+    def __init__(self, *args):
+        raise TypeError("android.graphics.ImageDecoder has no public constructor")
+
+    @staticmethod
+    def createSource(*args):
+        from . import java_io
+        if len(args) != 1 or not isinstance(args[0], java_io.File):
+            raise _l.unsupported("ImageDecoder.createSource of anything but a File")
+        return ImageDecoderSource(args[0].getPath())
+
+    @staticmethod
+    def _path(source, listener):
+        from . import java_io
+        if source is None:
+            raise NullPointerException("src is null")
+        if not isinstance(source, ImageDecoderSource):
+            raise TypeError("Expected an ImageDecoder.Source")
+        if listener is not None:
+            raise _l.unsupported("ImageDecoder with an OnHeaderDecodedListener")
+        if not os.path.isfile(source._path):
+            raise java_io.FileNotFoundException(source._path + ": open failed: ENOENT (No such file or directory)")
+        return os.path.realpath(source._path)
+
+    @staticmethod
+    def decodeBitmap(source, listener=None):
+        from . import java_io
+        bitmap = BitmapFactory.decodeFile(ImageDecoder._path(source, listener))
+        if bitmap is None:
+            raise java_io.IOException("Failed to create image decoder with message 'unimplemented'")
+        return bitmap
+
+    @staticmethod
+    def decodeDrawable(source, listener=None):
+        from ayu_bridge import BridgeError
+        from . import java_io
+        path = ImageDecoder._path(source, listener)
+        try:
+            info = _call("image.animation", {"open": path})
+        except BridgeError as error:
+            if error.code == "IMAGE_FORMAT":
+                raise java_io.IOException("Failed to create image decoder with message 'unimplemented'") from None
+            raise
+        if "animation" not in info:
+            return BitmapDrawable(ImageDecoder.decodeBitmap(source))
+        return AnimatedImageDrawable._of(info)
+
+
 CLASSES = _l.register({
+    "android.graphics.ImageDecoder": ImageDecoder,
+    "android.graphics.ImageDecoder$Source": ImageDecoderSource,
+    "android.graphics.drawable.AnimatedImageDrawable": AnimatedImageDrawable,
+    "android.graphics.drawable.Animatable2$AnimationCallback": AnimationCallback,
     "android.graphics.pdf.PdfDocument": PdfDocument,
     "android.graphics.pdf.PdfDocument$PageInfo": PageInfo,
     "android.graphics.pdf.PdfDocument$PageInfo$Builder": PageInfoBuilder,
@@ -957,4 +1126,5 @@ CLASSES = _l.register({
     "android.graphics.BitmapFactory$Options": Options,
     "android.graphics.Canvas": Canvas,
     "android.graphics.drawable.BitmapDrawable": BitmapDrawable,
+    "android.graphics.drawable.Drawable": Drawable,
 })

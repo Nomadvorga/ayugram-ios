@@ -65,6 +65,8 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
     private static let coreOperations: Set<String> = [
         "telegram.request", "telegram.request.cancel", "telegram.connection", "telegram.send_message", "telegram.edit_message",
         "telegram.peer", "telegram.messages", "telegram.dialogs", "telegram.files.path", "telegram.files.load",
+        "telegram.peer_photo", "telegram.ghost_mode",
+        "telegram.stickers.fave",
     ]
     /// Every action of the bridge has its TelegramCore call in `perform` below; the playlist also needs the
     /// app's player (`setPlaylistStarter`).
@@ -293,6 +295,25 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         })
     }
 
+    public func peerPhoto(account: AyuPluginTelegramAccount, kind: AyuPluginTelegramPeerKind, id: Int64,
+                          completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation {
+        guard let target = self.account(account) else { completion(.failure(.accountUnavailable)); return AyuPluginTelegramCancellation {} }
+        guard AyuPluginTelegramDialog.isPeerID(id), kind == .user || kind == .chat else { completion(.success(nil)); return AyuPluginTelegramCancellation {} }
+        let disposable = AyuPluginDisposableBox(ayuPluginPeerPhotoPath(account: target, isUser: kind == .user, id: id).start(next: { path in
+            completion(.success(path))
+        }))
+        return AyuPluginTelegramCancellation { disposable.dispose() }
+    }
+
+    public func documentThumb(account: AyuPluginTelegramAccount, document: Data, type: String,
+                              completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation {
+        guard let target = self.account(account) else { completion(.failure(.accountUnavailable)); return AyuPluginTelegramCancellation {} }
+        let disposable = AyuPluginDisposableBox(ayuPluginDocumentThumbPath(account: target, document: document, type: type).start(next: { path in
+            completion(.success(path))
+        }))
+        return AyuPluginTelegramCancellation { disposable.dispose() }
+    }
+
     public func dialogs(account: AyuPluginTelegramAccount,
                         completion: @escaping @Sendable (Result<[AyuPluginTelegramDialogEntry], AyuPluginTelegramBackendError>) -> Void) {
         guard let target = self.account(account) else { completion(.failure(.accountUnavailable)); return }
@@ -361,6 +382,13 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
         })
     }
 
+    public func ghostModeActive() throws -> Bool { ayuPluginGhostModeActive() }
+
+    public func faveSticker(account: AyuPluginTelegramAccount, document: Data, remove: Bool) throws {
+        guard let target = self.account(account) else { throw AyuPluginTelegramBackendError.accountUnavailable }
+        do { try ayuPluginFaveSticker(account: target, document: document, remove: remove) } catch { throw Self.backendError(error) }
+    }
+
     public func audioWaveform(path: String, completion: @escaping @Sendable (Result<Data?, AyuPluginTelegramBackendError>) -> Void) {
         guard let reader = self.read({ $0.waveformReader }) else { completion(.failure(.unsupported("telegram.media.waveform"))); return }
         // Decoding the whole file blocks: never on the bridge's worker's caller or on main.
@@ -401,6 +429,10 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
             return
         case let .loadStickers(kind):
             signal = ayuPluginSynchronizeStickerSets(account: target, type: kind.rawValue)
+        case let .readReactions(dialogID, messageID):
+            signal = ayuPluginReadReactions(account: target, dialogId: dialogID, messageId: messageID)
+        case let .readStories(dialogID, maxID):
+            signal = ayuPluginReadStoriesLocally(account: target, dialogId: dialogID, maxId: maxID)
         case let .setPlaylist(messages, index):
             guard let starter = self.read({ $0.playlistStarter }) else { completion(.failure(.unsupported(action.operation))); return }
             let _ = ayuPluginPlaylistMessages(account: target, messages: messages).start(next: { rendered in

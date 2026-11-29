@@ -29,6 +29,13 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
     /// Boxed music `Message` objects in the player's order (the next track follows) and the
     /// position of the one to start.
     case setPlaylist(messages: [Data], index: Int)
+    /// Marks reactions as seen. `messageID` 0: every reaction of the dialog, told to the server
+    /// (Android's `MessagesController.markReactionsAsRead(dialogId, 0)`). Otherwise the reactions of that
+    /// one stored message, on this device only (`MessagesStorage.markMessageReactionsAsRead`).
+    case readReactions(dialogID: Int64, messageID: Int32)
+    /// Records on this device that the stories of a peer were read up to `maxID`, as when the server
+    /// reports a read made elsewhere (Android's `StoriesController.markStoriesAsReadFromServer`).
+    case readStories(dialogID: Int64, maxID: Int32)
 
     /// Android's `MediaDataController.TYPE_*` of the installed sets.
     public enum StickerKind: Int32, Sendable, CaseIterable { case stickers = 0, masks = 1, emoji = 5 }
@@ -42,8 +49,11 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
     public static let addDialogsToFolderOperation = "telegram.action.add_dialogs_to_folder"
     public static let loadStickersOperation = "telegram.action.load_stickers"
     public static let setPlaylistOperation = "telegram.action.set_playlist"
+    public static let readReactionsOperation = "telegram.action.read_reactions"
+    public static let readStoriesOperation = "telegram.action.read_stories"
 
-    public static let operations: Set<String> = [deleteMessagesOperation, readDialogOperation, readAllDialogsOperation,
+    public static let operations: Set<String> = [readReactionsOperation, readStoriesOperation,
+                                                 deleteMessagesOperation, readDialogOperation, readAllDialogsOperation,
                                                  processUpdatesOperation, storePeersOperation, loadFullPeerOperation,
                                                  addDialogsToFolderOperation, loadStickersOperation, setPlaylistOperation]
 
@@ -58,6 +68,8 @@ public enum AyuPluginTelegramAction: Sendable, Equatable {
         case .addDialogsToFolder: return Self.addDialogsToFolderOperation
         case .loadStickers: return Self.loadStickersOperation
         case .setPlaylist: return Self.setPlaylistOperation
+        case .readReactions: return Self.readReactionsOperation
+        case .readStories: return Self.readStoriesOperation
         }
     }
 }
@@ -137,6 +149,14 @@ extension AyuPluginTelegramBridge {
             let messages = try values.map { try self.inbound($0, "messages") }
             guard Set(messages).count == messages.count else { throw Self.invalid("messages must not repeat a message") }
             return .setPlaylist(messages: messages, index: Int(try Self.integer(arguments["index"], 0...Int64(messages.count - 1), "index")))
+        case AyuPluginTelegramAction.readReactionsOperation:
+            try Self.closed(arguments, required: ["account", "dialog_id", "message_id"])
+            return .readReactions(dialogID: try Self.dialogID(arguments["dialog_id"], "dialog_id"),
+                                  messageID: Int32(try Self.integer(arguments["message_id"], 0...Int64(Int32.max), "message_id")))
+        case AyuPluginTelegramAction.readStoriesOperation:
+            try Self.closed(arguments, required: ["account", "dialog_id", "max_id"])
+            return .readStories(dialogID: try Self.dialogID(arguments["dialog_id"], "dialog_id"),
+                                maxID: Int32(try Self.integer(arguments["max_id"], 1...Int64(Int32.max), "max_id")))
         default:
             throw AyuBridgeFailure.unsupported(operation)
         }

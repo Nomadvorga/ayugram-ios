@@ -1235,6 +1235,12 @@ class Class(Object):
     def getDeclaredConstructor(self, *parameterTypes):
         return self._constructor(parameterTypes, True)
 
+    def getConstructors(self):
+        if isinstance(self._target, str):
+            return []
+        from . import java_reflect
+        return java_reflect.constructors(self._target)
+
     def getDeclaredMethods(self):
         return self._reflect("getDeclaredMethods", ())
 

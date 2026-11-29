@@ -440,7 +440,7 @@ class ActivityWindowTests(Case):
             self.assertIs(decor.getWindowToken(), decor.getWindowToken())
             self.host.attached = False
             self.assertIsNone(decor.getWindowToken())
-            for name in ("getChildAt", "getChildCount", "findViewById", "findViewWithTag", "draw", "setPadding", "setBackground",
+            for name in ("getChildAt", "getChildCount", "findViewById", "findViewWithTag", "setPadding", "setBackground",
                          "setVisibility", "setAlpha", "removeAllViews", "getViewTreeObserver", "setSystemUiVisibility", "getParent",
                          "setOnApplyWindowInsetsListener", "getRootWindowInsets", "animate", "bringChildToFront"):
                 with self.subTest(name), self.assertRaises(AttributeError):
@@ -621,7 +621,8 @@ class StaticWindowUsesTests(Case):
                                    "w = decor.getWidth()\ndecor.post(run)\n"), ["getDecorView()", "getWindow()"])
         walked = self.scan("root = act.getWindow().getDecorView()\nfor i in range(root.getChildCount()):\n    root.getChildAt(i)\n"
                            "root.findViewById(5)\nroot.draw(canvas)\nroot.setPadding(0, 0, 0, 0)\n")
-        self.assertEqual(walked, ["getDecorView()", "getDecorView().draw", "getDecorView().findViewById", "getDecorView().getChildAt",
+        # ``draw`` is the window's picture where the host gives one (``window.snapshot``), a blocker elsewhere.
+        self.assertEqual(walked, ["getDecorView()", "getDecorView().draw()", "getDecorView().findViewById", "getDecorView().getChildAt",
                                   "getDecorView().getChildCount", "getDecorView().setPadding", "getWindow()"])
         # Followed through attributes of self, the plugin's own functions and their results, a root view and a list.
         source = ("class P:\n"

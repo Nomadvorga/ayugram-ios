@@ -130,7 +130,9 @@ class ApplicationBridgeWiringTests(unittest.TestCase):
         self.assertIn('self.accounts[reservation.account.index]?.identity == reservation.account.identity', browser)
         self.assertIn('current.identity == reservation.screen.identity', browser)
         self.assertIn('current.accountIndex == reservation.screen.accountIndex', browser)
-        self.assertIn('self.urlOpenerSource?(reservation.screen, reservation.url)', app)
+        # The application context names no screen: the screen that is visible when the link is due opens it.
+        self.assertIn('|| reservation.screen.identity == self.applicationIdentity', browser)
+        self.assertIn('self.urlOpenerSource?(current, reservation.url)', browser)
         self.assertIn('rollback:', app[app.index("private func prepareBrowserOpenURL"):app.index("private func prepareSendHook")])
 
         binding = (ROOT / "submodules/TelegramUI/Sources/AyuPluginApplicationBinding.swift").read_text()

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import test_threads_model as model
 import test_telegram_host as telegram
+import test_wave9_notifications as notifications_case
 from pymembers_fixtures import CONTEXT, HostCase, entry  # puts the SDK on the path
 import _ayu_javalib as javalib
 import ayu_bridge as bridge
@@ -888,6 +889,567 @@ class LinkGuardHookTests(telegram.TelegramCase):
         self.fire(scope, menu["on_click"], {"account": 0, "dialog_id": 42, "message": message.to_bridge()})
         checked = self.host.last("ui.present")["config"]
         self.assertEqual((checked["title"], checked["message"]), ("Checked: 2", url + "\nhttps://hidden.example/"))
+
+
+class ScreenlessContextTests(notifications_case.NotificationCase):
+    """``ApplicationLoader.applicationContext`` while no screen is visible: what a timer or a worker thread gets."""
+    IMPORTS = ("from org.telegram.messenger import ApplicationLoader\nfrom android.content import Context, Intent\n"
+               "from android.app import NotificationManager, NotificationChannel, Notification\nfrom android.net import Uri\n")
+
+    def setUp(self):
+        super().setUp()
+        self.host.capabilities["operations"] += ["intents.launch"]
+        self.host.capabilities["classes"] += ["android.net.Uri"]
+        self.asked = []
+        perform = self.host.perform
+
+        def hidden(request):
+            operation, arguments = request["operation"], request["arguments"]
+            target = arguments.get("target") or {}
+            if operation == "java.member" and arguments.get("name") == "applicationContext":
+                return {"kind": "field", "value": {"$handle": "application", "$class": "android.content.Context"}}
+            if arguments.get("name") in ("parse", "toString") and target.get("$handle") != "application":
+                if operation == "java.member":
+                    return {"kind": "method"}
+                return {"$handle": "uri", "$class": "android.net.Uri"} if arguments["name"] == "parse" else "https://example.org/"
+            if operation == "intents.launch" or target.get("$handle") == "application":
+                # The host's answer for a member that needs the screen.
+                self.asked.append(arguments.get("name") or operation)
+                raise bridge.BridgeError("SCREEN_UNAVAILABLE", "No screen is visible")
+            return perform(request)
+        self.host.perform = hidden
+
+    def test_data_members_work_and_what_presents_refuses_at_the_call(self):
+        scope = self.load(imports=self.IMPORTS)
+        module = scope.module
+        with bridge.runtime.context(scope):
+            context = module.ApplicationLoader.applicationContext
+            self.assertEqual(context.getPackageName(), context.getApplicationInfo().packageName)
+            for folder in (context.getFilesDir(), context.getCacheDir()):
+                self.assertTrue(os.path.isdir(folder.getAbsolutePath()))
+            preferences = context.getSharedPreferences("notes", 0)
+            preferences.edit().putInt("count", 3).apply()
+            self.assertEqual(preferences.getInt("count", 0), 3)
+            manager = context.getSystemService(module.Context.NOTIFICATION_SERVICE)
+            manager.createNotificationChannel(module.NotificationChannel("guard", "Guard", module.NotificationManager.IMPORTANCE_HIGH))
+            builder = module.Notification.Builder(context, "guard")
+            builder.setContentTitle("TimeGuard").setContentText("Go to bed").setSmallIcon(17)
+            manager.notify(77771, builder.build())
+            self.assertEqual(self.taken(), [("post", {"id": 77771, "tag": None, "title": "TimeGuard", "text": "Go to bed",
+                                                      "subtitle": None, "group": None, "sound": True})])
+            # None of them asked the host about the screen.
+            self.assertEqual(self.asked, [])
+            intent = module.Intent(module.Intent.ACTION_VIEW, module.Uri.parse("https://example.org/"))
+            with self.assertRaises(bridge.BridgeError) as refused:
+                context.startActivity(intent)
+            self.assertEqual((refused.exception.code, self.asked), ("SCREEN_UNAVAILABLE", ["intents.launch"]), refused.exception)
+
+
+BACKUP, SHAPE = "org.telegram.ui.Components.BackupImageView", "android.graphics.drawable.GradientDrawable"
+AVATAR_IMPORTS = ("from org.telegram.ui.Components import AvatarDrawable, BackupImageView\n"
+                  "from org.telegram.messenger import ImageLocation\nfrom org.telegram.tgnet import TLRPC\n")
+# The avatar row of a list, as the plugins that show peers build it.
+AVATAR_BODY = """\
+    def row(self, context, peer):
+        avatar = AvatarDrawable()
+        avatar.setInfo(peer)
+        view = BackupImageView(context)
+        view.setRoundRadius(21)
+        view.setForUserOrChat(peer, avatar)
+        view.setImage(ImageLocation.getForUserOrChat(peer, ImageLocation.TYPE_SMALL), "50_50", avatar, peer)
+        return view
+"""
+
+
+class AvatarTests(HostCase):
+    def setUp(self):
+        super().setUp()
+        self.seen = []
+        note = lambda name: lambda target, args: self.seen.append((name, args))
+        members = ["setBackground", "setClipToOutline", "setImageDrawable", "setImageBitmap"]
+        self.declare(BACKUP, {name: note(name) for name in members}, entry(constructor=True, methods=members))
+        shape = ["setColor", "setCornerRadius", "setCornerRadii"]
+        self.declare(SHAPE, {name: note(name) for name in shape}, entry(constructor=True, methods=shape))
+
+    def test_the_letters_follow_androids_rule(self):
+        from _ayu_javalib import telegram_avatars as avatars
+        cases = {("John", "Smith"): "J\u200cS", ("John", "van der Berg"): "J\u200cB", ("john", None): "j", ("", ""): "",
+                 # Without a last name Android takes the character at the length of the result, not the second word's.
+                 ("My Group", None): "M\u200cy", ("Solo ", None): "S", (None, None): "", ("\U0001F600 Fun", "Club"): "\U0001F600\u200cC"}
+        for names, expected in cases.items():
+            self.assertEqual(avatars.symbols(*names), expected, names)
+        self.assertEqual(avatars.symbols("John", "Smith", "ZZ"), "ZZ")
+        index = avatars.AvatarDrawable.getColorIndex
+        self.assertEqual([index(value) for value in (0, 5, 7, -9, 123456789, -1001234567890)], [0, 5, 0, 2, 1, 4])
+
+    def test_the_colours_are_the_pair_of_the_id_and_the_overloads_agree(self):
+        scope = self.load(imports=AVATAR_IMPORTS)
+        module = scope.module
+        with bridge.runtime.context(scope):
+            user = module.TLRPC.TL_user()
+            user.id, user.first_name, user.last_name = 9, "", "Smith"
+            chat = module.TLRPC.TL_chat()
+            chat.id, chat.title = 10, "Night shift"
+            first, second, third = (module.AvatarDrawable() for _ in range(3))
+            first.setInfo(user)
+            second.setInfo(0, user)
+            third.setInfo(9, None, "Smith")
+            for avatar in (first, second, third):
+                # Violet (9 % 7 = 2) of the day theme, for a host without theme colours; the last name alone leads.
+                self.assertEqual((avatar.getColor() & 0xFFFFFF, avatar.getColor2() & 0xFFFFFF, avatar._text), (0xB694F9, 0x6C61DF, "S"))
+            first.setInfo(chat)
+            self.assertEqual((first.getColor() & 0xFFFFFF, first._text), (0x9AD164, "N\u200ci"))
+            first.setAvatarType(module.AvatarDrawable.AVATAR_TYPE_SAVED)
+            self.assertEqual((first.getColor() & 0xFFFFFF, first.getColor2() & 0xFFFFFF), (0x69BDF9, 0x409FE1))
+            first.setColor(0xFF112233 - (1 << 32))
+            self.assertEqual((first.getColor(), first.getColor2()), (0xFF112233 - (1 << 32),) * 2)
+            for refused in (lambda: first.setAvatarType(25), lambda: first.setInfo("x"), lambda: module.AvatarDrawable(1, 2)):
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    refused()
+
+    def test_the_image_view_shows_the_placeholder_and_refuses_what_it_cannot_load(self):
+        scope = self.load(imports=AVATAR_IMPORTS)
+        module = scope.module
+
+        class Placeholder:
+            def to_bridge(self):
+                return {"image": "placeholder"}
+
+        with bridge.runtime.context(scope):
+            user = module.TLRPC.TL_user()
+            user.id, user.first_name = 9, "John"
+            view, placeholder = self.reference(BACKUP, "view"), Placeholder()
+            view.setRoundRadius(21)
+            self.assertEqual([name for name, args in self.seen], ["setColor", "setCornerRadius", "setBackground", "setClipToOutline"])
+            self.assertEqual((self.seen[1][1], self.seen[3][1]), ([21.0], [True]))
+            del self.seen[:]
+            view.setRoundRadius(4, 4, 0, 0)
+            self.assertEqual(self.seen[1], ("setCornerRadii", [[4.0, 4.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0]]))
+            del self.seen[:]
+            view.setForUserOrChat(user, placeholder)
+            view.setImage(None, "50_50", placeholder, user)
+            view.setImage(module.ImageLocation.getForUserOrChat(user, module.ImageLocation.TYPE_SMALL), "50_50", None, user)
+            self.assertEqual(self.seen, [("setImageDrawable", [{"image": "placeholder"}])] * 2 + [("setImageDrawable", [None])])
+            del self.seen[:]
+            document = module.TLRPC.TL_document()
+            document.id, document.mime_type = 5, "application/x-tgsticker"
+            with self.assertRaises(bridge.UnsupportedAPI) as refused:
+                view.setImage(module.ImageLocation.getForDocument(document), "100_100", placeholder, document)
+            self.assertIn("animated or video sticker", str(refused.exception))
+            # The placeholder is shown before the refusal, as Android shows it before the image arrives.
+            self.assertEqual(self.seen, [("setImageDrawable", [{"image": "placeholder"}])])
+            for wrong in (lambda: view.setRoundRadius(), lambda: view.setRoundRadius(-1), lambda: view.setForUserOrChat(user)):
+                with self.assertRaises(TypeError):
+                    wrong()
+            with self.assertRaises(bridge.UnsupportedAPI):
+                view.setForUserOrChat(user, object())
+
+    def test_the_avatar_row_has_no_blocker_and_the_receiver_stays_one(self):
+        self.assertEqual(self.blockers(AVATAR_IMPORTS, AVATAR_BODY), [])
+        receiver = AVATAR_BODY + "    def more(self, view):\n        BackupImageView(view).getImageReceiver().setAutoRepeat(1)\n"
+        # The receiver answers what means something here; the rest of Android's class stays a blocker.
+        self.assertEqual(self.blockers(AVATAR_IMPORTS, receiver), [("MEMBER", "org.telegram.messenger.ImageReceiver.setAutoRepeat")])
+        served = AVATAR_BODY + ("    def more(self, view):\n        receiver = BackupImageView(view).getImageReceiver()\n"
+                                "        receiver.setCurrentAccount(0)\n        receiver.setAllowLoadingOnAttachedOnly(True)\n"
+                                "        receiver.setCrossfadeWithOldImage(False)\n        receiver.setRoundRadius(8)\n        return receiver.getBitmap()\n")
+        self.assertEqual(self.blockers(AVATAR_IMPORTS, served), [])
+        own = AVATAR_BODY + "    def own(self, view):\n        return ImageReceiver(view)\n"
+        self.assertNotEqual(self.blockers(AVATAR_IMPORTS + "from org.telegram.messenger import ImageReceiver\n", own), [])
+
+
+class PeerPhotoTests(AvatarTests):
+    """``telegram.peer_photo``: the placeholder first, the photo when the host has the file."""
+
+    def setUp(self):
+        super().setUp()
+        from _ayu_javalib import android_bitmap
+        self.operations("telegram.peer_photo")
+        self.declare("org.telegram.messenger.UserConfig", {"selectedAccount": 0}, entry(static_fields=["selectedAccount"]))
+        self.asked, self.refuse, self.recycled = [], False, []
+        case = self
+
+        class Decoded:
+            def __init__(self, path):
+                self.path = path
+
+            def to_bridge(self):
+                return {"image": self.path}
+
+            def recycle(self):
+                case.recycled.append(self.path)
+
+        decoding = patch.object(android_bitmap.BitmapFactory, "decodeFile", staticmethod(lambda path, options=None: Decoded(path)))
+        decoding.start()
+        self.addCleanup(decoding.stop)
+        perform = self.host.perform
+
+        def answering(request):
+            if request["operation"] != "telegram.peer_photo":
+                return perform(request)
+            if self.refuse:
+                raise bridge.BridgeError("RESOURCE_LIMIT", "Too many peer photos in flight")
+            self.asked.append(request["arguments"])
+            return len(self.asked)
+        self.host.perform = answering
+
+    class Placeholder:
+        def to_bridge(self):
+            return {"image": "placeholder"}
+
+    def user(self, module, identifier=9, photo=77):
+        user = module.TLRPC.TL_user()
+        user.id, user.first_name, user.access_hash = identifier, "John", 5
+        if photo:
+            user.photo = module.TLRPC.TL_userProfilePhoto()
+            user.photo.photo_id = photo
+        return user
+
+    def arrive(self, scope, index, path):
+        callback = self.asked[index]["callback"]["$callback"]
+        bridge.invoke_callback_json(json.dumps({"version": 1, "plugin_id": scope.plugin_id, "callback_id": callback, "arguments": [path]}))
+
+    def images(self):
+        return [(name, args[0]) for name, args in self.seen if name.startswith("setImage")]
+
+    def test_the_photo_replaces_the_placeholder_once_and_is_kept(self):
+        scope = self.load(imports=AVATAR_IMPORTS)
+        module = scope.module
+        placeholder = self.Placeholder()
+        with bridge.runtime.context(scope):
+            user = self.user(module)
+            first, second = self.reference(BACKUP, "first"), self.reference(BACKUP, "second")
+            first.setForUserOrChat(user, placeholder)
+            second.setImage(module.ImageLocation.getForUserOrChat(user, module.ImageLocation.TYPE_SMALL), "50_50", placeholder, user)
+            # One read for the two views; both show the placeholder meanwhile and have no bitmap.
+            self.assertEqual([{key: value for key, value in item.items() if key != "callback"} for item in self.asked],
+                             [{"account": 0, "kind": "user", "id": 9}])
+            self.assertEqual(self.images(), [("setImageDrawable", {"image": "placeholder"})] * 2)
+            self.assertIsNone(first.getImageReceiver().getBitmap())
+            del self.seen[:]
+        self.arrive(scope, 0, "/cache/avatar-9.jpg")
+        with bridge.runtime.context(scope):
+            self.assertEqual(self.images(), [("setImageBitmap", {"image": "/cache/avatar-9.jpg"})] * 2)
+            self.assertEqual(first.getImageReceiver().getBitmap().path, "/cache/avatar-9.jpg")
+            del self.seen[:]
+            # Kept for the plugin's lifetime: the next view has it at once, after its placeholder.
+            third = self.reference(BACKUP, "third")
+            third.setForUserOrChat(user, placeholder)
+            self.assertEqual((len(self.asked), self.images()),
+                             (1, [("setImageDrawable", {"image": "placeholder"}), ("setImageBitmap", {"image": "/cache/avatar-9.jpg"})]))
+
+    def test_a_view_given_something_else_meanwhile_keeps_it_and_no_photo_keeps_the_placeholder(self):
+        scope = self.load(imports=AVATAR_IMPORTS)
+        module = scope.module
+        placeholder = self.Placeholder()
+        with bridge.runtime.context(scope):
+            view = self.reference(BACKUP, "view")
+            view.setForUserOrChat(self.user(module), placeholder)
+            # The row is reused for a peer without a photo before the first photo arrives.
+            view.setForUserOrChat(self.user(module, 10, photo=0), placeholder)
+            self.assertEqual(len(self.asked), 1)
+            del self.seen[:]
+        self.arrive(scope, 0, "/cache/avatar-9.jpg")
+        self.assertEqual(self.images(), [])
+        with bridge.runtime.context(scope):
+            # No photo on the host either (null), a host that refuses, another account for the receiver.
+            other = self.reference(BACKUP, "other")
+            other.setForUserOrChat(self.user(module, 11), placeholder)
+        self.arrive(scope, 1, None)
+        with bridge.runtime.context(scope):
+            self.assertIsNone(other.getImageReceiver().getBitmap())
+            self.refuse = True
+            other.setForUserOrChat(self.user(module, 12), placeholder)
+            self.refuse = False
+            receiver = other.getImageReceiver()
+            receiver.setCurrentAccount(2)
+            receiver.setAllowLoadingOnAttachedOnly(True)
+            receiver.setCrossfadeWithOldImage(False)
+            other.setForUserOrChat(self.user(module, 12), placeholder)
+            self.assertEqual((self.asked[-1]["account"], self.asked[-1]["id"], receiver.getCurrentAccount()), (2, 12, 2))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                receiver.setAutoRepeat
+        self.assertEqual([item for item in self.images() if item[0] == "setImageBitmap"], [])
+
+
+class FileImageTests(PeerPhotoTests):
+    """``setImage`` of a document: through the file loader, shown when the file is whole."""
+
+    def setUp(self):
+        super().setUp()
+        self.operations("telegram.files.path", "telegram.files.load", "scheduler.schedule", "scheduler.cancel")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file, self.loads = os.path.join(folder.name, "sticker.webp"), []
+        perform = self.host.perform
+
+        def serving(request):
+            operation, arguments = request["operation"], request["arguments"]
+            if operation == "telegram.files.path":
+                return self.file
+            if operation == "telegram.files.load":
+                self.loads.append({key: value for key, value in arguments.items() if key not in ("target", "parent")})
+                return {"state": "loading", "progress": 0.5} if arguments.get("status") else None
+            return perform(request)
+        self.host.perform = serving
+
+    def tick(self, scope):
+        timers = [(token, item[1]) for token, item in list(self.host.tokens.items()) if "delay_ms" in item[1]]
+        for token, arguments in timers:
+            del self.host.tokens[token]
+            bridge.invoke_callback_json(json.dumps({"version": 1, "plugin_id": scope.plugin_id,
+                                                    "callback_id": arguments["callback"]["$callback"], "arguments": []}))
+        return [arguments["delay_ms"] for token, arguments in timers]
+
+    def test_a_still_sticker_is_loaded_and_shown_when_the_file_is_whole(self):
+        from _ayu_javalib import telegram_avatars as avatars
+        self.assertEqual([avatars._hint(text) for text in ("50_50", "56_56_firstframe", "b", None)], [(50, 50), (56, 56), None, None])
+        scope = self.load(imports=AVATAR_IMPORTS)
+        module = scope.module
+        with bridge.runtime.context(scope):
+            document = module.TLRPC.TL_document()
+            document.id, document.mime_type, document.dc_id, document.file_reference = 5, "image/webp", 2, b""
+            view, other = self.reference(BACKUP, "view"), self.reference(BACKUP, "other")
+            view.setImage(module.ImageLocation.getForDocument(document), None, self.Placeholder(), document)
+            other.setImage(module.ImageLocation.getForDocument(document), None, None, document)
+            # Not there yet: the download is started and the placeholder shows.
+            self.assertEqual([item for item in self.loads if "status" not in item], [{"account": 0, "priority": 1, "cache_type": 0}] * 2)
+            self.assertEqual(self.images(), [("setImageDrawable", {"image": "placeholder"}), ("setImageDrawable", None)])
+            del self.seen[:]
+            # The second view is given a peer without a photo before the file arrives.
+            other.setForUserOrChat(self.user(module, 10, photo=0), self.Placeholder())
+            del self.seen[:]
+        self.assertIn(250, self.tick(scope))
+        self.assertEqual(self.images(), [])
+        with open(self.file, "wb") as handle:
+            handle.write(b"RIFF")
+        self.tick(scope)
+        self.assertEqual(self.images(), [("setImageBitmap", {"image": self.file})])
+        with bridge.runtime.context(scope):
+            self.assertEqual(view.getImageReceiver().getBitmap().path, self.file)
+            del self.seen[:]
+            # A file that is already whole is shown at the call.
+            third = self.reference(BACKUP, "third")
+            third.setImage(module.ImageLocation.getForDocument(document), None, None, document)
+            self.assertEqual(self.images(), [("setImageDrawable", None), ("setImageBitmap", {"image": self.file})])
+            video = module.TLRPC.TL_document()
+            video.id, video.mime_type, video.file_reference = 6, "video/webm", b""
+            with self.assertRaises(bridge.UnsupportedAPI):
+                third.setImage(module.ImageLocation.getForDocument(video), "50_50", None, video)
+
+
+STICKER_IMPORTS = (AVATAR_IMPORTS + "from java import cast\nfrom android.graphics.drawable import Drawable\n"
+                   "from android.provider import MediaStore\nfrom org.telegram.ui.Components import StickersAlert\n"
+                   "from org.telegram.messenger import MediaDataController\n")
+# The way chatstickers picks the alert's constructor: the shortest (Context, BaseFragment, InputStickerSet, ...).
+PICK_ALERT = """
+    @staticmethod
+    def open_pack(context, fragment, input_set):
+        best = None
+        for c in StickersAlert.getClass().getConstructors():
+            names = [p.getSimpleName() for p in c.getParameterTypes()]
+            if len(names) >= 3 and "Context" in names[0] and "BaseFragment" in names[1] and "InputStickerSet" in names[2]:
+                if best is None or len(names) < len(best.getParameterTypes()):
+                    best = c
+        args = [context, fragment, input_set]
+        for p in best.getParameterTypes()[3:]:
+            nm = p.getSimpleName()
+            args.append(False if nm == "boolean" else 0 if nm in ("int", "long") else None)
+        alert = best.newInstance(*args)
+        alert.show()
+        return [p.getSimpleName() for p in best.getParameterTypes()]
+"""
+
+
+class ChatStickersTests(FileImageTests):
+    """What a sticker browser asks for: the pack screen, the abstract drawable type, bounded downloads, the gallery."""
+
+    def setUp(self):
+        super().setUp()
+        self.operations("telegram.navigation.open", "intents.launch")
+        self.opened = []
+        perform = self.host.perform
+
+        def opening(request):
+            if request["operation"] == "telegram.navigation.open":
+                self.opened.append(request["arguments"])
+                return None
+            return perform(request)
+        self.host.perform = opening
+
+    def test_the_pack_alert_is_found_by_its_parameter_types_and_opens_the_apps_screen(self):
+        scope = self.load(imports=STICKER_IMPORTS, body=PICK_ALERT)
+        module = scope.module
+        with bridge.runtime.context(scope):
+            named = module.TLRPC.TL_inputStickerSetID()
+            named.id, named.access_hash = 77, -(1 << 62)
+            context = self.reference(BACKUP, "context")
+            self.assertEqual(module.Plugin.open_pack(context, None, named),
+                             ["Context", "BaseFragment", "InputStickerSet", "TL_messages_stickerSet", "StickersAlertDelegate", "boolean"])
+            short = module.TLRPC.TL_inputStickerSetShortName()
+            short.short_name = "Animals"
+            module.StickersAlert(context, None, short, None, None, None, True).show()
+            self.assertEqual(self.opened, [{"account": 0, "sticker_set": {"id": 77, "access_hash": -(1 << 62)}},
+                                           {"account": 0, "sticker_set": {"short_name": "Animals"}}])
+            self.assertEqual(len(module.StickersAlert.getClass().getConstructors()), 5)
+            refused = [lambda: module.StickersAlert(context, None, named, None, object(), False),
+                       lambda: module.StickersAlert(context, named, named, None),
+                       lambda: module.StickersAlert(context, None, module.TLRPC.TL_inputStickerSetEmpty(), None, None, False)]
+            for call in refused:
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    call()
+            self.assertEqual(len(self.opened), 2)
+
+    def test_the_abstract_drawable_casts_and_cannot_be_built(self):
+        from _ayu_javalib import java_lang
+        scope = self.load(imports=STICKER_IMPORTS)
+        module = scope.module
+        with bridge.runtime.context(scope):
+            self.assertIsNone(module.cast(module.Drawable, None))
+            shape, avatar = self.reference(SHAPE, "shape"), module.AvatarDrawable()
+            self.assertIs(module.cast(module.Drawable, shape), shape)
+            self.assertIs(module.cast(module.Drawable, avatar), avatar)
+            with self.assertRaises(TypeError):
+                module.cast(module.Drawable, "text")
+            with self.assertRaises(bridge.UnsupportedAPI):
+                module.cast(module.Drawable, self.reference(BACKUP, "view"))
+            with self.assertRaises(java_lang.InstantiationException):
+                module.Drawable()
+            # The thumbnail argument of chatstickers: no placeholder.
+            document = module.TLRPC.TL_document()
+            document.id, document.mime_type, document.dc_id, document.file_reference = 5, "image/webp", 2, b""
+            self.reference(BACKUP, "cell").setImage(module.ImageLocation.getForDocument(document), "100_100",
+                                                    module.cast(module.Drawable, None), document)
+            self.assertEqual(self.images(), [("setImageDrawable", None)])
+
+    def test_a_screen_of_stickers_downloads_eight_at_a_time_and_a_set_is_found_by_its_id(self):
+        scope = self.load(imports=STICKER_IMPORTS)
+        module = scope.module
+        with bridge.runtime.context(scope):
+            views = []
+            for index in range(20):
+                document = module.TLRPC.TL_document()
+                document.id, document.mime_type, document.dc_id, document.file_reference = 100 + index, "image/webp", 2, b""
+                views.append(self.reference(BACKUP, f"cell{index}"))
+                views[-1].setImage(module.ImageLocation.getForDocument(document), "100_100", None, document)
+            started = lambda: len([item for item in self.loads if "status" not in item])
+            self.assertEqual(started(), 8)
+            del self.seen[:]
+        # Nothing arrives, nothing more starts.
+        self.assertIn(250, self.tick(scope))
+        self.assertEqual((started(), self.images()), (8, []))
+        with open(self.file, "wb") as handle:
+            handle.write(b"RIFF")
+        self.tick(scope)
+        # The fake keeps every file at one path: the eight are shown and the twelve that waited find theirs whole.
+        self.assertEqual((started(), len(self.images())), (8, 20))
+        with bridge.runtime.context(scope):
+            controller = module.MediaDataController.getInstance(0)
+            self.assertIsNone(controller.getStickerSetById(77))
+            loaded = module.TLRPC.TL_messages_stickerSet()
+            loaded.set = module.TLRPC.TL_stickerSet()
+            loaded.set.id, loaded.set.short_name, loaded.set.title = 77, "Animals", "Animals of the night"
+            controller.putStickerSet(loaded)
+            self.assertEqual(controller.getStickerSetById(77).set.title, "Animals of the night")
+            self.assertIsNone(module.MediaDataController.getInstance(1).getStickerSetById(77))
+
+    def test_an_animated_sticker_shows_its_still_thumbnail_which_the_host_reads(self):
+        scope = self.load(imports=STICKER_IMPORTS)
+        module = scope.module
+        with bridge.runtime.context(scope):
+            views = []
+            for index in range(10):
+                document = module.TLRPC.TL_document()
+                document.id, document.mime_type, document.dc_id, document.file_reference = 200 + index, "application/x-tgsticker", 2, b""
+                thumb = module.TLRPC.TL_photoSize()
+                thumb.type, thumb.w, thumb.h, thumb.size = "m", 320, 320, 4000
+                views.append(self.reference(BACKUP, f"cell{index}"))
+                views[-1].setImage(module.ImageLocation.getForDocument(thumb, document), "100_100", None, document)
+            # Eight reads at a time, none through the file loader (it cannot name a thumbnail).
+            self.assertEqual([(item["account"], item["thumb"], sorted(item)) for item in self.asked],
+                             [(0, "m", ["account", "callback", "document", "thumb"])] * 8)
+            self.assertEqual(self.loads, [])
+            # The third cell is given something else before its thumbnail arrives.
+            views[2].setImageDrawable(None)
+            views[2].setForUserOrChat(self.user(module, 10, photo=0), self.Placeholder())
+            del self.seen[:]
+        self.arrive(scope, 0, self.file)
+        self.arrive(scope, 2, self.file)
+        self.arrive(scope, 1, None)
+        # The first shows its thumbnail, the third's answer is dropped, the second has none; each answer starts a waiting read.
+        self.assertEqual(self.images(), [("setImageBitmap", {"image": self.file})])
+        self.assertEqual(len({item["document"]["tl"] for item in self.asked}), 10)
+
+    def test_a_sticker_joins_the_favourites_and_other_lists_are_refused(self):
+        from _ayu_javalib import java_lang
+        self.operations("telegram.stickers.fave")
+        faved = []
+        perform = self.host.perform
+
+        def faving(request):
+            if request["operation"] == "telegram.stickers.fave":
+                faved.append({key: value for key, value in request["arguments"].items() if key != "document"})
+                return None
+            return perform(request)
+        self.host.perform = faving
+        scope = self.load(imports=STICKER_IMPORTS)
+        module = scope.module
+        with bridge.runtime.context(scope):
+            controller = module.MediaDataController.getInstance(0)
+            sticker, photo = module.TLRPC.TL_document(), module.TLRPC.TL_document()
+            sticker.id = photo.id = 5
+            sticker.file_reference, sticker.mime_type = b"", "image/webp"
+            attribute = module.TLRPC.TL_documentAttributeSticker()
+            attribute.alt, attribute.stickerset = "s", module.TLRPC.TL_inputStickerSetEmpty()
+            sticker.attributes.add(attribute)
+            fave = module.MediaDataController.TYPE_FAVE
+            controller.addRecentSticker(fave, None, sticker, 1700000000, False)
+            controller.addRecentSticker(fave, None, sticker, 1700000000, True)
+            # Android returns without a word for a document that is no sticker and for the greetings.
+            controller.addRecentSticker(fave, None, photo, 1700000000, False)
+            controller.addRecentSticker(module.MediaDataController.TYPE_GREETINGS, None, sticker, 0, False)
+            self.assertEqual(faved, [{"account": 0, "remove": False}, {"account": 0, "remove": True}])
+            with self.assertRaises(bridge.UnsupportedAPI):
+                controller.addRecentSticker(module.MediaDataController.TYPE_IMAGE, None, sticker, 0, False)
+            with self.assertRaises(java_lang.NullPointerException):
+                controller.addRecentSticker(fave, None, None, 0, False)
+            with self.assertRaises(TypeError):
+                controller.addRecentSticker(fave, None, sticker, 0, 1)
+            self.assertEqual(len(faved), 2)
+
+    def test_a_bitmap_goes_to_the_gallery_as_androids_jpeg(self):
+        from _ayu_javalib import android_bitmap, android_media
+        self.declare("org.telegram.messenger.ApplicationLoader", {"applicationContext": "context"}, entry(static_fields=["applicationContext"]))
+        scope = self.load(imports=STICKER_IMPORTS)
+        module = scope.module
+        written, published = [], []
+
+        class Picture(android_bitmap.Bitmap):
+            def __init__(self):
+                pass
+
+            def compress(self, compress_format, quality, stream):
+                written.append((compress_format.name(), quality))
+                stream.write(b"\xff\xd8jpeg")
+                return True
+
+        publishing = patch.object(android_media.MediaScannerConnection, "scanFile",
+                                  staticmethod(lambda context, paths, types, callback: published.append((paths, types))))
+        with bridge.runtime.context(scope), publishing:
+            insert = module.MediaStore.Images.Media.insertImage
+            first = insert("resolver", Picture(), "sticker_5", "Chat Stickers")
+            second = insert("resolver", Picture(), "sticker_5", None)
+            self.assertEqual((first, second), ("content://media/external/images/media/1001", "content://media/external/images/media/1002"))
+            self.assertEqual(written, [("JPEG", 90)] * 2)
+            (paths, types), (again, _) = published
+            self.assertEqual(([os.path.basename(paths[0]), os.path.basename(again[0])], types), (["sticker_5.jpg", "sticker_5 (1).jpg"], ["image/jpeg"]))
+            self.assertEqual(os.path.basename(os.path.dirname(paths[0])), "Pictures")
+            with open(paths[0], "rb") as handle:
+                self.assertEqual(handle.read(), b"\xff\xd8jpeg")
+            # Android answers null for a bitmap it could not write and leaves no file behind.
+            self.assertIsNone(insert("resolver", None, "", None))
+            self.assertEqual((len(published), os.path.exists(os.path.join(os.path.dirname(paths[0]), "Image.jpg"))), (2, False))
+            for path in (paths[0], again[0]):
+                os.unlink(path)
 
 
 if __name__ == "__main__":

@@ -771,6 +771,7 @@ final class AyuWave9WidgetsEndToEndTests: XCTestCase {
             def toggle(self):
                 self.read_only = not self.read_only
                 self.editor.setEnabled(not self.read_only)
+                self.editor.setFocusableInTouchMode(not self.read_only)
                 self.editor.setCursorVisible(not self.read_only)
                 self.lock.setText("read only: on" if self.read_only else "read only: off")
                 if self.read_only:
@@ -906,9 +907,14 @@ final class AyuWave9WidgetsEndToEndTests: XCTestCase {
         try await flush()
         XCTAssertEqual(lock.label?.text, "read only: on")
         XCTAssertFalse(typed())
+        XCTAssertFalse(editorView.takesFocus)
+        XCTAssertFalse(editor.isEditable)
         lock.perform(NSSelectorFromString("clicked"))
         _ = await stack.waitForStored(id, "mode") { $0["read_only"] == .bool(false) }
         try await flush()
+        XCTAssertEqual(lock.label?.text, "read only: off")
+        XCTAssertTrue(editorView.takesFocus)
+        XCTAssertTrue(editor.isEditable)
         XCTAssertTrue(typed())
 
         // Saved: the file holds what the field shows, the user's edits included.
@@ -920,5 +926,516 @@ final class AyuWave9WidgetsEndToEndTests: XCTestCase {
         XCTAssertEqual(written, editor.text)
         XCTAssertTrue(written.hasPrefix("!# def function_00001(value):"))
         XCTAssertEqual(Int64(written.utf8.count), bytes + 3)
+    }
+
+    /// An RSS reader in the shape of `ExteraRSS`: a feed (stubbed, no network) is parsed, its articles are listed in a
+    /// scroll view with their pictures at the pictures' aspect ratio, a back-key listener is bound over the whole
+    /// overlay through `Runnable(fn)` tasks, and the overlay closes by its button, the only way an iPhone has.
+    func testAFeedIsParsedListedWithItsPicturesAndItsOverlayClosesByItsButton() async throws {
+        let stack = try AyuEndToEnd.shared()
+        stack.bindApplication()
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_rss", """
+        import struct
+        import zlib
+        import xml.etree.ElementTree as ET
+        from android.graphics import BitmapFactory
+        from android.view import View, ViewGroup, KeyEvent, KeyCharacterMap
+        from android.widget import EditText, FrameLayout, LinearLayout, ScrollView, TextView, ImageView, SeekBar
+        from android_utils import OnClickListener
+        from base_plugin import BasePlugin
+        from java import dynamic_proxy
+        from java.lang import Runnable
+        from org.telegram.messenger import AndroidUtilities, ApplicationLoader
+
+        try:
+            from android_utils import OnKeyListener as _OnKeyListener
+        except ImportError:
+            class _OnKeyListener(dynamic_proxy(View.OnKeyListener)):
+                def __init__(self, fn):
+                    super().__init__()
+                    self._fn = fn
+
+                def onKey(self, v, key_code, event):
+                    return bool(self._fn(v, key_code, event))
+
+        try:
+            from android_utils import OnSeekBarChangeListener as _OnSeekBarChangeListener
+        except ImportError:
+            class _OnSeekBarChangeListener(dynamic_proxy(SeekBar.OnSeekBarChangeListener)):
+                def __init__(self, on_change=None, on_start=None, on_stop=None):
+                    super().__init__()
+                    self._on_change, self._on_start, self._on_stop = on_change, on_start, on_stop
+
+                def onProgressChanged(self, seek_bar, progress, from_user):
+                    if self._on_change is not None:
+                        self._on_change(seek_bar, int(progress), bool(from_user))
+
+                def onStartTrackingTouch(self, seek_bar):
+                    if self._on_start is not None:
+                        self._on_start(seek_bar)
+
+                def onStopTrackingTouch(self, seek_bar):
+                    if self._on_stop is not None:
+                        self._on_stop(seek_bar)
+
+        \(AyuEndToEnd.recorder)
+
+        FEED = '<rss version="2.0"><channel><title>Feed</title>' \\
+               '<item><title>First</title><link>https://example.org/1</link><description>One</description>' \\
+               '<enclosure url="https://example.org/a.png" type="image/png"/></item>' \\
+               '<item><title>Second</title><link>https://example.org/2</link><description>Two</description></item></channel></rss>'
+
+
+        def png(width, height):
+            def chunk(kind, data):
+                body = kind + data
+                return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+            rows = b"".join(b"\\x00" + b"\\xff\\x00\\x00" * width for _ in range(height))
+            return b"\\x89PNG\\r\\n\\x1a\\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + \\
+                chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+        class RssPlugin(Recorder, BasePlugin):
+            def on_plugin_load(self):
+                ctx = ApplicationLoader.applicationContext
+                self.closed, self.keys, self.ticks, self.seek = 0, [], 0, []
+                root = ET.fromstring(FEED)
+                channel = root.find("channel")
+                items = [(it.find("title").text, it.find("description").text, [e.get("url") for e in it.findall("enclosure")])
+                         for it in channel.findall("item")]
+                overlay = self.overlay = FrameLayout(ctx)
+                overlay.setClickable(True)
+                overlay.setFocusable(True)
+                sv = ScrollView(ctx)
+                sv.setLayoutParams(FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                overlay.addView(sv)
+                column = LinearLayout(ctx)
+                column.setOrientation(LinearLayout.VERTICAL)
+                sv.addView(column, ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                for title, text, urls in items:
+                    card = LinearLayout(ctx)
+                    card.setOrientation(LinearLayout.VERTICAL)
+                    label = TextView(ctx)
+                    label.setText(title)
+                    card.addView(label)
+                    if urls:
+                        iv = ImageView(ctx)
+                        iv.setVisibility(View.GONE)
+                        iv.setAdjustViewBounds(True)
+                        iv.setScaleType(ImageView.ScaleType.FIT_CENTER)
+                        card.addView(iv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                        data = png(400, 100)
+                        bmp = BitmapFactory.decodeByteArray(data, 0, len(data))
+                        iv.setImageBitmap(bmp)
+                        iv.setVisibility(View.VISIBLE)
+                    body = TextView(ctx)
+                    body.setText(text)
+                    card.addView(body)
+                    column.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                field = EditText(ctx)
+                field.setSingleLine(True)
+                column.addView(field, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 40))
+                sb = SeekBar(ctx)
+                sb.setMax(10)
+                self.seek_listener = _OnSeekBarChangeListener(lambda s, p, u: self.seek.append([p, u]), None,
+                                                              lambda s: self.set_setting("seek", self.seek))
+                sb.setOnSeekBarChangeListener(self.seek_listener)
+                column.addView(sb, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 30))
+                close = TextView(ctx)
+                close.setText(" x ")
+                close.setOnClickListener(OnClickListener(lambda _v: self.close()))
+                overlay.addView(close, FrameLayout.LayoutParams(40, 40))
+                self.bind_back(overlay)
+                self.set_setting("feed", {"title": channel.find("title").text, "items": len(items),
+                                          "back_key": KeyCharacterMap.deviceHasKey(KeyEvent.KEYCODE_BACK)})
+                self.set_setting("root", [overlay._handle, overlay._class_name])
+
+            def focus(self, v):
+                v.setFocusable(True)
+                v.setFocusableInTouchMode(True)
+                self.set_setting("focused", bool(v.requestFocus()))
+
+            def bind_back(self, overlay):
+                self.focus(overlay)
+
+                def on_key(_v, key_code, event):
+                    self.keys.append([int(key_code), int(event.getAction())])
+                    self.set_setting("keys", self.keys)
+                    if int(key_code) != int(KeyEvent.KEYCODE_BACK):
+                        return False
+                    if int(event.getAction()) == int(KeyEvent.ACTION_DOWN):
+                        self.close()
+                    return True
+
+                listener = self.back_listener = _OnKeyListener(on_key)
+
+                def attach_to_tree(v):
+                    v.setOnKeyListener(listener)
+                    if isinstance(v, ViewGroup):
+                        for i in range(int(v.getChildCount() or 0)):
+                            attach_to_tree(v.getChildAt(i))
+
+                attach_to_tree(overlay)
+
+                def late_bind():
+                    attach_to_tree(overlay)
+                    self.focus(overlay)
+                    self.ticks += 1
+                    self.set_setting("ticks", self.ticks)
+
+                AndroidUtilities.runOnUIThread(Runnable(late_bind), 80)
+
+            def close(self):
+                self.closed += 1
+                self.overlay.setVisibility(View.GONE)
+                self.set_setting("closed", self.closed)
+        """))
+        let reference = try XCTUnwrap(stack.stored(id, "root").array)
+        let root: AyuBridgeValue = .object(["$handle": reference[0], "$class": reference[1]])
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: 300, height: 500))
+        let mounted = XCTestExpectation(description: "container attached")
+        stack.service.host.setMountContainer(container, pluginID: id) { mounted.fulfill() }
+        await self.fulfillment(of: [mounted], timeout: 2)
+        _ = try await stack.host(id, "ui.mount", ["target": root])
+        func flush() async throws { _ = try await stack.host(id, "java.invoke", ["target": root, "name": .string("getWidth"), "args": .array([])]) }
+        try await flush()
+        let feed = await stack.waitForStored(id, "feed") { $0["items"].integer != nil }
+        XCTAssertEqual(feed, .object(["title": .string("Feed"), "items": .integer(2), "back_key": .bool(false)]))
+        // The overlay was made focusable in touch mode, so it took the focus itself.
+        XCTAssertEqual(stack.stored(id, "focused"), .bool(true))
+        // `Runnable(fn)` handed to `runOnUIThread` ran.
+        let ticks = await stack.waitForStored(id, "ticks") { $0.integer == 1 }
+        XCTAssertEqual(ticks, .integer(1))
+        try await flush()
+
+        let native = try XCTUnwrap(container.subviews.first as? AyuBridgeView)
+        let column = try XCTUnwrap(native.bridgeChildren.first?.bridgeChildren.first)
+        let close = native.bridgeChildren[1]
+        XCTAssertEqual(column.bridgeChildren.count, 4)
+        let first = column.bridgeChildren[0], second = column.bridgeChildren[1], fieldView = column.bridgeChildren[2], seekView = column.bridgeChildren[3]
+        XCTAssertEqual([first.bridgeChildren[0].label?.text, first.bridgeChildren[2].label?.text, second.bridgeChildren[0].label?.text], ["First", "One", "Second"])
+        // The picture is 400 by 100: at the card's width its height is a quarter of it, and the text is under it.
+        let picture = first.bridgeChildren[1]
+        XCTAssertEqual(picture.image?.image?.size, CGSize(width: 400, height: 100))
+        XCTAssertEqual(picture.bounds.size, CGSize(width: 300, height: 75))
+        XCTAssertEqual(picture.image?.contentMode, .scaleAspectFit)
+        XCTAssertEqual(first.bridgeChildren[2].frame.minY, picture.frame.maxY)
+
+        // Enter in the field is the one key that reaches the listener; it is not Back, so nothing closes.
+        let field = try XCTUnwrap(fieldView.textField)
+        // The listener was bound over the whole tree: a layout is a ViewGroup to `isinstance`, as on Android.
+        XCTAssertEqual([native, native.bridgeChildren[0], column, first, fieldView, seekView, close].map { $0.keyCallback != nil }, Array(repeating: true, count: 7))
+        XCTAssertTrue(fieldView.textFieldShouldReturn(field))
+        let keys = await stack.waitForStored(id, "keys") { $0.array?.count == 2 }
+        XCTAssertEqual(keys, .array([.array([.integer(66), .integer(0)]), .array([.integer(66), .integer(1)])]))
+        XCTAssertEqual(stack.stored(id, "closed"), .null)
+
+        let seekBar = try XCTUnwrap(seekView.seekBar)
+        seekBar.userBegan()
+        seekBar.userMoved(to: 4)
+        seekBar.userEnded()
+        let seek = await stack.waitForStored(id, "seek") { $0.array?.count == 1 }
+        XCTAssertEqual(seek, .array([.array([.integer(4), .bool(true)])]))
+
+        close.perform(NSSelectorFromString("clicked"))
+        let closed = await stack.waitForStored(id, "closed") { $0.integer == 1 }
+        XCTAssertEqual(closed, .integer(1))
+        try await flush()
+        XCTAssertTrue(native.isHidden)
+    }
+
+    /// A screen colour picker: the application's window is copied into the plugin's bitmap (`PixelCopy`), shown
+    /// in an overlay on the decor view, read under the finger with `getPixel`, and the colour is copied on release.
+    func testTheWindowIsCopiedShownUnderALoupeAndTheColourUnderTheFingerIsCopied() async throws {
+        let stack = try AyuEndToEnd.shared()
+        let window = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.backgroundColor = UIColor(red: 0x10 / 255.0, green: 0x20 / 255.0, blue: 0x30 / 255.0, alpha: 1)
+        let block = UIView(frame: CGRect(x: 200, y: 300, width: 120, height: 180))
+        block.backgroundColor = UIColor(red: 1, green: 0xEE / 255.0, blue: 0xDD / 255.0, alpha: 1)
+        window.addSubview(block)
+        // The operation appears with the source, and the SDK loads no plugin while the host's operations
+        // differ from what running plugins were given: the application binds its source before any plugin runs.
+        for plugin in stack.service.plugins { await stack.remove(plugin.id) }
+        stack.application.windowStandIn = window
+        var copies = 0
+        stack.application.bindWindowSnapshot { view, source, size in
+            copies += 1
+            return try ayuTestWindowPicture(view, source: source, size: size)
+        }
+        defer { stack.application.bindWindowSnapshot(nil); stack.application.windowStandIn = nil }
+        stack.bindApplication()
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_wave9_picker", """
+        from java import jclass, dynamic_proxy
+        from base_plugin import BasePlugin
+        from client_utils import get_last_fragment
+        from ui.bulletin import BulletinHelper
+        from org.telegram.messenger import AndroidUtilities
+
+        Bitmap = jclass("android.graphics.Bitmap")
+        Canvas = jclass("android.graphics.Canvas")
+        Color = jclass("android.graphics.Color")
+        GradientDrawable = jclass("android.graphics.drawable.GradientDrawable")
+        PixelCopy = jclass("android.view.PixelCopy")
+        Handler = jclass("android.os.Handler")
+        Looper = jclass("android.os.Looper")
+        View = jclass("android.view.View")
+        KeyEvent = jclass("android.view.KeyEvent")
+        MotionEvent = jclass("android.view.MotionEvent")
+        Gravity = jclass("android.view.Gravity")
+        FrameLayout = jclass("android.widget.FrameLayout")
+        ImageView = jclass("android.widget.ImageView")
+        TextView = jclass("android.widget.TextView")
+        Runnable = jclass("java.lang.Runnable")
+
+
+        class _Run(dynamic_proxy(Runnable)):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def run(self):
+                self.fn()
+
+
+        class _Touch(dynamic_proxy(View.OnTouchListener)):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def onTouch(self, v, e):
+                return self.fn(e)
+
+
+        class _Click(dynamic_proxy(View.OnClickListener)):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def onClick(self, v):
+                self.fn()
+
+
+        class _Key(dynamic_proxy(View.OnKeyListener)):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def onKey(self, v, code, e):
+                return self.fn(code, e)
+
+
+        class _Copied(dynamic_proxy(PixelCopy.OnPixelCopyFinishedListener)):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def onPixelCopyFinished(self, result):
+                self.fn(result)
+
+
+        def color_hex(c):
+            return "#%06X" % (c & 0xFFFFFF)
+
+
+        def color_rgb(c):
+            return "rgb(%d, %d, %d)" % ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)
+
+
+        def is_light(c):
+            r, g, b = (c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF
+            return 0.299 * r + 0.587 * g + 0.114 * b > 150
+
+
+        class Picker(BasePlugin):
+            def on_plugin_load(self):
+                self.overlay = None
+                self.touches = []
+                self.main = Handler(Looper.getMainLooper())
+                self.main.postDelayed(_Run(self._guarded), 50)
+
+            def _guarded(self):
+                try:
+                    self._capture()
+                except Exception as e:
+                    self.set_setting("error", repr(e))
+
+            def _capture(self):
+                window = get_last_fragment().getParentActivity().getWindow()
+                decor = window.getDecorView()
+                bmp = Bitmap.createBitmap(decor.getWidth(), decor.getHeight(), Bitmap.Config.ARGB_8888)
+
+                def fallback():
+                    decor.draw(Canvas(bmp))
+                    self._show(decor, bmp)
+
+                def copied(r):
+                    try:
+                        self.set_setting("copied", [r, bmp.getPixel(0, 0) & 0xFFFFFF])
+                        if r == PixelCopy.SUCCESS:
+                            self._show(decor, bmp)
+                        else:
+                            fallback()
+                    except Exception as e:
+                        self.set_setting("error", repr(e))
+
+                PixelCopy.request(window, bmp, _Copied(copied), self.main)
+                self.set_setting("requested", bmp.getPixel(0, 0) & 0xFFFFFF)
+
+            def _show(self, decor, bmp):
+                ctx = decor.getContext()
+                w, h = bmp.getWidth(), bmp.getHeight()
+                dp = AndroidUtilities.dp
+                mp = FrameLayout.LayoutParams(-1, -1)
+
+                root = FrameLayout(ctx)
+                img = ImageView(ctx)
+                img.setScaleType(ImageView.ScaleType.FIT_XY)
+                img.setImageBitmap(bmp)
+                root.addView(img, mp)
+
+                ring_size = dp(36)
+                ring_bg = GradientDrawable()
+                ring_bg.setShape(GradientDrawable.OVAL)
+                ring = View(ctx)
+                ring.setBackground(ring_bg)
+                ring.setVisibility(View.INVISIBLE)
+                root.addView(ring, FrameLayout.LayoutParams(ring_size, ring_size))
+
+                label_bg = GradientDrawable()
+                label_bg.setCornerRadius(dp(10))
+                label = TextView(ctx)
+                label.setTextSize(16)
+                label.setPadding(dp(14), dp(8), dp(14), dp(8))
+                label.setBackground(label_bg)
+                label.setVisibility(View.INVISIBLE)
+                root.addView(label, FrameLayout.LayoutParams(-2, -2))
+
+                hint_bg = GradientDrawable()
+                hint_bg.setCornerRadius(dp(10))
+                hint_bg.setColor(Color.argb(200, 0, 0, 0))
+                hint = TextView(ctx)
+                hint.setText("Move a finger over the screen, lift it to copy.\\nTap here to cancel")
+                hint.setTextColor(Color.WHITE)
+                hint.setTextSize(13)
+                hint.setGravity(Gravity.CENTER)
+                hint.setPadding(dp(12), dp(8), dp(12), dp(8))
+                hint.setBackground(hint_bg)
+                hp = FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL)
+                hp.topMargin = AndroidUtilities.statusBarHeight + dp(16)
+                root.addView(hint, hp)
+
+                def close():
+                    self.overlay = None
+                    decor.removeView(root)
+                    img.setImageBitmap(None)
+                    bmp.recycle()
+                    self.set_setting("closed", [bmp.isRecycled(), len(self.touches)])
+
+                def on_touch(e):
+                    x = int(min(max(e.getX(), 0), w - 1))
+                    y = int(min(max(e.getY(), 0), h - 1))
+                    c = bmp.getPixel(x, y)
+                    contrast = Color.BLACK if is_light(c) else Color.WHITE
+                    ring_bg.setStroke(dp(3), contrast)
+                    ring.setTranslationX(x - ring_size / 2)
+                    ring.setTranslationY(y - ring_size / 2)
+                    label.setText(f"{color_hex(c)}\\n{color_rgb(c)}")
+                    label.setTextColor(contrast)
+                    label_bg.setColor(c | 0xFF000000 - (1 << 32))
+                    label_bg.setStroke(dp(1), contrast)
+                    lw, lh = label.getWidth(), label.getHeight()
+                    ly = y - dp(64) - lh
+                    label.setTranslationX(min(max(x - lw / 2, dp(8)), w - lw - dp(8)))
+                    label.setTranslationY(ly if ly > dp(8) else y + dp(48))
+                    ring.setVisibility(View.VISIBLE)
+                    label.setVisibility(View.VISIBLE)
+                    self.touches.append([e.getAction(), x, y, c, color_hex(c), contrast == Color.BLACK, lw, lh])
+                    self.set_setting("touches", self.touches)
+                    if e.getAction() == MotionEvent.ACTION_UP:
+                        AndroidUtilities.addToClipboard(f"{color_hex(c)}, {color_rgb(c)}")
+                        self.set_setting("clipboard", f"{color_hex(c)}, {color_rgb(c)}")
+                        try:
+                            BulletinHelper.show_success(f"Copied: {color_hex(c)}, {color_rgb(c)}")
+                        except Exception as error:
+                            self.set_setting("bulletin", repr(error))
+                        close()
+                    return True
+
+                def on_key(code, e):
+                    if code != KeyEvent.KEYCODE_BACK:
+                        return False
+                    if e.getAction() == KeyEvent.ACTION_UP:
+                        close()
+                    return True
+
+                root.setOnTouchListener(_Touch(on_touch))
+                hint.setOnClickListener(_Click(close))
+                root.setOnKeyListener(_Key(on_key))
+                root.setFocusableInTouchMode(True)
+                decor.addView(root, mp)
+                self.set_setting("focused", root.requestFocus())
+                self.overlay = close
+                self.set_setting("shown", [w, h, root._handle, root._class_name])
+        """))
+        let shownValue = await stack.waitForStored(id, "shown")
+        XCTAssertEqual(stack.stored(id, "error"), .null)
+        let shown = try XCTUnwrap(shownValue.array)
+        XCTAssertEqual(Array(shown[0..<2]), [.integer(320), .integer(480)], "the bitmap has the window's size in its own units")
+        // The copy is in the bitmap when the listener hears of it, and the listener is not called inside `request`.
+        XCTAssertEqual(stack.stored(id, "copied"), .array([.integer(0), .integer(0x102030)]))
+        XCTAssertEqual(stack.stored(id, "requested"), .integer(0x102030))
+        XCTAssertEqual(copies, 1)
+        let root: AyuBridgeValue = .object(["$handle": shown[2], "$class": shown[3]])
+        func flush() async throws { _ = try await stack.host(id, "java.invoke", ["target": root, "name": .string("getWidth"), "args": .array([])]) }
+        try await flush()
+        let container = try XCTUnwrap(AyuBridgeOverlayContainer.existing(in: window))
+        let decor = try XCTUnwrap(container.subviews.first as? AyuBridgeView)
+        decor.layoutIfNeeded()
+        let overlay = try XCTUnwrap(decor.bridgeChildren.first)
+        XCTAssertEqual(overlay.frame, window.bounds)
+        XCTAssertEqual(overlay.bridgeChildren.count, 4)
+        let (picture, ring, label) = (overlay.bridgeChildren[0], overlay.bridgeChildren[1], overlay.bridgeChildren[2])
+        XCTAssertEqual(picture.frame, window.bounds)
+        XCTAssertEqual(picture.image?.image?.size, window.bounds.size)
+        XCTAssertTrue(ring.isHidden && label.isHidden)
+
+        func touch(_ action: Int, _ x: CGFloat, _ y: CGFloat) throws {
+            let event = AyuBridgeTouch.event(action: action, local: CGPoint(x: x, y: y), screen: CGPoint(x: x, y: y), time: 1_000, downTime: 1_000, tool: 1)
+            overlay.callback?(try XCTUnwrap(overlay.touchCallback), [event])
+        }
+        try touch(0, 10, 20)
+        var touches = await stack.waitForStored(id, "touches") { $0.array?.count == 1 }.array ?? []
+        XCTAssertEqual(touches.count, 1)
+        XCTAssertEqual(touches.first?.array?[4], .string("#102030"))
+        XCTAssertEqual(touches.first?.array?[5], .bool(false), "a dark colour is labelled in white")
+        try touch(2, 250.4, 400.7)
+        touches = await stack.waitForStored(id, "touches") { $0.array?.count == 2 }.array ?? []
+        XCTAssertEqual(touches.count, 2)
+        XCTAssertEqual(touches.last?.array.map { Array($0[0..<6]) }, [.integer(2), .integer(250), .integer(400), .integer(Int64(Int32(bitPattern: 0xFFFF_EEDD))), .string("#FFEEDD"), .bool(true)])
+        try await flush()
+        overlay.layoutIfNeeded()
+        XCTAssertFalse(ring.isHidden || label.isHidden)
+        XCTAssertEqual(ring.frame.size, CGSize(width: 36, height: 36))
+        XCTAssertEqual(CGPoint(x: ring.frame.midX, y: ring.frame.midY), CGPoint(x: 250, y: 400), "the ring is centred on the finger")
+        XCTAssertEqual(label.label?.text, "#FFEEDD\nrgb(255, 238, 221)")
+        XCTAssertGreaterThan(label.frame.width, 28)
+        // The drawables were changed after they became backgrounds: the views follow them.
+        var (red, green, blue, alpha): (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+        XCTAssertTrue(label.bridgeBackgroundColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha))
+        XCTAssertEqual([red, green, blue, alpha].map { Int(($0 * 255).rounded()) }, [0xFF, 0xEE, 0xDD, 0xFF])
+        XCTAssertEqual(label.backgroundStrokeWidth, 1)
+        XCTAssertEqual(ring.backgroundStrokeWidth, 3)
+
+        // Lifting the finger copies the colour and takes the overlay away.
+        try touch(1, 250, 400)
+        let closed = await stack.waitForStored(id, "closed")
+        XCTAssertEqual(stack.stored(id, "error"), .null)
+        XCTAssertEqual(stack.stored(id, "clipboard"), .string("#FFEEDD, rgb(255, 238, 221)"))
+        // The runner's screen has no view controller, so the bulletin is refused here and only here.
+        XCTAssertEqual(stack.stored(id, "bulletin").string?.contains("SCREEN_UNAVAILABLE"), true)
+        XCTAssertEqual(closed, .array([.bool(true), .integer(3)]))
+        try await flush()
+        XCTAssertTrue(decor.bridgeChildren.isEmpty)
+        await stack.remove(id)
     }
 }

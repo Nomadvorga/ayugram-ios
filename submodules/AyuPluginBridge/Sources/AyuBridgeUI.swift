@@ -5,6 +5,8 @@ import UIKit
 /// Every UIKit object is confined to main. Worker submits JSON commands only.
 /// One main-queue drain coalesces all queued mutations; reads flush earlier mutations.
 final class AyuBridgeUI: @unchecked Sendable {
+    /// Telegram's image view: an `ImageView` to the host; its avatar and round-corner members are the SDK's.
+    static let backupImageViewClass = "org.telegram.ui.Components.BackupImageView"
     private struct ViewMetadata {
         let owner: String
         let generation: UUID
@@ -237,6 +239,8 @@ final class AyuBridgeUI: @unchecked Sendable {
         case "isEnabled": return .bool(view.bridgeEnabled)
         case "isClickable": return .bool(view.bridgeClickable)
         case "isFocusable": return .bool(view.bridgeFocusable)
+        case "isFocusableInTouchMode": return .bool(view.bridgeFocusableInTouchMode)
+        case "getAdjustViewBounds": return .bool(view.bridgeAdjustViewBounds)
         case "isSelected": return .bool(view.bridgeSelected)
         case "isChecked": return .bool(view.bridgeChecked)
         case "isShown": return .bool(Self.isShown(view))
@@ -475,22 +479,26 @@ final class AyuBridgeUI: @unchecked Sendable {
     @MainActor func requestFocus(owner: String, handle: String) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
         self.flush()
-        guard let view = self.views[handle], view.owner == owner, view.bridgeEnabled,
+        guard let view = self.views[handle], view.owner == owner, view.bridgeEnabled, view.takesFocus,
               !view.isHidden, let field = view.textInput, view.inputEnabled, field.window != nil else { return false }
         return field.becomeFirstResponder()
     }
 
-    /// `ViewGroup.requestFocus()` in touch mode: a container cannot take the focus itself, so Android offers it to
-    /// the descendants in order (`FOCUS_BEFORE_DESCENDANTS`) and answers false when none takes it. The only views
-    /// focusable in touch mode here are text fields.
+    /// `ViewGroup.requestFocus()` in touch mode (`FOCUS_BEFORE_DESCENDANTS`): a container made focusable in touch
+    /// mode takes the focus itself, which the field that had it loses with its keyboard; any other offers it to
+    /// its descendants in order and answers false when none takes it.
     @MainActor func requestFocusInDescendants(owner: String, handle: String) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
         self.flush()
         guard let root = self.views[handle], root.owner == owner, root.bridgeEnabled, !root.isHidden else { return false }
+        if root.takesFocus {
+            root.window?.endEditing(true)
+            return true
+        }
         func offer(_ parent: UIView) -> Bool {
             for child in parent.subviews where !child.isHidden {
                 if let view = child as? AyuBridgeView, let field = view.textInput {
-                    if view.owner == owner, view.bridgeEnabled, view.inputEnabled, field.window != nil, field.becomeFirstResponder() { return true }
+                    if view.owner == owner, view.bridgeEnabled, view.takesFocus, view.inputEnabled, field.window != nil, field.becomeFirstResponder() { return true }
                 } else if offer(child) { return true }
             }
             return false
@@ -636,7 +644,9 @@ final class AyuBridgeUI: @unchecked Sendable {
             let enabled = args.first?.bool ?? false
             view.setBridgeEnabled(enabled)
         case "setFocusable":
-            if let focusable = args.first?.bool { view.bridgeFocusable = focusable }
+            if let focusable = args.first?.bool { view.setBridgeFocusable(focusable, inTouchMode: false) }
+        case "setFocusableInTouchMode":
+            if let focusable = args.first?.bool { view.setBridgeFocusable(focusable, inTouchMode: true) }
         case "setSelected":
             if let selected = args.first?.bool { view.bridgeSelected = selected; view.refreshBackgroundState() }
         case "setClickable":
@@ -908,6 +918,15 @@ final class AyuBridgeUI: @unchecked Sendable {
             view.clickCallback = args[0]["$callback"].string
             if view.clickCallback != nil { view.setBridgeClickable(true) }
             view.updateRecognizers()
+        case "setOnKeyListener":
+            view.keyCallback = args[0]["$callback"].string
+        case "setAdjustViewBounds":
+            if let adjust = args.first?.bool {
+                view.bridgeAdjustViewBounds = adjust
+                // Android: "if (adjustViewBounds) setScaleType(ScaleType.FIT_CENTER)".
+                if adjust { view.image?.contentMode = .scaleAspectFit }
+                view.invalidateBridgeLayout()
+            }
         case "setOnTouchListener":
             view.touchCallback = args[0]["$callback"].string; view.isUserInteractionEnabled = true
             if view.touchCallback != nil { AyuBridgeTouch.prepareAncestors(of: view) }
@@ -919,12 +938,19 @@ final class AyuBridgeUI: @unchecked Sendable {
             }
         case "removeTextChangedListener":
             if let handle = args.first?["listener_handle"].string { view.removeTextWatcher(handle: handle) }
+        case "setImageAnimation":
+            if let id = args.first?.string { AyuBridgeAnimatedImages.shared.attach(view, animation: id) }
         case "setImageBase64":
+            AyuBridgeAnimatedImages.shared.detach(view)
             if let text = args[0].string, let data = Data(base64Encoded: text) { view.setBridgeImage(UIImage(data: data)) }
         case "setImageBitmap":
+            AyuBridgeAnimatedImages.shared.detach(view)
             if let token = args.first?.string, let image = AyuBridgeImageSnapshots.shared.take(token) { view.setBridgeImage(UIImage(cgImage: image)) }
-        case "clearImage": view.setBridgeImage(nil)
+        case "clearImage":
+            AyuBridgeAnimatedImages.shared.detach(view)
+            view.setBridgeImage(nil)
         case "setImageIcon":
+            AyuBridgeAnimatedImages.shared.detach(view)
             if args.count == 2, let kind = args[0].string, let name = args[1].string {
                 let icon: AyuPluginIcon = kind == "asset" ? .asset(name) : .symbol(name)
                 view.setBridgeImage(icon.image()?.withRenderingMode(.alwaysTemplate))
@@ -1326,7 +1352,38 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     /// A field without a key listener: no typing, no keyboard; its text can still be selected and set.
     var bridgeReadOnly = false
     var scrollChanged: ((AyuBridgeView) -> Void)?
-    var bridgeFocusable = false
+    /// `View.setFocusable` / `setFocusableInTouchMode`. A field starts with both, as Android's `EditText`, any other
+    /// view with neither. UIKit is always in touch mode, so a view takes the focus only with both.
+    private var focusableSet: Bool?
+    private var touchFocusableSet: Bool?
+    var bridgeFocusable: Bool { self.focusableSet ?? (self.textInput != nil) }
+    var bridgeFocusableInTouchMode: Bool { self.touchFocusableSet ?? (self.textInput != nil) }
+    var takesFocus: Bool { self.bridgeFocusable && self.bridgeFocusableInTouchMode }
+
+    /// Android: `setFocusableInTouchMode(true)` makes the view focusable too, `setFocusable(false)` clears both.
+    @MainActor func setBridgeFocusable(_ focusable: Bool, inTouchMode: Bool) {
+        if inTouchMode {
+            self.touchFocusableSet = focusable
+            if focusable { self.focusableSet = true }
+        } else {
+            self.focusableSet = focusable
+            if !focusable { self.touchFocusableSet = false }
+        }
+        if !self.takesFocus, self.textInput?.isFirstResponder == true { _ = self.textInput?.resignFirstResponder() }
+    }
+
+    func textFieldShouldBeginEditing(_ textField: UITextField) -> Bool { self.takesFocus }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        // Android sends the listener the key down, then up. Its answer cannot be waited for: the key is not consumed.
+        if let key = self.keyCallback {
+            for action in [Int64(0), 1] {
+                self.callback?(key, [.integer(66), .object(["$key_event": .object(["action": .integer(action), "code": .integer(66)])])])
+            }
+        }
+        return true
+    }
+    func textViewShouldBeginEditing(_ textView: UITextView) -> Bool { self.takesFocus }
     var bridgeSelected = false
     var textTypefaceStyle: Int64 = 0
     let members = AyuBridgeViewMemberState()
@@ -1363,6 +1420,10 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     private var clipOutlineMask: CAShapeLayer?
     var clickCallback: String?
     var touchCallback: String?
+    /// `View.setOnKeyListener`. UIKit reports one key Android reports too: Enter of a single-line field.
+    var keyCallback: String?
+    /// `ImageView.setAdjustViewBounds`: a dimension the layout leaves to the view follows the picture's aspect ratio.
+    var bridgeAdjustViewBounds = false
     let touchState = AyuBridgeTouchState()
     /// As `callback`, with a completion (see `AyuBridgeUI.TrackedCallback`).
     var trackedCallback: ((String, [AyuBridgeValue], @escaping @Sendable () -> Void) -> Void)?
@@ -1384,7 +1445,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.switchControl = className == "android.widget.Switch" ? UISwitch() : nil
         self.seekBar = className == AyuBridgeSeekBar.className ? AyuBridgeSeekBarView() : nil
         self.textField = className == AyuBridgeBoldCursorField.className ? AyuBridgeBoldCursorField() : AyuBridgeView.isEditTextClass(className) ? AyuBridgePlainField() : nil
-        self.image = ["android.widget.ImageView", "android.widget.ImageButton"].contains(className) ? UIImageView() : nil
+        self.image = ["android.widget.ImageView", "android.widget.ImageButton", AyuBridgeUI.backupImageViewClass].contains(className) ? UIImageView() : nil
         self.scrollingView = AyuBridgeUI.isScrollViewClass(className) ? UIScrollView() : nil
         self.progressBar = className == "android.widget.ProgressBar" && !isIndeterminateProgressBar ? UIProgressView(progressViewStyle: .bar) : nil
         self.indeterminateProgressBar = className == "android.widget.ProgressBar" && isIndeterminateProgressBar ? UIActivityIndicatorView(style: .medium) : nil
@@ -1429,7 +1490,8 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             textField.addTarget(self, action: #selector(self.textFieldChanged(_:)), for: .editingChanged)
             self.addSubview(textField)
         }
-        if let image = self.image { image.contentMode = .scaleAspectFit; self.addSubview(image) }
+        // Telegram's `BackupImageView` fills its bounds with the image, as its `ImageReceiver` draws it.
+        if let image = self.image { image.contentMode = className == AyuBridgeUI.backupImageViewClass ? .scaleAspectFill : .scaleAspectFit; self.addSubview(image) }
         if let scrollingView = self.scrollingView {
             scrollingView.clipsToBounds = true
             scrollingView.delegate = self
@@ -2239,8 +2301,9 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             return CGSize(width: max(width, minimumWidth, textMinimumWidth), height: height)
         }
         if let image = self.image {
-            let size = image.image?.size ?? .zero
-            return CGSize(width: max(size.width, minimumWidth), height: max(size.height, minimumHeight))
+            var fit = image.image?.size ?? .zero
+            if self.bridgeAdjustViewBounds, fit.width > 0, fit.height > 0 { fit = self.adjustedImageSize(fit, available: size) }
+            return CGSize(width: max(fit.width, minimumWidth), height: max(fit.height, minimumHeight))
         }
         if let progressBar = self.progressBar {
             let fit = progressBar.sizeThatFits(size)
@@ -2329,6 +2392,42 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
 
     /// A child's size while its parent is being measured. `MATCH_PARENT` is the content size here, as
     /// Android measures it against a wrapping parent; `layoutSubviews` stretches it to the final size.
+    /// `ImageView.onMeasure` with `adjustViewBounds`: a dimension the LayoutParams fix (a size, or MATCH_PARENT of a
+    /// known space) stays, and a wrapped one follows it by the picture's aspect ratio; with both wrapped the picture
+    /// shrinks into the space. `available` is the content space, 0 or infinite where the parent sets no limit.
+    private func adjustedImageSize(_ natural: CGSize, available: CGSize) -> CGSize {
+        func limit(_ value: CGFloat) -> CGFloat? { value.isFinite && value > 0 ? value : nil }
+        func fixed(_ key: String, _ space: CGFloat, _ padding: CGFloat) -> CGFloat? {
+            let raw = self.parameters[key]?.number ?? -2
+            if raw == -1 { return limit(space) }
+            // A zero size with a weight is the parent's to give: the space it measures with.
+            if raw == 0, (self.parameters["weight"]?.number ?? 0) > 0 { return limit(space) }
+            return raw >= 0 && raw.isFinite ? max(0, CGFloat(raw) - padding) : nil
+        }
+        let aspect = natural.width / natural.height
+        // A scroll view measures along its axis without a limit.
+        var scrolls = false
+        var ancestor = self.superview
+        while let current = ancestor, !scrolls {
+            scrolls = (current as? AyuBridgeView)?.className == "android.widget.ScrollView"
+            ancestor = current.superview
+        }
+        let heightLimit = scrolls ? nil : limit(available.height)
+        switch (fixed("width", available.width, self.padding.left + self.padding.right), fixed("height", available.height, self.padding.top + self.padding.bottom)) {
+        case let (width?, height?):
+            return CGSize(width: width, height: height)
+        case let (width?, nil):
+            return CGSize(width: width, height: min(width / aspect, heightLimit ?? .greatestFiniteMagnitude))
+        case let (nil, height?):
+            return CGSize(width: min(height * aspect, limit(available.width) ?? .greatestFiniteMagnitude), height: height)
+        case (nil, nil):
+            var width = min(natural.width, limit(available.width) ?? .greatestFiniteMagnitude)
+            var height = min(natural.height, heightLimit ?? .greatestFiniteMagnitude)
+            if aspect * height <= width { width = aspect * height } else if width / aspect <= height { height = width / aspect }
+            return CGSize(width: width, height: height)
+        }
+    }
+
     private func bridgeDimension(_ key: String, available: CGFloat, intrinsic: CGFloat) -> CGFloat {
         let raw = self.parameters[key]?.number ?? -2
         if raw == -1 { return available > 0 ? min(available, max(0, intrinsic)) : max(0, intrinsic) }

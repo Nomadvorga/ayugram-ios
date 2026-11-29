@@ -2,6 +2,7 @@ import Foundation
 import Postbox
 import SwiftSignalKit
 internal import TelegramApi
+import SGSimpleSettings
 
 /// State changes a plugin may ask for (`telegram.action.*`). Each one goes through the call the
 /// app itself makes for the same user action, so the app's own rules (ghost mode, what a
@@ -53,24 +54,61 @@ public func ayuPluginDeleteMessages(account: Account, dialogId: Int64, ids: [Int
 
 /// Marks the incoming messages of a dialog up to the stored message `maxId` as read, as
 /// scrolling to that message does.
+///
+/// A plugin's update hook runs before the update it is shown is applied, so a plugin that reads a message
+/// "as it arrives" (Android's `markDialogAsRead` takes any id) names one that is not stored yet. An id above
+/// the newest stored message of the dialog is therefore accepted, and the read is applied once the message
+/// is stored, looked for over the next few seconds and then given up (logged). An id that is not stored and
+/// not newer is refused as before.
 public func ayuPluginReadDialog(account: Account, dialogId: Int64, maxId: Int32) -> Signal<Never, AyuPluginCoreError> {
+    let postbox: Postbox = account.postbox
     let stateManager: AccountStateManager = account.stateManager
-    return account.postbox.transaction { transaction -> AyuPluginCoreError? in
+    return postbox.transaction { transaction -> (AyuPluginCoreError?, PeerId?) in
         guard let peer = ayuPluginCachedPeer(transaction: transaction, dialogId: dialogId) else {
-            return .invalidArguments("dialog_id is not known to the account")
+            return (.invalidArguments("dialog_id is not known to the account"), nil)
         }
         guard let message = transaction.getMessage(MessageId(peerId: peer.id, namespace: Namespaces.Message.Cloud, id: maxId)) else {
-            return .invalidArguments("max_id is not a stored message of the dialog")
+            if let top = transaction.getTopPeerMessageIndex(peerId: peer.id, namespace: Namespaces.Message.Cloud), top.id.id >= maxId {
+                return (.invalidArguments("max_id is not a stored message of the dialog"), nil)
+            }
+            return (nil, peer.id)
         }
         _internal_applyMaxReadIndexInteractively(transaction: transaction, stateManager: stateManager, index: message.index)
-        return nil
+        return (nil, nil)
     }
     |> castError(AyuPluginCoreError.self)
-    |> mapToSignal { error -> Signal<Never, AyuPluginCoreError> in
+    |> mapToSignal { error, awaited -> Signal<Never, AyuPluginCoreError> in
         if let error {
             return .fail(error)
         }
+        if let awaited {
+            let _ = ayuPluginReadDialogWhenStored(postbox: postbox, stateManager: stateManager, peerId: awaited, maxId: maxId, delays: [0.2, 0.5, 1.0, 2.0]).start()
+        }
         return .complete()
+    }
+}
+
+private func ayuPluginReadDialogWhenStored(postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, maxId: Int32, delays: [Double]) -> Signal<Never, NoError> {
+    guard let first = delays.first else {
+        NSLog("AyuPluginBridge: telegram.action.read_dialog gave up on a message that was never stored")
+        return .complete()
+    }
+    return Signal<Void, NoError>.single(Void())
+    |> delay(first, queue: Queue.concurrentDefaultQueue())
+    |> mapToSignal { _ -> Signal<Bool, NoError> in
+        return postbox.transaction { transaction -> Bool in
+            guard let message = transaction.getMessage(MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: maxId)) else {
+                return false
+            }
+            _internal_applyMaxReadIndexInteractively(transaction: transaction, stateManager: stateManager, index: message.index)
+            return true
+        }
+    }
+    |> mapToSignal { applied -> Signal<Never, NoError> in
+        if applied {
+            return .complete()
+        }
+        return ayuPluginReadDialogWhenStored(postbox: postbox, stateManager: stateManager, peerId: peerId, maxId: maxId, delays: Array(delays.dropFirst()))
     }
 }
 
@@ -275,4 +313,98 @@ public func ayuPluginPlaylistMessages(account: Account, messages: [Data]) -> Sig
         }
         return .single(rendered)
     }
+}
+
+/// Android's `MessagesController.markReactionsAsRead(dialogId, 0)` (`messageId` 0): the reactions of the
+/// whole dialog become seen and `messages.readReactions` is queued, which is the reaction half of the
+/// app's "mark all reactions as read" (`AccountViewTracker.updateMarkAllReactionsAndPollVotesSeen`); poll
+/// votes are left alone, as Android has a separate call for them.
+///
+/// Android's `MessagesStorage.markMessageReactionsAsRead(dialogId, 0, messageId)` (`messageId` above 0):
+/// the reactions of that one stored message become seen and the dialog's counter drops by one. Nothing is
+/// sent, as on Android, so the server's count returns with the next refresh of the dialog.
+public func ayuPluginReadReactions(account: Account, dialogId: Int64, messageId: Int32) -> Signal<Never, AyuPluginCoreError> {
+    return account.postbox.transaction { transaction -> AyuPluginCoreError? in
+        guard let peer = ayuPluginCachedPeer(transaction: transaction, dialogId: dialogId) else {
+            return .invalidArguments("dialog_id is not known to the account")
+        }
+        let peerId = peer.id
+        let ids: [MessageId]
+        if messageId > 0 {
+            let id = MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: messageId)
+            guard let message = transaction.getMessage(id), message.tags.contains(.unseenReaction) else {
+                return nil
+            }
+            ids = [id]
+        } else {
+            ids = transaction.getMessageIndicesWithTag(peerId: peerId, threadId: nil, namespace: Namespaces.Message.Cloud, tag: .unseenReaction).map({ $0.id })
+        }
+        for id in ids {
+            transaction.updateMessage(id, update: { currentMessage in
+                let storeForwardInfo = currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init)
+                var attributes = currentMessage.attributes
+                for i in 0 ..< attributes.count {
+                    if let attribute = attributes[i] as? ReactionsMessageAttribute {
+                        attributes[i] = attribute.withAllSeen()
+                        break
+                    }
+                }
+                var tags = currentMessage.tags
+                tags.remove(.unseenReaction)
+                return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
+            })
+        }
+        if let summary = transaction.getMessageTagSummary(peerId: peerId, threadId: nil, tagMask: .unseenReaction, namespace: Namespaces.Message.Cloud, customTag: nil) {
+            if messageId > 0 {
+                transaction.replaceMessageTagSummary(peerId: peerId, threadId: nil, tagMask: .unseenReaction, namespace: Namespaces.Message.Cloud, customTag: nil, count: max(0, summary.count - 1), maxId: summary.range.maxId)
+            } else {
+                var maxId: Int32 = summary.range.maxId
+                if let index = transaction.getTopPeerMessageIndex(peerId: peerId, namespace: Namespaces.Message.Cloud) {
+                    maxId = index.id.id
+                }
+                transaction.replaceMessageTagSummary(peerId: peerId, threadId: nil, tagMask: .unseenReaction, namespace: Namespaces.Message.Cloud, customTag: nil, count: 0, maxId: maxId)
+                addSynchronizeMarkAllUnseenReactionsOperation(transaction: transaction, peerId: peerId, maxId: summary.range.maxId, threadId: nil)
+            }
+        }
+        return nil
+    }
+    |> castError(AyuPluginCoreError.self)
+    |> mapToSignal { error -> Signal<Never, AyuPluginCoreError> in
+        if let error {
+            return .fail(error)
+        }
+        return .complete()
+    }
+}
+
+/// Android's `StoriesController.markStoriesAsReadFromServer(dialogId, maxStoryId)`: what the app does
+/// when the server says the stories of a peer were read up to `maxId` on another device
+/// (`applyUpdateReadStories`). Nothing is sent.
+public func ayuPluginReadStoriesLocally(account: Account, dialogId: Int64, maxId: Int32) -> Signal<Never, AyuPluginCoreError> {
+    let stateManager: AccountStateManager = account.stateManager
+    return account.postbox.transaction { transaction -> PeerId? in
+        guard let peer = ayuPluginCachedPeer(transaction: transaction, dialogId: dialogId) else {
+            return nil
+        }
+        var appliedMaxReadId = maxId
+        if let currentState = transaction.getPeerStoryState(peerId: peer.id)?.entry.get(Stories.PeerState.self) {
+            appliedMaxReadId = max(appliedMaxReadId, currentState.maxReadId)
+        }
+        transaction.setPeerStoryState(peerId: peer.id, state: Stories.PeerState(maxReadId: appliedMaxReadId).postboxRepresentation)
+        return peer.id
+    }
+    |> castError(AyuPluginCoreError.self)
+    |> mapToSignal { peerId -> Signal<Never, AyuPluginCoreError> in
+        guard let peerId else {
+            return .fail(.invalidArguments("dialog_id is not known to the account"))
+        }
+        stateManager.injectStoryUpdates(updates: [.read(peerId: peerId, maxId: maxId)])
+        return .complete()
+    }
+}
+
+/// AyuGram's ghost mode: the master switch of the app's own setting (`AyuGhostSettings`), which is one
+/// setting for every account.
+public func ayuPluginGhostModeActive() -> Bool {
+    return AyuGhostSettings.shared.isGhostModeActive
 }
