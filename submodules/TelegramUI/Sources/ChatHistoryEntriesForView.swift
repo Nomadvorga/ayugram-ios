@@ -178,7 +178,7 @@ func chatHistoryEntriesForView(
     }
     //
     var count = 0
-    let hiddenByChatFilters = ayuFilteredMessageIds(view.entries.map { $0.message })
+    let hiddenByChatFilters = ayuFilteredMessageIds(account: context.account.id.int64, view.entries.map { $0.message })
     loop: for entry in view.entries {
         if hiddenByChatFilters.contains(entry.message.id) { continue loop }
         var message = entry.message.withAppliedEphemeralReplacementMessage()

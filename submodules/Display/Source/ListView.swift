@@ -569,6 +569,8 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         self.scroller.contentSize = CGSize(width: 0.0, height: infiniteScrollSize * 2.0)
         self.scroller.isHidden = true
         self.scroller.delegate = self.wrappedScrollViewDelegate
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuMotionChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        self.ayuConfigureMotion()
         self.scroller.scrollsToTop = false
         self.view.addSubview(self.scroller)
         self.scroller.panGestureRecognizer.cancelsTouchesInView = true
@@ -915,6 +917,84 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         }
     }
     
+    private var ayuStretch: CGFloat = 0
+    private var ayuBlur: CGFloat = 0
+    private var ayuTrail: CGFloat = 0
+    private var ayuMotionView: UIVisualEffectView?
+    private var ayuMotionAnimator: UIViewPropertyAnimator?
+    private var ayuBaseTransform: CATransform3D?
+    private var ayuTrailTime: CFTimeInterval = 0
+
+    @objc private func ayuMotionChanged(_ notification: Notification) {
+        guard let id = notification.object as? String, ["ios_overscroll", "fake_motion_blur", "motion_blur_fx"].contains(id) else { return }
+        self.ayuConfigureMotion()
+    }
+
+    private func ayuConfigureMotion() {
+        self.ayuResetMotion()
+        let defaults = UserDefaults.standard
+        func strength(_ id: String, _ setting: String, _ fallback: Int) -> CGFloat {
+            let key = "ayu.plugin.runtime." + id
+            guard defaults.bool(forKey: key) else { return 0 }
+            return CGFloat(min(100, max(1, defaults.object(forKey: key + "." + setting) as? Int ?? fallback))) / 100
+        }
+        self.ayuStretch = strength("ios_overscroll", "intensity", 45)
+        self.ayuBlur = strength("fake_motion_blur", "strength", 35)
+        self.ayuTrail = strength("motion_blur_fx", "blur_intensity", 40)
+    }
+
+    private func ayuResetMotion() {
+        if let base = self.ayuBaseTransform {
+            self.layer.sublayerTransform = base
+            self.ayuBaseTransform = nil
+        }
+        self.ayuMotionAnimator?.stopAnimation(true)
+        self.ayuMotionAnimator = nil
+        self.ayuMotionView?.removeFromSuperview()
+        self.ayuMotionView = nil
+    }
+
+    private func ayuApplyMotion(_ scroll: UIScrollView, delta: CGFloat) {
+        guard self.ayuStretch + self.ayuBlur + self.ayuTrail > 0, !UIAccessibility.isReduceMotionEnabled, scroll.isDragging || scroll.isDecelerating || self.ayuBaseTransform != nil else { return }
+        let height = max(1, scroll.bounds.height)
+        let y = scroll.contentOffset.y
+        let overflow = min(0, y) + max(0, y - max(0, scroll.contentSize.height - height))
+        let speed = min(1, abs(delta) / 36)
+        let stretch = self.ayuStretch * min(0.14, abs(overflow) / height) + self.ayuTrail * speed * 0.035
+        if stretch > 0 {
+            let base = self.ayuBaseTransform ?? self.layer.sublayerTransform
+            self.ayuBaseTransform = base
+            let shift = overflow == 0 ? 0 : (overflow < 0 ? 1 : -1) * height * stretch / 2
+            self.layer.sublayerTransform = CATransform3DScale(CATransform3DTranslate(base, 0, shift, 0), 1, 1 + stretch, 1)
+        } else if let base = self.ayuBaseTransform {
+            self.layer.sublayerTransform = base
+            self.ayuBaseTransform = nil
+        }
+        if self.ayuBlur > 0 && !UIAccessibility.isReduceTransparencyEnabled {
+            if self.ayuMotionView == nil {
+                let overlay = UIVisualEffectView(effect: nil)
+                overlay.isUserInteractionEnabled = false
+                overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                overlay.frame = self.view.bounds
+                self.view.addSubview(overlay)
+                let animator = UIViewPropertyAnimator(duration: 1, curve: .linear) { overlay.effect = UIBlurEffect(style: .light) }
+                animator.startAnimation()
+                animator.pauseAnimation()
+                self.ayuMotionAnimator = animator
+                self.ayuMotionView = overlay
+            }
+            self.ayuMotionAnimator?.fractionComplete = self.ayuBlur * speed * 0.32
+        }
+        if self.ayuTrail > 0, speed > 0.15, CACurrentMediaTime() - self.ayuTrailTime > 0.06, let ghost = self.view.snapshotView(afterScreenUpdates: false) {
+            self.ayuTrailTime = CACurrentMediaTime()
+            ghost.frame = self.view.bounds.offsetBy(dx: 0, dy: min(20, max(-20, delta)))
+            ghost.alpha = speed * self.ayuTrail * 0.5
+            ghost.isUserInteractionEnabled = false
+            self.view.addSubview(ghost)
+            UIView.animate(withDuration: 0.09, animations: { ghost.alpha = 0 }, completion: { _ in ghost.removeFromSuperview() })
+        }
+    }
+
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         self.lastContentOffsetTimestamp = 0.0
         self.resetHeaderItemsFlashTimer(start: false)
@@ -950,6 +1030,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
     }
     
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { self.ayuResetMotion() }
         self.isDragging = false
         if decelerate {
             self.lastContentOffsetTimestamp = CACurrentMediaTime()
@@ -980,6 +1061,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
     }
     
     public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        self.ayuResetMotion()
         self.lastContentOffsetTimestamp = 0.0
         self.isDeceleratingAfterTracking = false
         self.resetHeaderItemsFlashTimer(start: true)
@@ -1068,6 +1150,7 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         //CATransaction.setDisableActions(true)
         
         let deltaY = scrollView.contentOffset.y - self.lastContentOffset.y
+        self.ayuApplyMotion(scrollView, delta: deltaY)
         
         /*if self.ignoreNextScrollAdjustment {
             self.ignoreNextScrollAdjustment = false

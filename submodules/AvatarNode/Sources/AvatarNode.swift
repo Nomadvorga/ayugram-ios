@@ -121,6 +121,11 @@ public func calculateAvatarColors(context: AccountContext?, explicitColorIndex: 
     }
     
     let colors: [UIColor]
+    if icon == .none, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.monocolorui") {
+        let accent = theme?.list.itemAccentColor ?? UIColor.systemBlue
+        let gradient = UserDefaults.standard.object(forKey: "ayu.plugin.runtime.monocolorui.gradient") as? Bool ?? true
+        return [accent, gradient ? accent.mixedWith(.black, alpha: 0.28) : accent]
+    }
     if icon != .none {
         if case .deletedIcon = icon {
             colors = AvatarNode.grayscaleColors
@@ -1735,4 +1740,3 @@ public final class AvatarNode: ASDisplayNode {
         }
     }
 }
-

@@ -67,12 +67,25 @@ private final class AccountPeerContextItemNode: ASDisplayNode, ContextMenuCustom
         
         super.init()
         
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ndb"), let data = UserDefaults.standard.data(forKey: "ayu.plugin.runtime.ndb.image"), let image = UIImage(data: data) {
+            let background = ASImageNode()
+            background.image = image
+            background.contentMode = .scaleAspectFill
+            background.clipsToBounds = true
+            background.isUserInteractionEnabled = false
+            let opacity = UserDefaults.standard.object(forKey: "ayu.plugin.runtime.ndb.opacity") as? Int ?? 35
+            background.alpha = CGFloat(max(5, min(80, opacity))) / 100
+            self.accountBackdrop = background
+            self.addSubnode(background)
+        }
         self.addSubnode(self.textNode)
         self.addSubnode(self.avatarNode)
         self.addSubnode(self.buttonNode)
         
         self.buttonNode.addTarget(self, action: #selector(self.buttonPressed), forControlEvents: .touchUpInside)
     }
+
+    private var accountBackdrop: ASImageNode?
 
     func updateLayout(constrainedWidth: CGFloat, constrainedHeight: CGFloat) -> (CGSize, (CGSize, ContainedViewLayoutTransition) -> Void) {
         let sideInset: CGFloat = 18.0
@@ -96,6 +109,7 @@ private final class AccountPeerContextItemNode: ASDisplayNode, ContextMenuCustom
         let textSize = self.textNode.updateLayout(CGSize(width: constrainedWidth - sideInset - rightTextInset, height: .greatestFiniteMagnitude))
         
         return (CGSize(width: textSize.width + sideInset + rightTextInset, height: verticalInset * 2.0 + textSize.height), { size, transition in
+            self.accountBackdrop?.frame = CGRect(origin: .zero, size: size)
             let verticalOrigin = floor((size.height - textSize.height) / 2.0)
             let textFrame = CGRect(origin: CGPoint(x: iconSideInset + 40.0, y: verticalOrigin), size: textSize)
             transition.updateFrameAdditive(node: self.textNode, frame: textFrame)

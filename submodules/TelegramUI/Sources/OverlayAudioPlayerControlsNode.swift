@@ -219,9 +219,14 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     var ayuFullCover: UIImage? { return self.ayuHasMusic ? self.ayuCoverNode.image ?? self.albumArtNode.image : nil }
     var ayuHasMusic: Bool { return self.currentTrackKey != nil }
 
+    var ayuVanilla: Bool {
+        if case .custom(_, _, _, true, _, _, _) = self.source { return UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.shareui_vanillamusicplayer") }
+        return false
+    }
+
     private func updateAyuPlayer() {
         guard self.isNodeLoaded else { return }
-        self.ayuAppearance.update(image: self.albumArtNode.image, active: self.ayuHasMusic, dark: self.presentationData.theme.overallDarkAppearance)
+        self.ayuAppearance.update(image: self.albumArtNode.image, active: self.ayuHasMusic && !self.ayuVanilla, dark: self.presentationData.theme.overallDarkAppearance)
         let standard = self.presentationData.theme.list.controlSecondaryColor.withAlphaComponent(0.35)
         self.playPauseButton.circleColor = self.ayuAppearance.accent ?? standard
         self.backwardButton.circleColor = self.ayuAppearance.accent?.withAlphaComponent(0.24) ?? standard
@@ -229,7 +234,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         self.scrubberNode.updateColors(backgroundColor: self.presentationData.theme.list.controlSecondaryColor.withMultipliedAlpha(0.5), foregroundColor: self.ayuAppearance.accent ?? self.presentationData.theme.list.itemPrimaryTextColor)
         if let order = self.currentOrder { self.updateOrderButton(order) }
         if let looping = self.currentLooping { self.updateLoopButton(looping) }
-        let full = self.ayuHasMusic && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.fullscreen_music_player")
+        let full = self.ayuHasMusic && !self.ayuVanilla && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.fullscreen_music_player")
         if full && !self.ayuLoadingCover, let file = self.currentFileReference {
             self.ayuLoadingCover = true
             let size = CGSize(width: 360, height: 360)
@@ -241,7 +246,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
             self.ayuCoverNode.reset()
         }
         self.ayuArtworkChanged?(self.ayuFullCover)
-        let url = self.ayuHasMusic ? self.ayuTools?.currentClip : nil
+        let url = self.ayuHasMusic && !self.ayuVanilla ? self.ayuTools?.currentClip : nil
         self.ayuClipChanged?(url)
     }
 
@@ -254,7 +259,11 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     }
 
     @objc private func qualityChanged(_ event: Notification) {
-        if let id = event.object as? String, ["player_skins", "fullscreen_music_player", "gradient_mini_player", "player_clip", "audiovizualizer_plugin"].contains(id) {
+        if let id = event.object as? String, ["lyrics", "ayu_lyrics_sources", "whyfantiq_lyricsplus_plugin", "femboy_lyricsPP_plugin", "aj_music_plus"].contains(id) {
+            self.lyricsNode.refreshConfiguration()
+            self.requestLayout?(.immediate)
+        }
+        if let id = event.object as? String, ["player_skins", "fullscreen_music_player", "gradient_mini_player", "player_clip", "audiovizualizer_plugin", "shareui_vanillamusicplayer"].contains(id) {
             self.updateAyuPlayer()
             self.requestLayout?(.immediate)
         }
@@ -586,6 +595,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                             let tools = AyuTrackTools(key: "\(strongSelf.account.id).\(resourceId)", russian: strongSelf.presentationData.strings.baseLanguageCode.hasPrefix("ru"))
                             tools.changed = { [weak self] in self?.updateAyuPlayer() }
                             strongSelf.ayuTools = tools
+                            tools.ayuAccount = String(describing: strongSelf.account.id)
                             strongSelf.currentAlbumArtInitialized = false
                         }
                         strongSelf.qualityAsset?.cancelLoading()
@@ -1061,7 +1071,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         if let displayData = self.displayData, case .music = displayData {
             isMusic = true
         }
-        self.lyricsEnabled = SGSimpleSettings.shared.lyricsInPlayer
+        self.lyricsEnabled = SGSimpleSettings.shared.lyricsInPlayer || OverlayAudioPlayerLyricsNode.pluginEnabled
         if !self.lyricsEnabled || !isMusic {
             self.lyricsVisible = false
         }

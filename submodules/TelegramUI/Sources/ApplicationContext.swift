@@ -37,6 +37,7 @@ import AttachmentUI
 import MinimizedContainer
 import BrowserUI
 import NewsFeedSupport
+import AyuPluginBridge
 
 final class UnauthorizedApplicationContext {
     let sharedContext: SharedAccountContextImpl
@@ -113,6 +114,7 @@ final class AuthorizedApplicationContext {
     let notificationController: NotificationContainerController
     
     private let scheduledCallPeerDisposable = MetaDisposable()
+    private var ayuPluginListObserver: NSObjectProtocol?
     private var scheduledOpenExternalUrl: URL?
         
     private let passcodeStatusDisposable = MetaDisposable()
@@ -331,6 +333,9 @@ final class AuthorizedApplicationContext {
 
             if let strongSelf = self, let (messages, _, notify, threadData) = messageList.last, let firstMessage = messages.first {
                 if UIApplication.shared.applicationState == .active {
+                    let account = strongSelf.context.account.peerId
+                    if AyuProfileTools.enabled("mute_account"), AyuProfileTools.value("mute_account", account, account) != nil { return }
+                    if AyuProfileTools.enabled("in_app_notifications"), AyuProfileTools.flag("in_app_notifications", "notify_only_private", false), firstMessage.id.peerId.namespace != Namespaces.Peer.CloudUser { return }
                     let chatLocation: NavigateToChatControllerParams.Location
                     if let _ = threadData, let threadId = firstMessage.threadId {
                         chatLocation = .replyThread(ChatReplyThreadMessage(
@@ -428,6 +433,16 @@ final class AuthorizedApplicationContext {
                             }
                             
                             if inAppNotificationSettings.displayPreviews {
+                                if AyuProfileTools.enabled("notification_center"), firstMessage.id.peerId.namespace != Namespaces.Peer.SecretChat {
+                                    let key = AyuProfileTools.key("notification_center", account, account)
+                                    var history = UserDefaults.standard.stringArray(forKey: key) ?? []
+                                    for message in messages where message.flags.contains(.Incoming) && message.attributes.contains(where: { ($0 as? NotificationInfoMessageAttribute)?.flags.contains(.personal) == true }) {
+                                        let token = "\(message.id.peerId.toInt64())/\(message.id.namespace)/\(message.id.id)"
+                                        history.removeAll { $0 == token }
+                                        history.insert(token, at: 0)
+                                    }
+                                    UserDefaults.standard.set(Array(history.prefix(100)), forKey: key)
+                                }
                                 let presentationData = strongSelf.context.sharedContext.currentPresentationData.with { $0 }
                                 strongSelf.notificationController.enqueue(ChatMessageNotificationItem(context: strongSelf.context, strings: presentationData.strings, dateTimeFormat: presentationData.dateTimeFormat, nameDisplayOrder: presentationData.nameDisplayOrder, messages: messages, threadData: threadData, tapAction: {
                                     if let strongSelf = self {
@@ -857,6 +872,65 @@ final class AuthorizedApplicationContext {
             self.rootController.updateRootControllers(showCallsTab: self.showCallsTab, showContactsTab: self.showContactsTab, /* MARK: AyuGram */ showNewsTab: value)
         })
         
+        self.ayuPluginListObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuProfilePluginList"), object: nil, queue: .main) { [weak self] event in
+            guard let self, let host = event.object as? UIViewController, let mode = event.userInfo?["mode"] as? String,
+                  event.userInfo?["account"] as? Int64 == self.context.account.peerId.toInt64(), AyuProfileTools.enabled(mode) else { return }
+            Task { @MainActor [weak host] in
+                guard let host, host.presentedViewController == nil else { return }
+                let service = AyuPluginService.shared
+                let list = AyuProfileList(mode == "QPS" ? "Быстрое меню" : "Плагины")
+                list.show(host)
+                list.button("Управление") { [weak list] in
+                    list?.navigationController?.dismiss(animated: true) { service.openManager() }
+                }
+                let plugins = service.plugins.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                let prefix = "ayu.plugin.runtime.sorter_plus.folder."
+                func row(_ plugin: AyuInstalledPlugin) -> AyuProfileList.Row {
+                    let detail = [plugin.id, plugin.author, plugin.description, plugin.version].compactMap { $0 }.joined(separator: " · ")
+                    return .init((plugin.isEnabled ? "● " : "○ ") + plugin.name, detail, hold: { [weak list] in
+                        guard let page = list?.navigationController?.topViewController, mode == "sorter_plus" else { return }
+                        let key = prefix + plugin.id
+                        AyuProfileTools.input(page, title: "Папка плагина", hint: "Очистить для сброса", initial: UserDefaults.standard.string(forKey: key) ?? "") { [weak list] text in
+                            UserDefaults.standard.set(String(text.prefix(60)), forKey: key)
+                            list?.navigationController?.dismiss(animated: true)
+                        }
+                    }, action: { [weak list] in
+                        guard let page = list?.navigationController?.topViewController else { return }
+                        let alert = UIAlertController(title: plugin.name, message: detail + "\n" + plugin.status, preferredStyle: .alert)
+                        alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+                        if mode == "QPS", plugin.isEnabled, !plugin.isBusy {
+                            alert.addAction(UIAlertAction(title: "Отключить", style: .destructive) { [weak list] _ in
+                                Task { @MainActor in
+                                    do {
+                                        try await service.disable(plugin.id)
+                                        list?.navigationController?.dismiss(animated: true)
+                                    } catch { AyuProfileTools.message(page, plugin.name, error.localizedDescription, copy: false) }
+                                }
+                            })
+                        }
+                        alert.addAction(UIAlertAction(title: "Скопировать ID", style: .default) { _ in UIPasteboard.general.string = plugin.id })
+                        page.present(alert, animated: true)
+                    })
+                }
+                if mode == "sorter_plus" {
+                    let folders = Dictionary(grouping: plugins) { plugin -> String in
+                        let folder = UserDefaults.standard.string(forKey: prefix + plugin.id) ?? ""
+                        return folder.isEmpty ? "Без папки" : folder
+                    }
+                    list.rows = folders.keys.sorted().map { title in
+                        let rows = (folders[title] ?? []).map(row)
+                        return .init(title, "\(rows.count) · удерживайте плагин для переноса", action: { [weak list] in
+                            let page = AyuProfileList(title)
+                            page.navigationItem.leftBarButtonItem = nil
+                            page.rows = rows
+                            list?.navigationController?.pushViewController(page, animated: true)
+                        })
+                    }
+                } else {
+                    list.rows = plugins.filter { mode != "QPS" || $0.isEnabled || AyuProfileTools.flag("QPS", "show_disabled_plugins", false) }.map(row)
+                }
+            }
+        }
         self.rootController.setForceInCallStatusBar((self.context.sharedContext as! SharedAccountContextImpl).currentCallStatusBarNode)
         if let groupCallController = self.context.sharedContext.currentGroupCallController as? VoiceChatController {
             if let overlayController = groupCallController.currentOverlayController {
@@ -867,6 +941,7 @@ final class AuthorizedApplicationContext {
     }
     
     deinit {
+        if let observer = self.ayuPluginListObserver { NotificationCenter.default.removeObserver(observer) }
         self.context.account.postbox.clearCaches()
         self.showNewsTabDisposable?.dispose()
         self.context.account.shouldKeepOnlinePresence.set(.single(false))

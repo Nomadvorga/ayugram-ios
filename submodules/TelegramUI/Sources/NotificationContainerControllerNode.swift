@@ -230,7 +230,9 @@ final class NotificationContainerControllerNode: ASDisplayNode {
         #else
             timeout = 5.0
         #endif
-        let timeoutTimer = SwiftSignalKit.Timer(timeout: 5.0, repeat: false, completion: { [weak self] in
+        let key = "ayu.plugin.runtime.in_app_notifications"
+        let duration = UserDefaults.standard.bool(forKey: key) ? Double(max(1, min(30, UserDefaults.standard.integer(forKey: key + ".notification_duration")))) : 5.0
+        let timeoutTimer = SwiftSignalKit.Timer(timeout: duration, repeat: false, completion: { [weak self] in
             if let strongSelf = self {
                 if let (_, topItemNode) = strongSelf.topItemAndNode {
                     strongSelf.topItemAndNode = nil

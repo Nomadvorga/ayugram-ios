@@ -56,7 +56,8 @@ extension ChatControllerImpl {
     }
 
     func ayuExtraMessageItems(_ message: Message) -> [ContextMenuItem] {
-        var rows: [ContextMenuItem] = []
+        var rows = self.ayuNativeMessageMenu(message)
+        rows.append(contentsOf: self.ayuMediaMessageActions(message))
         func add(_ id: String, _ label: String, _ icon: String, _ perform: @escaping (ChatControllerImpl) -> Void) {
             if AyuChatOption.enabled(id) { rows.append(self.ayuMenuItem(id, label, icon, action: perform)) }
         }
@@ -157,11 +158,11 @@ extension ChatControllerImpl {
         }
     }
 
-    private func ayuJump(_ id: MessageId) {
+    func ayuJump(_ id: MessageId) {
         self.navigateToMessage(messageLocation: .id(id, NavigateToMessageParams(timestamp: nil, quote: nil)), animated: true, forceInCurrentChat: true)
     }
 
-    private func ayuHistory() -> [Message] {
+    func ayuHistory() -> [Message] {
         var messages: [Message] = []
         self.chatDisplayNode.historyNode.forEachMessageInCurrentHistoryView { message in
             messages.append(message)

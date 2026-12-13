@@ -5,12 +5,17 @@ import TelegramUIPreferences
 import AccountContext
 
 // MARK: AyuGram
-public let maximumSwiftgramNumberOfAccounts = 500
+public var maximumSwiftgramNumberOfAccounts: Int {
+    let defaults = UserDefaults.standard
+    if defaults.bool(forKey: "ayu.plugin.runtime.unlim_accounts") { return 999 }
+    if defaults.bool(forKey: "ayu.plugin.runtime.accounts_limit_16") { return 16 }
+    return 500
+}
 public let maximumSafeNumberOfAccounts = 6
-public let maximumNumberOfAccounts = maximumSwiftgramNumberOfAccounts
-public let maximumPremiumNumberOfAccounts = maximumSwiftgramNumberOfAccounts
+public var maximumNumberOfAccounts: Int { maximumSwiftgramNumberOfAccounts }
+public var maximumPremiumNumberOfAccounts: Int { maximumSwiftgramNumberOfAccounts }
 
-public func activeAccountsAndPeers(context: AccountContext, includePrimary: Bool = false) -> Signal<((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]), NoError> {
+public func activeAccountsAndPeers(context: AccountContext, includePrimary: Bool = false, includeHidden: Bool = false) -> Signal<((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]), NoError> {
     let sharedContext = context.sharedContext
     return context.sharedContext.activeAccountContexts
     |> mapToSignal { primary, activeAccounts, _ -> Signal<((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]), NoError> in
@@ -56,14 +61,28 @@ public func activeAccountsAndPeers(context: AccountContext, includePrimary: Bool
             accounts.append(accountWithPeer(context))
         }
         
-        return combineLatest(accounts)
-        |> map { accounts -> ((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]) in
+        let hiddenIDs = Signal<Set<Int64>, NoError> { subscriber in
+            let refresh = {
+                let key = "ayu.plugin.runtime.account_hider"
+                let text = UserDefaults.standard.bool(forKey: key) ? UserDefaults.standard.string(forKey: key + ".hidden_ids") ?? "" : ""
+                subscriber.putNext(Set(text.split { $0 == "," || $0.isWhitespace }.compactMap { Int64($0) }))
+            }
+            let token = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { event in
+                if event.object as? String == "account_hider" { refresh() }
+            }
+            refresh()
+            return ActionDisposable { NotificationCenter.default.removeObserver(token) }
+        }
+        return combineLatest(combineLatest(accounts), includeHidden ? .single(Set<Int64>()) : hiddenIDs)
+        |> map { accounts, hidden -> ((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]) in
             var primaryRecord: (AccountContext, EnginePeer)?
             if let first = accounts.filter({ $0?.0.account.id == primary?.account.id }).first, let (account, peer, _) = first {
                 primaryRecord = (account, peer)
             }
             let accountRecords: [(AccountContext, EnginePeer, Int32)] = (includePrimary ? accounts : accounts.filter({ $0?.0.account.id != primary?.account.id })).compactMap({ $0 })
-            return (primaryRecord, accountRecords)
+            return (primaryRecord, accountRecords.filter { row in
+                row.0.account.id == primary?.account.id || !hidden.contains(row.0.account.peerId.id._internalGetInt64Value())
+            })
         }
     }
 }

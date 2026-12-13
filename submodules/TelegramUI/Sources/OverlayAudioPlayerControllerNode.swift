@@ -491,7 +491,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.contentNode.addSubnode(self.controlsNode)
         self.controlsNode.ayuArtworkChanged = { [weak self] image in
             guard let self else { return }
-            self.ayuStage.artwork.image = image
+            self.ayuStage.artwork.image = self.controlsNode.ayuVanilla ? nil : image
             self.ayuStage.refresh()
         }
         self.controlsNode.ayuClipChanged = { [weak self] url in
@@ -998,7 +998,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         let listTopInset = layoutTopInset + headerHeight
         let listNodeSize = CGSize(width: layout.size.width, height: layout.size.height - listTopInset - controlsHeight)
         self.ayuStage.frame = CGRect(x: listSideMargins.left, y: listTopInset, width: max(0, layout.size.width - listSideMargins.left - listSideMargins.right), height: max(0, listNodeSize.height))
-        self.ayuStage.artwork.image = self.controlsNode.ayuFullCover
+        self.ayuStage.artwork.image = self.controlsNode.ayuVanilla ? nil : self.controlsNode.ayuFullCover
         self.ayuStage.refresh()
         
         insets.top = max(0.0, listNodeSize.height - floor(62.0 * 3.5))

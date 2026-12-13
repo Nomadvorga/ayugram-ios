@@ -13,6 +13,10 @@ import TelegramCore
 import TelegramPresentationData
 import UIKit
 
+private var ayuMemberToolsEnabled: Bool {
+    ExteraAdminSettings.shared.quickAdminShortcuts || AyuChatOption.enabled("zwyAdminTools")
+}
+
 private typealias AdminPolicy = ExteraAdminShortcutPolicy
 
 private struct ExteraAdminSnapshot {
@@ -24,7 +28,7 @@ private struct ExteraAdminSnapshot {
     let target: AdminPolicy.Target
 
     func actions(accountId: EnginePeer.Id) -> [AdminPolicy.Action] {
-        return AdminPolicy.actions(enabled: ExteraAdminSettings.shared.quickAdminShortcuts, kind: self.kind, actor: self.actor, target: self.target, isSelf: self.author.id == accountId)
+        return AdminPolicy.actions(enabled: ayuMemberToolsEnabled, kind: self.kind, actor: self.actor, target: self.target, isSelf: self.author.id == accountId)
     }
 }
 
@@ -120,7 +124,7 @@ extension ChatControllerImpl {
     /// Append this signal's items to the existing author-avatar/username menu. It includes its own
     /// separator only when server-verified operations exist; disabled/private/unknown paths are empty.
     func exteraAdminShortcutItems(authorId: EnginePeer.Id) -> Signal<[ContextMenuItem], NoError> {
-        guard ExteraAdminSettings.shared.quickAdminShortcuts, let groupId = self.chatLocation.peerId,
+        guard ayuMemberToolsEnabled, let groupId = self.chatLocation.peerId,
             authorId != self.context.account.peerId, authorId.namespace == Namespaces.Peer.CloudUser,
             !self.context.isFrozen, !self.presentationInterfaceState.isNotAccessible else { return .single([]) }
         if case .customChatContents = self.chatLocation { return .single([]) }
@@ -174,7 +178,7 @@ extension ChatControllerImpl {
     }
 
     private func exteraPerformAdminShortcut(_ action: AdminPolicy.Action, groupId: EnginePeer.Id, authorId: EnginePeer.Id, confirmed: Bool = false) {
-        guard ExteraAdminSettings.shared.quickAdminShortcuts, self.chatLocation.peerId == groupId,
+        guard ayuMemberToolsEnabled, self.chatLocation.peerId == groupId,
             !self.context.isFrozen, !self.presentationInterfaceState.isNotAccessible else { return }
         self.navigationActionDisposable.set((exteraAdminSnapshot(context: self.context, groupId: groupId, authorId: authorId)
         |> deliverOnMainQueue).startStrict(next: { [weak self] snapshot in

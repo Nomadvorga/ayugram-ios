@@ -30,6 +30,7 @@ enum AyuChatOption {
 }
 
 final class AyuChatExtras {
+    let media = AyuChatMedia()
     var secretShelf: [String: [ChatTextInputState]] = [:]
     let shelfLoad = MetaDisposable()
     let historyLoad = MetaDisposable()
@@ -44,8 +45,11 @@ final class AyuChatExtras {
     var filterSignature = ""
     var layoutSignature = ""
     var generation = UUID()
+    let native = AyuNativeChatState()
 
     func stop() {
+        self.media.stop()
+        self.native.stop()
         self.generation = UUID()
         self.bar?.removeFromSuperview()
         self.bar = nil
@@ -58,10 +62,11 @@ final class AyuChatExtras {
     }
 }
 
-func ayuFilteredMessageIds(_ messages: @autoclosure () -> [Message]) -> Set<MessageId> {
+func ayuFilteredMessageIds(account: Int64, _ messages: @autoclosure () -> [Message]) -> Set<MessageId> {
     let filter = AyuChatOption.enabled("KWFilter")
     let collapse = AyuChatOption.enabled("spam_collapse")
-    guard filter || collapse else { return [] }
+    let native = AyuHistoryRules(account: account)
+    guard filter || collapse || native.active else { return [] }
     let terms = filter ? Array(AyuChatOption.lines("KWFilter.keywords_list").prefix(100)) : []
     let options: String.CompareOptions = AyuChatOption.flag("KWFilter.case_insensitive", true) ? [.caseInsensitive] : []
     let own = AyuChatOption.enabled("KWFilter.filter_own_messages")
@@ -70,6 +75,7 @@ func ayuFilteredMessageIds(_ messages: @autoclosure () -> [Message]) -> Set<Mess
     var run: [MessageId] = []
     var previous = ""
     for message in messages() {
+        if native.active && native.hides(message) { hidden.insert(message.id) }
         let incoming = message.flags.contains(.Incoming)
         let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !terms.isEmpty, incoming || own, terms.contains(where: { text.range(of: $0, options: options) != nil }) {
@@ -105,9 +111,11 @@ extension ChatControllerImpl {
 
     func refreshAyuExtras(_ id: String?) {
         let extras = self.ayuChatTools.extras
-        let layout = ["topic_reopen_menu", "centered_header", "tbg"].map { AyuChatOption.enabled($0) ? "1" : "0" }.joined()
+        if let id, extras.media.plugin == id { extras.media.stop() }
+        self.refreshNativeChat()
+        let layout = ["topic_reopen_menu", "centered_header", "tbg", "centered_header_fork", "ios_adaptive_header"].map { AyuChatOption.enabled($0) ? "1" : "0" }.joined()
         if layout != extras.layoutSignature {
-            let changed = !extras.layoutSignature.isEmpty || layout != "000"
+            let changed = !extras.layoutSignature.isEmpty || layout.contains("1")
             extras.layoutSignature = layout
             if changed {
                 self.updateChatPresentationInterfaceState(transition: .immediate, interactive: false, force: true, { $0 })
@@ -172,7 +180,7 @@ extension ChatControllerImpl {
 
     func ayuExtraHeaderItems() -> [ContextMenuItem] {
         var result: [ContextMenuItem] = []
-        for (id, title, icon, action) in self.ayuHistoryActions() + self.ayuComposerActions() where AyuChatOption.enabled(id) {
+        for (id, title, icon, action) in self.ayuHistoryActions() + self.ayuComposerActions() + self.ayuNativeActions() + self.ayuMediaActions() where AyuChatOption.enabled(id) {
             result.append(self.ayuMenuItem(id, title, icon, action: action))
         }
         return result

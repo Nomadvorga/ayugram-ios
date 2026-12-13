@@ -277,7 +277,8 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
         let transition = ComponentTransition(transition)
         
         if let contentData = self.contentData {
-            let displayBackground: Bool = true
+            let adaptive = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ios_adaptive_header")
+            let compact = adaptive && availableSize.width < 220
             
             let titleSize = self.title.update(
                 transition: transition,
@@ -288,10 +289,10 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
                     strings: contentData.strings,
                     dateTimeFormat: contentData.dateTimeFormat,
                     nameDisplayOrder: contentData.nameDisplayOrder,
-                    displayBackground: displayBackground,
+                    displayBackground: !compact,
                     content: contentData.content,
-                    labelsWithoutGlass: contentData.labelsWithoutGlass,
-                    centerText: UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.centered_header"),
+                    labelsWithoutGlass: compact || contentData.labelsWithoutGlass,
+                    centerText: UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.centered_header") || UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.centered_header_fork") || (adaptive && !compact),
                     leadingIcon: contentData.leadingIcon,
                     activities: self.activities,
                     networkState: self.networkState,

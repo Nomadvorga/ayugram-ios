@@ -1793,7 +1793,12 @@ public final class ChatMessageInteractiveFileNode: ASDisplayNode {
                 
                 let effectiveDuration = playerDuration > 0 ? playerDuration : Double(audioDuration ?? 0)
                 
-                let durationString = stringForDuration(Int32(effectiveDuration), position: playerPosition.flatMap { Int32($0) })
+                let durationString: String
+                if isVoice, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.second_voice"), let playerPosition {
+                    durationString = stringForDuration(Int32(max(0, min(playerPosition, effectiveDuration)))) + " / " + stringForDuration(Int32(effectiveDuration))
+                } else {
+                    durationString = stringForDuration(Int32(effectiveDuration), position: playerPosition.flatMap { Int32($0) })
+                }
                 let durationFont = Font.regular(floor(presentationData.fontSize.baseDisplaySize * 11.0 / 17.0))
                 downloadingStrings = (durationString, durationString, durationFont)
                 

@@ -551,7 +551,19 @@ final class PeerInfoScreenData {
         self.threadNotificationSettings = threadNotificationSettings
         self.globalNotificationSettings = globalNotificationSettings
         self._isContact = isContact
-        self.availablePanes = availablePanes
+        var panes = availablePanes
+        if AyuProfileTools.enabled("litegram") {
+            panes.removeAll { $0 == .gifts || $0 == .similarBots || $0 == .similarChannels }
+            if panes.isEmpty { panes = availablePanes }
+        }
+        if AyuProfileTools.enabled("tab_order") {
+            let order = AyuProfileTools.text("tab_order", "order").lowercased().split { $0.isWhitespace || $0 == "," }
+            func rank(_ pane: PeerInfoPaneKey) -> Int {
+                order.firstIndex(of: Substring(String(describing: pane).lowercased())) ?? order.count
+            }
+            panes.sort { rank($0) < rank($1) }
+        }
+        self.availablePanes = panes
         self.groupsInCommon = groupsInCommon
         self.linkedDiscussionPeer = linkedDiscussionPeer
         self.linkedMonoforumPeer = linkedMonoforumPeer

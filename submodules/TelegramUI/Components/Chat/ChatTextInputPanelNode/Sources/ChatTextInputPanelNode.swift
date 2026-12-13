@@ -409,6 +409,12 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     private var initializedPlaceholder = false
     
     private var keepSendButtonEnabled = false
+    private var ayuAlwaysSend: Bool {
+        let defaults = UserDefaults.standard
+        let key = "ayu.plugin.runtime.asb"
+        guard defaults.bool(forKey: key) else { return false }
+        return (defaults.object(forKey: key + ".mode_always_send") as? Bool ?? true) || (defaults.bool(forKey: key + ".mode_no_audio") && defaults.bool(forKey: key + ".mode_no_video"))
+    }
     private var extendedSearchLayout = false
     
     public var isMediaDeleted: Bool = false
@@ -1042,6 +1048,11 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
                         isVideo = false
                     case .video:
                         isVideo = true
+                }
+                let defaults = UserDefaults.standard
+                if defaults.bool(forKey: "ayu.plugin.runtime.asb"), defaults.bool(forKey: "ayu.plugin.runtime.asb.mode_no_" + (isVideo ? "video" : "audio")) {
+                    if !strongSelf.ayuAlwaysSend { interfaceInteraction.switchMediaRecordingMode() }
+                    return
                 }
                 interfaceInteraction.beginMediaRecording(isVideo)
             }
@@ -2453,7 +2464,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
                 
                 updatedPlaceholder = placeholder
                 
-                self.sendActionButtons.sendButtonLongPressEnabled = !isScheduledMessages
+                self.sendActionButtons.sendButtonLongPressEnabled = !isScheduledMessages && !(UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.asb") && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.asb.mode_mod1"))
             }
             
             if let customPlaceholder = self.customPlaceholder {
@@ -2927,7 +2938,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         if additionalSideInsets.right > 0.0 {
             textFieldInsets.right += additionalSideInsets.right / 3.0
         }
-        if SGSimpleSettings.shared.hideRecordingButton || inputHasText || self.extendedSearchLayout || hasMediaDraft || hasForward || hasSlowmodeButton || isEditingMedia { // MARK: AyuGram
+        if self.ayuAlwaysSend || SGSimpleSettings.shared.hideRecordingButton || inputHasText || self.extendedSearchLayout || hasMediaDraft || hasForward || hasSlowmodeButton || isEditingMedia { // MARK: AyuGram
         } else {
             if let customRightAction = self.customRightAction, case .empty = customRightAction {
                 textFieldInsets.right = 8.0
@@ -4999,7 +5010,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         let blurTransitionOut: ComponentTransition = transition.isAnimated ? .easeInOut(duration: 0.18) : .immediate
         let sendButtonBlurOut: CGFloat = 4.0
         
-        var hideMicButton = SGSimpleSettings.shared.hideRecordingButton // MARK: AyuGram
+        var hideMicButton = self.ayuAlwaysSend || SGSimpleSettings.shared.hideRecordingButton // MARK: AyuGram
         var hideMicButtonBackground = SGSimpleSettings.shared.hideRecordingButton // MARK: AyuGram
         
         if self.customRightAction != nil {
@@ -5007,7 +5018,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         }
         
         var mediaInputIsActive = false
-        var keepSendButtonEnabled = self.keepSendButtonEnabled
+        var keepSendButtonEnabled = self.keepSendButtonEnabled || self.ayuAlwaysSend
         var hasForward = false
         if let presentationInterfaceState = self.presentationInterfaceState {
             if case .media = presentationInterfaceState.inputMode {
@@ -6265,6 +6276,10 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             self.viewOnce = false
         } else {
             self.sendMessage()
+            if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.send_sound_on_message") {
+                let sounds: [SystemSoundID] = [1004, 1104, 1057]
+                AudioServicesPlaySystemSound(sounds[min(2, max(0, UserDefaults.standard.integer(forKey: "ayu.plugin.runtime.send_sound_on_message.tone")))])
+            }
         }
     }
     

@@ -280,6 +280,11 @@ final class CameraRoundVideoFilter {
             }
         }
         
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ayu_round_effects") {
+            let filters = ["CIPhotoEffectMono", "CIPhotoEffectChrome", "CIPhotoEffectNoir", "CIPhotoEffectInstant"]
+            let index = UserDefaults.standard.integer(forKey: "ayu.plugin.runtime.ayu_round_effects.filter")
+            effectiveSourceImage = effectiveSourceImage.applyingFilter(filters[min(3, max(0, index))])
+        }
         let extendedImage = effectiveSourceImage.clampedToExtent()
         
         blurFilter.setValue(extendedImage, forKey: kCIInputImageKey)

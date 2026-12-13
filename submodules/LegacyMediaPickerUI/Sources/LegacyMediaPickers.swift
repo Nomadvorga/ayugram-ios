@@ -891,7 +891,8 @@ public func legacyAssetPickerEnqueueMessages(
                             // MARK: AyuGram
                             // TODO(swiftgram): Nice thumbnail
                             var asTelescope = false
-                            if let strongAdjustments = adjustments, strongAdjustments.sendAsTelescope {
+                            let ayuRound = AyuProfileTools.enabled("rounder") && !asFile && !asAnimation && adjustments?.sendAsGif != true && finalDuration > 0 && finalDuration <= 60 && item.price == nil
+                            if let strongAdjustments = adjustments, strongAdjustments.sendAsTelescope || ayuRound {
                                 asTelescope = true
                                 // Final size
                                 let size = CGSize(width: finalDimensions.width, height: finalDimensions.height)
@@ -948,7 +949,7 @@ public func legacyAssetPickerEnqueueMessages(
                                 
                                 // Dynamically calculate size with different presets and use the best one
                                 for presetTest in [TGMediaVideoConversionPresetVideoMessageHD, TGMediaVideoConversionPresetVideoMessage, TGMediaVideoConversionPresetCompressedLow] {
-                                    adjustments = TGVideoEditAdjustments(originalSize: originalSize, cropRect: cropRect, cropOrientation: strongAdjustments.cropOrientation, cropRotation: strongAdjustments.cropRotation, cropLockedAspectRatio: 1.0, cropMirrored: strongAdjustments.cropMirrored, trimStartValue: strongAdjustments.trimStartValue, trimEndValue: trimEndValueLimited, toolValues: strongAdjustments.toolValues, paintingData: strongAdjustments.paintingData, sendAsGif: false, sendAsTelescope: strongAdjustments.sendAsTelescope, preset: presetTest)
+                                    adjustments = TGVideoEditAdjustments(originalSize: originalSize, cropRect: cropRect, cropOrientation: strongAdjustments.cropOrientation, cropRotation: strongAdjustments.cropRotation, cropLockedAspectRatio: 1.0, cropMirrored: strongAdjustments.cropMirrored, trimStartValue: strongAdjustments.trimStartValue, trimEndValue: trimEndValueLimited, toolValues: strongAdjustments.toolValues, paintingData: strongAdjustments.paintingData, sendAsGif: false, sendAsTelescope: true, preset: presetTest)
 
                                     finalDimensions = TGMediaVideoConverter.dimensions(for: finalDimensions, adjustments: adjustments, preset: presetTest)
                                     
@@ -1001,7 +1002,8 @@ public func legacyAssetPickerEnqueueMessages(
                             
                             var fileAttributes: [TelegramMediaFileAttribute] = []
                             fileAttributes.append(.FileName(fileName: fileName))
-                            if asAnimation {
+                            let loopWithAudio = AyuProfileTools.enabled("GWS") && !asFile && !asTelescope && !asAnimation && adjustments?.sendAsGif != true && finalDuration > 0 && finalDuration <= 60 && item.price == nil
+                            if asAnimation || loopWithAudio {
                                 fileAttributes.append(.Animated)
                             }
                             if !asFile {

@@ -530,6 +530,11 @@ private final class QrCodeScanScreenNode: ViewControllerTracingNode, ASScrollVie
         self.addSubnode(self.frameNode)
         if case .peer = subject {
             self.addSubnode(self.galleryButtonNode)
+        } else if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.qr_gallery") {
+            switch subject {
+            case .cryptoAddress, .customValidated, .custom: self.addSubnode(self.galleryButtonNode)
+            default: break
+            }
         }
         self.addSubnode(self.torchButtonNode)
         self.galleryButtonNode.buttonAccessibilityLabel = presentationData.strings.Media_ChooseFromGallery
@@ -896,7 +901,7 @@ private final class QrCodeScanScreenNode: ViewControllerTracingNode, ASScrollVie
         torchFrame.origin.y = updatedTorchY
         
         var galleryFrame = torchFrame
-        if case .peer = self.subject {
+        if self.galleryButtonNode.supernode != nil {
             galleryFrame.origin.x -= buttonSize.width
             torchFrame.origin.x += buttonSize.width
         }
@@ -949,6 +954,7 @@ private final class QrCodeScanScreenNode: ViewControllerTracingNode, ASScrollVie
     }
     
     @objc private func galleryPressed() {
+        if case .peer = self.subject {} else if !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.qr_gallery") { return }
         let context = self.context
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
         
@@ -1038,7 +1044,7 @@ private final class QrCodeScanScreenNode: ViewControllerTracingNode, ASScrollVie
     
     fileprivate func resolveCode(code: String, completion: @escaping (Bool) -> Void) {
         switch self.subject {
-        case .cryptoAddress, .customValidated:
+        case .cryptoAddress, .customValidated, .custom:
             completion(self.controller?.completeWithCode(code) == true)
             return
         default:

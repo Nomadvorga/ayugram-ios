@@ -42,6 +42,19 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
     for section in SettingsSection.allCases {
         items[section] = []
     }
+    var order = SettingsSection.allCases
+    let defaults = UserDefaults.standard
+    let key = "ayu.plugin.runtime.material_settings_list"
+    if defaults.bool(forKey: key) {
+        func option(_ name: String, _ fallback: Bool = false) -> Bool {
+            return defaults.object(forKey: key + "." + name) as? Bool ?? fallback
+        }
+        if option("reorder_settings_list", true) {
+            order = [.edit, .phone, .myProfile, .accounts, .advanced, .apps, .shortcuts, .proxy, .swiftgram, .swiftgramPro, .wallet, .payment, .extra, .support]
+        }
+        if option("debloat_wallet") { order.removeAll { $0 == .wallet } }
+        if option("debloat_help_section") { order.removeAll { $0 == .support } }
+    }
     
     let setPhotoTitle: String
     if let peer = data.peer, !peer.profileImageRepresentations.isEmpty {
@@ -305,10 +318,12 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         }))
     }
     if let starsState = data.starsState {
-        if !isPremiumDisabled || abs(starsState.balance.value) > 0 {
+        let preview = AyuProfileTools.enabled("feel_rich")
+        if preview || !isPremiumDisabled || abs(starsState.balance.value) > 0 {
             let balanceText: NSAttributedString
-            if abs(starsState.balance.value) > 0 {
-                let formattedLabel = formatStarsAmountText(starsState.balance, dateTimeFormat: presentationData.dateTimeFormat)
+            if preview || abs(starsState.balance.value) > 0 {
+                let amount = preview ? StarsAmount(value: Int64(AyuProfileTools.integer("feel_rich", "balance", 100000)), nanos: 0) : starsState.balance
+                let formattedLabel = formatStarsAmountText(amount, dateTimeFormat: presentationData.dateTimeFormat)
                 let smallLabelFont = Font.regular(floor(presentationData.listsFontSize.itemListBaseFontSize / 17.0 * 13.0))
                 let labelFont = Font.regular(presentationData.listsFontSize.itemListBaseFontSize)
                 let labelColor = presentationData.theme.list.itemSecondaryTextColor
@@ -316,7 +331,7 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
             } else {
                 balanceText = NSAttributedString()
             }
-            items[.payment]!.append(PeerInfoScreenDisclosureItem(id: 102, label: .attributedText(balanceText), text: presentationData.strings.Settings_Stars, icon: PresentationResourcesSettings.stars, action: {
+            items[.payment]!.append(PeerInfoScreenDisclosureItem(id: 102, label: .attributedText(balanceText), text: presentationData.strings.Settings_Stars + (preview ? " · Demo" : ""), icon: PresentationResourcesSettings.stars, action: {
                 interaction.openSettings(.stars)
             }))
         }
@@ -375,7 +390,14 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
     }))
     
     var result: [(AnyHashable, [PeerInfoScreenItem])] = []
-    for section in SettingsSection.allCases {
+    if defaults.bool(forKey: key) {
+        let flags = [100: "debloat_tg_prem", 102: "debloat_tg_stars", 103: "debloat_my_ton", 104: "debloat_tg_business", 105: "debloat_send_gift"]
+        items[.payment]?.removeAll { item in
+            guard let id = item.id.base as? Int, let flag = flags[id] else { return false }
+            return defaults.bool(forKey: key + "." + flag)
+        }
+    }
+    for section in order {
         if let sectionItems = items[section], !sectionItems.isEmpty {
             result.append((section, sectionItems))
         }

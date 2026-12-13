@@ -379,8 +379,24 @@ private final class GiftSetupScreenComponent: Component {
                 } else {
                     self.proceedWithPremiumGift()
                 }
-            case .starGift:
-                self.proceedWithStarGift()
+            case let .starGift(gift, _):
+                guard AyuProfileTools.enabled("gift_scheduler"), !gift.flags.contains(.isAuction), !self.includeUpgrade,
+                      let host = environment.controller(), let peer = self.peerMap[component.peerId] else { self.proceedWithStarGift(); return }
+                let menu = UIAlertController(title: peer.compactDisplayTitle, message: "\(gift.price) ⭐", preferredStyle: .alert)
+                menu.addAction(UIAlertAction(title: "Сейчас", style: .default) { [weak self] _ in self?.proceedWithStarGift() })
+                menu.addAction(UIAlertAction(title: "Запланировать без подписи", style: .default) { [weak self, weak host] _ in
+                    guard let self, let host else { return }
+                    let key = AyuProfileTools.key("gift_scheduler", component.context.account.peerId, component.context.account.peerId)
+                    let title = "Через сколько минут отправить \(peer.compactDisplayTitle) подарок за \(gift.price) ⭐? Подтвердите оплату в списке чатов. Заменит предыдущую задачу."
+                    AyuProfileTools.input(host, title: title, hint: "1…525600", initial: "60") { [weak host] value in
+                        guard let minutes = Int(value), (1...525600).contains(minutes) else { return }
+                        let job: [String: Any] = ["due": Int(Date().timeIntervalSince1970) + minutes * 60, "peer": peer.id.toInt64(), "gift": gift.id, "price": gift.price, "name": peer.compactDisplayTitle, "hide": self.hideName, "token": UUID().uuidString]
+                        UserDefaults.standard.set(job, forKey: key)
+                        host?.dismiss()
+                    }
+                })
+                menu.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+                host.present(menu, animated: true)
             }
         }
         

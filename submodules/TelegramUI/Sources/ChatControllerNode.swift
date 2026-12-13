@@ -1122,6 +1122,10 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     
     override func didLoad() {
         super.didLoad()
+        let pencil = AyuPencilGesture(target: self, action: #selector(self.ayuPencilSelection(_:)))
+        pencil.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        pencil.minimumPressDuration = 0.18
+        self.historyNode.addContentGestureRecognizer(pencil)
 
         // Keep particles above the wallpaper and below messages and the composer.
         self.ayuSnowView.frame = self.backgroundNode.view.bounds
@@ -5283,6 +5287,19 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
     }
 
+    private var ayuPencilVisited = Set<MessageId>()
+    private var ayuPencilSelecting = true
+
+    @objc private func ayuPencilSelection(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state == .began { self.ayuPencilVisited.removeAll() }
+        guard gesture.state == .began || gesture.state == .changed, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.spen_support") else { return }
+        self.historyNode.forEachVisibleItemNode { node in
+            guard let node = node as? ChatMessageItemView, node.view.bounds.contains(gesture.location(in: node.view)), let message = node.item?.message, message.adAttribute == nil, self.ayuPencilVisited.insert(message.id).inserted else { return }
+            if self.ayuPencilVisited.count == 1 { self.ayuPencilSelecting = self.selectedMessages?.contains(message.id) != true }
+            self.controllerInteraction.toggleMessagesSelection([message.id], self.ayuPencilSelecting)
+        }
+    }
+
     private func handleAyuLocalCommand(_ text: String) -> Bool {
         let scanner = "ayu.plugin.runtime.plugins_command_scanner"
         let defaults = UserDefaults.standard
@@ -5293,6 +5310,8 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                 return (ChatTextInputState(inputText: string, selectionRange: string.length..<string.length), mode)
             }
         }
+        if let parent = self.controller, AyuCommandTools.handle(text, parent: parent, peer: self.chatPresentationInterfaceState.renderedPeer?.chatMainPeer.flatMap(EnginePeer.init), insert: insert) { return true }
+        if text.hasPrefix(".p"), AyuPluginService.shared.handleManagerCommand(text, insert: insert) { return true }
         if text.hasPrefix(".t size "), defaults.bool(forKey: "ayu.plugin.runtime.tabCustom") {
             let argument = text.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)
             if let value = argument.lowercased() == "default" ? 44 : Int(argument), (1...88).contains(value) {

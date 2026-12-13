@@ -25,6 +25,7 @@ func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: 
         }
     }
     if peer.id != account, !peer.id.isAnonymousSavedMessages {
+        add("QPSwipe", "Удалить мои сообщения…")
         add("local_contact_override", Tools.value("local_contact_override", account, peer.id).map { "Локальное имя · " + $0 } ?? "Задать локальное имя")
         add("x_pins", Tools.value("x_pins", account, peer.id) == nil ? "Закрепить локально" : "Открепить локально")
         add("hidethechat", Tools.value("hidethechat", account, peer.id) == nil ? "Скрыть из списка чатов" : "Вернуть в список чатов")
@@ -36,6 +37,7 @@ func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: 
             add("profile_photo_remover", "Выбрать фотографии для удаления")
             add("status_adder", "Статус в имени")
         } else if user.id != account {
+            if data.isContact { add("custom_emoji_nick", "Эмодзи рядом с именем") }
             if data.isContact, let address = user.addressName, !address.isEmpty {
                 add("contact_self_name", Tools.value("contact_self_name", account, peer.id).map { "Публичное имя · " + $0 } ?? "Узнать публичное имя")
             }
@@ -63,6 +65,10 @@ func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: 
             }
         }
     case .channel, .legacyGroup:
+        if case let .channel(channel) = peer, case .broadcast = channel.info, channel.participationStatus == .member, !channel.flags.contains(.isCreator), channel.adminRights == nil {
+            add("bot_sponsor_manager", "Спонсорский канал · отключить звук и архивировать")
+            add("temp_sub", Tools.value("temp_sub", account, peer.id) == nil ? "Запланировать выход из канала" : "Отменить выход из канала")
+        }
         add("channel_inspector", "Сведения о чате и участниках")
         add("channelstats", "Статистика публикаций")
         add("participants_channels", "Личные каналы участников")
@@ -91,6 +97,48 @@ extension PeerInfoScreenNode {
         let account = self.context.account.peerId
         let current = Tools.value(id, account, peer.id)
         switch id {
+        case "QPSwipe":
+            let list = AyuProfileList("Поиск своих сообщений…")
+            list.show(host)
+            let context = self.context
+            let query = context.engine.messages.searchMessages(location: .peer(peerId: peer.id, fromId: account, tags: nil, reactions: nil, threadId: nil, minDate: nil, maxDate: nil), query: "", state: nil, limit: 100)
+            list.request.set((query |> deliverOnMainQueue).start(next: { [weak list] result, _ in
+                guard let list else { return }
+                let mine = result.messages.filter { $0.author?.id == account && $0.id.peerId == peer.id && !$0.flags.contains(.Incoming) && $0.id.namespace == Namespaces.Message.Cloud }
+                list.rows = mine.map { .init($0.text.isEmpty ? "#\($0.id.id)" : String($0.text.prefix(120)), ayuProfileDate($0.timestamp)) }
+                list.title = "Мои сообщения · \(mine.count)"
+                guard !mine.isEmpty else { return }
+                list.button("Удалить") { [weak list] in
+                    let alert = UIAlertController(title: "Удалить показанную партию у всех?", message: "\(peer.compactDisplayTitle) · \(mine.count)", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+                    alert.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak list] _ in
+                        guard Tools.enabled(id) else { return }
+                        let _ = context.engine.messages.deleteMessagesInteractively(messageIds: mine.map { $0.id }, type: .forEveryone).startStandalone()
+                        list?.navigationController?.dismiss(animated: true)
+                    })
+                    list?.present(alert, animated: true)
+                }
+            }))
+        case "bot_sponsor_manager":
+            let alert = UIAlertController(title: peer.compactDisplayTitle, message: "Отключить уведомления и переместить канал в архив?", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+            alert.addAction(UIAlertAction(title: "В архив", style: .default) { [weak self] _ in
+                guard let self, Tools.enabled(id) else { return }
+                let _ = self.context.engine.peers.updateMultiplePeerMuteSettings(peerIds: [peer.id], muted: true).startStandalone()
+                let _ = self.context.engine.peers.updatePeersGroupIdInteractively(peerIds: [peer.id], groupId: .archive).startStandalone()
+            })
+            host.present(alert, animated: true)
+        case "temp_sub":
+            if current != nil { Tools.save(nil, id, account, peer.id); return }
+            Tools.input(host, title: "Выйти из канала при открытии списка чатов через указанное число минут", hint: "1…525600", initial: "60") { value in
+                guard let minutes = Int(value), (1...525600).contains(minutes) else { return }
+                Tools.save(String(Int(Date().timeIntervalSince1970) + minutes * 60), id, account, peer.id)
+            }
+        case "custom_emoji_nick":
+            Tools.input(host, title: "Эмодзи контакта на этом устройстве", hint: "ID эмодзи или пусто для сброса", initial: current ?? "") { value in
+                guard value.isEmpty || (Int64(value) ?? 0) > 0 else { return }
+                Tools.save(value, id, account, peer.id)
+            }
         case "x_pins", "hidethechat":
             Tools.save(current == nil ? String(Int(Date().timeIntervalSince1970 * 1000)) : nil, id, account, peer.id)
         case "local_contact_override":

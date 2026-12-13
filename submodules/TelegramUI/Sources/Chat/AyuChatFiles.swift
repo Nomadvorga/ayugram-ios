@@ -10,6 +10,19 @@ import ChatInterfaceState
 import Display
 
 extension ChatControllerImpl {
+    func ayuCanRepostFile(_ plugin: String) -> Bool {
+        guard self.ayuCanSendFile else { return false }
+        let peer = self.presentationInterfaceState.renderedPeer?.peer
+        if plugin == "unlinked_stickers" {
+            if let channel = peer as? TelegramChannel, channel.hasBannedPermission(.banSendStickers) != nil { return false }
+            if let group = peer as? TelegramGroup, group.hasBannedPermission(.banSendStickers) { return false }
+        } else if plugin == "gifs_unlocker" {
+            if let channel = peer as? TelegramChannel, channel.hasBannedPermission(.banSendGifs) != nil { return false }
+            if let group = peer as? TelegramGroup, group.hasBannedPermission(.banSendGifs) { return false }
+        }
+        return true
+    }
+
     private var ayuCanSendFile: Bool {
         let state = self.presentationInterfaceState
         guard !self.context.isFrozen, canSendMessagesToChat(state), !state.isNotAccessible, !state.isPremiumRequiredForMessaging,
@@ -26,7 +39,7 @@ extension ChatControllerImpl {
         let send = { [weak self] in
             guard let self, self.ayuScope == scope, AyuChatOption.enabled(plugin) else { return }
             self.presentPaidMessageAlertIfNeeded(completion: { [weak self] postpone in
-                guard let self, self.ayuScope == scope, self.ayuCanSendFile, AyuChatOption.enabled(plugin) else { return }
+                guard let self, self.ayuScope == scope, self.ayuCanRepostFile(plugin), AyuChatOption.enabled(plugin) else { return }
                 let id = Int64.random(in: Int64.min ... Int64.max)
                 let resource = LocalFileMediaResource(fileId: id)
                 self.context.account.postbox.mediaBox.storeResourceData(resource.id, data: data)

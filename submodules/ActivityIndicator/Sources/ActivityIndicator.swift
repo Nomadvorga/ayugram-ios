@@ -55,6 +55,62 @@ public enum ActivityIndicatorSpeed {
 }
 
 public final class ActivityIndicator: ASDisplayNode {
+    private var materialArc: CAShapeLayer?
+
+    @objc private func materialChanged(_ event: Notification) {
+        if event.object as? String == "md3_loader" { self.updateMaterialArc() }
+    }
+
+    private func updateMaterialArc() {
+        guard let indicator = self.indicatorView else { return }
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "ayu.plugin.runtime.md3_loader"), self.isAnimating else {
+            guard let arc = self.materialArc else { return }
+            arc.removeFromSuperlayer()
+            self.materialArc = nil
+            self.indicatorNode.isHidden = false
+            if self.isAnimating { indicator.startAnimating() }
+            return
+        }
+        let size = self.indicatorNode.bounds.size
+        let radius = min(size.width, size.height) * 0.39
+        guard radius > 0 else { return }
+        indicator.stopAnimating()
+        self.indicatorNode.isHidden = true
+        let arc = self.materialArc ?? CAShapeLayer()
+        arc.bounds = CGRect(origin: .zero, size: size)
+        arc.position = CGPoint(x: self.bounds.midX, y: self.bounds.midY)
+        arc.fillColor = nil
+        arc.strokeColor = indicator.color?.cgColor
+        arc.lineCap = .round
+        arc.lineWidth = max(1, radius * 0.22)
+        let path = UIBezierPath()
+        let wavy = defaults.object(forKey: "ayu.plugin.runtime.md3_loader.wavy") as? Bool ?? true
+        for i in 0...100 {
+            let angle = CGFloat(i) * CGFloat.pi / 50
+            let r = radius * (1 + (wavy ? sin(8 * angle) * 0.1 : 0))
+            let point = CGPoint(x: size.width / 2 + r * cos(angle), y: size.height / 2 + r * sin(angle))
+            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        arc.path = path.cgPath
+        if self.materialArc == nil {
+            self.materialArc = arc
+            self.layer.addSublayer(arc)
+            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+            spin.toValue = Double.pi * 2
+            spin.duration = 1.2
+            spin.repeatCount = .infinity
+            arc.add(spin, forKey: "spin")
+            let sweep = CABasicAnimation(keyPath: "strokeEnd")
+            sweep.fromValue = 0.18
+            sweep.toValue = 0.86
+            sweep.autoreverses = true
+            sweep.duration = 0.7
+            sweep.repeatCount = .infinity
+            arc.add(sweep, forKey: "sweep")
+        }
+    }
+
     public var type: ActivityIndicatorType {
         didSet {
             switch self.type {
@@ -70,6 +126,7 @@ public final class ActivityIndicator: ASDisplayNode {
             case let .custom(color, _, _, _):
                 self.indicatorView?.color = convertIndicatorColor(color)
             }
+            self.updateMaterialArc()
         }
     }
     
@@ -127,6 +184,7 @@ public final class ActivityIndicator: ASDisplayNode {
             }
         }
         self.indicatorView = indicatorView
+        NotificationCenter.default.addObserver(self, selector: #selector(self.materialChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         let size = self.bounds.size
         if !size.width.isZero {
             self.layoutContents(size: size)
@@ -157,6 +215,7 @@ public final class ActivityIndicator: ASDisplayNode {
                     self.indicatorView?.stopAnimating()
                     self.indicatorNode.layer.removeAnimation(forKey: "progressRotation")
                 }
+                self.updateMaterialArc()
             }
         }
     }
@@ -213,5 +272,6 @@ public final class ActivityIndicator: ASDisplayNode {
             self.subnodeTransform = CATransform3DMakeScale(min(1.0, indicatorSize.width / intrinsicSize.width), min(1.0, indicatorSize.height / intrinsicSize.height), 1.0)
             indicatorView.center = CGPoint(x: size.width / 2.0, y: size.height / 2.0)
         }
+        self.updateMaterialArc()
     }
 }

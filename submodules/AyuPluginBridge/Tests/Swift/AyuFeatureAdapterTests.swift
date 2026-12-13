@@ -12,8 +12,13 @@ final class AyuFeatureAdapterTests: XCTestCase {
         XCTAssertFalse(record.isEnabled)
         XCTAssertNil(AyuNativePluginCatalog.packageRecord(extension: "elyx", sha256: digest))
         XCTAssertNil(AyuNativePluginCatalog.packageRecord(extension: "eaf", sha256: String(digest.dropLast()) + "7"))
-        for other in AyuFeatureCatalog.plugins where other.id != record.id {
-            XCTAssertNil(AyuNativePluginCatalog.packageRecord(extension: "eaf", sha256: other.sha256))
+        for other in AyuFeatureCatalog.plugins {
+            for ext in ["eaf", "elyx"] {
+                let match = AyuNativePluginCatalog.packageRecord(extension: ext, sha256: other.sha256)
+                XCTAssertEqual(match?.id, other.packageExtension == ext ? other.id : nil)
+            }
+            XCTAssertEqual(AyuNativePluginCatalog.descriptor(id: other.id, digest: other.sha256)?.version, other.version)
+            XCTAssertNil(AyuNativePluginCatalog.descriptor(id: "wrong", digest: other.sha256))
         }
     }
 
@@ -23,7 +28,7 @@ final class AyuFeatureAdapterTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let reporter = AyuNativePluginReporter { _ in XCTFail() }
         let catalog = AyuFeatureCatalog.plugins
-        XCTAssertEqual(Set(catalog.map(\.id)).count, catalog.count)
+        XCTAssertEqual(Set(catalog.map(\.sha256)).count, catalog.count)
         for feature in catalog {
             let key = "ayu.plugin.runtime." + feature.id
             let adapter = feature.make(defaults, reporter)

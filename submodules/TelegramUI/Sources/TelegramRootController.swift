@@ -10,6 +10,8 @@ import TelegramCore
 import SwiftSignalKit
 import TelegramPresentationData
 import AccountContext
+import AccountUtils
+import AyuPluginBridge
 import ContactListUI
 import CallListUI
 import ChatListUI
@@ -97,6 +99,9 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     private var pluginTab: ViewController?
     private var pluginChangeObserver: NSObjectProtocol?
     private let pluginDecorations = AyuRootDecorations()
+    private let runtimeUI = AyuRuntimeSurface()
+    private let hiddenDialogs = MetaDisposable()
+    private var inspectionGesture: UILongPressGestureRecognizer?
     private var exteraNavigationObserver: NSObjectProtocol?
     private var exteraOriginalLayout: ContainerViewLayout?
     private var exteraLegacyTabs = (contacts: true, calls: true, news: false)
@@ -136,12 +141,24 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         self.pluginChangeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
             guard let self, let id = event.object as? String else { return }
             if id == "plugstonav" { self.applyExteraNavigation(force: true) }
+            if id == "passguard" || id == "mnd_swagsafe" { self.updateHiddenDialogs() }
+            if id == "hook_inspector" || id == "color_inspector" { self.updateInspectionGesture() }
+            if id == "theme_per_account" { self.runtimeUI.switchTheme(self.context) }
+            if ["docky", "shimeji", "dynamic_backgrounds"].contains(id) {
+                self.runtimeUI.reset(id)
+                self.updateAtmosphericSnow()
+            }
             if id == "custom_snow" || id == "ram_info_pill" {
                 self.pluginDecorations.reset()
                 self.updateAtmosphericSnow()
             }
         }
         NotificationCenter.default.addObserver(self, selector: #selector(self.pluginTitlePressed), name: Notification.Name("AyuPluginTitlePressed"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuManageDevices), name: Notification.Name("AyuManageDevices"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.updateHiddenDialogs), name: Notification.Name("AyuHiddenDialogsChanged"), object: nil)
+        self.updateHiddenDialogs()
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuProxySubscription(_:)), name: Notification.Name("AyuProxySubscription"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuSelectAccounts(_:)), name: Notification.Name("AyuAccountSelection"), object: nil)
 
         self.exteraNavigationObserver = NotificationCenter.default.addObserver(forName: ayuSettingsDidChangeNotification, object: nil, queue: .main, using: { [weak self] _ in
             self?.applyExteraNavigation()
@@ -198,6 +215,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     }
     
     deinit {
+        self.hiddenDialogs.dispose()
         if let observer = self.pluginChangeObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = self.exteraNavigationObserver { NotificationCenter.default.removeObserver(observer) }
         self.exteraMenuActionDisposable.dispose()
@@ -211,10 +229,68 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
 
     override public func loadView() {
         super.loadView()
+        self.updateInspectionGesture()
         let host = AtmosphericSurfaceHostView(container: self.view, role: .snowfall)
         self.atmosphericSnowHost = host
         self.view.addSubview(host)
         self.updateAtmosphericSnow()
+    }
+
+    private func updateInspectionGesture() {
+        guard let view = self.viewIfLoaded else { return }
+        let enabled = ["color_inspector", "hook_inspector"].contains { UserDefaults.standard.bool(forKey: "ayu.plugin.runtime." + $0) }
+        if enabled, self.inspectionGesture == nil {
+            let gesture = UILongPressGestureRecognizer(target: self, action: #selector(self.inspectSurface(_:)))
+            gesture.numberOfTouchesRequired = 2
+            gesture.minimumPressDuration = 0.65
+            view.addGestureRecognizer(gesture)
+            self.inspectionGesture = gesture
+        } else if !enabled, let gesture = self.inspectionGesture {
+            view.removeGestureRecognizer(gesture)
+            self.inspectionGesture = nil
+        }
+    }
+
+    @objc private func inspectSurface(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, self.presentedViewController == nil,
+              let target = self.view.hitTest(gesture.location(in: self.view), with: nil) else { return }
+        let colors = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.color_inspector")
+        let hierarchy = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.hook_inspector")
+        guard colors || hierarchy else { return }
+        func hex(_ color: UIColor?) -> String {
+            guard let color else { return "—" }
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            guard color.resolvedColor(with: target.traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a) else { return "—" }
+            func byte(_ v: CGFloat) -> Int { Int((max(0, min(1, v)) * 255).rounded()) }
+            return String(format: "#%02X%02X%02X%02X", byte(r), byte(g), byte(b), byte(a))
+        }
+        var info: [String] = []
+        var current: UIView? = target
+        while let item = current, info.count < 8 {
+            var line = String(describing: type(of: item))
+            if hierarchy { line += String(format: " %.1f × %.1f pt · α %.2f", item.bounds.width, item.bounds.height, item.alpha) }
+            if colors { line += " · " + hex(item.backgroundColor) }
+            info.append(line)
+            current = item.superview
+        }
+        if colors { info.insert("Tint " + hex(target.tintColor), at: 0) }
+        let report = info.joined(separator: "\n")
+        let alert = UIAlertController(title: "Инспектор интерфейса", message: report, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Скопировать", style: .default) { _ in UIPasteboard.general.string = report })
+        if colors {
+            alert.addTextField { field in field.placeholder = "Временный цвет фона #RRGGBB" }
+            alert.addAction(UIAlertAction(title: "Показать на 5 секунд", style: .default) { [weak target, weak alert] _ in
+                guard let target, let value = alert?.textFields?.first?.text?.trimmingCharacters(in: CharacterSet(charactersIn: " #")), value.count == 6, let rgb = UInt32(value, radix: 16) else { return }
+                let before = target.backgroundColor
+                let color = UIColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255, blue: CGFloat(rgb & 255) / 255, alpha: 1)
+                target.backgroundColor = color
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak target] in
+                    if target?.backgroundColor == color { target?.backgroundColor = before }
+                }
+            })
+        }
+        alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+        self.present(alert, animated: true)
     }
 
     private func updateAtmosphericSnow() {
@@ -238,6 +314,11 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             page = .other
         }
         host.update(geometry: AtmosphericHostGeometry(rect: self.view.bounds, page: page, visible: self.atmosphericVisible && self.atmosphericApplicationActive))
+        let visible = self.atmosphericVisible && self.atmosphericApplicationActive && !self.atmosphericHasOverlay && self.presentedViewController == nil
+        self.runtimeUI.update(in: self.view, context: self.context, visible: visible, chat: controller as? ChatController, list: controller is ChatListController) { [weak self] id in
+            guard let self else { return }
+            self.pushViewController(self.context.sharedContext.makeChatController(context: self.context, chatLocation: .peer(id: id), subject: nil, botStart: nil, mode: .standard(.default), params: nil))
+        }
         self.pluginDecorations.update(in: self.view, visible: self.atmosphericVisible && self.atmosphericApplicationActive && !self.atmosphericHasOverlay && self.presentedViewController == nil, chats: controller is ChatListController)
         // A navigation/ancestor-visibility event also rechecks the already registered, typed glass/profile hosts.
         AtmosphericHost.shared.refresh()
@@ -245,6 +326,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
 
     override public func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        self.runtimeUI.switchTheme(self.context)
         self.atmosphericVisible = true
         self.updateAtmosphericSnow()
     }
@@ -484,6 +566,110 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             return ExteraNavigationMenuAction(id: id, title: title, symbol: symbol, enabled: item != .wallet || self.context.walletContext != nil)
         }
         return actions
+    }
+
+    @objc private func updateHiddenDialogs() {
+        let defaults = UserDefaults.standard
+        var ids = Set<EnginePeer.Id>()
+        for id in ["passguard", "mnd_swagsafe"] where defaults.bool(forKey: "ayu.plugin.runtime." + id) {
+            let key = "ayu.chat.\(id).\(self.context.account.id.int64)"
+            for value in defaults.stringArray(forKey: key) ?? [] {
+                if let raw = Int64(value) { ids.insert(EnginePeer.Id(raw)) }
+            }
+        }
+        self.hiddenDialogs.set(ids.isEmpty ? nil : self.context.account.postbox.addHiddenChatIds(peerIds: Array(ids)))
+    }
+
+    @objc private func ayuProxySubscription(_ event: Notification) {
+        let key = "ayu.plugin.runtime.proxy_sub"
+        guard self.viewIfLoaded?.window != nil, let presenter = event.object as? UIViewController,
+              UserDefaults.standard.bool(forKey: key) else { return }
+        func notice(_ message: String) {
+            let alert = UIAlertController(title: "Прокси", message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+            presenter.present(alert, animated: true)
+        }
+        let raw = UserDefaults.standard.string(forKey: key + ".url") ?? ""
+        guard let url = URL(string: raw), url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
+            notice("Укажите HTTPS-адрес списка в настройках плагина.")
+            return
+        }
+        let session = URLSession(configuration: .ephemeral)
+        session.downloadTask(with: URLRequest(url: url, timeoutInterval: 20)) { [weak self, weak presenter] location, response, _ in
+            var text: String?
+            if let location, let response = response as? HTTPURLResponse, response.url?.scheme == "https", (200..<300).contains(response.statusCode),
+               let size = try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 524288 {
+                text = try? String(contentsOf: location, encoding: .utf8)
+            }
+            DispatchQueue.main.async { [text] in
+                guard let self, let presenter, presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil,
+                      UserDefaults.standard.bool(forKey: key), UserDefaults.standard.string(forKey: key + ".url") == raw else { return }
+                var servers: [ProxyServerSettings] = []
+                for token in (text ?? "").split(whereSeparator: { $0.isWhitespace }).prefix(4096) {
+                    guard token.count < 4096, let link = URL(string: String(token)),
+                          let server = parseProxyUrl(sharedContext: self.context.sharedContext, url: link),
+                          !server.host.isEmpty, (1...65535).contains(server.port), !servers.contains(server) else { continue }
+                    if case .socks5 = server.connection { continue }
+                    servers.append(server)
+                    if servers.count == 100 { break }
+                }
+                let list = servers
+                let alert = UIAlertController(title: list.isEmpty ? "Не удалось загрузить прокси" : "Добавить прокси (\(list.count))?", message: list.isEmpty ? "Проверьте адрес и формат списка MTProto или WebProxy." : list.map { "\($0.host):\($0.port)" }.joined(separator: "\n"), preferredStyle: .alert)
+                if !list.isEmpty {
+                    alert.addAction(UIAlertAction(title: "Добавить", style: .default) { _ in
+                        guard UserDefaults.standard.bool(forKey: key) else { return }
+                        let _ = updateProxySettingsInteractively(accountManager: self.context.sharedContext.accountManager) { current in
+                            var updated = current
+                            updated.servers.append(contentsOf: list.filter { !current.servers.contains($0) })
+                            return updated
+                        }.startStandalone()
+                    })
+                }
+                alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+                presenter.present(alert, animated: true)
+            }
+        }.resume()
+        session.finishTasksAndInvalidate()
+    }
+
+    @objc private func ayuManageDevices() {
+        guard self.viewIfLoaded?.window != nil, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.sessions_manager") else { return }
+        let show = { [weak self] in
+            guard let self else { return }
+            self.pushViewController(self.context.sharedContext.makeRecentSessionsController(context: self.context, activeSessionsContext: self.context.engine.privacy.activeSessions()))
+        }
+        if self.presentedViewController != nil { self.dismiss(animated: true, completion: show) } else { show() }
+    }
+
+    @objc private func ayuSelectAccounts(_ event: Notification) {
+        guard self.viewIfLoaded?.window != nil, let presenter = event.object as? UIViewController,
+              UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.account_hider") else { return }
+        let _ = (activeAccountsAndPeers(context: self.context, includeHidden: true) |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak presenter] _, accounts in
+            guard let presenter, presenter.viewIfLoaded?.window != nil else { return }
+            let alert = UIAlertController(title: "Скрытые аккаунты", message: "Нажмите на аккаунт, чтобы изменить его видимость. Текущий аккаунт всегда виден.", preferredStyle: .alert)
+            let raw = UserDefaults.standard.string(forKey: "ayu.plugin.runtime.account_hider.hidden_ids") ?? ""
+            let ids = Set(raw.split { $0 == "," || $0.isWhitespace }.compactMap { Int64($0) })
+            for (context, peer, _) in accounts {
+                let id = context.account.peerId.id._internalGetInt64Value()
+                let title = (ids.contains(id) ? "✓ " : "") + peer.debugDisplayTitle + " · \(id)"
+                alert.addAction(UIAlertAction(title: title, style: .default) { [weak presenter] _ in
+                    Task { @MainActor in
+                        do {
+                            let service = AyuPluginService.shared
+                            guard let row = try await service.settings("account_hider").first(where: { $0.key == "hidden_ids" }), row.value.string == raw else { return }
+                            let updated = ids.symmetricDifference([id]).sorted().map(String.init).joined(separator: ",")
+                            try await service.set(row, value: .string(updated), pluginID: "account_hider")
+                        } catch {
+                            let errorAlert = UIAlertController(title: "Не удалось сохранить выбор", message: error.localizedDescription, preferredStyle: .alert)
+                            errorAlert.addAction(UIAlertAction(title: "OK", style: .cancel))
+                            presenter?.present(errorAlert, animated: true)
+                        }
+                    }
+                })
+            }
+            alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+            presenter.present(alert, animated: true)
+        })
     }
 
     @objc private func pluginTitlePressed() {

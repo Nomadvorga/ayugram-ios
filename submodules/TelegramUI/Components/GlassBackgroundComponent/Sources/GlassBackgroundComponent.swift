@@ -726,6 +726,7 @@ public class GlassBackgroundView: UIView {
             foregroundView.mask = self.maskContainerView
         }
         self.addSubview(self.contentContainer)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuGlassChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         if let legacyHighlightContainerView = self.legacyHighlightContainerView {
             self.addSubview(legacyHighlightContainerView)
         }
@@ -774,8 +775,40 @@ public class GlassBackgroundView: UIView {
         self.update(size: size, shape: shape, isDark: isDark, tintColor: tintColor, isInteractive: isInteractive, isVisible: isVisible, transition: transition)
     }
 
+    @objc private func ayuGlassChanged(_ event: Notification) {
+        guard let id = event.object as? String, ["square_liquid_glass", "visual_ecstasy", "glassify", "liquid_glass"].contains(id), let layout = self.exteraLayout else { return }
+        self.params = nil
+        self.update(size: layout.size, shape: layout.shape, isDark: layout.isDark, tintColor: layout.tint, isInteractive: layout.interactive, isVisible: layout.visible, transition: .immediate)
+    }
+
     func update(size: CGSize, shape: Shape, isDark: Bool, tintColor: TintColor, isInteractive: Bool = false, isVisible: Bool = true, transition: ComponentTransition) {
         self.exteraLayout = (size, shape, isDark, tintColor, isInteractive, isVisible)
+        var shape = shape
+        var tintColor = tintColor
+        let defaults = UserDefaults.standard
+        let square = "ayu.plugin.runtime.square_liquid_glass"
+        if defaults.bool(forKey: square) {
+            let original = shape.cornerRadii(for: size)
+            func radius(_ key: String) -> CGFloat { CGFloat(defaults.integer(forKey: square + "." + key)) }
+            switch defaults.integer(forKey: square + ".radius_mode") {
+            case 1: shape = .roundedRect(cornerRadius: radius("fixed_radius"))
+            case 2: shape = .customRoundedRect(cornerRadii: CornerRadii(topLeft: radius("radius_top_left"), topRight: radius("radius_top_right"), bottomLeft: radius("radius_bottom_left"), bottomRight: radius("radius_bottom_right")))
+            default:
+                let factor = radius("radius_multiplier") / 100
+                shape = .customRoundedRect(cornerRadii: CornerRadii(topLeft: original.topLeft * factor, topRight: original.topRight * factor, bottomLeft: original.bottomLeft * factor, bottomRight: original.bottomRight * factor))
+            }
+        }
+        let colorful = defaults.bool(forKey: "ayu.plugin.runtime.visual_ecstasy")
+        let adjustable = defaults.bool(forKey: "ayu.plugin.runtime.glassify")
+        let fork = defaults.bool(forKey: "ayu.plugin.runtime.liquid_glass")
+        if colorful || adjustable || fork {
+            let strong = fork && defaults.bool(forKey: "ayu.plugin.runtime.liquid_glass.strong_glass")
+            let strength = adjustable ? CGFloat(defaults.integer(forKey: "ayu.plugin.runtime.glassify.glass_strength")) / 100 : (strong ? 0.85 : (fork ? 0.3 : 0.5))
+            let hex = defaults.string(forKey: "ayu.plugin.runtime.visual_ecstasy.glass_color") ?? ""
+            let rgb = UInt32(hex.trimmingCharacters(in: CharacterSet(charactersIn: " #")), radix: 16) ?? 0xB27AD7
+            let color = colorful ? UIColor(red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255, blue: CGFloat(rgb & 255) / 255, alpha: strength * 0.65) : UIColor(white: isDark ? 0 : 1, alpha: strength * 0.45)
+            tintColor = TintColor(kind: .custom(style: strength < 0.35 ? .clear : .default, color: color), innerColor: tintColor.innerColor, innerInset: tintColor.innerInset)
+        }
         let styleAllowsGlass = !self.exteraStyleIsMessageMenu || ExteraStyleSettings.shared.glassMessageMenu
         let glassAllowed = styleAllowsGlass && ExteraEnergyRuntime.allows(.liquidGlass) && ExteraEnergyRuntime.allows(.blur)
         self.updateExteraOutline(size: size, shape: shape, isDark: isDark, isVisible: isVisible, transition: transition)
@@ -784,7 +817,7 @@ public class GlassBackgroundView: UIView {
             // Rebuild the effect when energy/accessibility changes with identical geometry/tint.
             self.params = nil
         }
-        let isInteractive = isInteractive && glassAllowed && !UIAccessibility.isReduceMotionEnabled
+        let isInteractive = (isInteractive || (fork && defaults.bool(forKey: "ayu.plugin.runtime.liquid_glass.interactive"))) && glassAllowed && !UIAccessibility.isReduceMotionEnabled
         
         if let glassHighlightRecognizer = self.glassHighlightRecognizer {
             glassHighlightRecognizer.isEnabled = isInteractive

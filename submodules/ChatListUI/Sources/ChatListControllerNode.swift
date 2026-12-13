@@ -1312,6 +1312,15 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
 }
 
 final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
+    private let ayuMediaOverlay = AyuListMediaOverlay()
+
+    @objc private func ayuRefreshMediaOverlay() {
+        guard let layout = self.containerLayout else { return }
+        self.ayuMediaOverlay.update(host: self.view, context: self.context, size: layout.layout.size, top: layout.navigationBarHeight, bottom: layout.layout.intrinsicInsets.bottom) { [weak self] delta in
+            guard let self, self.isSearchDisplayControllerActive == nil, !self.mainContainerNode.currentItemNode.currentState.editing else { return }
+            self.mainContainerNode.currentItemNode.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: [.Synchronous], scrollToItem: nil, additionalScrollDistance: delta, updateSizeAndInsets: nil, stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
+        }
+    }
     // MARK: exteraGram Pill Stack — owned by the actual header and controller lifecycle.
     var exteraPillHostVisible = false {
         didSet { self.updateExteraPillVisibility() }
@@ -1322,13 +1331,26 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         return stack
     }()
     private var exteraPillSearchAccessibility: ExteraPillSearchAccessibilityElement?
+    private var ayuHeaderPill: Bool {
+        if case .chatList(.root) = self.location { return AyuProfileTools.enabled("pill_stack_to_header") && self.exteraPillStack.hasItems }
+        return false
+    }
     private var exteraPillsInSearch: Bool {
+        if self.ayuHeaderPill { return false }
         if case .chatList(.root) = self.location { return self.exteraPillStack.hasItems && !AyuChatListSearchBar.isHidden }
         return false
     }
     private func updateExteraPillVisibility(transition: ContainedViewLayoutTransition = .immediate) {
         let search = (self.navigationBarView.view as? ChatListNavigationBar.View)?.searchContentNode
         let stack = self.exteraPillStack
+        if self.ayuHeaderPill {
+            stack.alpha = 1
+            stack.isHidden = self.isSearchDisplayControllerActive != nil
+            stack.accessibilityElementsHidden = stack.isHidden
+            stack.isUserInteractionEnabled = !stack.isHidden
+            stack.hostVisible = self.exteraPillHostVisible && !stack.isHidden
+            return
+        }
         // Match the existing placeholder's fade while the header collapses. The parent owns
         // the widget frame, including every scroll update; the widget lays out only its label.
         let fieldHeight = max(1, search?.placeholderNode.bounds.height ?? 44)
@@ -1559,6 +1581,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
     
     override func didLoad() {
         super.didLoad()
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuRefreshMediaOverlay), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         
         let tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(self.tapGesture(_:)))
         self.tapRecognizer = tapRecognizer
@@ -2091,6 +2114,15 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                     placeholder.view.accessibilityElements = nil
                 }
                 self.exteraPillSearchAccessibility = nil
+                if self.ayuHeaderPill {
+                    let stack = self.exteraPillStack
+                    let width = max(72, min(132, layout.size.width - 236))
+                    navigationBarComponentView.addSubview(stack)
+                    stack.frame = CGRect(x: (layout.size.width - width) / 2, y: (layout.navigationBarStatusBarHeight ?? 0) + 8, width: width, height: 28)
+                    stack.apply(theme: self.presentationData.theme, language: self.presentationData.strings.baseLanguageCode)
+                    stack.backgroundColor = self.presentationData.theme.rootController.navigationBar.opaqueBackgroundColor
+                    self.updateExteraPillVisibility()
+                }
             }
             if deferScrollApplication {
                 navigationBarComponentView.deferScrollApplication = true
@@ -2228,6 +2260,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         storiesInset = navigationBarLayout.storiesInset
         
         self.containerLayout = (layout, navigationBarHeight, visualNavigationHeight, cleanNavigationBarHeight, storiesInset)
+        if self.isNodeLoaded { self.ayuRefreshMediaOverlay() }
 
         // MARK: AyuGram
         let sgComponentTransition = ComponentTransition(transition)

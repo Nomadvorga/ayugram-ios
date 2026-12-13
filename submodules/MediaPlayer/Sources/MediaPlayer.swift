@@ -1149,6 +1149,13 @@ public final class MediaPlayer {
         }
     }
     
+    public func ayuTransition(playing: Bool) {
+        self.queue.async {
+            guard let context = self.contextRef?.takeUnretainedValue() else { return }
+            if playing { context.play(faded: true) } else { context.pause(lostAudioSession: false, faded: true) }
+        }
+    }
+
     public func play() {
         self.queue.async {
             if let context = self.contextRef?.takeUnretainedValue() {

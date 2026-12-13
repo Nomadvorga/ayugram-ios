@@ -474,6 +474,15 @@ private final class CrashReportTextController: ViewController {
         self.textView.backgroundColor = .clear
         self.textView.textColor = self.presentationData.theme.list.itemPrimaryTextColor
         self.textView.font = .monospacedSystemFont(ofSize: 12.0, weight: .regular)
+        let key = "ayu.plugin.runtime.customcrash"
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: key) {
+            let themes: [(UIColor, UIColor)] = [(.black, .systemGreen), (UIColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 1), .systemTeal), (.white, .black)]
+            let theme = themes[max(0, min(themes.count - 1, defaults.integer(forKey: key + ".active_theme")))]
+            self.displayNode.backgroundColor = theme.0
+            self.textView.textColor = theme.1
+            self.textView.font = .monospacedSystemFont(ofSize: CGFloat(max(9, min(28, defaults.integer(forKey: key + ".font_size")))), weight: .regular)
+        }
         self.textView.isEditable = false
         self.textView.alwaysBounceVertical = true
         self.textView.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)

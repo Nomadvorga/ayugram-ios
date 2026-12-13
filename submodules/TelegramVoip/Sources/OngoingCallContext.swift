@@ -967,7 +967,7 @@ public final class OngoingCallContext {
         |> take(1)
         |> deliverOn(queue)).start(next: { [weak self, callSessionManager] _ in
             if let strongSelf = self {
-                var allowP2P = allowP2P
+                var allowP2P = allowP2P && !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.voice_relay")
                 
                 var voipProxyServer: VoipProxyServerWebrtc?
                 if let proxyServer = proxyServer {

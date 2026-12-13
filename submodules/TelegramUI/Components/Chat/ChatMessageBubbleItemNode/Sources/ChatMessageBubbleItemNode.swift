@@ -810,6 +810,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     private var trailingItemSpaceOffset: CGFloat = 0.0
     private let backgroundWallpaperNode: ChatMessageBubbleBackdrop
     private let backgroundNode: ChatMessageBackground
+    private var ayuTintLayer: CAGradientLayer?
     private var backgroundHighlightNode: ChatMessageBackground?
     private let shadowNode: ChatMessageShadowNode
     private var clippingNode: ChatMessageBubbleClippingNode
@@ -6451,6 +6452,19 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
             //
             // `backgroundFrame` is stored above from the value this pass computed, never through a
             // layer, so it compares exactly. Keep it that way.
+            if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.photo_bubbles"), !item.bubbleStyle.isBubbleless, !item.message.text.isEmpty {
+                let tint = strongSelf.ayuTintLayer ?? CAGradientLayer()
+                if tint.superlayer == nil {
+                    strongSelf.backgroundNode.layer.addSublayer(tint)
+                    strongSelf.ayuTintLayer = tint
+                }
+                tint.frame = CGRect(origin: .zero, size: backgroundFrame.size).insetBy(dx: 6, dy: 3)
+                tint.cornerRadius = min(14, max(0, tint.frame.height / 2))
+                tint.colors = [UIColor.clear.cgColor, (incoming ? UIColor.systemIndigo : UIColor.systemTeal).withAlphaComponent(0.24).cgColor]
+            } else {
+                strongSelf.ayuTintLayer?.removeFromSuperlayer()
+                strongSelf.ayuTintLayer = nil
+            }
             if !previousBackgroundFrame.equalTo(backgroundFrame) {
                 animation.animator.updateFrame(layer: strongSelf.backgroundNode.layer, frame: backgroundFrame, completion: nil)
                 if let backgroundHighlightNode = strongSelf.backgroundHighlightNode {

@@ -523,6 +523,9 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     var areContentAnimationsEnabled: Bool = false
     
     private var historyView: ChatHistoryView?
+    func ayuOutgoingRead(_ id: MessageId) -> Bool {
+        self.historyView?.originalView.entries.first(where: { $0.message.id == id })?.isRead == true
+    }
     public var originalHistoryView: MessageHistoryView? {
         return self.historyView?.originalView
     }
@@ -4619,12 +4622,21 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                 
                 let previousNewest = strongSelf.historyView?.originalView.entries.last?.message.index
                 strongSelf.historyView = transition.historyView
-                if let previousNewest, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.animated_new_messages"),
+                let neural = AyuChatOption.enabled("neural_typing")
+                if let previousNewest, neural || UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.animated_new_messages"),
                    !UIAccessibility.isReduceMotionEnabled, !transition.insertItems.isEmpty,
                    transition.historyView.originalView.entries.contains(where: { $0.message.index == previousNewest }) {
                     strongSelf.forEachVisibleMessageItemNode { node in
                         guard let message = node.item?.message, message.index > previousNewest, message.flags.contains(.Incoming) else { return }
-                        ayuAnimateIncoming(node.view)
+                        if neural, !message.text.isEmpty {
+                            let reveal = CATransition()
+                            reveal.type = .push
+                            reveal.subtype = .fromLeft
+                            reveal.duration = min(1.8, 0.18 + Double(message.text.count) * 0.015)
+                            node.view.layer.add(reveal, forKey: "ayu.neural")
+                        } else if AyuChatOption.enabled("animated_new_messages") {
+                            ayuAnimateIncoming(node.view)
+                        }
                     }
                 }
                 

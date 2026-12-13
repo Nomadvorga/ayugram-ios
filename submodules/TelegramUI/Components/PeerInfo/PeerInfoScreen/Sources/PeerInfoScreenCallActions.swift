@@ -60,7 +60,16 @@ extension PeerInfoScreenNode {
             return
         }
         
-        self.context.requestCall(peerId: peer.id, isVideo: isVideo, completion: {})
+        if AyuProfileTools.enabled("more_features"), AyuProfileTools.flag("more_features", "call_confirmation_enabled") {
+            let alert = UIAlertController(title: isVideo ? "Начать видеозвонок?" : "Позвонить?", message: peer.firstName, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Позвонить", style: .default) { [weak self] _ in
+                self?.context.requestCall(peerId: peer.id, isVideo: isVideo, completion: {})
+            })
+            controller.present(alert, animated: true)
+        } else {
+            self.context.requestCall(peerId: peer.id, isVideo: isVideo, completion: {})
+        }
     }
     
     func scheduleGroupCall() {

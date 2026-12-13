@@ -1708,6 +1708,7 @@ final class AttachmentPanel: ASDisplayNode, ASScrollViewDelegate, ASGestureRecog
 
     override func didLoad() {
         super.didLoad()
+        NotificationCenter.default.addObserver(self, selector: #selector(self.materialChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         if #available(iOS 13.0, *) {
             self.containerNode.layer.cornerCurve = .continuous
         }
@@ -3049,6 +3050,10 @@ final class AttachmentPanel: ASDisplayNode, ASScrollViewDelegate, ASGestureRecog
 
     private var skipLensUpdate = false
     private var lensParams: (panelSize: CGSize, cornerRadius: CGFloat)?
+    @objc private func materialChanged(_ event: Notification) {
+        if event.object as? String == "md3_navbars_everywhere" { self.updateLiquidLens(transition: .immediate) }
+    }
+
     func updateLiquidLens(transition: ComponentTransition) {
         guard !self.skipLensUpdate, let liquidLensView = self.liquidLensView, let (panelSize, _) = self.lensParams else {
             return
@@ -3077,7 +3082,11 @@ final class AttachmentPanel: ASDisplayNode, ASScrollViewDelegate, ASGestureRecog
             isLifted = false
         }
 
-        liquidLensView.update(size: CGSize(width: panelSize.width - inset * 2.0, height: panelSize.height - inset * 2.0), cornerRadius: 28.0, selectionOrigin: CGPoint(x: lensSelection.x, y: 0.0), selectionSize: CGSize(width: lensSelection.width, height: panelSize.height - inset * 2.0), inset: 0.0, isDark: self.presentationData.theme.overallDarkAppearance, isLifted: isLifted, isCollapsed: self.isSelecting || self.buttons.count < 2 || self.hideButtons, transition: transition)
+        let material = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.md3_navbars_everywhere")
+        let height = panelSize.height - inset * 2
+        let pill = material ? CGSize(width: min(64, lensSelection.width), height: min(32, height)) : CGSize(width: lensSelection.width, height: height)
+        let origin = CGPoint(x: lensSelection.x + (lensSelection.width - pill.width) / 2, y: (height - pill.height) / 2)
+        liquidLensView.update(size: CGSize(width: panelSize.width - inset * 2.0, height: height), cornerRadius: material ? 16 : 28, selectionOrigin: origin, selectionSize: pill, inset: 0.0, isDark: self.presentationData.theme.overallDarkAppearance, isLifted: isLifted && !material, isCollapsed: self.isSelecting || self.buttons.count < 2 || self.hideButtons, transition: transition)
     }
 
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {

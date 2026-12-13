@@ -3976,6 +3976,22 @@ public final class WebAppController: ViewController, AttachmentContainable {
         |> map { [weak self] attachMenuBots, botPeer, botCommands, privacyPolicyUrl, activeDownloadProgress -> ContextController.Items in
             var items: [ContextMenuItem] = []
             let displayFullMenu = self?.isOnramp == false
+            if displayFullMenu, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.miniapp_devtools") {
+                items.append(.action(ContextMenuActionItem(text: "Диагностика WebKit", icon: { _ in UIImage(systemName: "wrench") }, action: { [weak self] controller, _ in
+                    controller?.dismiss(completion: { [weak self] in
+                        guard let self, let web = self.controllerNode.webView, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.miniapp_devtools") else { return }
+                        let scroll = web.scrollView
+                        let lines = [web.url?.host ?? "—", "Загрузка \(Int(web.estimatedProgress * 100))%", "Окно \(Int(web.bounds.width)) × \(Int(web.bounds.height))", "Страница \(Int(scroll.contentSize.width)) × \(Int(scroll.contentSize.height))", "Прокрутка \(Int(scroll.contentOffset.x)), \(Int(scroll.contentOffset.y))", "Масштаб \(Int(scroll.zoomScale * 100))%"]
+                        let alert = UIAlertController(title: "WebKit", message: lines.joined(separator: "\n"), preferredStyle: .alert)
+                        alert.addAction(UIAlertAction(title: "В начало страницы", style: .default) { [weak scroll] _ in
+                            guard let scroll else { return }
+                            scroll.setContentOffset(CGPoint(x: 0, y: -scroll.adjustedContentInset.top), animated: true)
+                        })
+                        alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+                        self.present(alert, animated: true)
+                    })
+                })))
+            }
             
             if displayFullMenu, let activeDownload, let progress = activeDownloadProgress {
                 let isActive = progress < 1.0 - .ulpOfOne

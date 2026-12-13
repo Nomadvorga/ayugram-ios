@@ -3,6 +3,12 @@ import TelegramCore
 import AccountContext
 
 func ayuArrangeDialogs(_ entries: inout [ChatListNodeEntry], account: EnginePeer.Id) {
+    if AyuProfileTools.enabled("AdBlock") {
+        entries.removeAll { item in
+            if case let .PeerEntry(data) = item, data.promoInfo == .proxy { return true }
+            return false
+        }
+    }
     let sort = AyuProfileTools.enabled("auto_sort_chats_ecubz")
     let pin = AyuProfileTools.enabled("x_pins")
     let hide = AyuProfileTools.enabled("hidethechat") && AyuProfileTools.flag("hidethechat", "hidden_mode")

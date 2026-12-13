@@ -304,8 +304,27 @@ import UniformTypeIdentifiers
     public override func numberOfSections(in tableView: UITableView) -> Int { self.arranged = nil; return 4 }
     private var listed: (native: [AyuInstalledPlugin], python: [AyuInstalledPlugin]) {
         if let arranged = self.arranged { return arranged }
-        let all = AyuPluginListOrder.arrange(self.service.plugins, pinned: self.pins.ids, query: self.searching ? self.query : nil,
+        let key = "ayu.plugin.runtime.kangel_plugins_manager"
+        let enabled = UserDefaults.standard.bool(forKey: key)
+        let search = enabled && UserDefaults.standard.bool(forKey: key + ".search_author") && self.searching
+        let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var all = AyuPluginListOrder.arrange(self.service.plugins, pinned: self.pins.ids, query: self.searching && !search ? self.query : nil,
                                              searchIDs: self.searchIDs)
+        if search && !query.isEmpty {
+            all = all.filter { plugin in [plugin.name, plugin.id, plugin.author ?? ""].contains { $0.localizedCaseInsensitiveContains(query) } }
+        }
+        if enabled {
+            let order = UserDefaults.standard.integer(forKey: key + ".order")
+            let pinned = Set(self.pins.ids)
+            if order != 0 {
+                all.sort { lhs, rhs in
+                    if pinned.contains(lhs.id) || pinned.contains(rhs.id) { return pinned.contains(lhs.id) && !pinned.contains(rhs.id) }
+                    if order == 1 { return lhs.isEnabled && !rhs.isEnabled }
+                    if order == 2 { return (lhs.error != nil || !lhs.blockers.isEmpty) && rhs.error == nil && rhs.blockers.isEmpty }
+                    return (lhs.author ?? "").localizedCaseInsensitiveCompare(rhs.author ?? "") == .orderedAscending
+                }
+            }
+        }
         let arranged = (native: all.filter { $0.nativeAdapter != nil }, python: all.filter { $0.nativeAdapter == nil })
         self.arranged = arranged
         return arranged
@@ -581,6 +600,22 @@ import UniformTypeIdentifiers
     func toggleFromQuickSettings(_ id: String) {
         guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.quick_settings_menu") else { return }
         self.perform(.toggle, pluginID: id, from: nil)
+    }
+
+    func runPluginCommand(_ command: String, argument: String) {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.qmrrchh_plugins_manager"), !self.batchRunning, !self.batchSelecting else { return }
+        if command == ".pdl" || command == ".pdle" { self.importPressed(); return }
+        let matches = self.service.plugins.filter { $0.id.lowercased() == argument.lowercased() || $0.name.lowercased() == argument.lowercased() }
+        guard matches.count == 1, let plugin = matches.first, !plugin.isBusy else {
+            let notice = UIAlertController(title: "Укажите точный ID одного установленного плагина", message: nil, preferredStyle: .alert)
+            notice.addAction(UIAlertAction(title: "OK", style: .cancel))
+            self.presentManaged(notice)
+            return
+        }
+        if command == ".pdel" { self.perform(.delete, pluginID: plugin.id, from: nil) }
+        else if (command == ".pen" && !plugin.isEnabled) || (command == ".pdis" && plugin.isEnabled) {
+            self.perform(.toggle, pluginID: plugin.id, from: nil)
+        }
     }
 
     private func perform(_ action: AyuPluginCell.Action, pluginID: String, from cell: UIView?) {

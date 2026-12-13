@@ -112,6 +112,8 @@ private enum SharedMediaPlaybackItem: Equatable {
 }
 
 final class SharedMediaPlayer {
+    private var ayuCounted = false
+    private var ayuFadingPlayer: MediaPlayer?
     private weak var context: AccountContext?
     private weak var mediaManager: MediaManager?
     let engine: TelegramEngine
@@ -225,10 +227,24 @@ final class SharedMediaPlayer {
                 let previousPlaybackItem = strongSelf.playbackItem
                 strongSelf.updatePrefetchItems(item: state.item, previousItem: state.previousItem, nextItem: state.nextItem, ordering: state.order)
                 if state.item?.playbackData != strongSelf.stateValue?.item?.playbackData {
+                    if strongSelf.type == .music, strongSelf.stateValue?.item != nil, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ok_playlists") {
+                        strongSelf.scheduledStartTime = 0
+                    }
+                    strongSelf.ayuCounted = false
                     if let playbackItem = strongSelf.playbackItem {
                         switch playbackItem {
-                            case .audio:
-                                playbackItem.pause()
+                            case let .audio(player):
+                                if strongSelf.type == .music, state.item != nil, strongSelf.scheduledPlaybackAction == .play, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.zwyCrossfade"), case let .item(old) = strongSelf._playbackStateValue, case .playing = old.status.status {
+                                    strongSelf.ayuFadingPlayer?.pause()
+                                    strongSelf.ayuFadingPlayer = player
+                                    player.actionAtEnd = .action({})
+                                    player.ayuTransition(playing: false)
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self, weak player] in
+                                        guard let self, let player, self.ayuFadingPlayer === player else { return }
+                                        player.pause()
+                                        self.ayuFadingPlayer = nil
+                                    }
+                                } else { playbackItem.pause() }
                             case let .instantVideo(node):
                                node.setSoundEnabled(false)
                                strongSelf.overlayMediaManager.controller?.removeNode(node, customTransition: false)
@@ -303,12 +319,8 @@ final class SharedMediaPlayer {
                                 case .play:
                                     switch playbackItem {
                                         case let .audio(player):
-                                            if let scheduledStartTime = scheduledStartTime {
-                                                player.seek(timestamp: scheduledStartTime)
-                                                player.play()
-                                            } else {
-                                                player.play()
-                                            }
+                                            if let scheduledStartTime { player.seek(timestamp: scheduledStartTime) }
+                                            if strongSelf.ayuFadingPlayer != nil { player.ayuTransition(playing: true) } else { player.play() }
                                         case let .instantVideo(node):
                                             if let scheduledStartTime = scheduledStartTime {
                                                 node.seek(scheduledStartTime)
@@ -369,6 +381,10 @@ final class SharedMediaPlayer {
                         |> deliverOnMainQueue).startStrict(next: { next in
                             if let strongSelf = self {
                                 strongSelf.playlist.onItemPlaybackStarted(item)
+                                if strongSelf.type == .music, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboys_music_stats"), !strongSelf.ayuCounted {
+                                    strongSelf.ayuCounted = true
+                                    AyuListenCounts.increment(account: strongSelf.engine.account.id, skipped: false)
+                                }
                             }
                         }))
                     } else {
@@ -489,6 +505,9 @@ final class SharedMediaPlayer {
     func control(_ action: SharedMediaPlayerControlAction) {
         switch action {
             case .next:
+                if self.type == .music, self.ayuCounted, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboys_music_stats"), case let .item(state) = self._playbackStateValue, let position = self.ayuPosition(for: state.item), position < min(30, state.status.duration * 0.3) {
+                    AyuListenCounts.increment(account: self.engine.account.id, skipped: true)
+                }
                 if self.type == .music, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.my_wave"),
                    let playlist = self.playlist as? PeerMessagesMediaPlaylist, case let .item(state) = self._playbackStateValue,
                    state.order == .random, let position = self.ayuPosition(for: state.item), position < min(30, state.status.duration * 0.3) {
@@ -545,6 +564,8 @@ final class SharedMediaPlayer {
     }
     
     func stop() {
+        self.ayuFadingPlayer?.pause()
+        self.ayuFadingPlayer = nil
         if let playbackItem = self.playbackItem {
             switch playbackItem {
                 case let .audio(player):

@@ -278,6 +278,9 @@ extension ChatControllerImpl {
     func updateAyuInputAccessories(frame: CGRect?) {
         let extras = self.ayuChatTools.extras
         let state = self.presentationInterfaceState
+        if AyuChatOption.enabled("melodic_piano_typing") {
+            extras.native.typing(state.interfaceState.composeInputState.content.length)
+        }
         let plugins = ["floating_attach_button", "fast_answers", "sticker_bar", "sticker_hints_ecubz"]
         guard let frame, frame.minY > 44, plugins.contains(where: AyuChatOption.enabled), self.isNodeLoaded,
               self.chatDisplayNode.canShowAyuInputAccessories,

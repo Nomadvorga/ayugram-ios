@@ -1398,6 +1398,21 @@ public class VideoMessageCameraScreen: ViewController {
         
         private func animatePositionChange() {
             if let snapshotView = self.mainPreviewView.snapshotView(afterScreenUpdates: false) {
+                if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ios_circle") {
+                    self.previewSnapshotView?.removeFromSuperview()
+                    self.previewSnapshotView = snapshotView
+                    self.previewContainerContentView.insertSubview(snapshotView, belowSubview: self.progressView)
+                    self.requestUpdateLayout(transition: .immediate)
+                    let ms = UserDefaults.standard.object(forKey: "ayu.plugin.runtime.ios_circle.mix_duration") as? Int ?? 350
+                    UIView.animate(withDuration: Double(max(100, min(900, ms))) / 1000, delay: 0.1, options: [.curveEaseInOut], animations: {
+                        snapshotView.alpha = 0
+                        if !UIAccessibility.isReduceMotionEnabled { snapshotView.transform = CGAffineTransform(scaleX: 1.12, y: 1.12) }
+                    }, completion: { [weak self] _ in
+                        snapshotView.removeFromSuperview()
+                        if self?.previewSnapshotView === snapshotView { self?.previewSnapshotView = nil }
+                    })
+                    return
+                }
                 self.previewContainerContentView.insertSubview(snapshotView, belowSubview: self.progressView)
                 self.previewSnapshotView = snapshotView
                 

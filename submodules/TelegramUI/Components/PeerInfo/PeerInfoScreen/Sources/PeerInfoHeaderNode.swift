@@ -758,9 +758,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 credibilityIcon = .fake
             } else if peer.isScam {
                 credibilityIcon = .scam
-            } else if let emojiStatus = peer.emojiStatus ?? ayuExteraBadgeEmojiStatus(for: peer) { // MARK: AyuGram
+            } else if let emojiStatus = AyuProfileTools.nicknameBadge(self.context.account.peerId, peer.id) ?? peer.emojiStatus ?? ayuExteraBadgeEmojiStatus(for: peer) {
                 statusIcon = .emojiStatus(emojiStatus)
-            } else if peer.isPremium && !premiumConfiguration.isPremiumDisabled && !ayuHidesPremiumStatuses() /* MARK: AyuGram */ && (peer.id != self.context.account.peerId || self.isSettings || self.isMyProfile) {
+            } else if (peer.isPremium || (peer.id == self.context.account.peerId && AyuProfileTools.enabled("localPremium"))) && !AyuProfileTools.enabled("litegram") && !premiumConfiguration.isPremiumDisabled && !ayuHidesPremiumStatuses() && (peer.id != self.context.account.peerId || self.isSettings || self.isMyProfile) {
                 credibilityIcon = .premium
             } else {
                 credibilityIcon = .none
@@ -1750,6 +1750,19 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         let titleSize = titleNodeLayout[TitleNodeStateRegular]!.size
         let titleExpandedSize = titleNodeLayout[TitleNodeStateExpanded]!.size
         let subtitleSize = subtitleNodeLayout[subtitleMainState]!.size
+        let outlineTag = 902134
+        if AyuProfileTools.enabled("pill_labels"), !state.isEditing, !isMediaOnly, subtitleSize.width > 0 {
+            let outline = self.subtitleNodeContainer.view.viewWithTag(outlineTag) ?? UIView()
+            outline.tag = outlineTag
+            outline.isUserInteractionEnabled = false
+            outline.frame = CGRect(x: -subtitleSize.width / 2, y: -subtitleSize.height / 2, width: subtitleSize.width, height: subtitleSize.height).insetBy(dx: -6, dy: -2)
+            outline.layer.borderWidth = 1
+            outline.layer.cornerRadius = outline.bounds.height / 2
+            outline.layer.borderColor = presentationData.theme.list.itemAccentColor.withAlphaComponent(0.7).cgColor
+            if outline.superview == nil { self.subtitleNodeContainer.view.insertSubview(outline, at: 0) }
+        } else {
+            self.subtitleNodeContainer.view.viewWithTag(outlineTag)?.removeFromSuperview()
+        }
         var subtitleBadgeSize: CGSize?
         let _ = panelSubtitleNodeLayout[TitleNodeStateRegular]!.size
         let usernameSize = usernameNodeLayout[TitleNodeStateRegular]!.size
@@ -2138,7 +2151,12 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 avatarMaskOffset -= contentOffset
             }
             
-            self.avatarListNode.maskNode.position = CGPoint(x: 0.0, y: -self.avatarListNode.frame.minY + 48.0 + 85.0 + avatarMaskOffset)
+            let defaults = UserDefaults.standard
+            let adjust = defaults.bool(forKey: "ayu.plugin.runtime.fix_endpoint_gooey")
+            let dx = adjust ? CGFloat(max(-80, min(80, defaults.integer(forKey: "ayu.plugin.runtime.fix_endpoint_gooey.offset_x")))) : 0
+            let dy = adjust ? CGFloat(max(-30, min(30, defaults.integer(forKey: "ayu.plugin.runtime.fix_endpoint_gooey.offset_y")))) : 0
+            let endpoint = adjust ? statusBarHeight - 10 + dy : 48
+            self.avatarListNode.maskNode.position = CGPoint(x: dx * maskValue, y: -self.avatarListNode.frame.minY + 48 + (endpoint - 48) * maskValue + 85 + avatarMaskOffset)
             self.avatarListNode.maskNode.bounds = CGRect(origin: .zero, size: CGSize(width: 171.0, height: 171.0))
             
             self.avatarListNode.bottomCoverNode.position = self.avatarListNode.maskNode.position
@@ -2578,17 +2596,24 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             }
         }
         
-        if AyuProfileTools.enabled("ProfileForge"), !isMediaOnly, !state.isEditing, !self.isAvatarExpanded {
+        let customBanner = AyuProfileTools.enabled("Combined_Custom_Banner")
+        if customBanner || AyuProfileTools.enabled("ProfileForge"), !isMediaOnly, !state.isEditing, !self.isAvatarExpanded {
             let gradient = self.ayuBanner ?? CAGradientLayer()
             if gradient.superlayer == nil { self.backgroundBannerView.layer.addSublayer(gradient) }
             self.ayuBanner = gradient
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             gradient.frame = CGRect(x: 0, y: bannerFrame.height - max(1, apparentBackgroundHeight), width: bannerFrame.width, height: max(1, apparentBackgroundHeight))
-            gradient.colors = [ayuProfileColor("top", fallback: 0x304477).cgColor, ayuProfileColor("bottom", fallback: 0x106d78).cgColor]
+            if customBanner {
+                let hex = AyuProfileTools.text("Combined_Custom_Banner", "color").trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+                let color = UIColor(rgb: hex.count == 6 ? UInt32(hex, radix: 16) ?? 0x34578b : 0x34578b)
+                gradient.colors = [color.cgColor, color.withAlphaComponent(0.15).cgColor]
+            } else {
+                gradient.colors = [ayuProfileColor("top", fallback: 0x304477).cgColor, ayuProfileColor("bottom", fallback: 0x106d78).cgColor]
+            }
             gradient.startPoint = .zero
             gradient.endPoint = CGPoint(x: 1, y: 1)
-            gradient.opacity = Float(max(0, min(100, AyuProfileTools.integer("ProfileForge", "opacity", 85)))) / 100
+            gradient.opacity = Float(max(0, min(100, AyuProfileTools.integer(customBanner ? "Combined_Custom_Banner" : "ProfileForge", "opacity", 85)))) / 100
             CATransaction.commit()
         } else {
             self.ayuBanner?.removeFromSuperlayer()

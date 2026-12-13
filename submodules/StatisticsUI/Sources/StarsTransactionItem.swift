@@ -325,6 +325,13 @@ final class StarsTransactionItemNode: ListViewItemNode, ItemListItemNode {
                     
                     var itemDateColor = item.presentationData.theme.list.itemSecondaryTextColor
                     itemDate = stringForMediumCompactDate(timestamp: item.transaction.date, strings: item.presentationData.strings, dateTimeFormat: item.presentationData.dateTimeFormat)
+                    if AyuProfileTools.enabled("stars_unlock_rub"), case .stars = item.transaction.count.currency,
+                       item.transaction.count.amount > StarsAmount.zero, !item.transaction.flags.contains(.isRefund), !item.transaction.flags.contains(.isPending), !item.transaction.flags.contains(.isFailed) {
+                        let unlock = Date(timeIntervalSince1970: TimeInterval(item.transaction.date) + 21 * 86400)
+                        itemDate += " · ≈ " + DateFormatter.localizedString(from: unlock, dateStyle: .short, timeStyle: .none)
+                        let rate = AyuProfileTools.integer("stars_unlock_rub", "kopecks")
+                        if rate > 0 { itemDate += String(format: " · ≈ %.2f ₽", Double(item.transaction.count.amount.value) * Double(rate) / 100) }
+                    }
                     if item.transaction.flags.contains(.isRefund) {
                         itemDate += " – \(item.presentationData.strings.Stars_Intro_Transaction_Refund)"
                     } else if item.transaction.flags.contains(.isPending) {

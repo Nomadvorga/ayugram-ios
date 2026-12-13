@@ -69,6 +69,7 @@ final class ExteraPillStackView: UIView, UIGestureRecognizerDelegate {
     private var layout = ExteraPillStackLayout()
     private var specs: [ExteraPillSpec] = []
     private var ids: [String] = []
+    private let ayuBirthday = MetaDisposable()
     private var selected: String?
     private var runningSignature: String?
     private var lease: UUID?
@@ -109,7 +110,7 @@ final class ExteraPillStackView: UIView, UIGestureRecognizerDelegate {
         pan.delegate = self; self.addGestureRecognizer(pan)
         self.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.longPressed(_:))))
         self.provider.changed = { [weak self] text in self?.setText(text) }
-        for name in [ExteraPillStackSettings.didChange, ExteraPillSettings.didChange] {
+        for name in [ExteraPillStackSettings.didChange, ExteraPillSettings.didChange, Notification.Name("AyuPluginRuntimeChanged"), UIApplication.significantTimeChangeNotification] {
             self.observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 // Settings notifications can arrive within UIKit reorder transactions.
                 self?.stop()
@@ -124,6 +125,7 @@ final class ExteraPillStackView: UIView, UIGestureRecognizerDelegate {
     }
     required init?(coder: NSCoder) { preconditionFailure() }
     deinit {
+        self.ayuBirthday.dispose()
         self.panDisplayLink?.invalidate()
         self.provider.stop(); self.phoneDisposable?.dispose()
         self.refreshTimer?.invalidate()
@@ -171,11 +173,16 @@ final class ExteraPillStackView: UIView, UIGestureRecognizerDelegate {
         self.layout = ExteraPillStackSettings.shared.layout.normalized(custom: self.specs)
         self.ids = self.layout.renderedIds(custom: self.specs)
         self.selected = self.layout.selected.flatMap { self.ids.contains($0) ? $0 : nil } ?? self.ids.first
+        if AyuProfileTools.enabled("zwyBirthdaysPill") {
+            self.ids.insert("zwyBirthdaysPill", at: 0)
+            self.selected = "zwyBirthdaysPill"
+        }
         // Header visibility belongs to its parent, including search/collapse constraints.
         self.updateRunning()
         if previous != self.ids { self.inventoryChanged?() }
     }
     private func stop() {
+        self.ayuBirthday.set(nil)
         self.cancelPan()
         self.runningSignature = nil; self.provider.stop()
         self.refreshTimer?.invalidate(); self.refreshTimer = nil
@@ -189,7 +196,26 @@ final class ExteraPillStackView: UIView, UIGestureRecognizerDelegate {
         let signature = selected + ".\(store.allowsWeather(source: self.provider.weatherSource, account: account)).\(self.provider.weatherSource).\(store.allowed("rates", account: account)).\(custom.map { store.allowsCustom($0, account: account) } ?? false).\(ExteraBuiltinPill.from(id: selected).map { store.target($0, account: account) } ?? "").\(ExteraBuiltinPill.from(id: selected).map { self.provider.currency(for: $0) } ?? "").\(store.weather(account: account)).\(TimeZone.current.identifier).\(store.entryTimeAutoRefresh(account: account)).\(self.language).\(String(describing: custom))"
         guard force || self.runningSignature != signature else { self.updateCustomValue(); return }
         self.stop(); self.runningSignature = signature
-        if let kind = ExteraBuiltinPill.from(id: selected) {
+        if selected == "zwyBirthdaysPill" {
+            self.entryTimeIcon.isHidden = true
+            self.storageRing.isHidden = true
+            let context = self.context
+            self.ayuBirthday.set((context.account.stateManager.contactBirthdays |> mapToSignal { birthdays -> Signal<String, NoError> in
+                let calendar = Calendar(identifier: .gregorian)
+                let start = calendar.startOfDay(for: Date()).addingTimeInterval(-1)
+                let nearest = birthdays.compactMap { id, birthday -> (EnginePeer.Id, Date)? in
+                    let parts = DateComponents(month: Int(birthday.month), day: Int(birthday.day))
+                    guard let date = calendar.nextDate(after: start, matching: parts, matchingPolicy: .strict) else { return nil }
+                    return (id, date)
+                }.min { $0.1 < $1.1 }
+                guard let (id, date) = nearest else { return .single("Нет дней рождения") }
+                return context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: id)) |> map { peer in
+                    let formatter = DateFormatter()
+                    formatter.setLocalizedDateFormatFromTemplate("d MMM")
+                    return "🎂 \(formatter.string(from: date)) · \(peer?.compactDisplayTitle ?? "")"
+                }
+            } |> deliverOnMainQueue).start(next: { [weak self] text in self?.setText(text) }))
+        } else if let kind = ExteraBuiltinPill.from(id: selected) {
             self.provider.start(kind, force: force)
             if kind != .proxy && (kind != .entryTime || store.entryTimeAutoRefresh(account: account)) {
                 self.refreshTimer = Foundation.Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
@@ -302,7 +328,7 @@ final class ExteraPillStackView: UIView, UIGestureRecognizerDelegate {
     }
     private func selectAfterPan(_ next: String) {
         self.stop(); self.selected = next; self.accessibilityValue = nil
-        ExteraPillStackSettings.shared.update(custom: self.specs) { $0.selected = next }
+        if !AyuProfileTools.enabled("zwyBirthdaysPill") { ExteraPillStackSettings.shared.update(custom: self.specs) { $0.selected = next } }
         self.updateRunning(); self.setNeedsLayout()
     }
 
@@ -312,7 +338,7 @@ final class ExteraPillStackView: UIView, UIGestureRecognizerDelegate {
         if let outgoing { outgoing.frame = self.bounds; self.addSubview(outgoing) }
         self.stop(); self.selected = next
         self.accessibilityValue = nil
-        ExteraPillStackSettings.shared.update(custom: self.specs) { $0.selected = next }
+        if !AyuProfileTools.enabled("zwyBirthdaysPill") { ExteraPillStackSettings.shared.update(custom: self.specs) { $0.selected = next } }
         self.updateRunning()
         self.setNeedsLayout(); self.layoutIfNeeded()
         if let outgoing {

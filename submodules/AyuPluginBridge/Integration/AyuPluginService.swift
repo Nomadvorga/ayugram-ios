@@ -181,14 +181,17 @@ public struct AyuPluginImportPreview: Sendable {
                             record.nativeAdapter = nil
                             record.blockers = ["Нативный адаптер требует исходный Atmospheric Snow 1.0.1 с проверенной контрольной суммой."]
                         }
-                    } else if let descriptor = AyuNativePluginCatalog.descriptor(id: record.id) {
+                    } else if AyuNativePluginCatalog.descriptor(id: record.id) != nil {
                         if let ext = record.packageExtension, Self.packageExtensions.contains(ext),
                            let digest = try? Self.packageDigest(root.appendingPathComponent(record.id + "." + ext)),
                            let verified = AyuNativePluginCatalog.packageRecord(extension: ext, sha256: digest), verified.id == record.id {
                             record = verified
                         } else if record.packageExtension == nil, let source = try? Self.read(sourceURL, limit: Self.maximumSourceBytes),
-                           let verified = descriptor.record(for: source) {
+                           let verified = AyuNativePluginCatalog.record(for: source), verified.id == record.id {
                             record = verified
+                        } else if record.id == "NoColorButton", record.packageExtension == nil,
+                                  let source = try? Self.read(sourceURL, limit: Self.maximumSourceBytes), AyuNativePluginCatalog.usesSDK(source) {
+                            record.blockers = []
                         } else {
                             record.nativeAdapter = nil
                             record.blockers = [AyuNativePluginCatalog.blocker(for: record.id)]
@@ -484,7 +487,7 @@ public struct AyuPluginImportPreview: Sendable {
                 self.update(id) { $0.isEnabled = true; $0.nativeAdapter = inspection.nativeAdapter }
                 return context
             }
-            if let descriptor = AyuNativePluginCatalog.descriptor(id: id), inspection.nativeAdapter == descriptor.adapterID {
+            if let descriptor = AyuNativePluginCatalog.descriptor(id: id, digest: sourceSHA256), inspection.nativeAdapter == descriptor.adapterID {
                 try await phaseReporter(.nativeEnable, context)
                 let adapter = descriptor.make(self.defaults, AyuNativePluginReporter { [weak self] message in
                     self?.update(id) { $0.error = message }
@@ -743,9 +746,11 @@ public struct AyuPluginImportPreview: Sendable {
         if id == "proxy_name_editor" { self.defaults.removeObject(forKey: "AyuPluginBridge.proxy_name_editor.proxy_names") }
         let prefix = "ayu.plugin.runtime.\(id)."
         let storage = ["local_gift_hider": "hidden.", "voice_collector": "library.", "voice_chapters": "marks.", "player_clip": "track."]
-        let chatStorage = ["formatsend": "ayu.chat.format.", "personal_quick_reactions": "ayu.chat.personal.", "smart_bookmark": "ayu.chat.marks."]
+        let chatStorage = ["formatsend": "ayu.chat.format.", "personal_quick_reactions": "ayu.chat.personal.", "smart_bookmark": "ayu.chat.marks.",
+                           "local_pin": "ayu.chat.pin.", "channel_autoread": "ayu.chat.autoread.", "chat_colors": "ayu.chat.hue.", "edit_mode": "ayu.chat.hideScroll.",
+                           "passguard": "ayu.chat.passguard.", "mnd_swagsafe": "ayu.chat.mnd_swagsafe.", "mute_ls": "ayu.chat.mute_ls.", "shadow_ban": "ayu.chat.shadow_ban."]
         let extraPrefix = chatStorage[id] ?? storage[id].map { prefix + $0 }
-        for key in self.defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix + "local.") || (extraPrefix.map { key.hasPrefix($0) } ?? false) {
+        for key in self.defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix + "local.") || key.hasPrefix("ayu.chat.library." + id + ".") || (extraPrefix.map { key.hasPrefix($0) } ?? false) {
             self.defaults.removeObject(forKey: key)
         }
         if id == "profile_wallpaper" {
@@ -1002,7 +1007,7 @@ public struct AyuPluginImportPreview: Sendable {
         try await self.prepareRuntime()
         let json = try await self.complete { self.runtime.preflight(source: source, filename: "import.plugin", completion: $0) }
         let report = try self.decode(json)
-        return (try self.record(from: report), report)
+        return (try self.record(from: report, source: data), report)
     }
 
     private func inspect(_ source: ImportedSource) async throws -> (AyuInstalledPlugin, AyuBridgeValue) {
@@ -1028,7 +1033,7 @@ public struct AyuPluginImportPreview: Sendable {
     }
 
     /// The installed-plugin record of a preflight report, with its blockers.
-    private func record(from report: AyuBridgeValue) throws -> AyuInstalledPlugin {
+    private func record(from report: AyuBridgeValue, source: Data? = nil) throws -> AyuInstalledPlugin {
         let metadata = report["metadata"]
         guard let id = metadata["__id__"].string, Self.validID(id),
               let name = metadata["__name__"].string, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1042,7 +1047,8 @@ public struct AyuPluginImportPreview: Sendable {
         }
         if id == AyuAtmosphericPluginAdapter.pluginID {
             blockers.append("Нативный адаптер требует исходный Atmospheric Snow 1.0.1 с проверенной контрольной суммой.")
-        } else if AyuNativePluginCatalog.descriptor(id: id) != nil {
+        } else if AyuNativePluginCatalog.descriptor(id: id) != nil,
+                  !(id == "NoColorButton" && source.map(AyuNativePluginCatalog.usesSDK) == true) {
             blockers.append(AyuNativePluginCatalog.blocker(for: id))
         }
         var record = AyuInstalledPlugin(id: id, name: name, version: version, blockers: blockers, nativeAdapter: nil)

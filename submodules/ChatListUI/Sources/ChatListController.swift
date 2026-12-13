@@ -294,6 +294,82 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     private var storyProgressDisposable: Disposable?
     private var storySubscriptionsDisposable: Disposable?
     private var ayuFolderAppearanceObserver: NSObjectProtocol?
+    private var ayuWallpaper: UIImageView?
+    private weak var ayuStoryPicker: UIDocumentPickerViewController?
+    private var ayuStoryURL: URL { self.ayuWallpaperURL.deletingLastPathComponent().appendingPathComponent("ayu-story-\(self.context.account.peerId.toInt64()).jpg") }
+
+    func ayuPlanStory() {
+        let account = self.context.account.peerId
+        let key = AyuProfileTools.key("story_scheduler", account, account)
+        if UserDefaults.standard.integer(forKey: key) > 0 {
+            let date = Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: key))
+            let alert = UIAlertController(title: "История для близких друзей", message: DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short), preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Оставить", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Отменить публикацию", style: .destructive) { [weak self] _ in
+                UserDefaults.standard.removeObject(forKey: key)
+                if let self { try? FileManager.default.removeItem(at: self.ayuStoryURL) }
+            })
+            self.present(alert, animated: true)
+            return
+        }
+        let picker = UIDocumentPickerViewController(documentTypes: ["public.image"], in: .import)
+        self.ayuStoryPicker = picker
+        picker.delegate = self
+        self.present(picker, animated: true)
+    }
+
+    private func ayuCheckJobs() {
+        guard UIApplication.shared.applicationState == .active, self.presentedViewController == nil, !self.context.isFrozen else { return }
+        AyuDialogTools.expireSubscriptions(self)
+        let context = self.context
+        let account = context.account.peerId
+        let now = Int(Date().timeIntervalSince1970)
+        let key = AyuProfileTools.key("story_scheduler", account, account)
+        let due = UserDefaults.standard.integer(forKey: key)
+        if AyuProfileTools.enabled("story_scheduler"), due > 0, due <= now, let data = try? Data(contentsOf: self.ayuStoryURL), let image = UIImage(data: data) {
+            let url = self.ayuStoryURL
+            let _ = (context.engine.messages.checkStoriesUploadAvailability(target: .myStories) |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak self] availability in
+                guard let self, !context.isFrozen, UIApplication.shared.applicationState == .active, self.viewIfLoaded?.window != nil,
+                      AyuProfileTools.enabled("story_scheduler"), UserDefaults.standard.integer(forKey: key) == due else { return }
+                UserDefaults.standard.removeObject(forKey: key)
+                try? FileManager.default.removeItem(at: url)
+                guard case .available = availability, Int(Date().timeIntervalSince1970) - due <= 3600 else {
+                    AyuProfileTools.message(self, "История не отправлена", "Публикация недоступна или опоздание больше часа.", copy: false)
+                    return
+                }
+                let media = EngineStoryInputMedia.image(dimensions: PixelDimensions(width: Int32(image.size.width), height: Int32(image.size.height)), data: data, stickers: [])
+                let _ = context.engine.messages.uploadStory(target: .myStories, media: media, mediaAreas: [], text: "", entities: [], pin: false, privacy: EngineStoryPrivacy(base: .closeFriends, additionallyIncludePeers: []), isForwardingDisabled: true, period: 86400, randomId: Int64.random(in: 1...Int64.max), forwardInfo: nil, folders: [], music: nil).startStandalone()
+            })
+        } else if AyuProfileTools.enabled("gift_scheduler") {
+            AyuDialogTools.checkGift(self, now: now)
+        }
+    }
+    private var ayuWallpaperURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("ayu-list-\(self.context.account.peerId.toInt64()).jpg")
+    }
+
+    func ayuChooseWallpaper() {
+        let picker = UIDocumentPickerViewController(documentTypes: ["public.image"], in: .import)
+        picker.delegate = self
+        self.present(picker, animated: true)
+    }
+
+    private func ayuRefreshWallpaper() {
+        guard self.isViewLoaded, self.location == .chatList(groupId: .root) else { return }
+        self.ayuWallpaper?.removeFromSuperview()
+        self.ayuWallpaper = nil
+        guard AyuProfileTools.enabled("settings_wallpaper"), let image = UIImage(contentsOfFile: self.ayuWallpaperURL.path) else { return }
+        let overlay = UIImageView(image: image)
+        overlay.isUserInteractionEnabled = false
+        overlay.contentMode = .scaleAspectFill
+        overlay.clipsToBounds = true
+        overlay.frame = self.view.bounds
+        overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        overlay.alpha = CGFloat(min(30, max(1, AyuProfileTools.integer("settings_wallpaper", "opacity", 12)))) / 100
+        self.view.addSubview(overlay)
+        self.ayuWallpaper = overlay
+    }
+    private var ayuSubscriptionTimer: Foundation.Timer?
     private var preloadStorySubscriptionsDisposable: Disposable?
     private var preloadStoryResourceDisposables: [MediaId: Disposable] = [:]
     
@@ -2527,7 +2603,8 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     }
     
     public override func displayNodeDidLoad() {
-        self.ayuFolderAppearanceObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+        self.ayuFolderAppearanceObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
+            if event.object as? String == "settings_wallpaper" { self?.ayuRefreshWallpaper() }
             self?.requestLayout(transition: .immediate)
         }
         super.displayNodeDidLoad()
@@ -2541,6 +2618,15 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     
     override public func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        self.ayuRefreshWallpaper()
+        if self.location == .chatList(groupId: .root) {
+            self.ayuSubscriptionTimer?.invalidate()
+            self.ayuCheckJobs()
+            self.ayuSubscriptionTimer = Foundation.Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                self.ayuCheckJobs()
+            }
+        }
         self.chatListDisplayNode.exteraPillHostVisible = true
         self.chatListDisplayNode.ayuSnowIsActive = true
                 
@@ -3036,6 +3122,8 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     
     override public func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        self.ayuSubscriptionTimer?.invalidate()
+        self.ayuSubscriptionTimer = nil
         self.chatListDisplayNode.ayuSnowIsActive = false
         
         if self.dismissSearchOnDisappear {
@@ -7128,6 +7216,37 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     }
 }
 
+extension ChatListControllerImpl: UIDocumentPickerDelegate {
+    public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let story = self.ayuStoryPicker === controller
+        guard AyuProfileTools.enabled(story ? "story_scheduler" : "settings_wallpaper"), let url = urls.first, let image = UIImage(contentsOfFile: url.path), image.size.width > 0, image.size.height > 0 else { return }
+        let ratio = min(1, 1600 / max(image.size.width, image.size.height))
+        let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let data = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.85) { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
+        do {
+            try FileManager.default.createDirectory(at: self.ayuWallpaperURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if story {
+                let account = self.context.account.peerId
+                controller.dismiss(animated: true) { [weak self] in
+                    guard let self else { return }
+                    AyuProfileTools.input(self, title: "Опубликовать фото для близких друзей через сколько минут? Отправка при открытом списке чатов, опоздание до часа.", hint: "1…525600", initial: "60") { [weak self] value in
+                        guard let self, let minutes = Int(value), (1...525600).contains(minutes) else { return }
+                        do {
+                            try data.write(to: self.ayuStoryURL, options: [.atomic, .completeFileProtection])
+                            UserDefaults.standard.set(Int(Date().timeIntervalSince1970) + minutes * 60, forKey: AyuProfileTools.key("story_scheduler", account, account))
+                        } catch { AyuProfileTools.message(self, "История", error.localizedDescription, copy: false) }
+                    }
+                }
+                return
+            }
+            try data.write(to: self.ayuWallpaperURL, options: .atomic)
+            self.ayuRefreshWallpaper()
+        } catch { AyuProfileTools.message(self, "Обои", error.localizedDescription, copy: false) }
+    }
+}
+
 private final class ChatListTabBarContextReferenceContentSource: ContextReferenceContentSource {
     let keepInPlace: Bool = true
     let actionsHorizontalAlignment: ContextActionsHorizontalAlignment = .center
@@ -7280,9 +7399,19 @@ private final class ChatListLocationContext {
         }
         //
         if self.location == .chatList(groupId: .root), AyuDialogTools.available, let parent = self.parentController {
+            if AyuProfileTools.enabled("side_panel") {
+                result.append(NavigationBarComponent.Button(id: "ayuPanel", content: .text(title: "☰", isBold: true), action: { [weak parent] _ in
+                    if let parent { AyuDialogTools.panel(parent, archive: false) }
+                }, accessibilityLabel: "Быстрый доступ к чатам"))
+            }
             result.append(NavigationBarComponent.Button(id: "ayuDialogTools", content: .more, action: { [weak parent] _ in
                 parent?.ayuDialogTools()
             }, accessibilityLabel: "Инструменты списка"))
+        }
+        if self.location == .chatList(groupId: .root), AyuProfileTools.enabled("etg_max") {
+            result.append(NavigationBarComponent.Button(id: "ayuMAX", content: .text(title: "MAX", isBold: false), action: { [weak self] _ in
+                self?.context.sharedContext.applicationBindings.openUrl("https://web.max.ru/")
+            }, accessibilityLabel: "MAX Web"))
         }
         if let rightButton = self.rightButton, !(rightButton.id == AnyHashable("compose") && AyuProfileTools.enabled("custom_fab") && AyuProfileTools.integer("custom_fab", "action") == 1) {
             result.append(rightButton)
@@ -7307,6 +7436,10 @@ private final class ChatListLocationContext {
             ))
         }
         //
+        if AyuProfileTools.enabled("iconmover"), let index = result.firstIndex(where: { $0.id == AnyHashable("compose") }) {
+            let compose = result.remove(at: index)
+            result.insert(compose, at: min(result.count, max(0, AyuProfileTools.integer("iconmover", "position"))))
+        }
         return result
     }
     

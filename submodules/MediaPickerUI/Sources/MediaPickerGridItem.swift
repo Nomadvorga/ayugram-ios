@@ -119,6 +119,7 @@ final class MediaPickerGridItemNode: GridItemNode {
     
     private let backgroundNode: ASImageNode
     private let imageNode: ImageNode
+    private var ayuGalleryBlur: UIVisualEffectView?
     private var checkNode: InteractiveCheckNode?
     private let leftShadowNode: ASImageNode
     private let rightShadowNode: ASImageNode
@@ -145,6 +146,22 @@ final class MediaPickerGridItemNode: GridItemNode {
     private let progressDisposable = MetaDisposable()
     
     private var currentIsPreviewing = false
+    private weak var ayuPeek: UIImageView?
+
+    @objc private func ayuPeekGesture(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state == .began, AyuProfileTools.enabled("IPhonePeek"), self.interaction?.selectionState?.isIdentifierSelected(self.identifier) == true,
+           !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.higal"), self.spoilerNode == nil, self.priceNode == nil, let image = self.imageNode.image, let window = self.view.window {
+            let peek = UIImageView(image: image)
+            peek.backgroundColor = UIColor.black.withAlphaComponent(0.83)
+            peek.contentMode = .scaleAspectFit
+            peek.frame = window.bounds
+            peek.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            window.addSubview(peek)
+            self.ayuPeek = peek
+        } else if gesture.state != .changed {
+            self.ayuPeek?.removeFromSuperview()
+        }
+    }
             
     var selected: (() -> Void)?
         
@@ -199,6 +216,7 @@ final class MediaPickerGridItemNode: GridItemNode {
     }
     
     deinit {
+        self.ayuPeek?.removeFromSuperview()
         self.spoilerDisposable.dispose()
     }
 
@@ -311,6 +329,9 @@ final class MediaPickerGridItemNode: GridItemNode {
         super.didLoad()
         
         self.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.imageNodeTap(_:))))
+        if AyuProfileTools.enabled("IPhonePeek") {
+            self.view.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.ayuPeekGesture(_:))))
+        }
     }
     
     func updateProgress(_ value: Float?, animated: Bool) {
@@ -806,6 +827,18 @@ final class MediaPickerGridItemNode: GridItemNode {
         let backgroundSize = CGSize(width: self.bounds.width, height: floorToScreenPixels(self.bounds.height / 9.0 * 16.0))
         self.backgroundNode.frame = CGRect(origin: CGPoint(x: 0.0, y: floorToScreenPixels((self.bounds.height - backgroundSize.height) / 2.0)), size: backgroundSize)
         self.imageNode.frame = self.bounds
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.higal") {
+            if self.ayuGalleryBlur == nil {
+                let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
+                blur.isUserInteractionEnabled = false
+                self.view.addSubview(blur)
+                self.ayuGalleryBlur = blur
+            }
+            self.ayuGalleryBlur?.frame = self.bounds
+        } else {
+            self.ayuGalleryBlur?.removeFromSuperview()
+            self.ayuGalleryBlur = nil
+        }
         self.leftShadowNode.frame = CGRect(x: 0.0, y: 0.0, width: min(leftShadowImage.size.width, self.bounds.width), height: leftShadowImage.size.height)
         self.rightShadowNode.frame = CGRect(x: self.bounds.width - min(rightShadowImage.size.width, self.bounds.width), y: self.bounds.height - rightShadowImage.size.height, width: min(rightShadowImage.size.width, self.bounds.width), height: rightShadowImage.size.height)
         self.typeIconNode.frame = CGRect(x: 0.0, y: 1.0, width: 19.0, height: 19.0)

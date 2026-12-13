@@ -394,8 +394,44 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
         self.presentationDataDisposable?.dispose()
     }
     
+    private let floatingButton = UIButton(type: .system)
+    private var floatingPosition: CGPoint?
+
+    @objc private func dragFloatingButton(_ gesture: UIPanGestureRecognizer) {
+        guard let layout = self.validLayout else { return }
+        let delta = gesture.translation(in: self.view)
+        let center = self.floatingButton.center
+        self.floatingPosition = CGPoint(x: center.x + delta.x, y: center.y + delta.y)
+        gesture.setTranslation(.zero, in: self.view)
+        self.positionFloatingButton(layout)
+    }
+
+    private func positionFloatingButton(_ layout: ContainerViewLayout) {
+        let bottom = layout.size.height - layout.intrinsicInsets.bottom - 95
+        let point = self.floatingPosition ?? CGPoint(x: layout.size.width - 38, y: bottom)
+        self.floatingButton.center = CGPoint(x: max(30, min(layout.size.width - 30, point.x)), y: max(30 + (layout.statusBarHeight ?? 0), min(bottom, point.y)))
+    }
+
+    @objc private func restoreFloatingApp() { self.expand() }
+
+    @objc private func floatingSettingChanged(_ notification: Notification) {
+        guard notification.object as? String == "mini_app_float", let layout = self.validLayout else { return }
+        self.updateLayout(layout, transition: .immediate)
+    }
+
     public override func didLoad() {
         super.didLoad()
+        self.floatingButton.frame = CGRect(x: 0, y: 0, width: 52, height: 52)
+        self.floatingButton.backgroundColor = .systemBlue
+        self.floatingButton.tintColor = .white
+        self.floatingButton.layer.cornerRadius = 26
+        self.floatingButton.isHidden = true
+        self.floatingButton.accessibilityLabel = "Открыть свёрнутые приложения"
+        self.floatingButton.setImage(UIImage(systemName: "rectangle.on.rectangle"), for: .normal)
+        self.floatingButton.addTarget(self, action: #selector(self.restoreFloatingApp), for: .touchUpInside)
+        self.floatingButton.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(self.dragFloatingButton(_:))))
+        self.view.addSubview(self.floatingButton)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.floatingSettingChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         
         self.scrollView.delegate = self.wrappedScrollViewDelegate
         self.scrollView.alwaysBounceVertical = true
@@ -1041,6 +1077,12 @@ public class MinimizedContainerImpl: ASDisplayNode, MinimizedContainer, ASScroll
             self.scrollView.frame = bounds
         }
         self.scrollView.isScrollEnabled = self.isExpanded
+        let floating = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.mini_app_float") && !self.isExpanded && !self.items.isEmpty
+        self.floatingButton.isHidden = !floating
+        if floating {
+            self.positionFloatingButton(layout)
+            self.view.bringSubviewToFront(self.floatingButton)
+        }
         self.expandedTapGestureRecoginzer?.isEnabled = self.isExpanded
         
         var resolvedStatusBarStyle: StatusBarStyle = .Ignore

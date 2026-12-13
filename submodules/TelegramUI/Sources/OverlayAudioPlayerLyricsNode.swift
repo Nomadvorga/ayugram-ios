@@ -9,6 +9,9 @@ import SGStrings
 import SGSimpleSettings
 
 final class OverlayAudioPlayerLyricsNode: ASDisplayNode {
+    static var pluginEnabled: Bool {
+        ["lyrics", "ayu_lyrics_sources", "femboy_lyricsPP_plugin", "whyfantiq_lyricsplus_plugin", "aj_music_plus"].contains { UserDefaults.standard.bool(forKey: "ayu.plugin.runtime." + $0) }
+    }
     private final class LyricLine {
         let timestamp: Double?
         let text: String
@@ -33,6 +36,15 @@ final class OverlayAudioPlayerLyricsNode: ASDisplayNode {
 
         static func current() -> Configuration {
             let settings = ExteraPlayerSettings.shared
+            let defaults = UserDefaults.standard
+            let prefix = "ayu.plugin.runtime."
+            if OverlayAudioPlayerLyricsNode.pluginEnabled {
+                let sources: [ExteraPlayerSettings.LyricsSource] = [.automatic, .lrclib, .lrcmux, .betterLyrics, .embeddedOnly]
+                let index = defaults.bool(forKey: prefix + "ayu_lyrics_sources") ? defaults.integer(forKey: prefix + "ayu_lyrics_sources.provider") : (defaults.bool(forKey: prefix + "lyrics") ? 1 : 0)
+                let words = defaults.bool(forKey: prefix + "femboy_lyricsPP_plugin")
+                let seek = defaults.bool(forKey: prefix + "whyfantiq_lyricsplus_plugin")
+                return Configuration(source: sources[min(sources.count - 1, max(0, index))], mode: words || settings.lyricsDisplayMode == .plain ? .words : settings.lyricsDisplayMode, preferEmbedded: index == 0 && settings.preferEmbeddedLyrics, autoScroll: true, tapToSeek: seek || settings.lyricsTapToSeek, offset: words ? defaults.integer(forKey: prefix + "femboy_lyricsPP_plugin.offset") : settings.lyricsOffsetMilliseconds)
+            }
             return Configuration(source: settings.lyricsSource, mode: settings.lyricsDisplayMode, preferEmbedded: settings.preferEmbeddedLyrics, autoScroll: settings.lyricsAutoScroll, tapToSeek: settings.lyricsTapToSeek, offset: settings.lyricsOffsetMilliseconds)
         }
     }
@@ -151,7 +163,7 @@ final class OverlayAudioPlayerLyricsNode: ASDisplayNode {
         }))
     }
 
-    private func refreshConfiguration() {
+    func refreshConfiguration() {
         let updated = Configuration.current()
         guard updated != self.configuration else { return }
         let refetch = updated.source != self.configuration.source || updated.preferEmbedded != self.configuration.preferEmbedded

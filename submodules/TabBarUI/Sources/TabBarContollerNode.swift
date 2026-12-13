@@ -199,6 +199,7 @@ final class TabBarControllerNode: ASDisplayNode {
     
     override func didLoad() {
         super.didLoad()
+        NotificationCenter.default.addObserver(self, selector: #selector(self.expressiveChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         
         self.disabledOverlayNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.disabledTapGesture(_:))))
     }
@@ -280,7 +281,8 @@ final class TabBarControllerNode: ASDisplayNode {
 
         let tabBarBottomInset: CGFloat
         let tabBarSideInset: CGFloat
-        let docked = self.navigationDocked && sidePlacement == nil
+        let expressive = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.expressive_tab") && sidePlacement == nil
+        let docked = self.navigationDocked && sidePlacement == nil && !expressive
         if docked {
             tabBarBottomInset = max(params.layout.insets(options: []).bottom, keyboardBottomInset)
             tabBarSideInset = 0.0
@@ -388,7 +390,7 @@ final class TabBarControllerNode: ASDisplayNode {
                 axis: sidePlacement == nil ? .horizontal : .vertical,
                 isCompact: isCompact,
                 usesSystemLayout: !isWide,
-                showsLabels: !self.navigationHideLabels,
+                showsLabels: expressive ? UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.expressive_tab.labels") : !self.navigationHideLabels,
                 fillsAvailableWidth: docked
             )),
             environment: {},
@@ -576,7 +578,22 @@ final class TabBarControllerNode: ASDisplayNode {
         self.requestUpdate()
     }
     
+    @objc private func expressiveChanged(_ event: Notification) {
+        if event.object as? String == "expressive_tab" { self.requestUpdate() }
+    }
+
     func updateSelectedIndex(index: Int) {
+        if index != self.selectedIndex, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.expressive_tab"), let bar = self.tabBarView.view {
+            if UserDefaults.standard.object(forKey: "ayu.plugin.runtime.expressive_tab.haptic_feedback") as? Bool ?? true {
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+            if !UIAccessibility.isReduceMotionEnabled {
+                let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+                pulse.values = [1, 0.94, 1.025, 1]
+                pulse.duration = 0.32
+                bar.layer.add(pulse, forKey: "ayuExpressive")
+            }
+        }
         self.selectedIndex = index
         self.isChangingSelectedIndex = true
         self.requestUpdate()

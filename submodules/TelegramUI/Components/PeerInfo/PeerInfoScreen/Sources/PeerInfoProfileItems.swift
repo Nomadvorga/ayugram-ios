@@ -227,7 +227,8 @@ func infoItems(
             ))
         }
         
-        if let phone = user.phone ?? ayuCachedProfile.phone, !(SGSimpleSettings.shared.hidePhoneInSettings && isMyProfile), !(AyuProfileTools.enabled("custom_profile") && AyuProfileTools.flag("custom_profile", "hide_phone", false)) { // MARK: AyuGram
+        let hideContactPhone = !isMyProfile && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ui_tweaks") && (UserDefaults.standard.object(forKey: "ayu.plugin.runtime.ui_tweaks.hide_phone_number") as? Bool ?? true)
+        if !hideContactPhone, let phone = user.phone ?? ayuCachedProfile.phone, !(SGSimpleSettings.shared.hidePhoneInSettings && isMyProfile), !(AyuProfileTools.enabled("custom_profile") && AyuProfileTools.flag("custom_profile", "hide_phone", false)) { // MARK: AyuGram
             let formattedPhone = formatPhoneNumber(context: context, number: AyuProfileNumber.display(phone, account: context.account.peerId, peer: user.id))
             let label: String
             if formattedPhone.hasPrefix("+888 ") {

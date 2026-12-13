@@ -139,7 +139,7 @@ public func logoutOptionsController(context: AccountContext, navigationControlle
     let logoutConfirmationDisposable = MetaDisposable()
     
     let arguments = LogoutOptionsItemArguments(addAccount: {
-        let _ = (activeAccountsAndPeers(context: context)
+        let _ = (activeAccountsAndPeers(context: context, includeHidden: true)
         |> take(1)
         |> deliverOnMainQueue
         ).start(next: { accountAndPeer, accountsAndPeers in

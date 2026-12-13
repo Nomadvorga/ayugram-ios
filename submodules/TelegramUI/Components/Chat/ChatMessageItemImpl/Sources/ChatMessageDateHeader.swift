@@ -1580,13 +1580,14 @@ public final class ChatMessageAvatarHeaderNodeImpl: ListViewItemHeaderNode, Chat
         // belongs, level with the author's name and first line.
         let avatarOriginY: CGFloat = self.presentationData.chatBubbleCorners.bubbleMode ? -3.0 : 0.0
         transition.updateFrame(node: self.containerNode, frame: CGRect(origin: CGPoint(x: leftInset + chatMessageAvatarHeaderInset, y: avatarOriginY), size: CGSize(width: avatarHeaderSize(), height: avatarHeaderSize())))
-        let avatarFrame = CGRect(origin: CGPoint(), size: CGSize(width: avatarHeaderSize(), height: avatarHeaderSize()))
+        let inset = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.mini_avatar") ? avatarHeaderSize() * 0.16 : 0.0
+        let avatarFrame = CGRect(origin: CGPoint(), size: CGSize(width: avatarHeaderSize(), height: avatarHeaderSize())).insetBy(dx: inset, dy: inset)
         self.avatarNode.position = avatarFrame.center
         self.avatarNode.bounds = CGRect(origin: CGPoint(), size: avatarFrame.size)
         self.avatarNode.updateSize(size: avatarFrame.size)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        self.onlineMarkerLayer.frame = CGRect(x: avatarFrame.width - 12.0, y: avatarFrame.height - 12.0, width: 12.0, height: 12.0)
+        self.onlineMarkerLayer.frame = CGRect(x: avatarFrame.maxX - 12.0, y: avatarFrame.maxY - 12.0, width: 12.0, height: 12.0)
         self.onlineMarkerLayer.path = UIBezierPath(ovalIn: CGRect(x: 1.0, y: 1.0, width: 10.0, height: 10.0)).cgPath
         self.onlineMarkerLayer.fillColor = self.presentationData.theme.theme.chatList.onlineDotColor.cgColor
         self.onlineMarkerLayer.strokeColor = self.presentationData.theme.theme.chatList.backgroundColor.cgColor

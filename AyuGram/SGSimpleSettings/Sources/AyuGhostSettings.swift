@@ -61,7 +61,11 @@ public final class AyuGhostSettings: @unchecked Sendable {
     }
 
     public var isGhostModeActive: Bool {
-        return self.value(.ghostMode)
+        if self.value(.ghostMode) { return true }
+        let defaults = UserDefaults.standard
+        return ["ayu.plugin.runtime.re_extera_dex", "ayu.plugin.runtime.re_extera_loader"].contains { key in
+            defaults.bool(forKey: key) && defaults.bool(forKey: key + ".ghost_mode")
+        }
     }
 
     public func setGhostModeActive(_ active: Bool) {

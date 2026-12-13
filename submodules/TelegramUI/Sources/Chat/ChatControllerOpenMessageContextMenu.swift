@@ -466,6 +466,17 @@ extension ChatControllerImpl {
                 if let ayuMenuInvocation {
                     actionsSignal = AyuPluginMessageContextMenu.appending(to: actionsSignal, invocation: ayuMenuInvocation)
                 }
+                if AyuChatOption.enabled("zwyAdminTools"), let author = topMessage.author, topMessage.id.peerId == self.chatLocation.peerId {
+                    actionsSignal = combineLatest(actionsSignal, self.exteraAdminShortcutItems(authorId: author.id)) |> map { base, shortcuts in
+                        var updated = base
+                        switch base.content {
+                        case let .list(rows): updated.content = .list(rows + shortcuts)
+                        case let .twoLists(rows, extra): updated.content = .twoLists(rows + shortcuts, extra)
+                        case .custom: break
+                        }
+                        return updated
+                    }
+                }
                 let styledActions = actionsSignal |> map { items -> ContextController.Items in
                     var items = items
                     items.exteraStyleIsMessageMenu = true

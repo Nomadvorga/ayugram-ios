@@ -174,9 +174,10 @@ struct AyuNativePluginDescriptor: Sendable {
     var author: String? = nil
     var icon: String? = nil
     var detail: String? = nil
+    var packageExtension: String? = nil
 
     func record(for source: Data) -> AyuInstalledPlugin? {
-        guard source.count <= AyuPluginService.maximumSourceBytes else { return nil }
+        guard self.packageExtension == nil, source.count <= AyuPluginService.maximumSourceBytes else { return nil }
         let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
         guard digest == self.sha256 else { return nil }
         return self.verifiedRecord
@@ -208,10 +209,10 @@ enum AyuNativePluginCatalog {
     ] + AyuFeatureCatalog.plugins
 
     private static let byDigest = Dictionary(uniqueKeysWithValues: plugins.map { ($0.sha256, $0) })
-    private static let byID = Dictionary(uniqueKeysWithValues: plugins.map { ($0.id, $0) })
+    private static let byID = Dictionary(grouping: plugins, by: \.id)
 
     static func packageRecord(extension ext: String, sha256: String) -> AyuInstalledPlugin? {
-        guard ext == "eaf", let descriptor = byDigest[sha256], descriptor.id == "audiovizualizer_plugin" else { return nil }
+        guard let descriptor = byDigest[sha256], descriptor.packageExtension == ext else { return nil }
         var record = descriptor.verifiedRecord
         record.packageExtension = ext
         return record
@@ -220,11 +221,22 @@ enum AyuNativePluginCatalog {
     static func descriptor(for source: Data) -> AyuNativePluginDescriptor? {
         guard source.count <= AyuPluginService.maximumSourceBytes else { return nil }
         let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
-        return self.byDigest[digest]
+        guard let descriptor = self.byDigest[digest], descriptor.packageExtension == nil else { return nil }
+        return descriptor
     }
 
     static func descriptor(id: String) -> AyuNativePluginDescriptor? {
-        self.byID[id]
+        self.byID[id]?.first
+    }
+
+    static func descriptor(id: String, digest: String) -> AyuNativePluginDescriptor? {
+        guard let match = byDigest[digest], match.id == id else { return nil }
+        return match
+    }
+
+    // This separate release already runs through the standard SDK preflight.
+    static func usesSDK(_ source: Data) -> Bool {
+        SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined() == "8eb29fc1d42298edd2d16d40ea7cf893cd75b9136342e71282da022cfb32acf0"
     }
 
     /// Static text peek only. It never compiles or executes plugin code and is
@@ -249,6 +261,7 @@ enum AyuNativePluginCatalog {
             return descriptor.verifiedRecord
         }
         guard let id = self.declaredID(in: text), let known = self.descriptor(id: id) else { return nil }
+        if id == "NoColorButton", self.usesSDK(source) { return nil }
         return AyuInstalledPlugin(id: id, name: known.displayName, version: known.version,
                                   blockers: [self.blocker(for: id)])
     }

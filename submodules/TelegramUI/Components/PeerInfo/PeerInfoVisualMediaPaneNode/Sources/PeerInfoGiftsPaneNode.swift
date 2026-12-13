@@ -1017,6 +1017,20 @@ public final class PeerInfoGiftsPaneNode: ASDisplayNode, PeerInfoPaneNode, UIScr
         
         var items: [ContextMenuItem] = []
         let russian = strings.primaryComponent.languageCode.hasPrefix("ru")
+        if AyuProfileTools.enabled("delete_gifts"), self.peerId == self.context.account.peerId,
+           case let .generic(model) = gift.gift, model.availability == nil, let reference = gift.reference {
+            items.append(.action(ContextMenuActionItem(text: strings.Common_Delete, textColor: .destructive, icon: { _ in nil }, action: { [weak self] _, finish in
+                finish(.default)
+                guard let self, let host = self.parentController else { return }
+                let alert = UIAlertController(title: strings.Gift_Delete_Title, message: strings.Gift_Delete_Text, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: strings.Common_Cancel, style: .cancel))
+                alert.addAction(UIAlertAction(title: strings.Common_Delete, style: .destructive) { [weak self] _ in
+                    guard let self, AyuProfileTools.enabled("delete_gifts"), self.profileGifts.currentState?.gifts.contains(where: { $0.reference == reference }) == true else { return }
+                    self.profileGifts.deleteStarGift(reference: reference)
+                })
+                host.present(alert, animated: true)
+            })))
+        }
         if AyuProfileTools.enabled("similar_nft"), case let .unique(unique) = gift.gift {
             items.append(.action(ContextMenuActionItem(text: russian ? "Похожие NFT" : "Similar NFTs", icon: { _ in nil }, action: { [weak self] _, finish in
                 finish(.default)

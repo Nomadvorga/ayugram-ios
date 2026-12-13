@@ -228,7 +228,7 @@ extension PeerInfoScreenNode {
             }
             push(usernameSetupController(context: self.context))
         case .addAccount:
-            let _ = (activeAccountsAndPeers(context: context)
+            let _ = (activeAccountsAndPeers(context: context, includeHidden: true)
             |> take(1)
             |> deliverOnMainQueue
             ).startStandalone(next: { [weak self] accountAndPeer, accountsAndPeers in

@@ -394,6 +394,8 @@ public final class ShareController: ViewController {
         }
         if let immediateExternalShareOverridingSGBehaviour = immediateExternalShareOverridingSGBehaviour {
             immediateExternalShare = immediateExternalShareOverridingSGBehaviour
+        } else if !fromForeignApp && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.shareui_shareui") {
+            immediateExternalShare = false
         }
         self.init(
             environment: ShareControllerAppEnvironment(sharedContext: context.sharedContext),

@@ -8,9 +8,61 @@ import ChatPresentationInterfaceState
 import LocalizedPeerData
 
 enum AyuDialogTools {
+    static func checkGift(_ host: ChatListControllerImpl, now: Int, manage: Bool = false) {
+        let context = host.context
+        let account = context.account.peerId
+        let key = Tools.key("gift_scheduler", account, account)
+        guard let job = UserDefaults.standard.dictionary(forKey: key), let due = job["due"] as? Int,
+              let peer = job["peer"] as? Int64, let gift = job["gift"] as? Int64, let price = job["price"] as? Int64,
+              let token = job["token"] as? String, let name = job["name"] as? String else {
+            if manage { Tools.message(host, "Нет задач", "Выберите подарок в профиле получателя и нажмите отправку для выбора времени.", copy: false) }
+            return
+        }
+        if due > now && !manage { return }
+        let date = DateFormatter.localizedString(from: Date(timeIntervalSince1970: Double(due)), dateStyle: .short, timeStyle: .short)
+        let alert = UIAlertController(title: "\(name) · \(price) ⭐", message: "\(date) · #\(gift)", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Отменить задачу", style: .destructive) { _ in UserDefaults.standard.removeObject(forKey: key) })
+        alert.addAction(UIAlertAction(title: "Позже", style: .cancel))
+        if due <= now {
+            alert.addAction(UIAlertAction(title: "Оплатить и отправить", style: .default) { [weak host] _ in
+                let source = BotPaymentInvoiceSource.starGift(hideName: job["hide"] as? Bool ?? false, includeUpgrade: false, peerId: EnginePeer.Id(peer), giftId: gift, text: nil, entities: nil)
+                func failure() { if let host { Tools.message(host, "Подарок", "Оплата не подтверждена. Проверьте цену, баланс и историю операций.", copy: false) } }
+                let _ = (context.engine.payments.fetchBotPaymentForm(source: source, themeParams: nil) |> deliverOnMainQueue).startStandalone(next: { form in
+                    guard host?.viewIfLoaded?.window != nil, !context.isFrozen, UIApplication.shared.applicationState == .active,
+                          Tools.enabled("gift_scheduler"), UserDefaults.standard.dictionary(forKey: key)?["token"] as? String == token,
+                          form.invoice.currency == "XTR", form.invoice.prices.count == 1, form.invoice.prices.first?.amount == price else { failure(); return }
+                    UserDefaults.standard.removeObject(forKey: key)
+                    let _ = (context.engine.payments.sendStarsPaymentForm(formId: form.id, source: source) |> deliverOnMainQueue).startStandalone(next: { result in
+                        if case .done = result { if let host { Tools.message(host, "Подарок отправлен", name, copy: false) } } else { failure() }
+                    }, error: { _ in failure() })
+                }, error: { _ in failure() })
+            })
+        }
+        host.present(alert, animated: true)
+    }
+    static func expireSubscriptions(_ host: ChatListControllerImpl) {
+        guard Tools.enabled("temp_sub"), UIApplication.shared.applicationState == .active else { return }
+        let context = host.context
+        let account = context.account.peerId
+        let prefix = "ayu.plugin.runtime.temp_sub.local.\(account.toInt64())."
+        let now = Int(Date().timeIntervalSince1970)
+        for (key, value) in UserDefaults.standard.dictionaryRepresentation() where key.hasPrefix(prefix) {
+            guard let text = value as? String, let due = Int(text), due <= now, let raw = Int64(key.dropFirst(prefix.count)) else { continue }
+            let id = EnginePeer.Id(raw)
+            guard id.namespace == Namespaces.Peer.CloudChannel else { continue }
+            let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: id)) |> deliverOnMainQueue).startStandalone(next: { peer in
+                guard Tools.value("temp_sub", account, id) == text, case let .channel(channel)? = peer, case .broadcast = channel.info else { return }
+                Tools.save(nil, "temp_sub", account, id)
+                guard channel.participationStatus == .member, !channel.flags.contains(.isCreator), channel.adminRights == nil else { return }
+                let _ = context.engine.peers.removePeerChat(peerId: id, reportChatSpam: false, deleteGloballyIfPossible: false).startStandalone()
+            })
+        }
+    }
     typealias Tools = AyuProfileTools
     static var available: Bool {
-        ["custom_fab", "custom_support", "advanced_search", "search_plus", "all_chats_loader", "gift_search", "folder_control", "hidethechat", "x_pins"].contains(where: Tools.enabled)
+        if ["wp", "story_scheduler", "gift_scheduler", "QuickCloseButton"].contains(where: Tools.enabled) { return true }
+        if ["notification_center", "mute_account", "archive_folders", "side_panel", "shareui_efch", "rescue_call", "QPS", "shareui_bettersearch", "sorter_plus", "settings_wallpaper"].contains(where: Tools.enabled) { return true }
+        return ["custom_fab", "custom_support", "advanced_search", "search_plus", "all_chats_loader", "gift_search", "folder_control", "hidethechat", "x_pins"].contains(where: Tools.enabled)
     }
 
     static func show(_ host: ChatListControllerImpl, load: @escaping () -> Void, compose: @escaping () -> Void) {
@@ -19,6 +71,77 @@ enum AyuDialogTools {
             if Tools.enabled(id) { menu.addAction(UIAlertAction(title: title, style: .default) { _ in action() }) }
         }
         add("custom_fab", "Новое сообщение", compose)
+        add("QuickCloseButton", "Заблокировать приложение") {
+            let shared = host.context.sharedContext
+            let _ = (shared.accountManager.accessChallengeData() |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak host] view in
+                guard let host, Tools.enabled("QuickCloseButton") else { return }
+                if view.data.isLockable {
+                    shared.appLockContext.lock()
+                } else {
+                    Tools.message(host, "Блокировка", "Сначала задайте код-пароль в настройках конфиденциальности Telegram.", copy: false)
+                }
+            })
+        }
+        for (id, title) in [("QPS", "Быстрое меню плагинов"), ("shareui_bettersearch", "Поиск по плагинам"), ("sorter_plus", "Папки плагинов")] {
+            add(id, title) {
+                NotificationCenter.default.post(name: Notification.Name("AyuProfilePluginList"), object: host, userInfo: ["mode": id, "account": host.context.account.peerId.toInt64()])
+            }
+        }
+        add("settings_wallpaper", "Обои списка чатов") { host.ayuChooseWallpaper() }
+        add("story_scheduler", "История по расписанию") { host.ayuPlanStory() }
+        add("gift_scheduler", "Отложенный подарок") { checkGift(host, now: Int(Date().timeIntervalSince1970), manage: true) }
+        add("wp", "Добавить WebProxy по ссылке") {
+            Tools.input(host, title: "WebProxy", hint: "tg://webproxy?…") { link in
+                guard let server = parseWebProxySettingsLink(link) else { Tools.message(host, "WebProxy", "Неверная ссылка", copy: false); return }
+                let alert = UIAlertController(title: "Добавить прокси?", message: server.webProxyAddress ?? server.host, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+                alert.addAction(UIAlertAction(title: "Добавить", style: .default) { _ in
+                    let _ = (host.context.sharedContext.accountManager.transaction { transaction -> Bool in
+                        updateProxySettingsInteractively(transaction: transaction) { settings in
+                            var settings = settings
+                            if !settings.servers.contains(server) { settings.servers.append(server) }
+                            return settings
+                        }
+                    } |> deliverOnMainQueue).startStandalone(next: { [weak host] _ in
+                        if let host { host.push(host.context.sharedContext.makeProxySettingsController(context: host.context)) }
+                    })
+                })
+                host.present(alert, animated: true)
+            }
+        }
+        add("rescue_call", "Имитация звонка по таймеру") {
+            Tools.input(host, title: "Через сколько секунд показать вызов?", hint: "1…3600", initial: "15") { [weak host] text in
+                guard let delay = Int(text), (1...3600).contains(delay) else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak host] in
+                    guard let host, Tools.enabled("rescue_call"), host.viewIfLoaded?.window != nil, host.presentedViewController == nil, UIApplication.shared.applicationState == .active else { return }
+                    let call = UIAlertController(title: Tools.text("rescue_call", "name", "Контакт"), message: "Входящий вызов", preferredStyle: .alert)
+                    call.addAction(UIAlertAction(title: "Отклонить", style: .destructive))
+                    call.addAction(UIAlertAction(title: "Принять", style: .default) { [weak host] _ in
+                        guard let host else { return }
+                        let active = UIAlertController(title: Tools.text("rescue_call", "name"), message: "Разговор", preferredStyle: .alert)
+                        active.addAction(UIAlertAction(title: "Завершить", style: .destructive))
+                        host.present(active, animated: true)
+                    })
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    host.present(call, animated: true)
+                }
+            }
+        }
+        let account = host.context.account.peerId
+        let muted = Tools.value("mute_account", account, account) != nil
+        add("mute_account", muted ? "Включить уведомления аккаунта в приложении" : "Отключить уведомления аккаунта в приложении") {
+            Tools.save(muted ? nil : "1", "mute_account", account, account)
+        }
+        add("notification_center", "Ответы и упоминания") { mentions(host) }
+        add("archive_folders", "Папки архива") { panel(host, archive: true) }
+        add("side_panel", "Быстрый доступ к чатам") { panel(host, archive: false) }
+        add("shareui_efch", "Сведения о системе") {
+            let device = UIDevice.current
+            let process = ProcessInfo.processInfo
+            let app = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            let memory = ByteCountFormatter.string(fromByteCount: Int64(process.physicalMemory), countStyle: .memory)
+            Tools.message(host, device.model, "\(device.systemName) \(device.systemVersion)\n\(Bundle.main.bundleIdentifier ?? "") \(app)\nCPU × \(process.activeProcessorCount)\nRAM \(memory)\nPID \(process.processIdentifier)")
+        }
         add("all_chats_loader", "Загрузить больше диалогов", load)
         add("advanced_search", "Расширенный поиск") { search(host, multiple: false) }
         add("search_plus", "Мультипоиск") { search(host, multiple: true) }
@@ -35,6 +158,71 @@ enum AyuDialogTools {
         menu.popoverPresentationController?.sourceView = host.view
         menu.popoverPresentationController?.sourceRect = CGRect(x: host.view.bounds.maxX - 32, y: host.view.safeAreaInsets.top, width: 1, height: 1)
         host.present(menu, animated: true)
+    }
+
+    static func panel(_ host: ChatListControllerImpl, archive: Bool) {
+        let list = AyuProfileList(archive ? "Папки архива" : "Чаты")
+        list.show(host)
+        list.request.set((host.context.account.postbox.transaction { transaction -> [EnginePeer] in
+            transaction.getChatListPeers(groupId: archive ? Namespaces.PeerGroup.archive : .root, filterPredicate: nil, additionalFilter: nil).map(EnginePeer.init)
+        } |> deliverOnMainQueue).start(next: { [weak host, weak list] peers in
+            guard let host, let list else { return }
+            let account = host.context.account.peerId
+            let rows = peers.compactMap { peer -> AyuProfileList.Row? in
+                if Tools.value("hidethechat", account, peer.id) != nil { return nil }
+                let folder = Tools.value("archive_folders", account, peer.id) ?? "Без папки"
+                return .init(peer.compactDisplayTitle, archive ? folder : (peer.addressName ?? ""), hold: { [weak list] in
+                    guard let list, archive else { return }
+                    Tools.input(list.navigationController?.topViewController ?? list, title: "Папка в архиве", hint: "Пусто для сброса", initial: Tools.value("archive_folders", account, peer.id) ?? "") { [weak list] value in
+                        Tools.save(String(value.prefix(64)), "archive_folders", account, peer.id)
+                        list?.navigationController?.dismiss(animated: true)
+                    }
+                }, action: { [weak host, weak list] in
+                    list?.navigationController?.dismiss(animated: true) { if let host { open(host, peer: peer) } }
+                })
+            }
+            if archive {
+                let folders = Dictionary(grouping: rows, by: { $0.detail })
+                list.rows = folders.keys.sorted().map { title in
+                    .init(title, String(folders[title]?.count ?? 0), action: { [weak list] in
+                        let contents = AyuProfileList(title)
+                        contents.rows = folders[title] ?? []
+                        contents.navigationItem.leftBarButtonItem = nil
+                        list?.navigationController?.pushViewController(contents, animated: true)
+                    })
+                }
+                list.title = "Удерживайте чат для переноса"
+            } else { list.rows = rows }
+        }))
+    }
+
+    private static func mentions(_ host: ChatListControllerImpl) {
+        let account = host.context.account.peerId
+        let key = Tools.key("notification_center", account, account)
+        let ids = (UserDefaults.standard.stringArray(forKey: key) ?? []).compactMap { raw -> EngineMessage.Id? in
+            let parts = raw.split(separator: "/")
+            guard parts.count == 3, let peer = Int64(parts[0]), let namespace = Int32(parts[1]), let id = Int32(parts[2]) else { return nil }
+            return EngineMessage.Id(peerId: EnginePeer.Id(peer), namespace: namespace, id: id)
+        }
+        let list = AyuProfileList("Ответы и упоминания")
+        list.show(host)
+        list.button("Очистить") { [weak list] in
+            UserDefaults.standard.removeObject(forKey: key)
+            list?.request.set(nil)
+            list?.rows = []
+        }
+        list.request.set((host.context.account.postbox.transaction { transaction -> [(EnginePeer, EngineMessage.Id)] in
+            ids.compactMap { id in
+                guard transaction.getMessage(id) != nil, let peer = transaction.getPeer(id.peerId) else { return nil }
+                return (EnginePeer(peer), id)
+            }
+        } |> deliverOnMainQueue).start(next: { [weak list, weak host] values in
+            list?.rows = values.map { peer, id in
+                .init(peer.compactDisplayTitle, "#\(id.id)", action: { [weak host, weak list] in
+                    list?.navigationController?.dismiss(animated: true) { if let host { open(host, peer: peer, message: id) } }
+                })
+            }
+        }))
     }
 
     static func open(_ host: ChatListControllerImpl, peer: EnginePeer, message: EngineMessage.Id? = nil) {

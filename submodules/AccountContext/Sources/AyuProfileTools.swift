@@ -3,6 +3,11 @@ import TelegramCore
 import SwiftSignalKit
 
 public enum AyuProfileTools {
+    public static func nicknameBadge(_ account: EnginePeer.Id, _ peer: EnginePeer.Id) -> PeerEmojiStatus? {
+        guard let raw = value("custom_emoji_nick", account, peer), let file = Int64(raw), file > 0 else { return nil }
+        return PeerEmojiStatus(content: .emoji(fileId: file), expirationDate: nil)
+    }
+
     public static func enabled(_ id: String) -> Bool {
         UserDefaults.standard.bool(forKey: "ayu.plugin.runtime." + id)
     }

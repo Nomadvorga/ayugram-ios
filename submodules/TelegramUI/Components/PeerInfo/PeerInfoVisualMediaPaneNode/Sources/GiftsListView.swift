@@ -539,7 +539,11 @@ final class GiftsListView: UIView {
         let optionSpacing: CGFloat = 10.0
         let itemsSideInset = params.sideInset + 16.0
         
-        let defaultItemsInRow = peerInfoGiftsItemsInRow(size: params.size, itemsSideInset: itemsSideInset, spacing: optionSpacing, isTablet: params.deviceMetrics.type == .tablet)
+        var defaultItemsInRow = peerInfoGiftsItemsInRow(size: params.size, itemsSideInset: itemsSideInset, spacing: optionSpacing, isTablet: params.deviceMetrics.type == .tablet)
+        if !self.canSelect, !self.isReordering, AyuProfileTools.enabled("gifts_studio") {
+            let capacity = Int((params.size.width - 2 * itemsSideInset + optionSpacing) / (90 + optionSpacing))
+            defaultItemsInRow = max(1, min(capacity, AyuProfileTools.integer("gifts_studio", "columns", 2)))
+        }
         let itemsInRow = max(1, min(starsProducts.count, defaultItemsInRow))
         let defaultOptionWidth = (params.size.width - itemsSideInset * 2.0 - optionSpacing * CGFloat(defaultItemsInRow - 1)) / CGFloat(defaultItemsInRow)
         let optionWidth = (params.size.width - itemsSideInset * 2.0 - optionSpacing * CGFloat(itemsInRow - 1)) / CGFloat(itemsInRow)

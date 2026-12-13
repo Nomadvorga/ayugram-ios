@@ -23,6 +23,7 @@ import UIKit
     private let installedID: String?
     private var sourceURL: URL?
     private var stagedURL: URL?
+    private var guardFindings: [String] = []
     private var preview: AyuPluginImportPreview?
     private var installedAfterImport = false
     private var loading = false
@@ -121,6 +122,11 @@ import UIKit
                 }
                 try Task.checkCancellation()
                 let preview = try await self.service.previewPlugin(from: stagedURL)
+                if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugin_guard") {
+                    self.guardFindings = await Task.detached(priority: .utility) {
+                        AyuPluginGuard.review(stagedURL)
+                    }.value
+                } else { self.guardFindings = [] }
                 guard !Task.isCancelled else { self.inspection = nil; return }
                 self.preview = preview
             } catch {
@@ -173,6 +179,10 @@ import UIKit
             }
             result.append(Section(title: "Информация", rows: information))
             let requirements = self.preview?.requirements ?? plugin.requirements ?? []
+            if let preview = self.preview, !self.guardFindings.isEmpty, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugin_guard") {
+                result.append(Section(title: "Plugin Guard", footer: "Статические признаки сами по себе не определяют безопасность файла.", rows:
+                    [Row(title: "SHA-256", detail: preview.sourceSHA256)] + self.guardFindings.map { Row(title: $0) }))
+            }
             var requirementRows = [Row(title: plugin.nativeAdapter == nil ? "Среда Python и поддерживаемые API iOS" : "Нативный адаптер iOS", detail: plugin.blockers.isEmpty ? "Известных блокировок не обнаружено" : "Обнаружены неподдерживаемые требования", icon: "checklist")]
             requirementRows.append(contentsOf: requirements.prefix(64).map { Row(title: $0) })
             result.append(Section(title: "Требования", footer: "Проверка совместимости не гарантирует работу всех функций плагина.", rows: requirementRows))
@@ -207,6 +217,21 @@ import UIKit
         var rows = [Row(title: plugin.status, icon: plugin.isEnabled ? "checkmark.circle.fill" : "pause.circle", color: plugin.isEnabled ? .systemGreen : .secondaryLabel)]
         if let error = plugin.error { rows.append(Row(title: error, icon: "exclamationmark.circle", color: .systemRed)) }
         if plugin.isEnabled {
+            if plugin.id == "account_hider" {
+                rows.append(Row(title: "Выбрать аккаунты", icon: "person.2", enabled: !busy, action: { [weak self] in
+                    guard let self else { return }
+                    NotificationCenter.default.post(name: Notification.Name("AyuAccountSelection"), object: self)
+                }))
+            } else if plugin.id == "proxy_sub" {
+                rows.append(Row(title: "Загрузить список прокси", icon: "arrow.down.circle", enabled: !busy, action: { [weak self] in
+                    guard let self else { return }
+                    NotificationCenter.default.post(name: Notification.Name("AyuProxySubscription"), object: self)
+                }))
+            } else if plugin.id == "sessions_manager" {
+                rows.append(Row(title: "Управление устройствами", icon: "desktopcomputer", enabled: !busy, action: {
+                    NotificationCenter.default.post(name: Notification.Name("AyuManageDevices"), object: nil)
+                }))
+            }
             if let title = self.service.nativeActionTitle(for: plugin.id) {
                 rows.append(Row(title: title, icon: "arrow.up.forward.app", color: .systemBlue, enabled: !busy, action: { [weak self] in
                     guard let self else { return }

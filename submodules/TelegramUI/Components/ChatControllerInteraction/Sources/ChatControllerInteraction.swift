@@ -556,8 +556,18 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol 
         self.sgStartMessageEdit = sgStartMessageEdit
         self.ayuPerformDoubleTapAction = ayuPerformDoubleTapAction
         //
-        self.openPeer = openPeer
-        self.openPeerMention = openPeerMention
+        func hidden(_ name: String?, id: String? = nil) -> Bool {
+            let key = "ayu.plugin.runtime.killex"
+            guard UserDefaults.standard.bool(forKey: key), let list = UserDefaults.standard.string(forKey: key + ".blocked") else { return false }
+            let username = name?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            return list.lowercased().split(whereSeparator: { $0.isWhitespace || ",;@".contains($0) }).contains { String($0) == username || String($0) == id }
+        }
+        self.openPeer = { peer, navigation, message, source in
+            if !hidden(peer.addressName, id: String(peer.id.id._internalGetInt64Value())) { openPeer(peer, navigation, message, source) }
+        }
+        self.openPeerMention = { name, progress in
+            if !hidden(name) { openPeerMention(name, progress) }
+        }
         self.openMessageContextMenu = openMessageContextMenu
         self.openMessageReactionContextMenu = openMessageReactionContextMenu
         self.updateMessageReaction = updateMessageReaction
@@ -579,7 +589,13 @@ public final class ChatControllerInteraction: ChatControllerInteractionProtocol 
         self.requestMessageActionCallback = requestMessageActionCallback
         self.requestMessageActionUrlAuth = requestMessageActionUrlAuth
         self.activateSwitchInline = activateSwitchInline
-        self.openUrl = openUrl
+        self.openUrl = { request in
+            if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.killex"), let url = URLComponents(string: request.url), let host = url.host?.lowercased() {
+                if ["t.me", "telegram.me", "www.t.me"].contains(host), let name = url.path.split(separator: "/").first, hidden(String(name)) { return }
+                if url.scheme == "tg", ["resolve", "user"].contains(host), url.queryItems?.contains(where: { ["domain", "id"].contains($0.name) && hidden($0.value) }) == true { return }
+            }
+            openUrl(request)
+        }
         self.openExternalInstantPage = openExternalInstantPage
         self.shareCurrentLocation = shareCurrentLocation
         self.shareAccountContact = shareAccountContact

@@ -198,7 +198,7 @@ public func deleteAccountOptionsController(context: AccountContext, navigationCo
     }, addAccount: {
         context.engine.accountData.addAppLogEvent(type: "deactivate.options_add_account_tap")
         
-        let _ = (activeAccountsAndPeers(context: context)
+        let _ = (activeAccountsAndPeers(context: context, includeHidden: true)
         |> take(1)
         |> deliverOnMainQueue
         ).start(next: { accountAndPeer, accountsAndPeers in

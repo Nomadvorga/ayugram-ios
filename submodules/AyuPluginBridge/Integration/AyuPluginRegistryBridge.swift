@@ -210,6 +210,34 @@ extension AyuPluginRegistryRecord {
 }
 
 extension AyuPluginService {
+    public func handleManagerCommand(_ text: String, insert: (String) -> Void) -> Bool {
+        let key = "ayu.plugin.runtime.qmrrchh_plugins_manager"
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: key), text.hasPrefix(".p") else { return false }
+        let parts = text.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+        guard let command = parts.first?.lowercased() else { return false }
+        switch command {
+        case ".plist":
+            let limit = [5, 10, 15, 20, 30, 40, 50][max(0, min(6, defaults.integer(forKey: key + ".max_plugins_count")))]
+            let rows = self.plugins.prefix(limit).map { plugin in
+                let state = defaults.bool(forKey: key + ".plist_plugin_state") ? (plugin.isEnabled ? "● " : "○ ") : ""
+                let suffix = defaults.bool(forKey: key + ".plist_plugin_id") ? " [\(plugin.id)]" : ""
+                return state + plugin.name + suffix
+            }
+            insert(String(rows.joined(separator: "\n").prefix(4000)))
+        case ".phelp": insert(".plist — список плагинов\n.pdl, .pdle — выбрать файл для установки\n.pen ID — включить\n.pdis ID — выключить\n.pdel ID — удалить")
+        case ".pen", ".pdis", ".pdel", ".pdl", ".pdle":
+            guard let presenter = Self.settingsPresenter() else { return true }
+            let argument = parts.dropFirst().first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let manager = AyuPluginManagerViewController(service: self)
+            insert("")
+            presenter.present(AyuPluginScreenNavigationController(rootViewController: manager), animated: true) {
+                manager.runPluginCommand(command, argument: argument)
+            }
+        default: return false
+        }
+        return true
+    }
     func registryScreens() -> AyuPluginRegistryBridge.Screens {
         AyuPluginRegistryBridge.Screens(
             canOpenSettings: { Self.settingsPresenter() != nil },

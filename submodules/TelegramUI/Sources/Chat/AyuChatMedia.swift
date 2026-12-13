@@ -1,0 +1,634 @@
+import UIKit
+import AVFoundation
+import AVKit
+import ImageIO
+import MediaResources
+import Speech
+import SwiftSignalKit
+import Postbox
+import TelegramCore
+import AccountContext
+import ContextUI
+import ChatInterfaceState
+import ChatPresentationInterfaceState
+import ChatControllerInteraction
+import MediaPickerUI
+import ConvertOpusToAAC
+import LocalMediaResources
+import OpusBinding
+import Display
+import MediaEditorScreen
+import Vision
+
+final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
+    private weak var chat: ChatControllerImpl?
+    private var scope = ""
+    private var token = UUID()
+    private(set) var plugin = ""
+    private let speech = AVSpeechSynthesizer()
+    private let conversion = MetaDisposable()
+    private var recognition: SFSpeechRecognitionTask?
+    private var export: AVAssetExportSession?
+    private var reader: AVAssetReader?
+    private var files: [URL] = []
+    private var picker: UIDocumentPickerViewController?
+    private var network: URLSessionTask?
+    private var selected: ((URL) -> Void)?
+    private var observer: NSObjectProtocol?
+    var folders: [String: Set<MessageId>] = [:]
+
+    override init() {
+        super.init()
+        self.observer = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in self?.stop() }
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        self.stop()
+    }
+
+    func stop() {
+        self.token = UUID()
+        self.plugin = ""
+        self.selected = nil
+        self.preview?.dismiss(animated: false)
+        self.afterPreview = nil
+        self.picker?.delegate = nil
+        self.picker?.dismiss(animated: false)
+        self.picker = nil
+        self.network?.cancel()
+        self.network = nil
+        self.export?.cancelExport()
+        self.export = nil
+        self.reader?.cancelReading()
+        self.reader = nil
+        self.recognition?.cancel()
+        self.recognition = nil
+        self.conversion.set(nil)
+        self.speech.stopSpeaking(at: .immediate)
+        for url in self.files { try? FileManager.default.removeItem(at: url) }
+        self.files.removeAll()
+    }
+
+    func begin(_ chat: ChatControllerImpl, _ id: String) -> AyuChatMedia {
+        self.stop()
+        self.chat = chat
+        self.scope = chat.ayuScope
+        self.plugin = id
+        return self
+    }
+
+    private func current(_ token: UUID) -> ChatControllerImpl? {
+        guard token == self.token, let chat, chat.ayuScope == self.scope, chat.viewIfLoaded?.window != nil, AyuChatOption.enabled(self.plugin), UIApplication.shared.applicationState == .active else { return nil }
+        return chat
+    }
+
+    private func temp(_ ext: String) -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
+        self.files.append(url)
+        return url
+    }
+
+    func speak(_ text: String) {
+        let utterance = AVSpeechUtterance(string: String(text.prefix(4000)))
+        utterance.rate = Float(AyuChatOption.int("edge_tts_voiceover.speed", 50, 20...70)) / 100
+        self.speech.speak(utterance)
+    }
+
+    func pick(_ types: [String], action: @escaping (URL) -> Void) {
+        guard let root = self.current(self.token)?.view.window?.rootViewController else { return }
+        let picker = UIDocumentPickerViewController(documentTypes: types, in: .import)
+        self.selected = action
+        self.picker = picker
+        picker.delegate = self
+        root.present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard self.picker === controller, let url = urls.first, let chat = self.current(self.token) else { return }
+        self.picker = nil
+        self.files.append(url)
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0, size <= 256 * 1024 * 1024 else { chat.ayuChoices("Нужен файл до 256 МБ"); return }
+        let selection = self.selected
+        self.selected = nil
+        selection?(url)
+    }
+
+    func photo() {
+        self.pick(["public.image"]) { [weak self, token] url in
+            guard let self, let chat = self.current(token) else { return }
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 4096, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary) else { chat.ayuChoices("Не удалось прочитать фото"); return }
+            if self.plugin == "pictostories" {
+                self.story(UIImage(cgImage: image))
+            } else if self.plugin == "iphone_like_Portret", #available(iOS 15.0, *) {
+                self.portrait(image)
+            } else if chat.ayuMediaAllowed(video: nil) { chat.displayPasteMenu([.image(UIImage(cgImage: image))]) }
+        }
+    }
+
+    private func story(_ image: UIImage) {
+        guard let chat = self.current(self.token), !chat.context.isFrozen else { return }
+        let context = chat.context
+        self.conversion.set((context.engine.messages.checkStoriesUploadAvailability(target: .myStories) |> deliverOnMainQueue).start(next: { [weak self, token] availability in
+            guard let self, let chat = self.current(token) else { return }
+            guard case let .available(remaining) = availability else { chat.ayuChoices("Публикация историй сейчас недоступна"); return }
+            let editor = context.sharedContext.makeStoryMediaEditorScreen(context: context, source: image, text: nil, link: nil, remainingCount: remaining) { results, state, commit in
+                guard let target = results.first?.target, let root = context.sharedContext.mainWindow?.viewController as? TelegramRootControllerInterface else { return }
+                state.storyTarget = target
+                root.proceedWithStoryUpload(target: target, results: results, existingMedia: nil, forwardInfo: nil, externalState: state, commit: commit)
+            }
+            (chat.navigationController as? NavigationController)?.pushViewController(editor)
+        }))
+    }
+
+    @available(iOS 15.0, *)
+    private func portrait(_ image: CGImage) {
+        let radius = AyuChatOption.int("iphone_like_Portret.radius", 18, 2...50)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, token] in
+            let request = VNGeneratePersonSegmentationRequest()
+            request.qualityLevel = .accurate
+            request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            var output: CGImage?
+            if let buffer = request.results?.first?.pixelBuffer {
+                let frame = CIImage(cgImage: image)
+                let mask = CIImage(cvPixelBuffer: buffer)
+                let scaled = mask.transformed(by: CGAffineTransform(scaleX: frame.extent.width / mask.extent.width, y: frame.extent.height / mask.extent.height))
+                let background = frame.clampedToExtent().applyingGaussianBlur(sigma: Double(radius)).cropped(to: frame.extent)
+                let result = frame.applyingFilter("CIBlendWithMask", parameters: [kCIInputMaskImageKey: scaled, kCIInputBackgroundImageKey: background])
+                output = CIContext().createCGImage(result, from: frame.extent)
+            }
+            DispatchQueue.main.async { [output] in
+                guard let chat = self?.current(token), chat.ayuMediaAllowed(video: nil) else { return }
+                guard let output else { chat.ayuChoices("Не удалось отделить фон"); return }
+                chat.displayPasteMenu([.image(UIImage(cgImage: output))])
+            }
+        }
+    }
+
+    func download(_ address: String) {
+        guard let url = URL(string: address), url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else { self.chat?.ayuChoices("Нужна прямая HTTPS-ссылка"); return }
+        let destination = self.temp(url.pathExtension.isEmpty ? "media" : String(url.pathExtension.prefix(8)))
+        let task = URLSession(configuration: .ephemeral).downloadTask(with: url) { [weak self, token] file, response, _ in
+            let valid = (response as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } == true && response?.url?.scheme == "https" && ["audio/", "video/", "image/"].contains(where: { response?.mimeType?.hasPrefix($0) == true })
+            if valid, let file { try? FileManager.default.moveItem(at: file, to: destination) }
+            DispatchQueue.main.async {
+                guard let self, let chat = self.current(token) else { try? FileManager.default.removeItem(at: destination); return }
+                guard FileManager.default.fileExists(atPath: destination.path) else { chat.ayuChoices("Не удалось получить медиафайл"); return }
+                let save = UIDocumentPickerViewController(url: destination, in: .exportToService)
+                chat.view.window?.rootViewController?.present(save, animated: true)
+            }
+        }
+        self.network = task
+        task.resume()
+    }
+
+    func join(_ song: Message, start: Double, music: TelegramMediaFile) {
+        let delay = start - Date().timeIntervalSince1970
+        guard delay <= 60 else { self.chat?.ayuChoices("Проверьте время устройства"); return }
+        if delay > 0 { self.chat?.ayuChoices("Старт через \(Int(ceil(delay))) с", message: "Оставайтесь в чате", rows: [("Отменить запуск", { [weak self, token] in if self?.token == token { self?.stop() } })]) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay)) { [weak self, token] in
+            guard let chat = self?.current(token), let live = chat.ayuHistory().first(where: { $0.id == song.id }), chat.ayuMediaReadable(live), live.media.contains(where: { ($0 as? TelegramMediaFile)?.fileId == music.fileId }) else { return }
+            let offset = max(0, Date().timeIntervalSince1970 - start)
+            for attribute in music.attributes {
+                if case let .Audio(false, duration, _, _, _) = attribute, offset < Double(duration) {
+                    _ = chat.controllerInteraction?.openMessage(live, OpenMessageParams(mode: .timecode(offset)))
+                    return
+                }
+            }
+            chat.ayuChoices("Совместное прослушивание завершено")
+        }
+    }
+
+    func stats() {
+        let user = AyuChatOption.text("pill_stats_fm.username").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !user.isEmpty, user.allSatisfy({ $0.isLetter || $0.isNumber || "_-".contains($0) }) else { self.chat?.ayuChoices("Укажите имя пользователя stats.fm в настройках"); return }
+        let url = URL(string: "https://api.stats.fm/api/v1/users/")!.appendingPathComponent(user).appendingPathComponent("streams/current")
+        let task = URLSession(configuration: .ephemeral).dataTask(with: url) { [weak self, token] data, response, _ in
+            let payload = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let stream = payload?["item"] as? [String: Any]
+            let track = stream?["track"] as? [String: Any]
+            let artists = (track?["artists"] as? [[String: Any]])?.compactMap { $0["name"] as? String } ?? []
+            DispatchQueue.main.async {
+                guard let self, let chat = self.current(token) else { return }
+                guard (response as? HTTPURLResponse)?.statusCode == 200, let title = track?["name"] as? String else { chat.ayuChoices("Текущий трек stats.fm недоступен"); return }
+                let song = String(([title] + artists).joined(separator: " — ").prefix(300))
+                chat.ayuChoices("stats.fm", message: song, rows: [("Вставить в черновик", { [weak self] in self?.current(token)?.ayuInsert("♫ " + song) })])
+            }
+        }
+        self.network = task
+        task.resume()
+    }
+
+    func subtitles(_ file: TelegramMediaFile) {
+        guard let chat = self.current(self.token), let path = chat.context.account.postbox.mediaBox.completedResourcePath(file.resource, pathExtension: (file.fileName as NSString?)?.pathExtension ?? "mp4") else { self.chat?.ayuChoices("Сначала загрузите видео"); return }
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        guard let group = asset.mediaSelectionGroup(forMediaCharacteristic: .legible), !group.options.isEmpty else { chat.ayuChoices("iOS не нашла встроенных субтитров"); return }
+        chat.ayuChoices("Субтитры", rows: group.options.map { option in
+            (option.displayName, { [weak self, token] in
+                guard let chat = self?.current(token) else { return }
+                let item = AVPlayerItem(asset: asset)
+                item.select(option, in: group)
+                let controller = AVPlayerViewController()
+                controller.player = AVPlayer(playerItem: item)
+                controller.allowsPictureInPicturePlayback = false
+                chat.view.window?.rootViewController?.present(controller, animated: true) { controller.player?.play() }
+            })
+        })
+    }
+
+    func importRecording(video: Bool, split: Bool = false, mix: Bool = false) {
+        self.pick([video ? "public.movie" : "public.audio"]) { [weak self, token] url in
+            guard let self, let chat = self.current(token) else { return }
+            let asset = AVURLAsset(url: url)
+            let duration = asset.duration.seconds
+            guard duration.isFinite, duration >= 1, duration <= (video ? (split ? 600 : 60) : 1200), !asset.hasProtectedContent, !asset.tracks(withMediaType: video ? .video : .audio).isEmpty else {
+                chat.ayuChoices(video ? (split ? "Выберите видео от 1 до 600 секунд" : "Выберите видео от 1 до 60 секунд") : "Выберите аудио от 1 до 1200 секунд")
+                return
+            }
+            let process: (URL?) -> Void = { [weak self] sound in
+                guard let self, self.current(token) != nil else { return }
+                if video || sound != nil {
+                    self.render(asset, start: 0, split: split, sound: sound)
+                } else { self.encodeVoice(url) }
+            }
+            if mix {
+                chat.ayuChoices("Выберите звук для наложения", rows: [("Из файлов", { [weak self] in
+                    guard let self, self.current(token) != nil else { return }
+                    self.pick(["public.audio"]) { process($0) }
+                })])
+            } else { process(nil) }
+        }
+    }
+
+    private func render(_ source: AVAsset, start: Double, split: Bool, sound: URL?) {
+        guard let chat = self.current(self.token) else { return }
+        let video = source.tracks(withMediaType: .video).first
+        let length = min(video == nil ? 1200 : 60, source.duration.seconds - start)
+        let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), duration: CMTime(seconds: length, preferredTimescale: 600))
+        let composition = AVMutableComposition()
+        var instruction: AVMutableVideoComposition?
+        var mix: AVMutableAudioMix?
+        do {
+            if let video {
+                guard let track = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw CocoaError(.fileReadCorruptFile) }
+                try track.insertTimeRange(range, of: video, at: .zero)
+                let bounds = CGRect(origin: .zero, size: video.naturalSize).applying(video.preferredTransform).standardized
+                guard min(bounds.width, bounds.height) > 0 else { throw CocoaError(.fileReadCorruptFile) }
+                let scale = 480 / min(bounds.width, bounds.height)
+                let transform = video.preferredTransform.concatenating(CGAffineTransform(translationX: -bounds.midX, y: -bounds.midY)).concatenating(CGAffineTransform(scaleX: scale, y: scale)).concatenating(CGAffineTransform(translationX: 240, y: 240))
+                let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+                layer.setTransform(transform, at: .zero)
+                let slice = AVMutableVideoCompositionInstruction()
+                slice.timeRange = CMTimeRange(start: .zero, duration: range.duration)
+                slice.layerInstructions = [layer]
+                let output = AVMutableVideoComposition()
+                output.instructions = [slice]
+                output.renderSize = CGSize(width: 480, height: 480)
+                output.frameDuration = CMTime(value: 1, timescale: 30)
+                instruction = output
+            }
+            if let original = source.tracks(withMediaType: .audio).first, let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                let overlap = range.intersection(original.timeRange)
+                if overlap.duration.seconds > 0 { try track.insertTimeRange(overlap, of: original, at: CMTimeSubtract(overlap.start, range.start)) }
+            }
+            if let sound {
+                let clip = AVURLAsset(url: sound)
+                guard !clip.hasProtectedContent, let audio = clip.tracks(withMediaType: .audio).first, let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw CocoaError(.fileReadCorruptFile) }
+                try track.insertTimeRange(CMTimeRange(start: audio.timeRange.start, duration: CMTimeMinimum(audio.timeRange.duration, range.duration)), of: audio, at: .zero)
+                let volume = AVMutableAudioMixInputParameters(track: track)
+                volume.setVolume(Float(AyuChatOption.int(self.plugin + ".volume", 40, 1...100)) / 100, at: .zero)
+                let output = AVMutableAudioMix()
+                output.inputParameters = [volume]
+                mix = output
+            }
+        } catch { chat.ayuChoices("Не удалось подготовить дорожки"); return }
+        guard let writer = AVAssetExportSession(asset: composition, presetName: video == nil ? AVAssetExportPresetAppleM4A : AVAssetExportPresetHighestQuality) else { chat.ayuChoices("Формат не поддерживается"); return }
+        let output = self.temp(video == nil ? "m4a" : "mp4")
+        writer.videoComposition = instruction
+        writer.audioMix = mix
+        writer.outputURL = output
+        writer.outputFileType = video == nil ? .m4a : .mp4
+        writer.shouldOptimizeForNetworkUse = true
+        self.export = writer
+        writer.exportAsynchronously { [weak self, token] in
+            DispatchQueue.main.async {
+                guard let self, let chat = self.current(token) else { return }
+                self.export = nil
+                guard writer.status == .completed else { chat.ayuChoices("Ошибка конвертации"); return }
+                if video == nil { self.encodeVoice(output); return }
+                let next = start + length
+                self.confirm(output, duration: length, video: true, start: start) { [weak self] in
+                    guard let self, let chat = self.current(token), split, next < source.duration.seconds - 0.05 else { return }
+                    chat.ayuChoices("Следующая часть", rows: [("Подготовить", { [weak self] in
+                        guard let self, self.current(token) != nil else { return }
+                        self.render(source, start: next, split: true, sound: nil)
+                    })])
+                }
+            }
+        }
+    }
+
+    private func encodeVoice(_ url: URL) {
+        guard let chat = self.current(self.token) else { return }
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .audio).first, let reader = try? AVAssetReader(asset: asset) else { chat.ayuChoices("Нет аудиодорожки"); return }
+        let pcm = AVAssetReaderTrackOutput(track: track, outputSettings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false])
+        guard reader.canAdd(pcm) else { chat.ayuChoices("Неподдерживаемый формат аудио"); return }
+        reader.add(pcm)
+        self.reader = reader
+        let output = self.temp("ogg")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, token] in
+            let duration = Self.writeOpus(reader: reader, pcm: pcm, url: output)
+            DispatchQueue.main.async {
+                guard let self, let chat = self.current(token) else { try? FileManager.default.removeItem(at: output); return }
+                self.reader = nil
+                guard let duration else { chat.ayuChoices("Не удалось создать голосовое"); return }
+                self.confirm(output, duration: duration, video: false, start: 0, completion: {})
+            }
+        }
+    }
+
+    private static func writeOpus(reader: AVAssetReader, pcm: AVAssetReaderTrackOutput, url: URL) -> Double? {
+        let writer = TGOggOpusWriter()
+        let item = TGDataItem()
+        guard writer.begin(with: item), reader.startReading() else { return nil }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        // Telegram's recorder feeds the Opus encoder 20 ms of 48 kHz mono PCM per packet.
+        let packetSize = 960 * MemoryLayout<Int16>.size
+        var packet = [UInt8](repeating: 0, count: packetSize)
+        var filled = 0
+        var frames = 0
+        while reader.status == .reading, let sample = pcm.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { return nil }
+            let size = CMBlockBufferGetDataLength(block)
+            var offset = 0
+            while offset < size {
+                let length = min(packetSize - filled, size - offset)
+                let status = packet.withUnsafeMutableBytes { bytes in
+                    CMBlockBufferCopyDataBytes(block, atOffset: offset, dataLength: length, destination: bytes.baseAddress!.advanced(by: filled))
+                }
+                guard status == kCMBlockBufferNoErr else { return nil }
+                filled += length
+                offset += length
+                if filled == packetSize {
+                    guard frames < 60000, writer.writeFrame(&packet, frameByteCount: UInt(packetSize)) else { return nil }
+                    frames += 1
+                    filled = 0
+                }
+            }
+        }
+        guard reader.status == .completed, frames > 0 else { return nil }
+        if filled > 0 {
+            for index in filled..<packetSize { packet[index] = 0 }
+            guard writer.writeFrame(&packet, frameByteCount: UInt(packetSize)) else { return nil }
+        }
+        guard writer.writeFrame(nil, frameByteCount: 0), let data = item.data(), !data.isEmpty else { return nil }
+        do { try data.write(to: url, options: .atomic) } catch { return nil }
+        return max(1, writer.encodedDuration().rounded())
+    }
+
+    private func confirm(_ url: URL, duration: Double, video: Bool, start: Double, completion: @escaping () -> Void) {
+        guard let chat = self.current(self.token) else { return }
+        let token = self.token
+        var rows: [(String, () -> Void)] = []
+        if video {
+            rows.append(("Предпросмотр", { [weak self] in
+                guard let self, let chat = self.current(token) else { return }
+                let player = AVPlayerViewController()
+                player.player = AVPlayer(url: url)
+                let root = chat.view.window?.rootViewController
+                let nav = UINavigationController(rootViewController: player)
+                player.navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(self.finishPreview))
+                self.afterPreview = { [weak self] in
+                    guard self?.current(token) != nil else { return }
+                    self?.confirm(url, duration: duration, video: true, start: start, completion: completion)
+                }
+                self.preview = nav
+                root?.present(nav, animated: true) { player.player?.play() }
+            }))
+        }
+        rows.append(("Отправить", { [weak self] in
+            guard let self, let chat = self.current(token) else { return }
+            guard chat.ayuMediaAllowed(video: video), !chat.pluginBlocksRecording(isVideo: video) else { chat.ayuChoices("Отправка недоступна"); return }
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty, data.count <= 64 * 1024 * 1024 else { chat.ayuChoices("Файл недоступен или больше 64 МБ"); return }
+            let randomId = Int64.random(in: Int64.min...Int64.max)
+            let resource = LocalFileMediaResource(fileId: randomId, size: Int64(data.count))
+            chat.context.engine.resources.storeResourceData(id: EngineMediaResource.Id(resource.id), data: data)
+            let attributes: [TelegramMediaFileAttribute] = video ? [.FileName(fileName: "video.mp4"), .Video(duration: duration, size: PixelDimensions(width: 480, height: 480), flags: [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)] : [.Audio(isVoice: true, duration: Int(duration), title: nil, performer: nil, waveform: nil)]
+            let file = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: randomId), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: video ? "video/mp4" : "audio/ogg", size: Int64(data.count), attributes: attributes, alternativeRepresentations: [])
+            chat.sendMessages([.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: file), threadId: chat.chatLocation.threadId, replyToMessageId: chat.presentationInterfaceState.interfaceState.replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])])
+            completion()
+        }))
+        chat.ayuChoices(video ? "Кружок" : "Голосовое", message: "\(Int(start))–\(Int(start + duration)) с", rows: rows)
+    }
+
+    private weak var preview: UINavigationController?
+    private var afterPreview: (() -> Void)?
+    @objc private func finishPreview() {
+        self.preview?.dismiss(animated: true, completion: self.afterPreview)
+        self.afterPreview = nil
+    }
+
+    func transcribe(_ message: Message, file: TelegramMediaFile) {
+        guard let chat = self.current(self.token), chat.ayuMediaReadable(message), let path = chat.context.account.postbox.mediaBox.completedResourcePath(file.resource) else { self.chat?.ayuChoices("Сначала загрузите запись"); return }
+        let url = self.temp("m4a")
+        let token = self.token
+        SFSpeechRecognizer.requestAuthorization { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, let chat = self.current(token), chat.ayuMediaReadable(message) else { return }
+                guard result == .authorized else { chat.ayuChoices("Нужно разрешение на распознавание речи"); return }
+                self.conversion.set((convertOpusToAAC(sourcePath: path, allocateTempFile: { url.path }) |> deliverOnMainQueue).start(next: { [weak self] path in
+                    guard let self, let chat = self.current(token), chat.ayuMediaReadable(message) else { return }
+                    let locale = AyuChatOption.text(self.plugin + ".locale", "ru-RU")
+                    guard let path, let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)), recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { chat.ayuChoices("Локальное распознавание для этого языка недоступно"); return }
+                    let request = SFSpeechURLRecognitionRequest(url: URL(fileURLWithPath: path))
+                    request.requiresOnDeviceRecognition = true
+                    request.shouldReportPartialResults = false
+                    self.recognition = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                        DispatchQueue.main.async {
+                            guard let self, let chat = self.current(token), chat.ayuMediaReadable(message) else { return }
+                            if let result, result.isFinal {
+                                let text = result.bestTranscription.formattedString
+                                if self.plugin == "voicer" {
+                                    chat.ayuChoices("Расшифровка", message: text, rows: [("Найти слово", { [weak self] in
+                                        self?.current(token)?.ayuAsk("Поиск") { [weak self] word in
+                                            let hits = result.bestTranscription.segments.filter { $0.substring.localizedCaseInsensitiveContains(word) }.prefix(30).map { String(format: "%02d:%02d  %@", Int($0.timestamp)/60, Int($0.timestamp)%60, $0.substring) }
+                                            self?.current(token)?.ayuChoices("Совпадения", message: hits.isEmpty ? "Нет совпадений" : hits.joined(separator: "\n"))
+                                        }
+                                    })])
+                                } else { chat.ayuChoices("Расшифровка", message: text) }
+                            } else if error != nil { chat.ayuChoices("Речь не распознана") }
+                        }
+                    }
+                }))
+            }
+        }
+    }
+}
+
+extension ChatControllerImpl {
+    func ayuMediaReadable(_ message: Message) -> Bool {
+        self.ayuMayCopy(message) && message.paidContent == nil && message.minAutoremoveOrClearTimeout == nil && message.id.peerId == self.chatLocation.peerId
+    }
+
+    func ayuMediaAllowed(video: Bool?) -> Bool {
+        let state = self.presentationInterfaceState
+        guard !state.isNotAccessible, !state.isPremiumRequiredForMessaging, state.threadData?.isClosed != true, state.isGeneralThreadClosed != true, !state.peerIsBlocked else { return false }
+        guard let peer = state.renderedPeer?.peer, peer.id == self.chatLocation.peerId, peer.id.namespace != Namespaces.Peer.SecretChat, !self.context.isFrozen, canSendMessagesToChat(state), state.sendPaidMessageStars == nil, state.slowmodeState == nil, state.interfaceState.editMessage == nil, state.interfaceState.postSuggestionState == nil, video == nil || state.voiceMessagesAvailable else { return false }
+        if let channel = peer as? TelegramChannel { return channel.hasBannedPermission(video == nil ? .banSendPhotos : (video == true ? .banSendInstantVideos : .banSendVoice)) == nil }
+        if let group = peer as? TelegramGroup { return !group.hasBannedPermission(video == nil ? .banSendPhotos : (video == true ? .banSendInstantVideos : .banSendVoice)) }
+        return peer is TelegramUser
+    }
+
+    func ayuMediaMessageActions(_ message: Message) -> [ContextMenuItem] {
+        guard self.ayuMediaReadable(message) else { return [] }
+        var result: [ContextMenuItem] = []
+        if !message.text.isEmpty, AyuChatOption.enabled("edge_tts_voiceover") {
+            result.append(self.ayuMenuItem("edge_tts_voiceover", "Прочитать вслух", "speaker.wave.2") { chat in
+                guard chat.ayuMediaReadable(message) else { return }
+                chat.ayuChatTools.extras.media.begin(chat, "edge_tts_voiceover").speak(message.text)
+            })
+        }
+        if AyuChatOption.enabled("telegram_jam"), message.text.hasPrefix("♫ Jam ") {
+            let parts = message.text.split(separator: " ")
+            if parts.count == 4, let id = Int32(parts[2]), let start = Int32(parts[3]), abs(Double(message.timestamp) - Double(start)) <= 60,
+               let song = self.ayuHistory().first(where: { $0.id.peerId == message.id.peerId && $0.id.namespace == Namespaces.Message.Cloud && $0.id.id == id }), self.ayuMediaReadable(song),
+               let music = song.media.compactMap({ $0 as? TelegramMediaFile }).first(where: { $0.isMusic }) {
+                result.append(self.ayuMenuItem("telegram_jam", "Присоединиться · " + (music.fileName ?? "Jam"), "play.circle") { chat in
+                    let media = chat.ayuChatTools.extras.media.begin(chat, "telegram_jam")
+                    media.join(song, start: Double(start), music: music)
+                })
+            }
+        }
+        guard let file = message.media.compactMap({ $0 as? TelegramMediaFile }).first else { return result }
+        if file.isMusic, AyuChatOption.enabled("telegram_jam") {
+            result.append(self.ayuMenuItem("telegram_jam", "Слушать вместе", "person.2.wave.2") { chat in
+                let start = Int(Date().timeIntervalSince1970) + 30
+                let invite = "♫ Jam \(message.id.id) \(start)"
+                chat.ayuChoices("Старт через 30 секунд", message: "Отправьте приглашение в этот чат. Для запуска откройте меню приглашения и выберите «Присоединиться». Это действие нужно и организатору.", rows: [("Создать приглашение", { [weak chat] in
+                    guard let chat, chat.ayuMediaReadable(message), AyuChatOption.enabled("telegram_jam"), chat.presentationInterfaceState.interfaceState.composeInputState.isEmpty else { chat?.ayuChoices("Сначала сохраните черновик"); return }
+                    chat.ayuInsert(invite)
+                })])
+            })
+        }
+        if file.isVideo, AyuChatOption.enabled("subtitles_plus") {
+            result.append(self.ayuMenuItem("subtitles_plus", "Воспроизвести с субтитрами", "captions.bubble") { chat in
+                guard chat.ayuMediaReadable(message) else { return }
+                chat.ayuChatTools.extras.media.begin(chat, "subtitles_plus").subtitles(file)
+            })
+        }
+        if file.isMusic, AyuChatOption.enabled("playlist_to_profile"), message.id.namespace == Namespaces.Message.Cloud {
+            result.append(self.ayuMenuItem("playlist_to_profile", "Добавить трек в музыку профиля", "music.note") { chat in
+                chat.ayuChoices("Трек будет виден в профиле", message: file.fileName, rows: [("Добавить", { [weak chat] in
+                    guard let chat, !chat.context.isFrozen, AyuChatOption.enabled("playlist_to_profile"), let live = chat.ayuHistory().first(where: { $0.id == message.id }), chat.ayuMediaReadable(live), live.media.contains(where: { ($0 as? TelegramMediaFile)?.fileId == file.fileId }) else { return }
+                    let _ = chat.context.engine.peers.addSavedMusic(file: .message(message: MessageReference(live), media: file)).start()
+                })])
+            })
+        }
+        if file.isVoice || file.isMusic || file.isVideo {
+            for (id, label) in [("voicer", "Расшифровать и найти слова"), ("groq_transcriber_dop", "Расшифровать медиа локально"), ("n0transcriber", "Распознать голосовое")] where AyuChatOption.enabled(id) && (id == "groq_transcriber_dop" || file.isVoice) {
+                result.append(self.ayuMenuItem(id, label, "waveform") { chat in chat.ayuChatTools.extras.media.begin(chat, id).transcribe(message, file: file) })
+            }
+        }
+        if AyuChatOption.enabled("media_folders"), file.isSticker || file.isAnimated || file.isCustomEmoji {
+            result.append(self.ayuMenuItem("media_folders", "В папку медиа", "folder.badge.plus") { chat in
+                chat.ayuAsk("Название папки") { [weak chat] name in
+                    guard let chat, !name.isEmpty, chat.ayuMediaReadable(message), AyuChatOption.enabled("media_folders") else { return }
+                    let media = chat.ayuChatTools.extras.media
+                    if media.folders[name]?.contains(message.id) == true { media.folders[name]?.remove(message.id) } else { media.folders[name, default: []].insert(message.id) }
+                }
+            })
+        }
+        return result
+    }
+
+    func ayuMediaActions() -> [AyuChatAction] {
+        var rows: [AyuChatAction] = [
+            ("pill_stats_fm", "Сейчас на stats.fm", "music.note", { $0.ayuChatTools.extras.media.begin($0, "pill_stats_fm").stats() }),
+            ("pictostories", "Фото из файлов в историю", "photo.on.rectangle", { $0.ayuChatTools.extras.media.begin($0, "pictostories").photo() }),
+            ("downloader", "Загрузить медиа по ссылке", "arrow.down.circle", { chat in
+                chat.ayuAsk("Прямая HTTPS-ссылка") { [weak chat] address in
+                    guard let chat, AyuChatOption.enabled("downloader") else { return }
+                    chat.ayuChatTools.extras.media.begin(chat, "downloader").download(address)
+                }
+            }),
+            ("pinterest_pic", "Поиск картинок Pinterest", "photo.on.rectangle", { chat in
+                chat.ayuAsk("Поиск на Pinterest") { query in
+                    guard !query.isEmpty, AyuChatOption.enabled("pinterest_pic") else { return }
+                    var page = URLComponents(string: "https://www.pinterest.com/search/pins/")
+                    page?.queryItems = [URLQueryItem(name: "q", value: query)]
+                    if let url = page?.url { UIApplication.shared.open(url) }
+                }
+            }),
+            ("music_tab", "Музыка чата", "music.note.list", { $0.ayuMusicList("music_tab") }),
+            ("aj_music_plus", "Очередь музыки", "list.bullet", { $0.ayuMusicList("aj_music_plus") }),
+            ("soundgram", "Музыка по исполнителям", "music.mic", { $0.ayuMusicList("soundgram") }),
+            ("music_dl", "Поиск музыки в чате", "magnifyingglass", { chat in chat.ayuAsk("Название или исполнитель") { [weak chat] query in chat?.ayuMusicList("music_dl", query: query) } }),
+            ("media_folders", "Папки медиа", "folder", { chat in
+                let folders = chat.ayuChatTools.extras.media.folders
+                chat.ayuChoices("Папки медиа", message: folders.isEmpty ? "Добавьте стикер или GIF через меню сообщения" : nil, rows: folders.keys.sorted().map { name in
+                    (name, { [weak chat] in
+                        guard let chat, AyuChatOption.enabled("media_folders") else { return }
+                        chat.ayuShowMessages(name, chat.ayuHistory().filter { folders[name]?.contains($0.id) == true && chat.ayuMediaReadable($0) })
+                    })
+                })
+            })
+        ]
+        if self.ayuMediaAllowed(video: nil) {
+            if #available(iOS 15.0, *) {
+                rows.append(("iphone_like_Portret", "Портрет с размытием фона", "person.crop.rectangle", { $0.ayuChatTools.extras.media.begin($0, "iphone_like_Portret").photo() }))
+            }
+            rows.append(("google_photo_picker", "Фото из файлов и облака", "photo", { $0.ayuChatTools.extras.media.begin($0, "google_photo_picker").photo() }))
+        }
+        for (id, title) in [("circlet", "Отправить запись"), ("media_transformer_ecubz", "Преобразовать файл"), ("voice_video_split", "Режим записи")] {
+            rows.append((id, title, "mic.circle", { chat in
+                var choices: [(String, () -> Void)] = []
+                for video in [false, true] where chat.ayuMediaAllowed(video: video) {
+                    choices.append((video ? "Кружок" : "Голосовое", { [weak chat] in
+                        guard let chat, AyuChatOption.enabled(id), chat.ayuMediaAllowed(video: video) else { return }
+                        if id == "voice_video_split" {
+                            let mode = chat.presentationInterfaceState.interfaceState.mediaRecordingMode
+                            switch (mode, video) {
+                            case (.video, false), (.audio, true): chat.interfaceInteraction?.switchMediaRecordingMode()
+                            default: break
+                            }
+                        } else { chat.ayuChatTools.extras.media.begin(chat, id).importRecording(video: video) }
+                    }))
+                }
+                chat.ayuChoices(choices.isEmpty ? "Запись недоступна" : title, rows: choices)
+            }))
+        }
+        for (id, title, video) in [("ayu_soundpad", "Наложить звук на кружок", true), ("voice_soundpad", "Наложить звук на голосовое", false), ("unlimited_rounds", "Разделить видео на кружки", true)] where self.ayuMediaAllowed(video: video) {
+            rows.append((id, title, "waveform", { chat in chat.ayuChatTools.extras.media.begin(chat, id).importRecording(video: video, split: id == "unlimited_rounds", mix: id != "unlimited_rounds") }))
+        }
+        return rows
+    }
+
+    private func ayuMusicList(_ id: String, query: String = "", performer: String? = nil) {
+        guard AyuChatOption.enabled(id) else { return }
+        var tracks: [(Message, String, String)] = []
+        for message in self.ayuHistory() {
+            guard let file = message.media.compactMap({ $0 as? TelegramMediaFile }).first(where: { $0.isMusic }) else { continue }
+            for attribute in file.attributes {
+                if case let .Audio(false, _, title, artist, _) = attribute {
+                    let name = artist ?? "Без исполнителя"
+                    let label = name + " — " + (title ?? file.fileName ?? "Аудио")
+                    if (query.isEmpty || label.localizedCaseInsensitiveContains(query)) && (performer == nil || performer == name) { tracks.append((message, label, name)) }
+                }
+            }
+        }
+        guard !tracks.isEmpty else { self.ayuChoices("Нет треков в загруженной истории"); return }
+        if id == "soundgram", performer == nil {
+            self.ayuChoices("Исполнители", rows: Set(tracks.map { $0.2 }).sorted().prefix(40).map { name in (name, { [weak self] in self?.ayuMusicList(id, performer: name) }) })
+            return
+        }
+        if id == "aj_music_plus" { tracks.reverse() }
+        self.ayuChoices("Музыка", rows: tracks.prefix(40).map { message, title, _ in
+            (title, { [weak self] in
+                guard let self, AyuChatOption.enabled(id), let live = self.ayuHistory().first(where: { $0.id == message.id }) else { return }
+                _ = self.controllerInteraction?.openMessage(live, OpenMessageParams(mode: .default))
+            })
+        })
+    }
+}

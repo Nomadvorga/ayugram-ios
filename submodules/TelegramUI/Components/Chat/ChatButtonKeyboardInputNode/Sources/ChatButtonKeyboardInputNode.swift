@@ -94,7 +94,9 @@ private final class ChatButtonKeyboardInputButtonNode: HighlightTrackingButtonNo
                 self.backgroundView.tintColor = UIColor(rgb: 0x21B246)
                 titleColor = .white
             }
-        } else {
+        }
+        if button.style?.color == nil || UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.NoColorButton") {
+            titleColor = theme.chat.inputButtonPanel.buttonTextColor
             self.backgroundView.tintColor = theme.overallDarkAppearance ? UIColor(white: 1.0, alpha: 0.25) : UIColor(white: 1.0, alpha: 0.85)
         }
         

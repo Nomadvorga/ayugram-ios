@@ -299,6 +299,7 @@ final class AyuPlayerStage: UIView {
 }
 
 final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
+    var ayuAccount = ""
     private let key: String
     private let russian: Bool
     private weak var parent: UIViewController?
@@ -338,6 +339,36 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
             menu.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
                 if let self { action(self) }
             })
+        }
+        if defaults.bool(forKey: "ayu.plugin.runtime.femboys_music_stats") {
+            add("Статистика прослушиваний") { tools in
+                let stats = AyuListenCounts.summary(account: tools.ayuAccount)
+                let alert = UIAlertController(title: "Музыка", message: stats, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+                tools.parent?.present(alert, animated: true)
+            }
+        }
+        let song = [artist, title].compactMap { $0 }.joined(separator: " — ")
+        if self.canExport, !song.isEmpty {
+            if defaults.bool(forKey: "ayu.plugin.runtime.lyrics_genius") {
+                add("Текст на Genius") { tools in
+                    guard tools.canExport, defaults.bool(forKey: "ayu.plugin.runtime.lyrics_genius") else { return }
+                    var url = URLComponents(string: "https://genius.com/search")
+                    url?.queryItems = [URLQueryItem(name: "q", value: song)]
+                    if let url = url?.url { UIApplication.shared.open(url) }
+                }
+            }
+            for (id, label) in [("nowMediaRn", "Поделиться названием и временем"), ("nowfy", "Поделиться карточкой") ] where defaults.bool(forKey: "ayu.plugin.runtime." + id) {
+                add(label) { [weak source] tools in
+                    guard tools.canExport, let source, defaults.bool(forKey: "ayu.plugin.runtime." + id), position.isFinite, duration.isFinite else { return }
+                    let clock = String(format: "%d:%02d / %d:%02d", Int(position)/60, Int(position)%60, Int(duration)/60, Int(duration)%60)
+                    let content: Any = id == "nowfy" ? AyuListenCounts.card(song: song, time: clock, fraction: position / max(duration, 1)) as Any : "♫ \(song) · \(clock)" as Any
+                    let sheet = UIActivityViewController(activityItems: [content], applicationActivities: nil)
+                    sheet.popoverPresentationController?.sourceView = source
+                    sheet.popoverPresentationController?.sourceRect = source.bounds
+                    tools.parent?.present(sheet, animated: true)
+                }
+            }
         }
         if defaults.bool(forKey: "ayu.plugin.runtime.player_clip") {
             add(self.russian ? "Выбрать клип" : "Choose clip") { tools in
