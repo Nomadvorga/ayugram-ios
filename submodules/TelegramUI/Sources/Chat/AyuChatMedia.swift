@@ -29,6 +29,9 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     private let speech = AVSpeechSynthesizer()
     private let conversion = MetaDisposable()
     private var recognition: SFSpeechRecognitionTask?
+    private var recognitionTimeout: DispatchWorkItem?
+    private var authorizationObserver: NSObjectProtocol?
+    private weak var transcriptionAlert: UIAlertController?
     private var export: AVAssetExportSession?
     private var reader: AVAssetReader?
     private var files: [URL] = []
@@ -63,10 +66,22 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         self.export = nil
         self.reader?.cancelReading()
         self.reader = nil
+        self.clearMediaWork()
+        self.transcriptionAlert?.dismiss(animated: false)
+        self.transcriptionAlert = nil
+        self.speech.stopSpeaking(at: .immediate)
+    }
+
+    private func clearMediaWork() {
+        if let authorizationObserver {
+            NotificationCenter.default.removeObserver(authorizationObserver)
+            self.authorizationObserver = nil
+        }
         self.recognition?.cancel()
         self.recognition = nil
+        self.recognitionTimeout?.cancel()
+        self.recognitionTimeout = nil
         self.conversion.set(nil)
-        self.speech.stopSpeaking(at: .immediate)
         for url in self.files { try? FileManager.default.removeItem(at: url) }
         self.files.removeAll()
     }
@@ -431,40 +446,122 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         self.afterPreview = nil
     }
 
-    func transcribe(_ message: Message, file: TelegramMediaFile) {
-        guard let chat = self.current(self.token), chat.ayuMediaReadable(message), let path = chat.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id(file.resource.id)) else { self.chat?.ayuChoices("Сначала загрузите запись"); return }
-        let url = self.temp("m4a")
-        let token = self.token
-        SFSpeechRecognizer.requestAuthorization { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self, let chat = self.current(token), chat.ayuMediaReadable(message) else { return }
-                guard result == .authorized else { chat.ayuChoices("Нужно разрешение на распознавание речи"); return }
-                self.conversion.set((convertOpusToAAC(sourcePath: path, allocateTempFile: { url.path }) |> deliverOnMainQueue).start(next: { [weak self] path in
-                    guard let self, let chat = self.current(token), chat.ayuMediaReadable(message) else { return }
-                    let locale = AyuChatOption.text(self.plugin + ".locale", "ru-RU")
-                    guard let path, let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)), recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { chat.ayuChoices("Локальное распознавание для этого языка недоступно"); return }
-                    let request = SFSpeechURLRecognitionRequest(url: URL(fileURLWithPath: path))
-                    request.requiresOnDeviceRecognition = true
-                    request.shouldReportPartialResults = false
-                    self.recognition = recognizer.recognitionTask(with: request) { [weak self] result, error in
-                        DispatchQueue.main.async {
-                            guard let self, let chat = self.current(token), chat.ayuMediaReadable(message) else { return }
-                            if let result, result.isFinal {
-                                let text = result.bestTranscription.formattedString
-                                if self.plugin == "voicer" {
-                                    chat.ayuChoices("Расшифровка", message: text, rows: [("Найти слово", { [weak self] in
-                                        self?.current(token)?.ayuAsk("Поиск") { [weak self] word in
-                                            let hits = result.bestTranscription.segments.filter { $0.substring.localizedCaseInsensitiveContains(word) }.prefix(30).map { String(format: "%02d:%02d  %@", Int($0.timestamp)/60, Int($0.timestamp)%60, $0.substring) }
-                                            self?.current(token)?.ayuChoices("Совпадения", message: hits.isEmpty ? "Нет совпадений" : hits.joined(separator: "\n"))
-                                        }
-                                    })])
-                                } else { chat.ayuChoices("Расшифровка", message: text) }
-                            } else if error != nil { chat.ayuChoices("Речь не распознана") }
-                        }
-                    }
-                }))
+    private func transcriptionChat(_ token: UUID, message: Message, file: TelegramMediaFile) -> ChatControllerImpl? {
+        guard self.token == token else { return nil }
+        guard let chat = self.current(token), chat.ayuMediaReadable(message) else { self.stop(); return nil }
+        if self.plugin == "whisper_transcribe" {
+            guard file.ayuTranscribableAudio, let live = chat.ayuHistory().first(where: { $0.id == message.id }),
+                  chat.ayuMediaReadable(live), live.media.contains(where: { ($0 as? TelegramMediaFile)?.resource.id == file.resource.id }) else {
+                self.stop()
+                return nil
             }
         }
+        return chat
+    }
+
+    private func finishTranscription(_ chat: ChatControllerImpl, _ title: String, text: String? = nil) {
+        if let alert = self.transcriptionAlert {
+            alert.title = title
+            alert.message = text
+            self.clearMediaWork()
+        } else {
+            self.stop()
+            chat.ayuChoices(title, message: text)
+        }
+    }
+
+    func transcribe(_ message: Message, file: TelegramMediaFile) {
+        let token = self.token
+        guard let chat = self.transcriptionChat(token, message: message, file: file) else { return }
+        guard let path = chat.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id(file.resource.id)) else {
+            self.finishTranscription(chat, "Сначала загрузите запись")
+            return
+        }
+        // SoftwareAudioSource stores the source length in Int32.
+        guard let size = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0, size <= Int32.max else {
+            self.finishTranscription(chat, "Файл недоступен, пуст или слишком велик")
+            return
+        }
+        self.requestSpeechAccess(token) { [weak self] result in
+            guard let self, let chat = self.transcriptionChat(token, message: message, file: file) else { return }
+            guard result == .authorized else { self.finishTranscription(chat, result == .restricted ? "Распознавание речи ограничено на устройстве" : "Разрешите распознавание речи в настройках iOS"); return }
+            let locale = AyuChatOption.text(self.plugin + ".locale", "ru-RU").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "_", with: "-")
+            let language = self.plugin == "whisper_transcribe" ? SFSpeechRecognizer.supportedLocales().first(where: {
+                $0.identifier.replacingOccurrences(of: "_", with: "-").caseInsensitiveCompare(locale) == .orderedSame
+            }) : Locale(identifier: locale)
+            guard let language, let recognizer = SFSpeechRecognizer(locale: language), recognizer.supportsOnDeviceRecognition else {
+                self.finishTranscription(chat, "Язык недоступен для локального распознавания", text: "Укажите поддерживаемый язык в настройках плагина, например ru-RU или en-US.")
+                return
+            }
+            guard recognizer.isAvailable else { self.finishTranscription(chat, "Распознавание речи временно недоступно"); return }
+            if self.plugin == "whisper_transcribe", let root = chat.viewIfLoaded?.window?.rootViewController {
+                let alert = UIAlertController(title: "Распознавание на устройстве…", message: locale, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel) { [weak self] _ in
+                    guard let self, self.token == token else { return }
+                    self.transcriptionAlert = nil
+                    self.stop()
+                })
+                self.transcriptionAlert = alert
+                root.present(alert, animated: true)
+            }
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, let chat = self.transcriptionChat(token, message: message, file: file) else { return }
+                self.finishTranscription(chat, "Время распознавания истекло", text: "Попробуйте более короткую запись.")
+            }
+            self.recognitionTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: timeout)
+            let url = self.temp("m4a")
+            self.conversion.set((convertOpusToAAC(sourcePath: path, allocateTempFile: { url.path }) |> deliverOnMainQueue).start(next: { [weak self] path in
+                guard let self, let chat = self.transcriptionChat(token, message: message, file: file), self.recognitionTimeout != nil else { return }
+                guard let path, FileManager.default.isReadableFile(atPath: path) else { self.finishTranscription(chat, "Не удалось подготовить аудио"); return }
+                let request = SFSpeechURLRecognitionRequest(url: URL(fileURLWithPath: path))
+                request.requiresOnDeviceRecognition = true
+                request.shouldReportPartialResults = false
+                self.recognition = recognizer.recognitionTask(with: request) { [weak self] result, error in
+                    DispatchQueue.main.async {
+                        guard let self, let chat = self.transcriptionChat(token, message: message, file: file), self.recognition != nil else { return }
+                        if let result, result.isFinal {
+                            let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !text.isEmpty else { self.finishTranscription(chat, "Речь не распознана"); return }
+                            if self.plugin == "voicer" {
+                                self.clearMediaWork()
+                                chat.ayuChoices("Расшифровка", message: text, rows: [("Найти слово", { [weak self] in
+                                    self?.current(token)?.ayuAsk("Поиск") { [weak self] word in
+                                        let hits = result.bestTranscription.segments.filter { $0.substring.localizedCaseInsensitiveContains(word) }.prefix(30).map { String(format: "%02d:%02d  %@", Int($0.timestamp)/60, Int($0.timestamp)%60, $0.substring) }
+                                        self?.current(token)?.ayuChoices("Совпадения", message: hits.isEmpty ? "Нет совпадений" : hits.joined(separator: "\n"))
+                                    }
+                                })])
+                            } else { self.finishTranscription(chat, "Расшифровка", text: text) }
+                        } else if error != nil { self.finishTranscription(chat, "Речь не распознана", text: "Проверьте язык и формат записи.") }
+                    }
+                }
+            }))
+        }
+    }
+
+    private func requestSpeechAccess(_ token: UUID, completion: @escaping (SFSpeechRecognizerAuthorizationStatus) -> Void) {
+        SFSpeechRecognizer.requestAuthorization { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.token == token else { return }
+                // The permission sheet can deliver its answer before the app is active again.
+                if UIApplication.shared.applicationState == .inactive {
+                    self.authorizationObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                        guard let self, self.token == token, let observer = self.authorizationObserver else { return }
+                        NotificationCenter.default.removeObserver(observer)
+                        self.authorizationObserver = nil
+                        completion(result)
+                    }
+                } else {
+                    completion(result)
+                }
+            }
+        }
+    }
+}
+
+private extension TelegramMediaFile {
+    var ayuTranscribableAudio: Bool {
+        self.isVoice || (AyuChatOption.flag("whisper_transcribe.audioFiles", true) && (self.isMusic || self.mimeType.lowercased().hasPrefix("audio/")))
     }
 }
 
@@ -525,6 +622,11 @@ extension ChatControllerImpl {
                     guard let chat, !chat.context.isFrozen, AyuChatOption.enabled("playlist_to_profile"), let live = chat.ayuHistory().first(where: { $0.id == message.id }), chat.ayuMediaReadable(live), live.media.contains(where: { ($0 as? TelegramMediaFile)?.fileId == file.fileId }) else { return }
                     let _ = chat.context.engine.peers.addSavedMusic(file: .message(message: MessageReference(live), media: file)).start()
                 })])
+            })
+        }
+        if AyuChatOption.enabled("whisper_transcribe"), file.ayuTranscribableAudio {
+            result.append(self.ayuMenuItem("whisper_transcribe", "Распознать на устройстве · Transcriber", "waveform") { chat in
+                chat.ayuChatTools.extras.media.begin(chat, "whisper_transcribe").transcribe(message, file: file)
             })
         }
         if file.isVoice || file.isMusic || file.isVideo {

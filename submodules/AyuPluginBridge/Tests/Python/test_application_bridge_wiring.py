@@ -13,7 +13,7 @@ class ApplicationBridgeWiringTests(unittest.TestCase):
         for text in ["let application = AyuPluginApplicationBridge.shared",
                      "let provider = AyuPluginMenuHostProvider(application: application)",
                      "AyuPluginService(provider: provider, classRegistry: try application.classRegistry())",
-                     "if let record = AyuAtmosphericPluginAdapter.record(for: data)", "adapter.enable()",
+                     "if let record = AyuAtmosphericPluginAdapter.record(for: digest, size: source.utf8.count)", "adapter.enable()",
                      "try await self.prepareRuntime()", "self.runtime.load(source: source, filename: id + \".plugin\", completion: $0)"]:
             self.assertIn(text, service)
         menu = (BRIDGE / "Integration/AyuPluginMenuBridge.swift").read_text()

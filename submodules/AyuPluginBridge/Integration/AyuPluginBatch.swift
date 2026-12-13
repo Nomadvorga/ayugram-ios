@@ -2,7 +2,8 @@ import Foundation
 
 /// Shared inventory, import and selection bound. Source and bridge quotas remain independent.
 public enum AyuPluginCapacity {
-    public static let maximumInstalledPlugins = 500
+    public static let maximumInstalledPlugins = 1024
+    static let maximumSelectionBytes = 256 * 1_048_576
 
     public static func canImport(installed: Int, reserved: Int) -> Bool {
         installed >= 0 && reserved > 0 && reserved <= maximumInstalledPlugins && installed <= maximumInstalledPlugins - reserved
@@ -11,7 +12,7 @@ public enum AyuPluginCapacity {
     public static func canReserveImport(installed: Int, pending: Int, replacingExisting: Bool = false) -> Bool {
         guard installed >= 0, installed <= maximumInstalledPlugins,
               pending >= 0, pending <= maximumInstalledPlugins else { return false }
-        return replacingExisting || installed + pending <= maximumInstalledPlugins
+        return replacingExisting || canImport(installed: installed, reserved: pending + 1)
     }
 
     static func boundedMetadataURLs(_ urls: [URL]) -> [URL] {
@@ -43,7 +44,7 @@ public struct AyuPluginBatchBlocker: Codable, Sendable, Equatable {
     }
 
     static func sanitized(code: String?, identifier: String?) -> AyuPluginBatchBlocker? {
-        let knownCodes: Set<String> = ["SDK_MEMBER", "IMPORT", "CLASS", "DEPENDENCY", "REQUIREMENT", "OPERATION", "ADAPTER_SOURCE", "VERSION_POLICY"]
+        let knownCodes: Set<String> = ["SDK_MEMBER", "MEMBER", "PACKAGE", "IMPORT", "CLASS", "DEPENDENCY", "REQUIREMENT", "OPERATION", "ADAPTER_SOURCE", "VERSION_POLICY", "PREFLIGHT"]
         guard let code, knownCodes.contains(code) else { return nil }
         let safeIdentifier = identifier.flatMap {
             $0.utf8.count <= 192 && $0.range(of: "\\A[A-Za-z_][A-Za-z0-9_.$]*\\z", options: .regularExpression) != nil ? $0 : nil
@@ -74,10 +75,11 @@ struct AyuPluginBatchFailure: Error, Sendable {
 enum AyuPluginBatchDiagnostic: Sendable {
     case resources, pythonResources, sdkResources, runtimeStartup, sdkStartup, runtimeQueue
     case source, identity, duplicate, storage, inactive, busy, runtime, protocolError
+    case sourceMissing, sourceDenied, sourceRead, sourceHandles, unsupportedExtension, alreadyInstalled
     case sourceChanged, updateRequiresDisable, unsupported, operation(String), cancelled
 
     private static let knownOperationCodes: Set<String> = [
-        "UNSUPPORTED_API", "RESOURCE_LIMIT", "METADATA_QUOTA", "LOG_QUOTA", "SETTING_VALUE_TOO_LARGE",
+        "UNSUPPORTED_API", "RESOURCE_LIMIT", "METADATA_QUOTA", "BATCH_BYTES", "LOG_QUOTA", "SETTING_VALUE_TOO_LARGE",
         "INVALID_ARGUMENTS", "INVALID_STATE", "SCREEN_UNAVAILABLE", "CALLBACK_EXPIRED", "CALLBACK_REF"
     ]
 
@@ -90,6 +92,12 @@ enum AyuPluginBatchDiagnostic: Sendable {
         case .sdkStartup: return "SDK_STARTUP"
         case .runtimeQueue: return "RUNTIME_QUEUE"
         case .source: return "SOURCE"
+        case .sourceMissing: return "FILE_MISSING"
+        case .sourceDenied: return "FILE_ACCESS"
+        case .sourceHandles: return "FILE_HANDLES"
+        case .sourceRead: return "FILE_READ"
+        case .unsupportedExtension: return "UNSUPPORTED_EXTENSION"
+        case .alreadyInstalled: return "ALREADY_INSTALLED"
         case .identity: return "IDENTITY"
         case .duplicate: return "DUPLICATE"
         case .storage: return "STORAGE"
@@ -113,13 +121,19 @@ enum AyuPluginBatchDiagnostic: Sendable {
         case .runtimeStartup: return "The Python runtime could not start. Restart the app and retry; no interpreter diagnostics were saved."
         case .sdkStartup: return "The Python runtime started but the bundled SDK failed to initialize. No traceback was saved."
         case .runtimeQueue: return "The bounded Python work queue is full. Wait for current operations and retry."
-        case .source: return "The installed source could not be read as a bounded regular UTF-8 plugin file. Source contents were not logged."
+        case .source: return "Expected a regular, nonempty UTF-8 .plugin up to 4 MiB or a package up to 64 MiB."
+        case .sourceMissing: return "The selected or stored file could no longer be found."
+        case .sourceDenied: return "The system denied read access to the file."
+        case .sourceHandles: return "The system could not open another file descriptor."
+        case .sourceRead: return "An I/O error prevented reading the file."
+        case .unsupportedExtension: return "Skipped a file outside the supported .plugin, .elyx and .eaf formats."
+        case .alreadyInstalled: return "This plugin ID was already installed and was left in place."
         case .identity: return "The installed plugin identity did not match its validated record."
-        case .duplicate: return "The same plugin ID appeared more than once in the batch; later copies were not loaded."
+        case .duplicate: return "This plugin ID was already handled in the batch or already exists in storage."
         case .storage: return "The Application Support report or plugin storage could not be safely read or written."
         case .inactive: return "The plugin was not active for the requested operation."
         case .busy: return "The plugin already has an operation in progress and was not started again."
-        case .runtime: return "The host rejected plugin loading. Runtime exception text and tracebacks were intentionally omitted."
+        case .runtime: return "Python rejected the operation in the reported phase. Exception text and tracebacks were omitted."
         case .protocolError: return "The host received an invalid or unsupported runtime response."
         case .sourceChanged: return "The reviewed plugin file changed before installation; review it again before retrying."
         case .updateRequiresDisable: return "The existing plugin must be disabled before replacement."
@@ -128,6 +142,7 @@ enum AyuPluginBatchDiagnostic: Sendable {
             switch raw {
             case "RESOURCE_LIMIT": return "The installed-plugin or concurrent-import capacity was reached."
             case "METADATA_QUOTA": return "The validated plugin metadata exceeded its storage limit."
+            case "BATCH_BYTES": return "The file would exceed the 256 MiB staging budget for this selection."
             case "LOG_QUOTA": return "The per-batch report reached its size limit; no plugin source or runtime detail was added."
             case "SETTING_VALUE_TOO_LARGE": return "A plugin setting exceeded the host value limit."
             case "INVALID_ARGUMENTS": return "The host rejected an invalid operation request."
@@ -150,7 +165,8 @@ enum AyuPluginBatchPhase: String, Codable, Sendable {
 /// One JSON object per line. Every completed append is synchronized before the
 /// next plugin starts. A crash leaves the last durable phase in an unfinished log.
 actor AyuPluginBatchJournal {
-    static let maximumFileBytes = 2 * 1_048_576
+    // One maximum-size terminal per selection, plus the summary and phase evidence.
+    static let maximumFileBytes = AyuPluginCapacity.maximumInstalledPlugins * 4096
     static let maximumRetainedFiles = 8
     static let maximumTotalBytes = maximumFileBytes * maximumRetainedFiles
     static let maximumAge: TimeInterval = 14 * 24 * 60 * 60

@@ -221,6 +221,7 @@ public final class MediaManagerImpl: NSObject, MediaManager {
             return lhs?.0 === rhs?.0 && lhs?.1 == rhs?.1 && lhs?.2 == rhs?.2
         }))
         
+        let localNowPlaying = AyuExteraNowPlaying()
         var baseNowPlayingInfo: [String: Any]?
         
         var previousState: SharedMediaPlayerItemPlaybackState?
@@ -278,7 +279,7 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                     
                     baseNowPlayingInfo = nowPlayingInfo
                     
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+                    localNowPlaying.publish(nowPlayingInfo)
                 }
                 
                 if previousState != state {
@@ -293,7 +294,7 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                 
                 if baseNowPlayingInfo != nil {
                     baseNowPlayingInfo = nil
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                    localNowPlaying.publish(nil)
                 }
             }
             
@@ -355,7 +356,7 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                 } else {
                     nowPlayingInfo.removeValue(forKey: MPMediaItemPropertyArtwork)
                 }
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+                localNowPlaying.publish(nowPlayingInfo)
                 baseNowPlayingInfo = nowPlayingInfo
             }
         }))
@@ -373,7 +374,7 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                     }
                     nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = next.timestamp as NSNumber
                     
-                    MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+                    localNowPlaying.publish(nowPlayingInfo)
                 }
             }
         }))

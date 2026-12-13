@@ -44,6 +44,8 @@ MAX_JSON_CHARS = 6_000_000
 MAX_REQUEST_BYTES = 262_144
 MAX_TL_REQUEST_BYTES = 1_572_864
 MAX_RESULT_BYTES = 1_048_576
+# Active sources and archives share one interpreter. Native adapters do not consume a slot.
+MAX_LOADED_PLUGINS = 192
 SDK_MODULES = frozenset({
     "ayu_bridge", "base_plugin", "client_utils", "android_utils", "hook_utils",
     "plugin_settings", "zwylib", "java", "java.chaquopy", "jarray", "tlrpc", "ui", "ui.settings",
@@ -1069,7 +1071,7 @@ class Runtime:
                 raise BridgeError("LOAD_REJECTED", f"{reason}: {name}")
         if plugin_id in self.scopes:
             raise BridgeError("ALREADY_LOADED", "Unload the current plugin generation first")
-        if len(self.scopes) >= 32:
+        if len(self.scopes) >= MAX_LOADED_PLUGINS:
             raise BridgeError("RESOURCE_LIMIT", "Loaded plugin limit reached")
         capabilities = self._capabilities()
         if self.scopes and self.capabilities != capabilities:

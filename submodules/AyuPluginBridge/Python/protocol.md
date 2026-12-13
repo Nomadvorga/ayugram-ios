@@ -261,6 +261,23 @@ Response must contain exactly version/id/result or version/id/error. Unknown fie
 
 Wire values: null/bool/string/signed-int64/finite-double, arrays, string-keyed objects. Native reference: `{"$handle":"opaque-id","$class":"declared.class.Name"}`. Python callback: `{"$callback":"opaque-generation-bound-id"}`. Java class reference passed as a value: `{"$java_class":"declared.class.Name"}`. Tags are created by SDK objects only. Host return references must name a declared class. Ordinary dictionaries with reserved `$` keys are rejected by the encoder. No raw pointers, native symbol names, arbitrary selectors or dlsym.
 
+## Installed plugin snapshots
+
+The first `plugins.list` request uses `{}`.
+Small results remain arrays (including `[]`). Larger snapshots return `{revision, offset, total, records}`
+on every page, including the last. The three integers identify the registry update, zero-based start and
+snapshot count. `records` is a nonempty array of complete plugin records in service order. Each result
+fits 196,608 bytes of compact UTF-8 JSON including escapes, separators and page fields, within the host's
+262,144-byte response limit. More than 1024 records or a single record too large for a page raises
+`RESOURCE_LIMIT`. Paging preserves all available metadata.
+
+The SDK sends `{revision, offset}` with the same revision and the number of records already received
+until it reaches `total`. A registry update invalidates continuations with `STALE_REGISTRY`. The SDK
+discards that snapshot and retries from `{}` once. Invalid offsets, inconsistent pages, duplicate ids and
+interrupted reads never produce a partial `PluginsController.plugins` map. `plugins.settings` addresses
+the current registry by plugin id, including ids on later pages. Its enablement, busy and ownership
+checks apply independently of the snapshot.
+
 ## Native-facing Python entry points (ayu_bridge module)
 
 - `inspect_plugin_json(source, filename="plugin.plugin") -> str`: JSON object containing `metadata`, `imports`, `classes`, `requirements` (`__requirements__` split as Android does, see the metadata policy), `warnings`, `sdk_modules`, `python_stdlib_candidates`, `unsupported_imports`. `sdk_modules` lists this SDK's built-in entry modules. `python_stdlib_candidates` is only CPython's potential stdlib inventory, not evidence that an iOS build ships/supports every entry. `unsupported_imports` maps statically observed disallowed imports to explicit reasons (_thread/multiprocessing/subprocess/ctypes). Host-declared extra dependencies remain opt-in. AST only; no plugin execution and no host calls. `threading` and `concurrent` imports are accepted only when the host declares `scheduler.schedule` and `scheduler.cancel`; otherwise preflight reports them as `IMPORT` blockers and load rejects them.
@@ -1111,7 +1128,7 @@ Wire bounds, enforced with the same numbers on both sides (`ayu_bridge.MAX_*`, `
 
 The interpreter queue (`ObjC/APBPythonRuntimeQueueBudget.h`) holds at most 64 jobs and 32 MiB. A queued job is charged its input (four bytes per UTF-16 unit); only the job that is executing also reserves the 7 MiB a maximum result can occupy, and a finished job keeps its input and its actual result charged until its completion has returned on main. Admission always leaves room for one such reservation, so every admitted job can run; when undelivered results leave none, the interpreter thread waits for main to take them. A job that does not fit is refused with code 4 and the runtime tells its client when room returns.
 
-Python bounds: source 4 MiB UTF-8, JSON input 6 million characters, nesting 64, 32 loaded scopes, 4096 callbacks and 1024 registrations per plugin. Host objects and callbacks are bounded by what is alive ("Object lifetimes": 8,192 objects, 2,048 views, 2,048 callbacks per plugin). Native host must separately bound its handles/queues and preserve signed Int64 values. A cooperative `sys.settrace` CPU-time budget uses `time.thread_time` and checks every 64 original-source line events: load 2 CPU seconds, callback/event 250 CPU ms, settings/unload 500 CPU ms. The previous trace is restored. Elapsed wall time and I/O waits are not the budget. This interrupts ordinary Python loops but is catchable and cannot interrupt blocking native/stdlib calls; it is not a hostile-code watchdog or sandbox, and no native watchdog is implemented by this SDK.
+Python bounds: source 4 MiB UTF-8, JSON input 6 million characters, nesting 64, 192 loaded scopes shared by sources and packages, 4096 callbacks and 1024 registrations per plugin. Host objects and callbacks are bounded by what is alive ("Object lifetimes": 8,192 objects, 2,048 views, 2,048 callbacks per plugin). Native host must separately bound its handles/queues and preserve signed Int64 values. A cooperative `sys.settrace` CPU-time budget uses `time.thread_time` and checks every 64 original-source line events: load 2 CPU seconds, callback/event 250 CPU ms, settings/unload 500 CPU ms. The previous trace is restored. Elapsed wall time and I/O waits are not the budget. This interrupts ordinary Python loops but is catchable and cannot interrupt blocking native/stdlib calls; it is not a hostile-code watchdog or sandbox, and no native watchdog is implemented by this SDK.
 
 No upstream requests/pip installation, Android emulator, arbitrary Java class/member, arbitrary Swift selector, Python native extension loader, unrestricted method hooking, Android Canvas renderer, or full Android layout engine is supplied in these Python files. The optional requests facade above is only its documented subset. Host capabilities must advertise only adapters really implemented. A plugin may pass static inspection and later request a dynamically computed unsupported API: it must then receive an explicit failure. Static inspection is a preflight, not proof of full compatibility or a security sandbox.
 

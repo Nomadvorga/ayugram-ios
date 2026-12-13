@@ -2,8 +2,8 @@ import CryptoKit
 import Foundation
 import UIKit
 
-/// Host-owned native compatibility routes. Each route is pinned to the exact
-/// UTF-8 source that was statically audited. Nothing here imports, executes or
+/// Host-owned native compatibility routes. Each route is pinned to audited
+/// UTF-8 source with an optional CRLF transport conversion. Nothing here imports, executes or
 /// translates arbitrary Android classes: the app implements the known contract
 /// with real iOS/Telegram behaviour.
 public struct AyuNativeTextReplacement {
@@ -164,6 +164,26 @@ final class AyuNativePluginReporter {
     init(_ report: @escaping (String?) -> Void) { self.report = report }
 }
 
+/// The raw digest is always used for storage, preview and journal evidence.
+/// Only compare the second digest to audited UTF-8 source pins. In particular,
+/// preserve lone CR bytes, mixed line endings, BOMs and Unicode scalar sequences.
+struct AyuPluginSourceDigest: Sendable {
+    let raw: String
+    let lf: String?
+
+    init(_ data: Data) {
+        self.raw = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        if data.range(of: Data([13, 10])) != nil, let text = String(data: data, encoding: .utf8) {
+            let normalized = text.replacingOccurrences(of: "\r\n", with: "\n", options: .literal)
+            self.lf = SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
+        } else {
+            self.lf = nil
+        }
+    }
+
+    func matches(_ pin: String) -> Bool { self.raw == pin || self.lf == pin }
+}
+
 struct AyuNativePluginDescriptor: Sendable {
     let id: String
     let adapterID: String
@@ -178,8 +198,7 @@ struct AyuNativePluginDescriptor: Sendable {
 
     func record(for source: Data) -> AyuInstalledPlugin? {
         guard self.packageExtension == nil, source.count <= AyuPluginService.maximumSourceBytes else { return nil }
-        let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
-        guard digest == self.sha256 else { return nil }
+        guard AyuPluginSourceDigest(source).matches(self.sha256) else { return nil }
         return self.verifiedRecord
     }
 
@@ -220,8 +239,12 @@ enum AyuNativePluginCatalog {
 
     static func descriptor(for source: Data) -> AyuNativePluginDescriptor? {
         guard source.count <= AyuPluginService.maximumSourceBytes else { return nil }
-        let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
-        guard let descriptor = self.byDigest[digest], descriptor.packageExtension == nil else { return nil }
+        return self.descriptor(for: AyuPluginSourceDigest(source))
+    }
+
+    static func descriptor(for digest: AyuPluginSourceDigest) -> AyuNativePluginDescriptor? {
+        guard let descriptor = self.byDigest[digest.raw] ?? digest.lf.flatMap({ self.byDigest[$0] }),
+              descriptor.packageExtension == nil else { return nil }
         return descriptor
     }
 
@@ -236,7 +259,13 @@ enum AyuNativePluginCatalog {
 
     // This separate release already runs through the standard SDK preflight.
     static func usesSDK(_ source: Data) -> Bool {
-        SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined() == "8eb29fc1d42298edd2d16d40ea7cf893cd75b9136342e71282da022cfb32acf0"
+        guard source.count <= AyuPluginService.maximumSourceBytes else { return false }
+        return self.usesSDK(AyuPluginSourceDigest(source))
+    }
+
+    static func usesSDK(_ digest: AyuPluginSourceDigest) -> Bool {
+        digest.raw == "8eb29fc1d42298edd2d16d40ea7cf893cd75b9136342e71282da022cfb32acf0" ||
+            digest.matches("1e75ca0b3d8c84efcbc270da48d9e4842311f5736e3541e7a9a7856bdefa3d15")
     }
 
     /// Static text peek only. It never compiles or executes plugin code and is
@@ -256,12 +285,16 @@ enum AyuNativePluginCatalog {
     }
 
     static func record(for source: Data) -> AyuInstalledPlugin? {
-        guard let text = String(data: source, encoding: .utf8) else { return nil }
-        if let descriptor = self.descriptor(for: source) {
+        guard source.count <= AyuPluginService.maximumSourceBytes, let text = String(data: source, encoding: .utf8) else { return nil }
+        return self.record(for: text, digest: AyuPluginSourceDigest(source))
+    }
+
+    static func record(for text: String, digest: AyuPluginSourceDigest) -> AyuInstalledPlugin? {
+        if let descriptor = self.descriptor(for: digest) {
             return descriptor.verifiedRecord
         }
         guard let id = self.declaredID(in: text), let known = self.descriptor(id: id) else { return nil }
-        if id == "NoColorButton", self.usesSDK(source) { return nil }
+        if id == "NoColorButton", self.usesSDK(digest) { return nil }
         return AyuInstalledPlugin(id: id, name: known.displayName, version: known.version,
                                   blockers: [self.blocker(for: id)])
     }

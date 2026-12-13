@@ -306,6 +306,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         self.commandStrip == nil && self.inputContextPanelNode == nil && self.accessoryPanelNode == nil && self.secondaryInputPanelNode == nil && self.inputPanelNode != nil && self.inputPanelNode === self.textInputPanelNode
     }
     private var commandTask: Task<Void, Never>?
+    private var ayuGiftRequest: Disposable?
     private var commandQuery: String?
     private weak var currentDismissedInputPanelNode: ChatInputPanelNode?
     private(set) var secondaryInputPanelNode: ChatInputPanelNode?
@@ -1112,6 +1113,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     
     deinit {
         self.commandTask?.cancel()
+        self.ayuGiftRequest?.dispose()
         self.interactiveEmojisDisposable?.dispose()
         self.openStickersDisposable?.dispose()
         self.displayVideoUnmuteTipDisposable?.dispose()
@@ -5303,13 +5305,31 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     private func handleAyuLocalCommand(_ text: String) -> Bool {
         let scanner = "ayu.plugin.runtime.plugins_command_scanner"
         let defaults = UserDefaults.standard
-        let insert: (String) -> Void = { [weak self] value in
-            self?.interfaceInteraction?.updateTextInputStateAndMode { current, mode in
+        let location = self.chatLocation
+        let replaceDraft: (NSAttributedString) -> Void = { [weak self] string in
+            guard let self, self.chatLocation == location, self.chatPresentationInterfaceState.interfaceState.editMessage == nil,
+                  self.chatPresentationInterfaceState.interfaceState.forwardMessageIds == nil else { return }
+            self.interfaceInteraction?.updateTextInputStateAndMode { current, mode in
                 guard current.inputText.string == text else { return (current, mode) }
-                let string = NSAttributedString(string: value)
                 return (ChatTextInputState(inputText: string, selectionRange: string.length..<string.length), mode)
             }
         }
+        self.ayuGiftRequest?.dispose()
+        self.ayuGiftRequest = nil
+        if AyuGiftParser.matches(text) {
+            self.ayuGiftRequest = AyuGiftParser.load(context: self.context) { [weak self] draft in
+                guard let self, self.chatLocation == location, self.view.window != nil else { return }
+                if let draft {
+                    replaceDraft(draft)
+                } else if (self.inputPanelNode as? ChatTextInputPanelNode)?.inputTextState.inputText.string == text {
+                    let alert = UIAlertController(title: "Gift Parser", message: "Каталог подарков недоступен. Проверьте соединение и повторите команду.", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .cancel))
+                    self.controller?.present(alert, animated: true)
+                }
+            }
+            return true
+        }
+        let insert: (String) -> Void = { replaceDraft(NSAttributedString(string: $0)) }
         if let parent = self.controller, AyuCommandTools.handle(text, parent: parent, peer: self.chatPresentationInterfaceState.renderedPeer?.chatMainPeer.flatMap(EnginePeer.init), insert: insert) { return true }
         if text.hasPrefix(".p"), MainActor.assumeIsolated({ AyuPluginService.shared.handleManagerCommand(text, insert: insert) }) { return true }
         if text.hasPrefix(".t size "), defaults.bool(forKey: "ayu.plugin.runtime.tabCustom") {

@@ -427,7 +427,11 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     
                     if let subject = item.associatedData.subject, case .messageOptions = subject {
                     } else if !item.message.text.isEmpty && incoming {
-                        if translateToLanguage != nil || isSummarized {
+                        if translateToLanguage == nil, !isSummarized, item.attributes.updatingMedia == nil,
+                           let translated = Self.inlineTranslation(item) {
+                            rawText = translated
+                            messageEntities = []
+                        } else if translateToLanguage != nil || isSummarized {
                             isTranslating = true
                         }
                         if isTranslating {
@@ -1715,7 +1719,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 if item.message.containsSecretMedia {
                     enableQuote = false
                 }
-                if item.associatedData.translateToLanguage != nil {
+                if item.associatedData.translateToLanguage != nil || Self.inlineTranslation(item) != nil {
                     enableQuote = false
                 }
                 
@@ -1744,6 +1748,14 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 self.updateDisplayContentsUnderSpoilers(value: false, at: nil)
             }
         }
+    }
+
+    private static func inlineTranslation(_ item: ChatMessageBubbleContentItem) -> String? {
+        guard TranslatorPlus.enabled, !item.presentationData.isPreview, !item.associatedData.isCopyProtectionEnabled,
+              !item.message.isCopyProtected(), !item.message.containsSecretMedia, item.message.adAttribute == nil,
+              !item.message.attributes.contains(where: { $0 is QuickTranslationMessageAttribute || $0 is RichTextMessageAttribute }),
+              !item.message.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaExpiredContent }) else { return nil }
+        return TranslatorPlus(account: item.context.account.peerId, message: item.message.id, text: item.message.text, target: item.associatedData.translateToLanguageSG ?? item.presentationData.strings.baseLanguageCode)?.displayedText
     }
     
     private func updateDisplayContentsUnderSpoilers(value: Bool, at location: CGPoint?) {

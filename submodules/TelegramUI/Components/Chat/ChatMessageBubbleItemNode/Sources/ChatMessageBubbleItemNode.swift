@@ -931,6 +931,9 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     
     // MARK: AyuGram
     private var quickTranslateButtonNode: ChatMessageShareButton?
+    private let translatorPlusDisposable = MetaDisposable()
+    private var translatorPlusRequest: TranslatorPlus?
+    private var translatorPlusObserver: NSObjectProtocol?
     public var needsQuickTranslateButton: Bool = false /* SGSimpleSettings.defaultValues[SGSimpleSettings.Keys.quickTranslateButton.rawValue] as! Bool*/
     //
     
@@ -1200,6 +1203,8 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     }
     
     deinit {
+        self.translatorPlusDisposable.dispose()
+        if let observer = self.translatorPlusObserver { NotificationCenter.default.removeObserver(observer) }
         self.exteraSummaryBridge?.cancel()
         self.summaryRequestDisposable.dispose()
         if let observer = self.summaryPolicyObserver { NotificationCenter.default.removeObserver(observer) }
@@ -1464,6 +1469,14 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     
     override public func didLoad() {
         super.didLoad()
+        self.translatorPlusObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
+            guard event.object as? String == "translatorplus", let self, let item = self.item else { return }
+            self.cancelTranslatorPlus()
+            Queue.mainQueue().async { [weak self] in
+                guard let current = self?.item, current.message.id == item.message.id else { return }
+                current.controllerInteraction.requestMessageUpdate(current.message.id, false, nil)
+            }
+        }
         
         let recognizer = TapLongTapOrDoubleTapGestureRecognizer(target: self, action: #selector(self.tapLongTapOrDoubleTapGesture(_:)))
         recognizer.tapActionAtPoint = { [weak self] point in
@@ -2131,14 +2144,9 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         let (contentNodeMessagesAndClasses, needSeparateContainers, needReactions, isUnsupportedContent) = contentNodeMessagesAndClassesForItem(item)
 
         // MARK: AyuGram
-        var sgLocalNeedsQuickTranslateButton = false /* SGSimpleSettings.defaultValues[SGSimpleSettings.Keys.quickTranslateButton.rawValue] as! Bool*/
-        if let strongSelf = selfReference.value {
-            if strongSelf.needsQuickTranslateButton {
-                if incoming && !item.message.text.isEmpty && item.message.adAttribute == nil {
-                    sgLocalNeedsQuickTranslateButton = true
-                }
-            }
-        }
+        let legacyTranslation = item.message.attributes.contains { $0 is QuickTranslationMessageAttribute }
+        let useTranslatorPlus = TranslatorPlus.enabled && !legacyTranslation
+        var sgLocalNeedsQuickTranslateButton = incoming && !item.message.text.isEmpty && item.message.adAttribute == nil && (useTranslatorPlus ? (!isPreview && !isSidePanelOpen && Self.translatorPlus(item) != nil) : selfReference.value?.needsQuickTranslateButton == true)
         //
         
         var needsShareButton = false
@@ -2360,7 +2368,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
             if hasAvatar && !isSidePanelOpen && item.associatedData.currentlyPlayingMessageId == item.message.index && !hasExpandedInstantVideoTranscription && (item.message.minAutoremoveOrClearTimeout != viewOnceTimeout || item.associatedData.isStandalone) {
                 videoTakesAvatarColumn = item.message.media.contains(where: { ($0 as? TelegramMediaFile)?.isInstantVideo == true })
             }
-            bubblelessColumn = chatMessageBubblelessColumn(baseWidth: baseWidth, leftInset: params.leftInset, hasAvatarColumn: hasAvatar && !isSidePanelOpen && !videoTakesAvatarColumn, inSelection: inSelection, deliveryFailedInset: deliveryFailedInset, hasSideButtons: chatMessageBubblelessHasSideButtons(needsShareButton: needsShareButton, needsSummarizeButton: needsSummarizeButton, isAd: isAd, isSidePanelOpen: isSidePanelOpen), widthFill: layoutConstants.bubble.maximumWidthFill)
+            bubblelessColumn = chatMessageBubblelessColumn(baseWidth: baseWidth, leftInset: params.leftInset, hasAvatarColumn: hasAvatar && !isSidePanelOpen && !videoTakesAvatarColumn, inSelection: inSelection, deliveryFailedInset: deliveryFailedInset, hasSideButtons: chatMessageBubblelessHasSideButtons(needsShareButton: needsShareButton || sgLocalNeedsQuickTranslateButton, needsSummarizeButton: needsSummarizeButton, isAd: isAd, isSidePanelOpen: isSidePanelOpen), widthFill: layoutConstants.bubble.maximumWidthFill)
         } else {
             bubblelessColumn = nil
         }
@@ -4413,6 +4421,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
                 mediaInfoOrigin: mediaInfoOrigin,
                 mediaInfoSizeAndApply: mediaInfoSizeApply,
                 needsSummarizeButton: needsSummarizeButton,
+                needsQuickTranslateButton: sgLocalNeedsQuickTranslateButton,
                 needsShareButton: needsShareButton,
                 shareButtonOffset: shareButtonOffset,
                 avatarOffset: avatarOffset,
@@ -4495,6 +4504,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         mediaInfoOrigin: CGPoint?,
         mediaInfoSizeAndApply: (CGSize, (Bool) -> ChatMessageStarsMediaInfoNode?),
         needsSummarizeButton: Bool,
+        needsQuickTranslateButton: Bool,
         needsShareButton: Bool,
         shareButtonOffset: CGPoint?,
         avatarOffset: CGFloat?,
@@ -4547,6 +4557,9 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         if let previous = strongSelf.appliedItem, strongSelf.summaryRequestId != nil,
            previous.message.id != item.message.id || previous.message.text != item.message.text || previous.associatedData.translateToLanguage != item.associatedData.translateToLanguage || (strongSelf.exteraSummaryBridge != nil && !ChatMessageBubbleItemNode.externalSummaryContentAllowed(item)) {
             strongSelf.cancelSummaryRequest()
+        }
+        if let request = strongSelf.translatorPlusRequest, !needsQuickTranslateButton || request != Self.translatorPlus(item) {
+            strongSelf.cancelTranslatorPlus()
         }
         strongSelf.appliedItem = item
         strongSelf.appliedForwardInfo = ChatMessageAppliedForwardInfo(messageId: item.content.firstMessage.id, source: forwardSource, authorSignature: forwardAuthorSignature)
@@ -6268,7 +6281,8 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         
         // MARK: AyuGram
         // TODO(swiftgram): Move business-logic up to hierarchy
-        if strongSelf.needsQuickTranslateButton && incoming && !item.message.text.isEmpty && item.message.adAttribute == nil {
+        let hasQuickTranslation = needsQuickTranslateButton && (item.message.attributes.contains { $0 is QuickTranslationMessageAttribute } || Self.translatorPlus(item)?.displayedText != nil)
+        if needsQuickTranslateButton {
             if strongSelf.quickTranslateButtonNode == nil {
                 let quickTranslateButtonNode = ChatMessageShareButton()
                 strongSelf.quickTranslateButtonNode = quickTranslateButtonNode
@@ -6545,10 +6559,9 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
             }
             // MARK: AyuGram
             if let quickTranslateButtonNode = strongSelf.quickTranslateButtonNode {
-                let currentBackgroundFrame = strongSelf.backgroundNode.frame
-                let buttonSize = quickTranslateButtonNode.update(hasTranslation: false /*item.message.attributes.first(where: { $0 is QuickTranslationMessageAttribute }) as? QuickTranslationMessageAttribute != nil*/, presentationData: item.presentationData, controllerInteraction: item.controllerInteraction, chatLocation: item.chatLocation, subject: item.associatedData.subject, message: EngineMessage(item.message), accountPeerId: item.context.account.peerId, disableComments: disablesComments)
+                let buttonSize = quickTranslateButtonNode.update(hasTranslation: hasQuickTranslation, presentationData: item.presentationData, controllerInteraction: item.controllerInteraction, chatLocation: item.chatLocation, subject: item.associatedData.subject, message: EngineMessage(item.message), accountPeerId: item.context.account.peerId, disableComments: true)
                 
-                var buttonFrame = CGRect(origin: CGPoint(x: !incoming ? currentBackgroundFrame.minX - buttonSize.width : currentBackgroundFrame.maxX + 8.0, y: currentBackgroundFrame.maxY - buttonSize.width - 1.0), size: buttonSize)
+                var buttonFrame = CGRect(origin: CGPoint(x: bubblelessSideButtonsX ?? backgroundFrame.maxX + 8.0, y: backgroundFrame.maxY - buttonSize.width - 1.0), size: buttonSize)
 
                 if let shareButtonOffset = shareButtonOffset {
                     buttonFrame.origin.x = shareButtonOffset.x
@@ -6628,9 +6641,9 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
 
             // MARK: AyuGram
             if let quickTranslateButtonNode = strongSelf.quickTranslateButtonNode {
-                let buttonSize = quickTranslateButtonNode.update(hasTranslation: false /*item.message.attributes.first(where: { $0 is QuickTranslationMessageAttribute }) as? QuickTranslationMessageAttribute != nil*/, presentationData: item.presentationData, controllerInteraction: item.controllerInteraction, chatLocation: item.chatLocation, subject: item.associatedData.subject, message: EngineMessage(item.message), accountPeerId: item.context.account.peerId, disableComments: disablesComments)
+                let buttonSize = quickTranslateButtonNode.update(hasTranslation: hasQuickTranslation, presentationData: item.presentationData, controllerInteraction: item.controllerInteraction, chatLocation: item.chatLocation, subject: item.associatedData.subject, message: EngineMessage(item.message), accountPeerId: item.context.account.peerId, disableComments: true)
                 
-                var buttonFrame = CGRect(origin: CGPoint(x: !incoming ? backgroundFrame.minX - buttonSize.width - 8.0 : backgroundFrame.maxX + 8.0, y: backgroundFrame.maxY - buttonSize.width - 1.0), size: buttonSize)
+                var buttonFrame = CGRect(origin: CGPoint(x: bubblelessSideButtonsX ?? backgroundFrame.maxX + 8.0, y: backgroundFrame.maxY - buttonSize.width - 1.0), size: buttonSize)
                 if let shareButtonOffset = shareButtonOffset {
                     if incoming {
                         buttonFrame.origin.x = shareButtonOffset.x
@@ -8205,8 +8218,55 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
         }
     }
     
+    private static func translatorPlus(_ item: ChatMessageItem) -> TranslatorPlus? {
+        guard TranslatorPlus.enabled, item.associatedData.translateToLanguage == nil,
+              !item.controllerInteraction.summarizedMessageIds.contains(item.message.id),
+              !item.message.attributes.contains(where: { $0 is QuickTranslationMessageAttribute }),
+              item.message.adAttribute == nil, externalSummaryContentAllowed(item),
+              !item.message.isRestricted(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }) else { return nil }
+        if case .messageOptions = item.associatedData.subject { return nil }
+        return TranslatorPlus(account: item.context.account.peerId, message: item.message.id, text: item.message.text, target: item.associatedData.translateToLanguageSG ?? item.presentationData.strings.baseLanguageCode)
+    }
+
+    private func cancelTranslatorPlus() {
+        guard self.translatorPlusRequest != nil else { return }
+        self.translatorPlusRequest = nil
+        self.translatorPlusDisposable.set(nil)
+        self.updateParentMessageIsTranslating(false)
+    }
+
+    private func translateInline(_ item: ChatMessageItem) {
+        guard self.translatorPlusRequest == nil, let request = Self.translatorPlus(item) else { return }
+        if request.toggleCached() {
+            item.controllerInteraction.requestMessageUpdate(item.message.id, false, nil)
+            return
+        }
+        self.translatorPlusRequest = request
+        self.updateParentMessageIsTranslating(true)
+        self.translatorPlusDisposable.set((request.translate()
+        |> deliverOnMainQueue).start(next: { [weak self] result in
+            guard let self, self.translatorPlusRequest == request else { return }
+            self.cancelTranslatorPlus()
+            guard let current = self.item, Self.translatorPlus(current) == request else { return }
+            if let result, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                request.display(result)
+                current.controllerInteraction.requestMessageUpdate(current.message.id, false, nil)
+            } else if let parent = current.controllerInteraction.navigationController()?.topViewController as? ViewController {
+                let message = self.summaryText("Translation unavailable. Check the language and provider in TranslatorPlus.", "Перевод недоступен. Проверьте язык и сервис в TranslatorPlus.", item: current)
+                let alert = UIAlertController(title: "TranslatorPlus", message: message, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: current.presentationData.strings.Common_OK, style: .default))
+                parent.present(alert, animated: true)
+            }
+        }))
+    }
+
     @objc private func quickTranslateButtonPressed() {
         if let item = self.item {
+            if TranslatorPlus.enabled && !item.message.attributes.contains(where: { $0 is QuickTranslationMessageAttribute }) {
+                self.translateInline(item)
+                return
+            }
+            guard self.needsQuickTranslateButton else { return }
             let translateToLanguage = item.associatedData.translateToLanguageSG ?? item.presentationData.strings.baseLanguageCode
             if let quickTranslationAttribute = item.message.attributes.first(where: { $0 is QuickTranslationMessageAttribute }) as? QuickTranslationMessageAttribute {
                 let _ = (item.context.account.postbox.transaction { transaction in

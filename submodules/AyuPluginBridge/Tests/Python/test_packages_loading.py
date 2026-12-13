@@ -118,6 +118,28 @@ class Case(unittest.TestCase):
 
 
 class LoadTests(Case):
+    def test_large_active_collection_shares_slots_and_releases_them_on_unload(self):
+        limit = bridge.MAX_LOADED_PLUGINS
+        self.assertGreaterEqual(limit, 138)
+        for n in range(limit):
+            name = f"source_{n}"
+            bridge.load_plugin(fixtures.source(name), filename=name + ".plugin", expected_id=name)
+        self.assertEqual(set(self.host.active), set(bridge.runtime.scopes))
+        self.assertEqual(len(self.host.active), limit)
+        with self.assertRaises(bridge.BridgeError) as rejected:
+            self.load()
+        self.assertEqual(rejected.exception.code, "RESOURCE_LIMIT")
+        self.assertNotIn("sample", self.host.active)
+        bridge.unload_plugin("source_12")
+        self.load()
+        with self.assertRaises(bridge.BridgeError) as rejected:
+            bridge.load_plugin(fixtures.source("another"))
+        self.assertEqual(rejected.exception.code, "RESOURCE_LIMIT")
+        bridge.unload_plugin("sample")
+        bridge.load_plugin(fixtures.source("another"))
+        self.assertEqual(len(self.host.active), limit)
+        self.assertIn("another", self.host.active)
+
     def test_package_loads_with_its_modules_environment_and_files(self):
         scope = self.load()
         plugin = scope.instance

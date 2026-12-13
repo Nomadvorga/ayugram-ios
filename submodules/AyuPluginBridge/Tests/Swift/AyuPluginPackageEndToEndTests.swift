@@ -78,6 +78,58 @@ final class AyuPluginPackageEndToEndTests: XCTestCase {
         XCTAssertEqual(self.staged(), [])
     }
 
+    func testBatchOutlivesPickerURLsAndReportsFailuresPerFile() async throws {
+        let stack = try AyuEndToEnd.shared()
+        let sourceID = "e2e_batch_source", archiveID = "e2e_batch_archive"
+        self.addTeardownBlock { await stack.remove(sourceID); await stack.remove(archiveID) }
+        let source = AyuEndToEnd.source(id: sourceID, """
+        from base_plugin import BasePlugin
+        class Example(BasePlugin):
+            def on_plugin_load(self):
+                self.set_setting("loaded", True)
+        """).replacingOccurrences(of: "\n", with: "\r\n")
+        let data = Data(source.utf8), archive = Self.package(id: archiveID)
+        let first = try self.file(data, "example.Plugin"), second = try self.file(archive, "test.eaf")
+        let missing = first.deletingLastPathComponent().appendingPathComponent("missing.elyx")
+        let invalid = try self.file(Data([0xff, 0xfe, 0x00]), "invalid.plugin")
+        let image = try self.file(Data([1]), "image.jpg")
+        var progress: [Int] = []
+        do {
+            let batch = try await stack.service.stageBatch([first, missing, image, invalid, second, first])
+            XCTAssertNil(stack.record(sourceID))
+            XCTAssertNil(stack.record(archiveID))
+            try FileManager.default.removeItem(at: first)
+            try FileManager.default.removeItem(at: second)
+            let summary = try await stack.service.importBatch(batch, progress: { completed, total in
+                progress.append(completed); XCTAssertEqual(total, 6)
+            })
+            XCTAssertEqual([summary.succeeded, summary.skipped, summary.failed], [2, 2, 2])
+            XCTAssertEqual(progress, [1, 2, 3, 4, 5, 6])
+            let latest = try await stack.service.latestBatchLog()
+            let report = try await stack.service.batchLogData(at: XCTUnwrap(latest))
+            let entries = try report.split(separator: 10).map { try JSONDecoder().decode(AyuPluginBatchJournal.Entry.self, from: Data($0)) }
+            XCTAssertEqual(entries.compactMap(\.errorCode), ["FILE_MISSING", "UNSUPPORTED_EXTENSION", "SOURCE", "DUPLICATE"])
+            XCTAssertTrue(entries.filter { $0.result == "failed" }.allSatisfy { $0.phase == .readSource })
+            XCTAssertEqual(entries.filter { $0.result == "validated_disabled" }.count, 3)
+            XCTAssertEqual(entries.first(where: { $0.result == "installed_disabled" })?.sourceSHA256,
+                           SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        }
+        XCTAssertEqual(try Data(contentsOf: self.store.appendingPathComponent(sourceID + ".plugin")), data)
+        XCTAssertEqual(try Data(contentsOf: self.store.appendingPathComponent(archiveID + ".eaf")), archive)
+        XCTAssertFalse(self.exists(self.unpacked(archiveID)))
+        for id in [sourceID, archiveID] {
+            XCTAssertEqual(stack.record(id)?.isEnabled, false)
+            XCTAssertEqual(stack.stored(id), [:])
+        }
+        let replacement = try self.file(Self.package(id: archiveID, version: "3"), "replacement.elyx")
+        var cancel = false
+        let repeated = try await stack.service.importBatch(from: [replacement, invalid, image],
+            isCancelled: { cancel }, progress: { _, _ in cancel = true })
+        XCTAssertEqual([repeated.skipped, repeated.cancelled, repeated.failed], [1, 2, 0])
+        XCTAssertEqual(stack.record(archiveID)?.version, "1.0.0")
+        await self.waitForEmptyStaging()
+    }
+
     func testPackageIsStoredInspectedLoadedAndRemovedWithItsUnpackedFiles() async throws {
         let stack = try AyuEndToEnd.shared()
         let id = "e2e_package"

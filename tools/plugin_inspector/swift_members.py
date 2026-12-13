@@ -11,7 +11,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*|\$[0-9]+|\S', re.S)
+_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:[^"\\\n]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*|\$[0-9]+|\S', re.S)
 _MEMBER = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 _OPEN = {"(": ")", "[": "]", "{": "}"}
 _ADAPTER = "AyuBridgeClassAdapter"
@@ -310,6 +310,35 @@ def _adapters(source: _Source, declarations: _Declarations) -> list[tuple[str, d
     return found
 
 
+def _theme_constants(source: _Source, index: int) -> set[str] | None:
+    """Read the bound palette's full Android table, including keys without iOS slots."""
+    table = source.definition("androidTable", index, static=True)
+    aliases = source.definition("keyAliases", index, static=True)
+    constants = source.definition("keyConstants", index, static=True)
+    if not table or not aliases or not constants:
+        return None
+    body = source.expression(*constants[:2])
+    if "Dictionary(androidKeys.map" not in body or "inkeyAliases{constants[alias]=constants[name]}" not in body:
+        return None
+    literal = source.tokens[table[0]]
+    if not literal.startswith('"""') or source.tokens[aliases[0]] != "[":
+        return None
+    names = set()
+    for line in literal[3:-3].strip().splitlines():
+        row = re.fullmatch(r" *([A-Za-z0-9_]+) +[0-9]+ +[0-9A-F]{8} +[0-9A-F]{8} *", line)
+        if not row:
+            return None
+        names.add("key_" + row[1])
+    extra = set()
+    for first, last in source.split(aliases[0] + 1, aliases[1] - 1):
+        alias = source.string(first)
+        if (last - first != 3 or source.tokens[first + 1] != ":" or not alias or not _MEMBER.fullmatch(alias)
+                or alias in names or source.string(first + 2) not in names):
+            return None
+        extra.add(alias)
+    return names | extra
+
+
 def _adapter_entry(source: _Source, index: int, arguments: _Bindings, bindings: _Bindings,
                    declarations: _Declarations) -> dict[str, Any] | None:
     entry: dict[str, Any] = {"conditional": "hiddenMembers" in arguments}
@@ -322,6 +351,8 @@ def _adapter_entry(source: _Source, index: int, arguments: _Bindings, bindings: 
             value: Any = _is_closure(source, first, last, index)
         elif label == "results":
             value = _class_map(source, first, last, index, bindings, declarations)
+        elif label == "constants" and source.owner(index) == "AyuPluginTheme" and source.expression(first, last) == "Self.keyConstants":
+            value = _theme_constants(source, index)
         else:
             value = _names(source, first, last, label not in ("readableFields", "writableFields"), index, bindings=bindings)
         if value is None:

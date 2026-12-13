@@ -34,12 +34,27 @@ final class AyuPluginThemeTests: XCTestCase {
         // The slot table names Android keys only, with Android's ids.
         let table = Dictionary(uniqueKeysWithValues: AyuPluginTheme.androidKeys.map { ($0.name, $0) })
         for (name, key) in keys { XCTAssertEqual(table[name]?.id, key.id, name) }
-        XCTAssertEqual(AyuPluginTheme.keyConstants.count, AyuPluginTheme.androidKeys.count)
+        XCTAssertEqual(AyuPluginTheme.keyConstants.count, AyuPluginTheme.androidKeys.count + AyuPluginTheme.keyAliases.count)
         XCTAssertEqual(AyuPluginTheme.keyConstants["key_divider"], .integer(101))
         XCTAssertEqual(Set(keys.values.map(\.slot)), Set(AyuPluginThemePalette.Slot.allCases))
         // Keys Android does not define at this version stay absent, as do the two it computes from the wallpaper.
         for name in ["key_actionBarTitle", "key_dialogTextRed", "key_dialogButtonRed", "key_listSelectorSDK21", "key_chat_serviceBackground", "key_chat_serviceBackgroundSelected"] {
             XCTAssertNil(AyuPluginTheme.keyConstants[name], name)
+        }
+    }
+
+    func testAttachmentAliasesUseAndroidAccentIdsAndSignedColors() throws {
+        let accents: [(String, Int64, UInt32, UInt32)] = [
+            ("key_chat_attachAudioText", 261, 0xFFEB_6060, 0xFFF6_6F6B),
+            ("key_chat_attachFileText", 260, 0xFF45_9DF5, 0xFF4D_96F5),
+            ("key_chat_attachLocationText", 264, 0xFF60_C255, 0xFF60_C255),
+            ("key_chat_attachPollText", 265, 0xFFF2_C04B, 0xFFDE_B045),
+        ]
+        for (alias, id, light, dark) in accents {
+            let key = try XCTUnwrap(AyuPluginTheme.keyConstants[alias]?.integer)
+            XCTAssertEqual(key, id, alias)
+            XCTAssertEqual(try AyuPluginTheme.color(key, palette: Self.palette()), Int64(Int32(bitPattern: light)), alias)
+            XCTAssertEqual(try AyuPluginTheme.color(key, palette: Self.palette(isDark: true)), Int64(Int32(bitPattern: dark)), alias)
         }
     }
 

@@ -239,7 +239,9 @@ public struct AyuPluginBridgeLimits: Sendable {
     /// Callbacks handed over and not yet finished, and timers that have not fired: what waits, not what exists.
     public var pendingCallbacksPerPlugin: Int { min(self.callbacksPerPlugin, 128) }
     public var settingsBytesPerPlugin = 65_536
-    public var plugins = 32
+    /// Active Python sources and packages, matching ayu_bridge.MAX_LOADED_PLUGINS.
+    /// The work queue, byte budgets and per-owner resource limits are independent.
+    public var plugins = 192
     public init() {}
 }
 

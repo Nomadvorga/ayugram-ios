@@ -457,6 +457,14 @@ class SwiftMemberScrapeTests(unittest.TestCase):
         capabilities, notes = scrape_host(DEFAULT_BRIDGE)
         classes = capabilities["members"]["classes"]
         self.assertGreater(notes["classes_with_members"], 80)
+        theme = classes["org.telegram.ui.ActionBar.Theme"]
+        self.assertIn("getColor", theme["static_methods"])
+        self.assertEqual(theme["results"]["getActiveTheme"], "org.telegram.ui.ActionBar.Theme$ThemeInfo")
+        self.assertEqual(len(theme["static_fields"]), 864 + 4)
+        for role in ("Audio", "File", "Location", "Poll"):
+            self.assertIn(f"key_chat_attach{role}Text", theme["static_fields"])
+        self.assertIn("key_premiumStarGradient2", theme["static_fields"])
+        self.assertNotIn("key_chat_serviceBackground", theme["static_fields"])
         self.assertIn("putExtra", classes["android.content.Intent"]["methods"])
         self.assertNotIn("startActivity", classes["android.content.Intent"]["methods"])
         self.assertIn("CENTER", classes["android.view.Gravity"]["static_fields"])

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import AyuAtmosphericHost
 import AyuAtmosphericSnow
@@ -29,11 +28,16 @@ import AyuAtmosphericSnow
     }
 
     nonisolated static func matchesSource(_ source: Data) -> Bool {
-        source.count <= 1_048_576 && SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined() == Self.sourceSHA256
+        source.count <= 1_048_576 && AyuPluginSourceDigest(source).matches(Self.sourceSHA256)
     }
 
     nonisolated static func record(for source: Data) -> AyuInstalledPlugin? {
-        guard Self.matchesSource(source) else { return nil }
+        guard source.count <= 1_048_576 else { return nil }
+        return Self.record(for: AyuPluginSourceDigest(source), size: source.count)
+    }
+
+    nonisolated static func record(for digest: AyuPluginSourceDigest, size: Int) -> AyuInstalledPlugin? {
+        guard size <= 1_048_576, digest.matches(Self.sourceSHA256) else { return nil }
         return AyuInstalledPlugin(id: Self.pluginID, name: "NewYear Interface", version: "1.0.1", blockers: [], nativeAdapter: Self.adapterID)
     }
 

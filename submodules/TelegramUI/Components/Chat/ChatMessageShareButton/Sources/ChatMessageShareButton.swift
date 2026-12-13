@@ -37,6 +37,7 @@ public class ChatMessageShareButton: ASDisplayNode {
     private var isReplies: Bool = false
     private var hasMore: Bool = false
     private var isExpand: Bool = false
+    private var hasTranslation: Bool?
     
     private var textNode: ImmediateTextNode?
     
@@ -147,7 +148,8 @@ public class ChatMessageShareButton: ASDisplayNode {
             isExpand = true
         }
         
-        if self.theme !== presentationData.theme.theme || self.isReplies != isReplies || self.hasMore != hasMore || self.isExpand != isExpand {
+        if self.theme !== presentationData.theme.theme || self.isReplies != isReplies || self.hasMore != hasMore || self.isExpand != isExpand || self.hasTranslation != hasTranslation {
+            self.hasTranslation = hasTranslation
             self.theme = presentationData.theme.theme
             self.isReplies = isReplies
             self.hasMore = hasMore
@@ -210,7 +212,7 @@ public class ChatMessageShareButton: ASDisplayNode {
             } else if case let .customChatContents(contents) = subject, case .hashTagSearch = contents.kind {
                 topLabel = presentationData.strings.SharedMedia_ViewInChat
             } else if hasTranslation != nil { // MARK: AyuGram
-                topLabel = presentationData.strings.Conversation_ContextMenuTranslate // MARK: AyuGram
+                topLabel = hasTranslation == true ? presentationData.strings.Conversation_Translation_ShowOriginal : presentationData.strings.Conversation_ContextMenuTranslate
             } else if isNavigate {
                 topLabel = presentationData.strings.SharedMedia_ViewInChat
             } else if case .pinnedMessages = subject {

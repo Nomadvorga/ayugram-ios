@@ -55,12 +55,16 @@ public final class AyuPluginRegistryBridge: AyuPluginHostProvider, @unchecked Se
     static let maximumAliasDepth = 8
     private let lock = NSLock()
     private var records: [AyuPluginRegistryRecord] = []
+    private var revision: Int64 = 0
     private var screens: Screens?
 
     public init() {}
 
     public func update(_ records: [AyuPluginRegistryRecord]) {
-        self.lock.lock(); self.records = records; self.lock.unlock()
+        self.lock.lock()
+        self.records = records
+        self.revision &+= 1
+        self.lock.unlock()
     }
 
     public func bind(_ screens: Screens?) {
@@ -69,15 +73,36 @@ public final class AyuPluginRegistryBridge: AyuPluginHostProvider, @unchecked Se
 
     public func call(pluginID: String, operation: String, arguments: [String: AyuBridgeValue]) throws -> AyuBridgeValue {
         guard operation == "plugins.list" else { throw AyuBridgeFailure.unsupported(operation) }
-        guard arguments.isEmpty else { throw Self.invalid("plugins.list takes no arguments") }
-        self.lock.lock(); let records = self.records; self.lock.unlock()
+        self.lock.lock(); let records = self.records; let revision = self.revision; self.lock.unlock()
         guard records.count <= Self.maximumRecords else { throw AyuBridgeFailure("resource_limit", "Too many installed plugins") }
-        // Optional fields are left out of every record, never shortened, when the list would not fit.
-        for detail in [Detail.full, .withoutDescription, .versionOnly] {
-            let list = AyuBridgeValue.array(records.map { Self.wire($0, caller: pluginID, detail: detail) })
-            if let data = try? JSONEncoder().encode(list), data.count <= Self.maximumListBytes { return list }
+        var offset = 0
+        if !arguments.isEmpty {
+            guard arguments.count == 2, case let .integer(start)? = arguments["offset"],
+                  start > 0, start < Int64(Self.maximumRecords), case let .integer(expected)? = arguments["revision"] else {
+                throw Self.invalid("Invalid plugin list continuation")
+            }
+            guard expected == revision else { throw AyuBridgeFailure("stale_registry", "Installed plugins changed") }
+            guard start < Int64(records.count) else { throw Self.invalid("Invalid plugin list offset") }
+            offset = Int(start)
         }
-        throw AyuBridgeFailure("resource_limit", "Plugin list exceeds the response quota")
+
+        // Count the actual wire bytes once per row, including JSON escapes and array separators.
+        var page: [AyuBridgeValue] = []
+        func result() -> AyuBridgeValue {
+            .object(["revision": .integer(revision), "offset": .integer(Int64(offset)),
+                     "total": .integer(Int64(records.count)), "records": .array(page)])
+        }
+        var bytes = try AyuBridgeJSON.encode(result()).count
+        for record in records.dropFirst(offset) {
+            let row = Self.wire(record, caller: pluginID)
+            bytes += try AyuBridgeJSON.encode(row).count + (page.isEmpty ? 0 : 1)
+            guard bytes <= Self.maximumListBytes else {
+                guard !page.isEmpty else { throw AyuBridgeFailure("resource_limit", "Plugin record exceeds the page quota") }
+                break
+            }
+            page.append(row)
+        }
+        return page.count == records.count ? .array(page) : result()
     }
 
     public func prepareCall(pluginID: String, operation: String, arguments: [String: AyuBridgeValue], context: AyuBridgeAdapterContext) throws -> AyuBridgeProviderResult {
@@ -146,19 +171,15 @@ public final class AyuPluginRegistryBridge: AyuPluginHostProvider, @unchecked Se
         return path
     }
 
-    private enum Detail { case full, withoutDescription, versionOnly }
-
     /// The calling plugin is running, whatever the manager's row says while it loads.
-    private static func wire(_ record: AyuPluginRegistryRecord, caller: String, detail: Detail) -> AyuBridgeValue {
+    private static func wire(_ record: AyuPluginRegistryRecord, caller: String) -> AyuBridgeValue {
         let isCaller = record.id == caller
         var fields: [String: AyuBridgeValue] = ["id": .string(record.id), "name": .string(record.name), "enabled": .bool(record.isEnabled || isCaller)]
         if record.hasError && !isCaller { fields["error"] = .bool(true) }
         if let version = record.version { fields["version"] = .string(version) }
-        if detail != .versionOnly {
-            if let author = record.author { fields["author"] = .string(author) }
-            if let icon = record.icon { fields["icon"] = .string(icon) }
-        }
-        if detail == .full, let description = record.description { fields["description"] = .string(description) }
+        if let author = record.author { fields["author"] = .string(author) }
+        if let icon = record.icon { fields["icon"] = .string(icon) }
+        if let description = record.description { fields["description"] = .string(description) }
         return .object(fields)
     }
 

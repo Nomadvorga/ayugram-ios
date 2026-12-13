@@ -27,7 +27,7 @@ PROVIDER_MODULES = (
     "android_intents", "android_media", "android_speech", "android_exif", "android_view", "android_window", "android_webkit",
     "android_provider", "android_tone", "android_decoder", "android_notifications",
     "concurrency", "telegram_tl", "telegram_messenger", "telegram_images", "telegram_events", "telegram_ui", "telegram_sheets",
-    "telegram_quote", "telegram_avatars", "telegram_stickers",
+    "telegram_quote", "telegram_avatars", "telegram_stickers", "extera_chat_utils",
     "exteragram",
 )
 # Same grammar and length bound as the native class registry.

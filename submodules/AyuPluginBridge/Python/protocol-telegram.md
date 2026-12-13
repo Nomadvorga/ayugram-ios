@@ -976,9 +976,9 @@ error?:bool}` for every installed plugin, the caller included.
 
 `enabled` is true for a plugin that is running and for the caller itself, which is running even while the manager
 still shows it as loading. `error` is sent, as `true`, only for a plugin that failed and is not running (Android's
-`Plugin.hasError`). `version` is absent when the metadata declares none, `icon` is the `__icon__` text. Optional
-fields are never shortened: when the encoded list would exceed 192 KiB the host leaves `description` out of every
-record, then `author` and `icon` as well, and fails with `resource_limit` if the list still does not fit.
+`Plugin.hasError`). `version` is absent when the metadata declares none, `icon` is the `__icon__` text. Large
+snapshots use pages of complete records within the 192 KiB limit. See [Installed plugin snapshots](protocol.md#installed-plugin-snapshots)
+for the continuation arguments and revision checks.
 
 ### `plugins.settings`
 

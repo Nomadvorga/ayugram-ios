@@ -79,31 +79,43 @@ class InstallationWiringTests(unittest.TestCase):
         self.contains(picker, "AyuPluginDetailViewController(sourceURL: url, service: self.service)")
         self.contains(self.manager, "picker.allowsMultipleSelection = true")
         self.contains(picker, "if urls.count == 1, let url = urls.first")
-        self.contains(picker, "self.confirmImportBatch(urls)")
-        self.contains(picker, "controller.dismiss(animated: true)")
+        self.contains(picker, "self.confirmImportBatch(count: urls.count, staging: staging)")
+        self.contains(picker, "urls.count <= AyuPluginCapacity.maximumInstalledPlugins")
+        self.assertLess(picker.index("service.stageBatch(urls)"), picker.index("controller.dismiss(animated: true)"))
+        self.excludes(picker, "importBatch(")
         self.excludes(picker, "importPlugin(")
         self.excludes(picker, ".enable(")
 
     def test_multi_document_import_is_explicit_sequential_and_never_auto_enables(self):
         confirmation = section(self.manager, "private func confirmImportBatch(", "private func runImportBatch(")
-        self.contains(confirmation, "urls.count <= AyuPluginCapacity.maximumInstalledPlugins")
+        self.contains(confirmation, "staging.cancel()")
         self.contains(confirmation, "UIAlertAction(title: \"Установить выключенными\"")
-        self.contains(confirmation, "self?.runImportBatch(urls)")
+        self.contains(confirmation, "self?.runImportBatch(count: count, staging: staging)")
         self.contains(confirmation, "Все они останутся выключенными")
         self.contains(confirmation, "Повторные ID и существующие плагины будут пропущены без замены")
         self.excludes(confirmation, ".enable(")
 
         import_batch = section(self.manager, "private func runImportBatch(", "private func confirmBatch(")
-        self.contains(import_batch, "self.service.importBatch(from: urls")
+        self.contains(import_batch, "let selection = try await staging.value")
+        self.contains(import_batch, "self.service.importBatch(selection,")
         self.contains(import_batch, "isCancelled:")
         self.contains(import_batch, "progress:")
-        self.contains(import_batch, "Installed disabled:")
+        self.contains(import_batch, "Установлено выключенными:")
         self.excludes(import_batch, ".enable(")
 
-        service_import_batch = section(self.service, "public func importBatch(", "nonisolated private static let maximumPendingImports")
-        self.contains(service_import_batch, "for (index, url) in urls.enumerated()")
-        self.contains(service_import_batch, "importPlugin(from:")
-        self.contains(service_import_batch, "expectedSHA256: preview.sourceSHA256")
+        staging = section(self.service, "func stageBatch(", "public func importBatch(")
+        self.contains(staging, "Self.stageFile(url,")
+        self.contains(staging, "AyuPluginCapacity.maximumSelectionBytes")
+        self.contains(staging, "url.stopAccessingSecurityScopedResource()")
+        for forbidden in ("self.inspect(", "self.install(", "self.enable(", "self.runtime."):
+            self.excludes(staging, forbidden)
+        service_import_batch = section(self.service, "public func importBatch(", "private nonisolated static func batchDiagnostic(")
+        self.contains(service_import_batch, "for (index, item) in selection.files.enumerated()")
+        self.assertEqual(service_import_batch.count("self.inspect(source)"), 1)
+        self.assertLess(service_import_batch.index("guard source.sha256 == digest"), service_import_batch.index("self.inspect(source)"))
+        self.assertLess(service_import_batch.index("self.inspect(source)"), service_import_batch.index("self.install(source, record: record, replacingExisting: false)"))
+        self.excludes(service_import_batch, "previewPlugin(from:")
+        self.excludes(service_import_batch, "importPlugin(from:")
         self.excludes(service_import_batch, "self.enable(")
         self.excludes(service_import_batch, "self.enableBatch(")
 
@@ -151,8 +163,9 @@ class InstallationWiringTests(unittest.TestCase):
                         "Hash must be checked before storage writes")
         self.excludes(service_import, ".write(to:")
         # The hash of a package is the hash of the staged copy that is inspected and then moved into place.
-        stage = section(self.service, "nonisolated private static func stagePackage(", "nonisolated private static func packageDigest(")
-        for required in ("try Self.requireRegularFile(url)", "guard total <= Self.maximumPackageBytes else { throw Failure.source }",
+        stage = section(self.service, "nonisolated private static func stageFile(", "nonisolated private static func packageDigest(")
+        for required in ("try Self.requireRegularFile(url)", "guard total <= limit else { throw Failure.source }",
+                         "guard total <= remainingBytes", "Self.maximumSourceBytes : Self.maximumPackageBytes",
                          "hasher.update(data: chunk)", "try output.write(contentsOf: chunk)"):
             self.contains(stage, required)
         store = section(self.service, "nonisolated private static func store(", "nonisolated private static func removeUnpackedPackage(")

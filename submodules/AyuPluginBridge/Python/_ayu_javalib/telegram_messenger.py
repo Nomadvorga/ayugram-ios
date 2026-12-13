@@ -24,7 +24,7 @@ import time
 import unicodedata
 import zlib
 
-from . import HostField, requires, returns, unbox
+from . import HostField, requires, returns, unbox, with_receiver
 from . import java_lang as _l
 from . import telegram_tl as tl
 from .android_graphics import Point
@@ -341,6 +341,15 @@ def _locale_string(*args):
     if len(args) == 2 and args[1] != 0:
         return _resource_string(args[1])
     return "LOC_ERR:" + ("null" if key is None else key)
+
+
+@with_receiver
+@returns("java.text.SimpleDateFormat")
+def _formatter_day_month(controller):
+    # The host supplies the controller's locale but no Android formatterMonth
+    # language-pack pattern. Use Telegram's fallback and the SDK's month names.
+    from .java_text import SimpleDateFormat
+    return SimpleDateFormat("dd MMM", controller.getCurrentLocale())
 
 
 # --- Static helpers over TL objects --------------------------------------------
@@ -3978,7 +3987,7 @@ _CONTROLLER_CONSTANTS = {name: value for name, value in vars(MessagesController)
                          if name.startswith(("UPDATE_MASK_", "DIALOG_FILTER_FLAG_")) and name != "UPDATE_MASK_CHAT_ADMINS"}
 
 HOST_MEMBERS = {
-    PACKAGE + "LocaleController": {"getString": _locale_string},
+    PACKAGE + "LocaleController": {"getString": _locale_string, "getFormatterDayMonth": _formatter_day_month},
     "android.content.res.Resources": {"getString": _resource_string},
     "android.content.Context": {"getString": _resource_string},
     PACKAGE + "ApplicationLoader": {"getFilesDirFixed": _files_dir_fixed, "getApplicationId": _application_id},

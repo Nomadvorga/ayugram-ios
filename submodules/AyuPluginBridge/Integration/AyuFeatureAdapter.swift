@@ -72,6 +72,33 @@ import Foundation
 
     private var fields: [(String, Option)] {
         switch self.pluginID {
+        case "gift_parser": return [
+            ("command", .text("Команда", ".gift", 64)),
+            ("use_premium_emoji", .toggle("Эмодзи Telegram Premium", true))
+        ]
+        case "quotify_plus": return [
+            ("layout", .choice("Расположение", ["Горизонтальное", "Вертикальное"], 1)),
+            ("theme", .choice("Оформление", ["Ночь", "Бумага", "Океан"])),
+            ("font", .choice("Шрифт", ["Системный", "Georgia", "Menlo"], 1)),
+            ("quote_font_size", .numeric("Размер текста", 40, 28...64)),
+            ("fake_name_separator", .text("Разделитель текста и автора", "|", 16))
+        ]
+        case "whisper_transcribe": return [
+            ("locale", .text("Язык распознавания", "ru-RU", 32)),
+            ("audioFiles", .toggle("Распознавать аудиофайлы", true))
+        ]
+        case "translatorplus": return [
+            ("enable_in_message_translation", .toggle("Перевод внутри сообщения", true)),
+            ("provider", .choice("Сервис перевода", ["Apple (на устройстве, iOS 18+)", "Google Translate (онлайн)", "Яндекс Переводчик (онлайн)"])),
+            ("language", .choice("Язык перевода", ["Как в Telegram", "Русский", "Английский", "Украинский", "Немецкий", "Французский", "Испанский", "Итальянский", "Португальский", "Турецкий", "Китайский", "Японский", "Корейский", "Арабский", "Польский"])),
+            ("cache", .toggle("Сохранять переводы в памяти", true))
+        ]
+        case "mnd_global_sf_font": return [("family", .text("Семейство шрифтов iOS, rounded, serif или monospaced", "rounded", 128))]
+        case "extera_rpc": return [
+            ("title", .text("Название трека", "", 256)),
+            ("artist", .text("Исполнитель", "", 256)),
+            ("album", .text("Альбом (необязательно)", "", 256))
+        ]
         // media compatibility settings
         case "qr_gallery", "voice_relay", "second_voice", "lyrics", "whyfantiq_lyricsplus_plugin": return []
         case "femboys_music_stats", "ok_playlists", "nowfy", "nowMediaRn", "lyrics_genius": return []

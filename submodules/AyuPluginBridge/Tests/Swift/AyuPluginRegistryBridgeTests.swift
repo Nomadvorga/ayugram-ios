@@ -67,32 +67,63 @@ final class AyuPluginRegistryBridgeTests: XCTestCase {
         XCTAssertEqual(withArguments["error"]["code"], .string("INVALID_ARGUMENTS"))
     }
 
-    func testListLeavesOptionalFieldsOutBeforeItExceedsItsQuota() async throws {
+    func testPagedListPreservesMetadataAndLastSettingsTarget() async throws {
         let registry = AyuPluginRegistryBridge()
         let host = self.host(registry)
         try await self.authorize(host)
-        func records(_ count: Int, description: Int, author: Int, name: Int = 8) -> [AyuPluginRegistryRecord] {
-            (0..<count).map {
-                AyuPluginRegistryRecord(id: "plugin\($0)", name: String(repeating: "n", count: name), version: "1.0",
-                    description: String(repeating: "d", count: description), author: String(repeating: "a", count: author), icon: "pack/1")
+        let name = String(repeating: "Ж", count: 500)
+        let description = String(repeating: "\u{1}Ж\"\n/🌳", count: 256)
+        let opened = AyuTestBox<[String]>([])
+        registry.bind(.init(canOpenSettings: { true }, openSettings: { id, _ in opened.update { $0.append(id) } }, reloadSettings: { _ in }))
+        for count in [514, 1024] {
+            registry.update((0..<count).map {
+                AyuPluginRegistryRecord(id: "plugin\($0)", name: name, version: "1.0", description: description,
+                                        author: "@author", icon: "pack/1", isEnabled: $0 == count - 1)
+            })
+            var arguments: [String: AyuBridgeValue] = [:]
+            var offset = 0
+            while offset < count {
+                let response = try await self.call(host, "plugins.list", arguments)
+                let page = response["result"]
+                XCTAssertLessThanOrEqual(try AyuBridgeJSON.encode(page).count, 196_608)
+                XCTAssertEqual(page["offset"], .integer(Int64(offset)))
+                XCTAssertEqual(page["total"], .integer(Int64(count)))
+                let rows = try XCTUnwrap(page["records"].array)
+                guard !rows.isEmpty else { return XCTFail("Empty page") }
+                for row in rows {
+                    XCTAssertEqual(row, .object(["id": .string("plugin\(offset)"), "name": .string(name), "version": .string("1.0"),
+                        "description": .string(description), "author": .string("@author"), "icon": .string("pack/1"), "enabled": .bool(offset == count - 1)]))
+                    offset += 1
+                }
+                arguments = ["offset": .integer(Int64(offset)), "revision": page["revision"]]
             }
+            XCTAssertEqual(offset, count)
+            let openedLast = try await self.settings(host, "open", "plugin\(count - 1)")
+            XCTAssertEqual(openedLast["result"], .null)
+            await self.settle()
         }
-        func keys(_ response: AyuBridgeValue) -> Set<String> { Set(response["result"].array?.first?.object?.keys.map { $0 } ?? []) }
+        XCTAssertEqual(opened.value, ["plugin513", "plugin1023"])
+    }
 
-        registry.update(records(100, description: 1000, author: 20))
-        let full = try await self.call(host, "plugins.list")
-        XCTAssertEqual(keys(full), ["id", "name", "enabled", "version", "author", "icon", "description"])
-        registry.update(records(100, description: 4000, author: 20))
-        let withoutDescription = try await self.call(host, "plugins.list")
-        XCTAssertEqual(keys(withoutDescription), ["id", "name", "enabled", "version", "author", "icon"])
-        XCTAssertEqual(withoutDescription["result"].array?.count, 100)
-        registry.update(records(500, description: 4000, author: 500))
-        let versionOnly = try await self.call(host, "plugins.list")
-        XCTAssertEqual(keys(versionOnly), ["id", "name", "enabled", "version"])
-        registry.update(records(500, description: 0, author: 0, name: 1000))
+    func testListRejectsStaleAndInvalidContinuationsAndOverflow() async throws {
+        let registry = AyuPluginRegistryBridge()
+        let host = self.host(registry)
+        try await self.authorize(host)
+        let rows = (0..<50).map { AyuPluginRegistryRecord(id: "p\($0)", name: "P", description: String(repeating: "d", count: 4000)) }
+        registry.update(rows)
+        let first = try await self.call(host, "plugins.list")
+        let revision = first["result"]["revision"]
+        for offset in [AyuBridgeValue.integer(0), .integer(-1), .integer(50), .integer(.max), .bool(true)] {
+            let bad = try await self.call(host, "plugins.list", ["revision": revision, "offset": offset])
+            XCTAssertEqual(bad["error"]["code"], .string("INVALID_ARGUMENTS"))
+        }
+        registry.update([])
+        let stale = try await self.call(host, "plugins.list", ["revision": revision, "offset": .integer(49)])
+        XCTAssertEqual(stale["error"]["code"], .string("STALE_REGISTRY"))
+        registry.update([AyuPluginRegistryRecord(id: "huge", name: "P", description: String(repeating: "d", count: 196_608))])
         let tooLarge = try await self.call(host, "plugins.list")
         XCTAssertEqual(tooLarge["error"]["code"], .string("RESOURCE_LIMIT"))
-        registry.update(records(AyuPluginRegistryBridge.maximumRecords + 1, description: 0, author: 0))
+        registry.update((0..<1025).map { AyuPluginRegistryRecord(id: "p\($0)", name: "P") })
         let tooMany = try await self.call(host, "plugins.list")
         XCTAssertEqual(tooMany["error"]["code"], .string("RESOURCE_LIMIT"))
     }

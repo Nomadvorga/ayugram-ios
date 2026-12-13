@@ -31,7 +31,7 @@ class NativePluginRouteTests(unittest.TestCase):
         # bridge instead of taking a host-owned native route.
         self.assertNotIn('id: "group_mentions"', catalog)
         self.assertNotIn("25ae71486b29481d57cc36eaf40e931522a655227d2870dfc898174b8d96f28e", catalog)
-        self.assertIn("guard digest == self.sha256 else { return nil }", catalog)
+        self.assertIn("guard AyuPluginSourceDigest(source).matches(self.sha256) else { return nil }", catalog)
         self.assertIn("AyuNativePluginCatalog.blocker(for:", (INTEGRATION / "AyuPluginService.swift").read_text())
 
     def test_fail_closed_source_mismatch_is_a_blocker(self):
@@ -73,7 +73,8 @@ class NativePluginRouteTests(unittest.TestCase):
         self.assertIn("return true", runtime[runtime.index("public func handleSandCommand"):])
         # Verified bytes are handed to the adapter; the route never re-reads disk.
         service = (INTEGRATION / "AyuPluginService.swift").read_text()
-        self.assertIn("adapter.verifiedSource = source", service)
+        self.assertIn("guard let descriptor = source.descriptor(for: id), adapterID == descriptor.adapterID", service)
+        self.assertIn('adapter.verifiedSource = digest.raw == descriptor.sha256 ? text : text.replacingOccurrences(of: "\\r\\n", with: "\\n", options: .literal)', service)
 
     def test_ball_uses_source_combo_and_coremotion_tilt(self):
         ball = (INTEGRATION / "AyuBallAdapter.swift").read_text()

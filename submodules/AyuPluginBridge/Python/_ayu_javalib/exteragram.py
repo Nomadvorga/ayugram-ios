@@ -126,6 +126,29 @@ class Plugin(_Java):
         return PluginsConstants.PYTHON
 
 
+def _plugin_records():
+    runtime = _runtime()
+    page = runtime.call("plugins.list", {})
+    if isinstance(page, list) and len(page) <= MAX_PLUGINS:
+        return page
+
+    records = []
+    while True:
+        if (not isinstance(page, dict) or set(page) != {"revision", "offset", "total", "records"}
+                or any(type(page[key]) is not int for key in ("revision", "offset", "total"))
+                or not isinstance(page["records"], list) or not page["records"]):
+            raise _protocol("Host returned an invalid plugin list page")
+        if not records:
+            revision, total = page["revision"], page["total"]
+        if (page["revision"] != revision or page["total"] != total or page["offset"] != len(records)
+                or not len(records) + len(page["records"]) <= total <= MAX_PLUGINS):
+            raise _protocol("Host returned inconsistent plugin list pages")
+        records.extend(page["records"])
+        if len(records) == total:
+            return records
+        page = runtime.call("plugins.list", {"revision": revision, "offset": len(records)})
+
+
 def _is_plugin_file(name):
     return isinstance(name, str) and name.lower().endswith((".plugin",) + _PACKAGE_EXTENSIONS)
 
@@ -175,13 +198,19 @@ class PluginsController(_Java):
     @property
     def plugins(self):
         """A snapshot ``HashMap`` of plugin id to ``Plugin``; changing it does not manage plugins."""
-        records = _runtime().call("plugins.list", {})
-        if not isinstance(records, list) or len(records) > MAX_PLUGINS:
-            raise _protocol("Host returned an invalid plugin list")
+        from ayu_bridge import BridgeError
         from . import java_util
+        try:
+            records = _plugin_records()
+        except BridgeError as error:
+            if error.code != "STALE_REGISTRY":
+                raise
+            records = _plugin_records()
         result = java_util.HashMap()
         for record in records:
             plugin = Plugin._ayu_from_wire(record)
+            if plugin.getId() in result:
+                raise _protocol("Host returned duplicate plugin ids")
             result[plugin.getId()] = plugin
         return result
 

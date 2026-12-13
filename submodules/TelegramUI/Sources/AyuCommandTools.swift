@@ -36,6 +36,7 @@ enum AyuCommandTools {
             alert.addAction(UIAlertAction(title: "OK", style: .cancel))
             parent.present(alert, animated: true)
         }
+        if AyuQuotifyPlus.handle(command, argument: argument, parent: parent) { return true }
         switch command {
         case ".altushka" where enabled("altushka_clicker_pg"):
             parent.present(AyuTapGame(), animated: true)

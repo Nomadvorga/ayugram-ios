@@ -44,7 +44,7 @@ class ResourceWiringTests(unittest.TestCase):
         self.assertNotIn("self.runtime.inspect", inspect)
         # Pinned sources never start an interpreter; unknown plugins reach the
         # generic AST preflight only after the fast native routes missed.
-        self.assertLess(inspect.index("Self.pinnedPythonRecord(for: data)"), inspect.index("try await self.prepareRuntime()"))
+        self.assertLess(inspect.index("Self.pinnedPythonRecord(for: digest,"), inspect.index("try await self.prepareRuntime()"))
         self.assertIn("runtime.preflight(source: source", inspect)
         packager = (REPO / "third-party/ayu-python/prepare.py").read_text()
         self.assertIn("bundle_only = True", packager)

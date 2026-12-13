@@ -237,7 +237,19 @@ enum AyuPluginTheme {
         return AndroidKey(name: "key_" + fields[0], id: id, light: light, dark: dark)
     }
 
-    static let keyConstants: [String: AyuBridgeValue] = Dictionary(androidKeys.map { ($0.name, AyuBridgeValue.integer($0.id)) }, uniquingKeysWith: { first, _ in first })
+    // Plugin spellings for attachment accents. Android 13.2.2 has no separate text keys
+    // for these roles. SharedDocumentCell uses the gallery accent for files_internal.
+    static let keyAliases = [
+        "key_chat_attachAudioText": "key_chat_attachAudioBackground",
+        "key_chat_attachFileText": "key_chat_attachGalleryBackground",
+        "key_chat_attachLocationText": "key_chat_attachLocationBackground",
+        "key_chat_attachPollText": "key_chat_attachPollBackground",
+    ]
+    static let keyConstants: [String: AyuBridgeValue] = {
+        var constants = Dictionary(androidKeys.map { ($0.name, AyuBridgeValue.integer($0.id)) }, uniquingKeysWith: { first, _ in first })
+        for (alias, name) in keyAliases { constants[alias] = constants[name] }
+        return constants
+    }()
     private static let androidByID: [Int64: AndroidKey] = Dictionary(androidKeys.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     private static let androidByName: [String: AndroidKey] = Dictionary(androidKeys.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
 

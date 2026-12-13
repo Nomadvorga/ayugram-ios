@@ -10,6 +10,10 @@ public struct AyuInstalledPlugin: Codable, Sendable {
     public let name: String
     public let version: String
     public var blockers: [String]
+    // Findings from an older SDK must not prevent a fresh inspection after an update.
+    var inspectionBuild: String? = nil
+    static var currentBuild: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development" }
+    var availableForBatchEnable: Bool { !isBusy && !isEnabled && blockers.isEmpty }
     public var isEnabled = false
     public var isBusy = false
     public var error: String?
@@ -131,6 +135,7 @@ public struct AyuPluginImportPreview: Sendable {
     public enum Failure: LocalizedError, Sendable {
         case resources, pythonResources, sdkResources, runtimeStartup, sdkStartup, runtimeQueue
         case source, identity, duplicate, storage, inactive, busy, runtime, protocolError, operation(String)
+        case sourceMissing, sourceDenied, sourceRead, sourceHandles
         case sourceChanged, updateRequiresDisable
         case unsupportedPlugin
         public var errorDescription: String? {
@@ -142,6 +147,10 @@ public struct AyuPluginImportPreview: Sendable {
             case .sdkStartup: return "Встроенный Python не смог загрузить SDK плагинов. Сообщите номер сборки."
             case .runtimeQueue: return "Очередь Python заполнена. Дождитесь завершения текущих операций."
             case .source: return "Нужен обычный UTF-8 файл .plugin размером до 4 МиБ или пакет .elyx/.eaf размером до 64 МиБ."
+            case .sourceMissing: return "Файл больше недоступен. Выберите его заново."
+            case .sourceDenied: return "Система не разрешила чтение файла."
+            case .sourceRead: return "Не удалось прочитать файл."
+            case .sourceHandles: return "Система не может открыть ещё один файл."
             case .identity: return "Неверный идентификатор плагина или метаданные."
             case .duplicate: return "Плагин с таким идентификатором уже установлен. Сначала удалите его."
             case .sourceChanged: return "Файл изменился после просмотра. Откройте его заново перед установкой."
@@ -170,6 +179,7 @@ public struct AyuPluginImportPreview: Sendable {
                 return AyuPluginCapacity.boundedMetadataURLs(files).compactMap { url -> AyuInstalledPlugin? in
                     guard let data = try? Self.read(url, limit: 65_536), var record = try? JSONDecoder().decode(AyuInstalledPlugin.self, from: data), Self.validID(record.id), url.deletingPathExtension().lastPathComponent == record.id else { return nil }
                     record.isEnabled = false; record.isBusy = false; record.error = nil
+                    if record.inspectionBuild != AyuInstalledPlugin.currentBuild { record.blockers = [] }
                     record.nativeAdapter = nil
                     // Recheck bytes instead of trusting saved native-adapter metadata.
                     let sourceURL = root.appendingPathComponent(record.id + ".plugin")
@@ -200,11 +210,11 @@ public struct AyuPluginImportPreview: Sendable {
                         // The archive is inspected by Python at explicit enable, never here.
                         record.nativeAdapter = nil
                         let archive = root.appendingPathComponent(record.id + "." + packageExtension)
-                        record.blockers = Self.packageExtensions.contains(packageExtension) && (try? Self.requireRegularFile(archive)) != nil
-                            ? [] : ["Архив пакета недоступен."]
+                        if !Self.packageExtensions.contains(packageExtension) || (try? Self.requireRegularFile(archive)) == nil {
+                            record.blockers = ["Архив пакета недоступен."]
+                        }
                     } else {
                         record.nativeAdapter = nil
-                        record.blockers = []
                         if let source = try? Self.read(sourceURL, limit: Self.maximumSourceBytes),
                            String(data: source, encoding: .utf8) != nil {
                             if let verified = Self.pinnedPythonRecord(for: source) { record = verified }
@@ -259,35 +269,45 @@ public struct AyuPluginImportPreview: Sendable {
     /// existing settings namespace and always leaves the new version disabled.
     public func importPlugin(from url: URL, replacingExisting: Bool = false, expectedSHA256: String? = nil) async throws {
         try await self.prepare()
-        guard AyuPluginCapacity.canReserveImport(installed: self.plugins.count, pending: self.pendingImportSlots, replacingExisting: replacingExisting) else { throw Failure.operation("RESOURCE_LIMIT") }
-        self.pendingImportSlots += 1
-        defer { self.pendingImportSlots -= 1 }
         let source = try await Self.importSource(from: url, root: self.root)
         defer { Self.discard(source) }
         if let expectedSHA256, source.sha256 != expectedSHA256 { throw Failure.sourceChanged }
         let (record, _) = try await self.inspect(source)
+        try await self.install(source, record: record, replacingExisting: replacingExisting)
+    }
+
+    /// Reserve only at commit time. The inspected value owns the text or private archive,
+    /// so a batch never has to reopen a picker URL or repeat preflight to install it.
+    private func install(_ source: ImportedSource, record: AyuInstalledPlugin, replacingExisting: Bool) async throws {
         if let existing = self.plugins.first(where: { $0.id == record.id }) {
             guard replacingExisting else { throw Failure.duplicate }
             guard !existing.isBusy else { throw Failure.busy }
             guard !existing.isEnabled else { throw Failure.updateRequiresDisable }
         } else {
             guard !replacingExisting else { throw Failure.identity }
-            guard AyuPluginCapacity.canImport(installed: self.plugins.count, reserved: self.pendingImportSlots) else { throw Failure.operation("RESOURCE_LIMIT") }
+            guard AyuPluginCapacity.canReserveImport(installed: self.plugins.count, pending: self.pendingImportSlots) else { throw Failure.operation("RESOURCE_LIMIT") }
         }
         guard self.pending.insert(record.id).inserted else { throw Failure.busy }
         defer { self.pending.remove(record.id) }
-        if self.plugins.contains(where: { $0.id == record.id }) { try self.begin(record.id) }
-        defer { self.finish(record.id) }
+        if replacingExisting { try self.begin(record.id) } else { self.pendingImportSlots += 1 }
+        defer { if !replacingExisting { self.pendingImportSlots -= 1 } }
         let root = self.root
         do {
             try await Task.detached(priority: .utility) {
                 try Self.store(source, record: record, root: root, replacingExisting: replacingExisting)
             }.value
-        } catch { throw (error as? Failure) ?? Failure.storage }
-        if let index = self.plugins.firstIndex(where: { $0.id == record.id }) {
-            self.plugins[index] = record
-        } else { self.plugins.append(record) }
-        self.plugins.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        } catch {
+            if replacingExisting { self.finish(record.id) }
+            throw (error as? Failure) ?? Failure.storage
+        }
+        if replacingExisting { self.plugins.removeAll { $0.id == record.id } }
+        var low = 0, high = self.plugins.count
+        while low < high {
+            let mid = (low + high) / 2
+            if self.plugins[mid].name.localizedCaseInsensitiveCompare(record.name) == .orderedDescending { high = mid }
+            else { low = mid + 1 }
+        }
+        self.plugins.insert(record, at: low)
         self.changed()
     }
 
@@ -295,12 +315,23 @@ public struct AyuPluginImportPreview: Sendable {
     /// first copied into the store's staging directory, so the archive that was hashed and inspected
     /// is the file that gets installed.
     private enum ImportedSource: Sendable {
-        case plugin(String)
+        case plugin(String, AyuPluginSourceDigest)
         case package(archive: URL, fileExtension: String, sha256: String)
         var sha256: String {
             switch self {
-            case let .plugin(source): return AyuPluginService.digest(source)
+            case let .plugin(_, digest): return digest.raw
             case let .package(_, _, sha256): return sha256
+            }
+        }
+
+        func descriptor(for id: String) -> AyuNativePluginDescriptor? {
+            switch self {
+            case let .plugin(_, digest):
+                guard let match = AyuNativePluginCatalog.descriptor(for: digest), match.id == id else { return nil }
+                return match
+            case let .package(_, ext, digest):
+                guard let match = AyuNativePluginCatalog.descriptor(id: id, digest: digest), match.packageExtension == ext else { return nil }
+                return match
             }
         }
     }
@@ -312,13 +343,18 @@ public struct AyuPluginImportPreview: Sendable {
             let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
             let fileExtension = url.pathExtension.lowercased()
             if Self.packageExtensions.contains(fileExtension) {
-                let staged = try Self.stagePackage(url, fileExtension: fileExtension, root: root)
+                let staged = try Self.stageFile(url, fileExtension: fileExtension, directory: Self.stagingDirectory(root))
                 return .package(archive: staged.url, fileExtension: fileExtension, sha256: staged.sha256)
             }
-            guard fileExtension == "plugin",
-                  let source = String(data: try Self.read(url, limit: Self.maximumSourceBytes), encoding: .utf8) else { throw Failure.source }
-            return .plugin(source)
+            guard fileExtension == "plugin" else { throw Failure.source }
+            return try Self.readPlugin(url)
         }.value
+    }
+
+    nonisolated private static func readPlugin(_ url: URL) throws -> ImportedSource {
+        let bytes = try Self.read(url, limit: Self.maximumSourceBytes)
+        guard !bytes.isEmpty, let text = String(data: bytes, encoding: .utf8) else { throw Failure.source }
+        return .plugin(text, AyuPluginSourceDigest(bytes))
     }
 
     /// Removes a staged archive that was not installed. An installed one has already been moved away.
@@ -334,32 +370,38 @@ public struct AyuPluginImportPreview: Sendable {
         return staging
     }
 
-    /// Streams one regular file of at most 64 MiB into the staging directory and hashes what was written.
-    nonisolated private static func stagePackage(_ url: URL, fileExtension: String, root: URL) throws -> (url: URL, sha256: String) {
+    /// Stream the picker file once. Enforce both budgets against bytes actually read.
+    nonisolated private static func stageFile(_ url: URL, fileExtension: String, directory: URL,
+                                              remainingBytes: Int = AyuPluginService.maximumPackageBytes) throws -> (url: URL, sha256: String, bytes: Int) {
+        let limit = fileExtension == "plugin" ? Self.maximumSourceBytes : Self.maximumPackageBytes
         try Self.requireRegularFile(url)
         let input: FileHandle
-        do { input = try FileHandle(forReadingFrom: url) } catch { throw Failure.source }
+        do { input = try FileHandle(forReadingFrom: url) } catch { throw Self.readFailure(error) }
         defer { try? input.close() }
-        let destination: URL, output: FileHandle
+        let destination = directory.appendingPathComponent(UUID().uuidString.lowercased() + "." + fileExtension)
+        let output: FileHandle
         do {
-            destination = try Self.stagingDirectory(root).appendingPathComponent(UUID().uuidString.lowercased() + "." + fileExtension)
             guard FileManager.default.createFile(atPath: destination.path, contents: nil) else { throw Failure.storage }
             output = try FileHandle(forWritingTo: destination)
-        } catch { throw Failure.storage }
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw Failure.storage
+        }
         do {
             var hasher = SHA256(), total = 0
             while true {
                 let chunk: Data
-                do { chunk = try input.read(upToCount: 1_048_576) ?? Data() } catch { throw Failure.source }
+                do { chunk = try input.read(upToCount: min(1_048_576, remainingBytes - total + 1)) ?? Data() } catch { throw Self.readFailure(error) }
                 if chunk.isEmpty { break }
                 total += chunk.count
-                guard total <= Self.maximumPackageBytes else { throw Failure.source }
+                guard total <= limit else { throw Failure.source }
+                guard total <= remainingBytes else { throw Failure.operation("BATCH_BYTES") }
                 hasher.update(data: chunk)
                 do { try output.write(contentsOf: chunk) } catch { throw Failure.storage }
             }
             guard total > 0 else { throw Failure.source }
             do { try output.close() } catch { throw Failure.storage }
-            return (destination, hasher.finalize().map { String(format: "%02x", $0) }.joined())
+            return (destination, hasher.finalize().map { String(format: "%02x", $0) }.joined(), total)
         } catch {
             try? output.close()
             try? FileManager.default.removeItem(at: destination)
@@ -369,6 +411,10 @@ public struct AyuPluginImportPreview: Sendable {
 
     /// SHA-256 of a stored archive, read in pieces.
     nonisolated private static func packageDigest(_ url: URL) throws -> String {
+        do { return try Self.hashArchive(url) } catch { throw Self.readFailure(error) }
+    }
+
+    nonisolated private static func hashArchive(_ url: URL) throws -> String {
         try Self.requireRegularFile(url)
         let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
         var hasher = SHA256(), total = 0
@@ -398,13 +444,15 @@ public struct AyuPluginImportPreview: Sendable {
         } else {
             guard stored.isEmpty, !manager.fileExists(atPath: metadataURL.path) else { throw Failure.duplicate }
         }
-        let metadata = try JSONEncoder().encode(record)
+        var storedRecord = record
+        storedRecord.inspectionBuild = AyuInstalledPlugin.currentBuild
+        let metadata = try JSONEncoder().encode(storedRecord)
         guard metadata.count <= 65_536 else { throw Failure.operation("METADATA_QUOTA") }
         let target = root.appendingPathComponent(record.id + "." + (record.packageExtension ?? "plugin"))
         if let previous { try manager.moveItem(at: previous.url, to: previous.parked) }
         do {
             switch source {
-            case let .plugin(text): try Data(text.utf8).write(to: target, options: .atomic)
+            case let .plugin(text, _): try Data(text.utf8).write(to: target, options: .atomic)
             case let .package(archive, _, _): try manager.moveItem(at: archive, to: target)
             }
             try metadata.write(to: metadataURL, options: .atomic)
@@ -434,12 +482,34 @@ public struct AyuPluginImportPreview: Sendable {
     }
 
     nonisolated private static func requireRegularFile(_ url: URL) throws {
-        guard let flags = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-              flags.isRegularFile == true, flags.isSymbolicLink != true else { throw Failure.source }
+        guard url.isFileURL else { throw Failure.source }
+        do {
+            let flags = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard flags.isRegularFile == true, flags.isSymbolicLink != true else { throw Failure.source }
+        } catch { throw Self.readFailure(error) }
     }
 
-    nonisolated private static func digest(_ source: String) -> String {
-        SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined()
+    /// File access errors must not be mistaken for Python exceptions. Never log paths or error text.
+    nonisolated static func readFailure(_ error: Error) -> Failure {
+        if let failure = error as? Failure { return failure }
+        let fileError = error as NSError
+        if fileError.domain == NSCocoaErrorDomain {
+            switch fileError.code {
+            case CocoaError.fileNoSuchFile.rawValue, CocoaError.fileReadNoSuchFile.rawValue: return .sourceMissing
+            case CocoaError.fileReadNoPermission.rawValue: return .sourceDenied
+            default: break
+            }
+        }
+        let cause = fileError.userInfo[NSUnderlyingErrorKey] as? NSError ?? fileError
+        if cause.domain == NSPOSIXErrorDomain {
+            switch cause.code {
+            case Int(ENOENT): return .sourceMissing
+            case Int(EPERM), Int(EACCES): return .sourceDenied
+            case Int(EMFILE), Int(ENFILE): return .sourceHandles
+            default: break
+            }
+        }
+        return .sourceRead
     }
 
     /// Call only after the user explicitly trusts this installed plugin for this process.
@@ -461,18 +531,14 @@ public struct AyuPluginImportPreview: Sendable {
                     guard Self.packageExtensions.contains(packageExtension) else { throw Failure.source }
                     return .package(archive: url, fileExtension: packageExtension, sha256: try Self.packageDigest(url))
                 }
-                guard let text = String(data: try Self.read(url, limit: Self.maximumSourceBytes), encoding: .utf8) else { throw Failure.source }
-                return .plugin(text)
+                return try Self.readPlugin(url)
             }.value
             let sourceSHA256 = source.sha256
             var context = AyuPluginBatchLoadContext(sourceSHA256: sourceSHA256, pluginVersion: nil, blockers: [])
             try await phaseReporter(.inspect, context)
             let (inspection, report) = try await self.inspect(source)
             let blockers = Self.batchBlockers(record: inspection, report: report)
-            context = AyuPluginBatchLoadContext(sourceSHA256: sourceSHA256, pluginVersion: inspection.version,
-                blockers: !inspection.blockers.isEmpty && blockers.isEmpty
-                    ? [AyuPluginBatchBlocker.sanitized(code: "ADAPTER_SOURCE", identifier: "source_pin")!]
-                    : blockers)
+            context = AyuPluginBatchLoadContext(sourceSHA256: sourceSHA256, pluginVersion: inspection.version, blockers: blockers)
             try await phaseReporter(.inspect, context)
             guard inspection.id == id else { throw Failure.identity }
             self.update(id) { $0.blockers = inspection.blockers; $0.error = nil; $0.nativeAdapter = inspection.nativeAdapter }
@@ -487,12 +553,15 @@ public struct AyuPluginImportPreview: Sendable {
                 self.update(id) { $0.isEnabled = true; $0.nativeAdapter = inspection.nativeAdapter }
                 return context
             }
-            if let descriptor = AyuNativePluginCatalog.descriptor(id: id, digest: sourceSHA256), inspection.nativeAdapter == descriptor.adapterID {
+            if let adapterID = inspection.nativeAdapter {
+                guard let descriptor = source.descriptor(for: id), adapterID == descriptor.adapterID else { throw Failure.sourceChanged }
                 try await phaseReporter(.nativeEnable, context)
                 let adapter = descriptor.make(self.defaults, AyuNativePluginReporter { [weak self] message in
                     self?.update(id) { $0.error = message }
                 })
-                if case let .plugin(source) = source { adapter.verifiedSource = source }
+                if case let .plugin(text, digest) = source {
+                    adapter.verifiedSource = digest.raw == descriptor.sha256 ? text : text.replacingOccurrences(of: "\r\n", with: "\n", options: .literal)
+                }
                 try adapter.enable()
                 self.nativeAdapters[id] = adapter
                 self.update(id) { $0.isEnabled = true; $0.nativeAdapter = inspection.nativeAdapter }
@@ -503,7 +572,7 @@ public struct AyuPluginImportPreview: Sendable {
             try await phaseReporter(.runtimeLoad, context)
             let loaded: AyuBridgeValue
             switch source {
-            case let .plugin(source):
+            case let .plugin(source, _):
                 let json = try await self.complete { self.runtime.load(source: source, filename: id + ".plugin", completion: $0) }
                 loaded = try self.decode(json)
             case let .package(archive, fileExtension, _):
@@ -575,52 +644,134 @@ public struct AyuPluginImportPreview: Sendable {
         return try await Task.detached(priority: .utility) { try AyuPluginBatchJournal.readReport(at: url, within: root) }.value
     }
 
-    /// Multi-file import performs static inspection and hash-verified installs
-    /// sequentially. It never enables a plugin; trust is a separate later action.
-    public func importBatch(from urls: [URL], isCancelled: @escaping @MainActor () -> Bool = { false },
-                            progress: @escaping @MainActor (Int, Int) -> Void = { _, _ in }) async throws -> AyuPluginBatchSummary {
+    /// The picker and the confirmation sheet may go away before a large batch is inspected.
+    /// This private directory owns all copies until installation, cancellation or dismissal.
+    final class StagedBatch: Sendable {
+        fileprivate enum File: Sendable {
+            case ready(URL, String)
+            case unavailable(AyuPluginBatchDiagnostic)
+        }
+        fileprivate let files: [(name: String, file: File)]
+        private let directory: URL
+
+        fileprivate init(directory: URL, files: [(name: String, file: File)]) {
+            self.directory = directory
+            self.files = files
+        }
+
+        deinit {
+            let directory = self.directory
+            Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: directory) }
+        }
+    }
+
+    /// Start copying immediately upon selection. No preflight, installation or plugin code here.
+    func stageBatch(_ urls: [URL], isCancelled: @MainActor () -> Bool = { false }) async throws -> StagedBatch {
         guard !urls.isEmpty, urls.count <= AyuPluginCapacity.maximumInstalledPlugins else { throw Failure.operation("RESOURCE_LIMIT") }
         try await self.prepare()
+        let root = self.root
+        let directory = try await Task.detached(priority: .userInitiated) {
+            do {
+                let path = try Self.stagingDirectory(root).appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+                return path
+            } catch { throw Failure.storage }
+        }.value
+        var remaining = AyuPluginCapacity.maximumSelectionBytes
+        var files: [(name: String, file: StagedBatch.File)] = []
+        for url in urls {
+            let name = Self.safeImportFileName(url)
+            if Task.isCancelled || isCancelled() {
+                files.append((name, .unavailable(.cancelled)))
+                continue
+            }
+            let ext = url.pathExtension.lowercased()
+            guard ext == "plugin" || Self.packageExtensions.contains(ext) else {
+                files.append((name, .unavailable(.unsupportedExtension)))
+                continue
+            }
+            do {
+                let copy = try await Task.detached(priority: .userInitiated) { [remaining] in
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    return try Self.stageFile(url, fileExtension: ext, directory: directory, remainingBytes: remaining)
+                }.value
+                remaining -= copy.bytes
+                files.append((name, .ready(copy.url, copy.sha256)))
+            } catch { files.append((name, .unavailable(Self.batchDiagnostic(error)))) }
+        }
+        return StagedBatch(directory: directory, files: files)
+    }
+
+    /// Batch and single-file imports share the commit checks. Only a separately
+    /// confirmed single-file import can replace an installed ID.
+    public func importBatch(from urls: [URL], isCancelled: @escaping @MainActor () -> Bool = { false },
+                            progress: @escaping @MainActor (Int, Int) -> Void = { _, _ in }) async throws -> AyuPluginBatchSummary {
         guard self.currentBatchID == nil else { throw Failure.busy }
+        let selection = try await self.stageBatch(urls, isCancelled: isCancelled)
+        return try await self.importBatch(selection, isCancelled: isCancelled, progress: progress)
+    }
+
+    func importBatch(_ selection: StagedBatch, isCancelled: @MainActor () -> Bool = { false },
+                     progress: @MainActor (Int, Int) -> Void = { _, _ in }) async throws -> AyuPluginBatchSummary {
+        guard self.currentBatchID == nil else { throw Failure.busy }
+        defer { withExtendedLifetime(selection) {} }
         let batchID = UUID().uuidString.lowercased()
         self.currentBatchID = batchID
         defer { self.currentBatchID = nil }
         let journal = AyuPluginBatchJournal(root: self.batchLogRoot, sourceRoot: self.root, batchID: batchID)
         self.cachedLatestBatchLogURL = journal.url
         let started = ProcessInfo.processInfo.systemUptime
-        var summary = AyuPluginBatchSummary(batchID: batchID, requested: urls.count, logPath: journal.url.lastPathComponent)
+        var summary = AyuPluginBatchSummary(batchID: batchID, requested: selection.files.count, logPath: journal.url.lastPathComponent)
         try await journal.open()
         try await journal.append(phase: .batch, result: "import_started", totals: summary)
         var logFailed = false
-        for (index, url) in urls.enumerated() {
-            let fileName = Self.safeImportFileName(url)
-            if Task.isCancelled || isCancelled() {
-                summary.cancelled += 1
-                do { try await journal.append(fileName: fileName, phase: .readSource, result: "cancelled", diagnostic: .cancelled, fileIndex: index + 1) }
+        let existing = Set(self.plugins.map(\.id))
+        for (index, item) in selection.files.enumerated() {
+            let fileName = item.name
+            defer { progress(index + 1, summary.requested) }
+            let file: StagedBatch.File = Task.isCancelled || isCancelled() ? .unavailable(.cancelled) : item.file
+            switch file {
+            case let .unavailable(reason):
+                let result: String
+                switch reason {
+                case .cancelled: summary.cancelled += 1; result = "cancelled"
+                case .unsupportedExtension: summary.skipped += 1; result = "skipped"
+                default: summary.failed += 1; result = "failed"
+                }
+                do { try await journal.append(fileName: fileName, phase: .readSource, result: result, diagnostic: reason, fileIndex: index + 1) }
                 catch { logFailed = true }
-                progress(index + 1, urls.count)
                 continue
+            case .ready: break
             }
+            guard case let .ready(url, digest) = file else { continue }
             let itemStarted = ProcessInfo.processInfo.systemUptime
             var phase = AyuPluginBatchPhase.readSource
             var pluginID: String?
             var pluginName: String?
             var context: AyuPluginBatchLoadContext?
             do {
-                try await journal.append(fileName: fileName, phase: phase, result: "started", fileIndex: index + 1)
+                context = AyuPluginBatchLoadContext(sourceSHA256: digest, pluginVersion: nil, blockers: [])
+                try await journal.append(fileName: fileName, phase: phase, result: "started", context: context, fileIndex: index + 1)
+                let source: ImportedSource = try await Task.detached(priority: .utility) {
+                    if url.pathExtension == "plugin" { return try Self.readPlugin(url) }
+                    return .package(archive: url, fileExtension: url.pathExtension, sha256: try Self.packageDigest(url))
+                }.value
+                guard source.sha256 == digest else { throw Failure.sourceChanged }
                 phase = .inspect
-                let preview = try await self.previewPlugin(from: url)
-                pluginID = preview.plugin.id
-                pluginName = preview.plugin.name
-                context = AyuPluginBatchLoadContext(sourceSHA256: preview.sourceSHA256,
-                    pluginVersion: preview.plugin.version, blockers: preview.batchBlockers)
+                try await journal.append(fileName: fileName, phase: phase, result: "started", context: context, fileIndex: index + 1)
+                let (record, report) = try await self.inspect(source)
+                pluginID = record.id
+                pluginName = record.name
+                context = AyuPluginBatchLoadContext(sourceSHA256: source.sha256,
+                    pluginVersion: record.version, blockers: Self.batchBlockers(record: record, report: report))
                 try await journal.append(pluginID: pluginID, pluginName: pluginName, fileName: fileName,
                     phase: .inspect, result: "validated_disabled", context: context, fileIndex: index + 1)
                 phase = .importPlugin
+                if self.plugins.contains(where: { $0.id == record.id }) { throw Failure.duplicate }
                 try await journal.append(pluginID: pluginID, pluginName: pluginName, fileName: fileName,
                     phase: phase, result: "started", context: context, fileIndex: index + 1)
-                // Existing IDs fail closed rather than being replaced by a batch.
-                try await self.importPlugin(from: url, replacingExisting: false, expectedSHA256: preview.sourceSHA256)
+                try await self.install(source, record: record, replacingExisting: false)
                 summary.succeeded += 1
                 do {
                     try await journal.append(pluginID: pluginID, pluginName: pluginName, fileName: fileName,
@@ -628,22 +779,18 @@ public struct AyuPluginImportPreview: Sendable {
                         context: context, fileIndex: index + 1)
                 } catch { logFailed = true }
             } catch {
+                var diagnostic = Self.batchDiagnostic(error)
                 let skipped: Bool
-                if let failure = error as? Failure {
-                    switch failure {
-                    case .duplicate, .updateRequiresDisable: skipped = true
-                    default: skipped = false
-                    }
-                } else {
-                    skipped = false
-                }
+                if case .duplicate = diagnostic {
+                    skipped = true
+                    if let pluginID, existing.contains(pluginID) { diagnostic = .alreadyInstalled }
+                } else { skipped = false }
                 if skipped { summary.skipped += 1 } else { summary.failed += 1 }
                 do { try await journal.append(pluginID: pluginID, pluginName: pluginName, fileName: fileName,
-                    phase: phase, result: skipped ? "skipped" : "failed", diagnostic: Self.batchDiagnostic(error),
+                    phase: phase, result: skipped ? "skipped" : "failed", diagnostic: diagnostic,
                     durationMilliseconds: Self.elapsedMilliseconds(since: itemStarted), context: context, fileIndex: index + 1) }
                 catch { logFailed = true }
             }
-            progress(index + 1, urls.count)
         }
         summary.durationMilliseconds = Self.elapsedMilliseconds(since: started)
         try await journal.append(phase: .summary, result: logFailed ? "log_incomplete" : (summary.cancelled > 0 ? "cancelled" : "import_completed"),
@@ -652,10 +799,8 @@ public struct AyuPluginImportPreview: Sendable {
         return summary
     }
 
-    nonisolated private static let maximumPendingImports = AyuPluginCapacity.maximumInstalledPlugins
-
     private nonisolated static func batchDiagnostic(_ error: Error) -> AyuPluginBatchDiagnostic {
-        guard let failure = error as? Failure else { return .runtime }
+        guard let failure = error as? Failure else { return .storage }
         switch failure {
         case .resources: return .resources
         case .pythonResources: return .pythonResources
@@ -664,6 +809,10 @@ public struct AyuPluginImportPreview: Sendable {
         case .sdkStartup: return .sdkStartup
         case .runtimeQueue: return .runtimeQueue
         case .source: return .source
+        case .sourceRead: return .sourceRead
+        case .sourceMissing: return .sourceMissing
+        case .sourceHandles: return .sourceHandles
+        case .sourceDenied: return .sourceDenied
         case .identity: return .identity
         case .duplicate: return .duplicate
         case .storage: return .storage
@@ -678,17 +827,18 @@ public struct AyuPluginImportPreview: Sendable {
         }
     }
 
-    private static func batchBlockers(record: AyuInstalledPlugin, report: AyuBridgeValue) -> [AyuPluginBatchBlocker] {
+    nonisolated static func batchBlockers(record: AyuInstalledPlugin, report: AyuBridgeValue) -> [AyuPluginBatchBlocker] {
         var safe: [AyuPluginBatchBlocker] = []
         for finding in (report["blockers"].array ?? []).prefix(32) {
             guard let blocker = AyuPluginBatchBlocker.sanitized(code: finding["code"].string, identifier: finding["detail"].string) else { continue }
             if !safe.contains(blocker) { safe.append(blocker) }
         }
-        if !record.blockers.isEmpty && safe.isEmpty {
-            let isVersionPolicy = record.blockers.contains { $0.hasPrefix("VERSION_POLICY:") }
-            let fallback = AyuPluginBatchBlocker.sanitized(code: isVersionPolicy ? "VERSION_POLICY" : "ADAPTER_SOURCE",
-                identifier: isVersionPolicy ? "app_version" : "source_pin")
-            if let fallback { safe.append(fallback) }
+        if !record.blockers.isEmpty {
+            if record.blockers.contains(AyuNativePluginCatalog.blocker(for: record.id)) || record.id == AyuAtmosphericPluginAdapter.pluginID {
+                safe.insert(AyuPluginBatchBlocker(code: "ADAPTER_SOURCE", identifier: "source_pin"), at: 0)
+            } else if safe.isEmpty {
+                safe.append(AyuPluginBatchBlocker(code: "PREFLIGHT", identifier: nil))
+            }
         }
         return safe
     }
@@ -999,20 +1149,19 @@ public struct AyuPluginImportPreview: Sendable {
         }
     }
 
-    private func inspect(_ source: String) async throws -> (AyuInstalledPlugin, AyuBridgeValue) {
-        let data = Data(source.utf8)
-        if let record = AyuAtmosphericPluginAdapter.record(for: data) { return (record, .object([:])) }
-        if let record = AyuNativePluginCatalog.record(for: data) { return (record, .object([:])) }
-        if let record = Self.pinnedPythonRecord(for: data) { return (record, .object([:])) }
+    private func inspect(_ source: String, digest: AyuPluginSourceDigest) async throws -> (AyuInstalledPlugin, AyuBridgeValue) {
+        if let record = AyuAtmosphericPluginAdapter.record(for: digest, size: source.utf8.count) { return (record, .object([:])) }
+        if let record = AyuNativePluginCatalog.record(for: source, digest: digest) { return (record, .object([:])) }
+        if let record = Self.pinnedPythonRecord(for: digest, size: source.utf8.count) { return (record, .object([:])) }
         try await self.prepareRuntime()
         let json = try await self.complete { self.runtime.preflight(source: source, filename: "import.plugin", completion: $0) }
         let report = try self.decode(json)
-        return (try self.record(from: report, source: data), report)
+        return (try self.record(from: report, source: digest), report)
     }
 
     private func inspect(_ source: ImportedSource) async throws -> (AyuInstalledPlugin, AyuBridgeValue) {
         switch source {
-        case let .plugin(text): return try await self.inspect(text)
+        case let .plugin(text, digest): return try await self.inspect(text, digest: digest)
         case let .package(archive, fileExtension, digest):
             if let verified = AyuNativePluginCatalog.packageRecord(extension: fileExtension, sha256: digest) {
                 return (verified, .object([:]))
@@ -1033,7 +1182,7 @@ public struct AyuPluginImportPreview: Sendable {
     }
 
     /// The installed-plugin record of a preflight report, with its blockers.
-    private func record(from report: AyuBridgeValue, source: Data? = nil) throws -> AyuInstalledPlugin {
+    private func record(from report: AyuBridgeValue, source: AyuPluginSourceDigest? = nil) throws -> AyuInstalledPlugin {
         let metadata = report["metadata"]
         guard let id = metadata["__id__"].string, Self.validID(id),
               let name = metadata["__name__"].string, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1061,8 +1210,11 @@ public struct AyuPluginImportPreview: Sendable {
 
     nonisolated private static func pinnedPythonRecord(for source: Data) -> AyuInstalledPlugin? {
         guard source.count <= self.maximumBytes else { return nil }
-        let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
-        guard digest == self.groupMentionsSHA256 else { return nil }
+        return self.pinnedPythonRecord(for: AyuPluginSourceDigest(source), size: source.count)
+    }
+
+    nonisolated private static func pinnedPythonRecord(for digest: AyuPluginSourceDigest, size: Int) -> AyuInstalledPlugin? {
+        guard size <= self.maximumBytes, digest.matches(self.groupMentionsSHA256) else { return nil }
         return AyuInstalledPlugin(id: self.groupMentionsID, name: "Group Mentions", version: "1.2", blockers: [], nativeAdapter: nil)
     }
 
@@ -1138,9 +1290,16 @@ public struct AyuPluginImportPreview: Sendable {
     nonisolated private static func validID(_ id: String) -> Bool { id.range(of: "^[A-Za-z][A-Za-z0-9_-]{1,31}$", options: .regularExpression) != nil }
     nonisolated private static func apiLabel(_ text: String) -> String { text.utf8.count <= 180 && text.range(of: "^[A-Za-z][A-Za-z0-9_.$<>=!+,-]*$", options: .regularExpression) != nil ? text : "неизвестная или вычисляемая зависимость" }
     nonisolated private static func read(_ url: URL, limit: Int) throws -> Data {
-        let flags = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]); guard flags.isRegularFile == true, flags.isSymbolicLink != true else { throw Failure.source }
-        let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
-        let data = try handle.read(upToCount: limit + 1) ?? Data(); guard data.count <= limit else { throw Failure.source }; return data
+        try Self.requireRegularFile(url)
+        do {
+            let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
+            var data = Data()
+            while let bytes = try handle.read(upToCount: limit + 1 - data.count), !bytes.isEmpty {
+                data.append(bytes)
+                guard data.count <= limit else { throw Failure.source }
+            }
+            return data
+        } catch { throw Self.readFailure(error) }
     }
     private static func resource(_ payload: AyuPluginResourceLocator.Payload) -> URL? {
         let roots = [Bundle.main, Bundle(for: AyuPluginResourceAnchor.self), Bundle(for: APBPythonRuntime.self)].compactMap(\.resourceURL)

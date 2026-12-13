@@ -20,6 +20,9 @@ class RegistryHost(telegram.TelegramHost):
 
     def perform(self, request):
         operation, arguments = request["operation"], request["arguments"]
+        if operation == "plugins.list" and callable(self.results.get(operation)):
+            self.calls.append((operation, arguments))
+            return self.results[operation](arguments)
         if operation == "plugins.settings":
             self.calls.append((operation, arguments))
             if arguments["action"] == "reload" and arguments["plugin_id"] != request["plugin_id"]:
@@ -54,6 +57,63 @@ class RegistryCase(telegram.TelegramCase):
             self.assertEqual((controller.isPluginActive("sample"), controller.isPluginActive(sample), controller.isPluginActive("bare"),
                               controller.isPluginActive("absent")), (True, True, False, False))
             self.assertEqual(self.host.last("plugins.list"), {})
+
+    def test_large_snapshot_and_last_settings_target(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            controller = telegram.runtime_class(CONTROLLER).getInstance()
+            for count in (514, 1024):
+                rows = [{"id": f"p{i}", "name": "Ж" * 500, "description": f"{i}\n" + "🌳" * 256,
+                         "author": "@author", "icon": "pack/3", "version": "2.1", "enabled": i == count - 1}
+                        for i in range(count)]
+
+                def listing(arguments):
+                    offset = arguments.get("offset", 0)
+                    self.assertEqual(arguments, {"revision": 7, "offset": offset} if offset else {})
+                    return {"revision": 7, "offset": offset, "total": count, "records": rows[offset:offset + 19]}
+
+                self.host.results["plugins.list"] = listing
+                plugins = controller.getPlugins()
+                self.assertEqual(len(plugins), count)
+                for row in rows:
+                    plugin = plugins.get(row["id"])
+                    self.assertEqual((plugin.getName(), plugin.getDescription(), plugin.getVersion(), plugin.getAuthor(),
+                                      plugin.getIcon(), plugin.isEnabled()),
+                                     (row["name"], row["description"], "2.1", "@author", "pack/3", row["enabled"]))
+                controller.openPluginSettings(plugin, "page:row")
+                self.assertEqual(self.host.last("plugins.settings"),
+                                 {"action": "open", "plugin_id": rows[-1]["id"], "link_alias": "page:row"})
+
+    def test_snapshot_restarts_once_after_update(self):
+        scope = self.load()
+        first = {"revision": 1, "offset": 0, "total": 2, "records": [{"id": "old", "name": "Old", "enabled": True}]}
+        stale = bridge.BridgeError("STALE_REGISTRY", "Installed plugins changed")
+        fresh = [{"id": "new", "name": "New", "enabled": True}]
+        with bridge.runtime.context(scope):
+            controller = telegram.runtime_class(CONTROLLER).getInstance()
+            with patch.object(bridge.runtime, "call", side_effect=[first, stale, fresh]) as call:
+                plugins = controller.plugins
+                self.assertEqual(list(plugins), ["new"])
+                self.assertEqual(call.call_args.args, ("plugins.list", {}))
+            with patch.object(bridge.runtime, "call", side_effect=[first, stale, first, stale]):
+                with self.assertRaises(bridge.BridgeError) as refused:
+                    controller.plugins
+                self.assertEqual(refused.exception.code, "STALE_REGISTRY")
+
+    def test_invalid_pages_never_return_a_partial_map(self):
+        scope = self.load()
+        row = {"id": "p", "name": "P", "enabled": True}
+        first = {"revision": 1, "offset": 0, "total": 2, "records": [row]}
+        second = dict(first, offset=1, records=[dict(row, id="q")])
+        with bridge.runtime.context(scope):
+            controller = telegram.runtime_class(CONTROLLER).getInstance()
+            for bad in ([], first, dict(second, offset=True), dict(second, revision=2), dict(second, total=3),
+                        dict(second, records=[]), dict(second, records=[row]), dict(second, records=[row, row])):
+                with patch.object(bridge.runtime, "call", side_effect=[first, bad]), self.assertRaises(bridge.ProtocolError):
+                    controller.plugins
+            for bad in (dict(first, total=1025), [row] * 1025):
+                with patch.object(bridge.runtime, "call", side_effect=[bad]), self.assertRaises(bridge.ProtocolError):
+                    controller.plugins
 
     def test_settings_reload_and_open(self):
         scope = self.load()

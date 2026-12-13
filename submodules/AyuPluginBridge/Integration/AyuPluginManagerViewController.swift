@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
     private var batchSelecting = false
     private var batchRunning = false
     private var batchOperation: BatchOperation?
+    private var pendingCopies: Task<AyuPluginService.StagedBatch, Error>?
     private var batchCancellationRequested = false
     private var batchProgress: (completed: Int, total: Int)?
     private var selectedPluginIDs: [String] = []
@@ -170,6 +171,9 @@ import UniformTypeIdentifiers
     }
     deinit { NotificationCenter.default.removeObserver(self) }
     @objc private func serviceChanged(_ notification: Notification) {
+        // Keep the displayed sections stable while only the progress row reloads.
+        // Rebuilding the list and rereading the growing journal per file is quadratic.
+        guard !self.batchRunning else { return }
         self.reloadList()
         self.refreshLatestBatchLog()
         self.pluginMenu.refresh()
@@ -301,7 +305,10 @@ import UniformTypeIdentifiers
     }
     /// The table asks this first on every reload, so the list is arranged once per reload and
     /// every later question of that pass is answered from the same rows.
-    public override func numberOfSections(in tableView: UITableView) -> Int { self.arranged = nil; return 4 }
+    public override func numberOfSections(in tableView: UITableView) -> Int {
+        if !self.batchRunning { self.arranged = nil }
+        return 4
+    }
     private var listed: (native: [AyuInstalledPlugin], python: [AyuInstalledPlugin]) {
         if let arranged = self.arranged { return arranged }
         let key = "ayu.plugin.runtime.kangel_plugins_manager"
@@ -437,9 +444,9 @@ import UniformTypeIdentifiers
                 cell.textLabel?.text = "Импортировать .plugin, .elyx, .eaf"; cell.imageView?.image = UIImage(systemName: "square.and.arrow.down")
             case 1:
                 if self.batchSelecting {
-                    let available = self.service.plugins.filter { !$0.isBusy }.count
-                    let allSelected = available > 0 && self.selectedPluginIDs.count == available
-                    cell.textLabel?.text = allSelected ? "Очистить выбор" : "Выбрать все доступные (\(available))"
+                    let available = self.service.plugins.filter(\.availableForBatchEnable)
+                    let allSelected = !self.selectedPluginIDs.isEmpty && Set(self.selectedPluginIDs).isSuperset(of: available.map(\.id))
+                    cell.textLabel?.text = allSelected ? "Очистить выбор" : "Выбрать все доступные (\(available.count))"
                     cell.imageView?.image = UIImage(systemName: allSelected ? "xmark.circle" : "checkmark.circle")
                     cell.textLabel?.textColor = .systemBlue
                 } else {
@@ -512,8 +519,8 @@ import UniformTypeIdentifiers
             case 1:
                 guard !self.batchRunning else { return }
                 if self.batchSelecting {
-                    let available = self.service.plugins.filter { !$0.isBusy }
-                    if self.selectedPluginIDs.count == available.count {
+                    let available = self.service.plugins.filter(\.availableForBatchEnable)
+                    if Set(self.selectedPluginIDs).isSuperset(of: available.map(\.id)) {
                         self.selectedPluginIDs.removeAll()
                     } else {
                         guard available.count <= AyuPluginCapacity.maximumInstalledPlugins else {
@@ -532,6 +539,7 @@ import UniformTypeIdentifiers
                 if self.batchRunning {
                     guard !self.batchCancellationRequested else { return }
                     self.batchCancellationRequested = true
+                    self.pendingCopies?.cancel()
                     self.reloadActionRows([2])
                 } else if self.batchSelecting {
                     if self.selectedPluginIDs.isEmpty { self.finishBatchUI() }
@@ -571,13 +579,18 @@ import UniformTypeIdentifiers
     }
     public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard !self.batchRunning, !urls.isEmpty else { return }
-        // Dismiss the picker before opening the preview; selection never installs code.
+        // Copy as soon as the picker hands over its temporary URLs, including while
+        // the confirmation sheet is visible. Staging alone never installs code.
+        let staging: Task<AyuPluginService.StagedBatch, Error>? = urls.count > 1 && urls.count <= AyuPluginCapacity.maximumInstalledPlugins
+            ? Task { [service = self.service] in try await service.stageBatch(urls) } : nil
         controller.dismiss(animated: true) { [weak self] in
-            guard let self else { return }
+            guard let self else { staging?.cancel(); return }
             if urls.count == 1, let url = urls.first {
                 self.openDetail(AyuPluginDetailViewController(sourceURL: url, service: self.service))
+            } else if let staging {
+                self.confirmImportBatch(count: urls.count, staging: staging)
             } else {
-                self.confirmImportBatch(urls)
+                self.show(AyuPluginService.Failure.operation("RESOURCE_LIMIT"))
             }
         }
     }
@@ -771,31 +784,31 @@ import UniformTypeIdentifiers
         self.reloadList()
     }
 
-    private func confirmImportBatch(_ urls: [URL]) {
-        guard urls.count <= AyuPluginCapacity.maximumInstalledPlugins else {
-            self.show(AyuPluginService.Failure.operation("RESOURCE_LIMIT")); return
-        }
-        let alert = UIAlertController(title: "Установить выбранные файлы?", message: "Будет проверено и установлено до \(urls.count) плагинов. Все они останутся выключенными; запуск требует отдельного выбора и подтверждения доверия. Ошибка одного файла не остановит остальные. Повторные ID и существующие плагины будут пропущены без замены.", preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Установить выключенными", style: .default) { [weak self] _ in self?.runImportBatch(urls) })
+    private func confirmImportBatch(count: Int, staging: Task<AyuPluginService.StagedBatch, Error>) {
+        let alert = UIAlertController(title: "Установить выбранные файлы?", message: "Будет проверено и установлено до \(count) плагинов. Все они останутся выключенными. Запуск требует отдельного выбора и подтверждения доверия. Ошибка одного файла не остановит остальные. Повторные ID и существующие плагины будут пропущены без замены.", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel) { _ in staging.cancel() })
+        alert.addAction(UIAlertAction(title: "Установить выключенными", style: .default) { [weak self] _ in self?.runImportBatch(count: count, staging: staging) })
         self.present(alert, animated: true)
     }
 
-    private func runImportBatch(_ urls: [URL]) {
-        guard !self.batchRunning, !urls.isEmpty else { return }
-        self.batchRunning = true; self.batchOperation = .importDisabled; self.batchCancellationRequested = false; self.batchProgress = (0, urls.count)
+    private func runImportBatch(count: Int, staging: Task<AyuPluginService.StagedBatch, Error>) {
+        guard !self.batchRunning else { staging.cancel(); return }
+        self.pendingCopies = staging
+        self.batchRunning = true; self.batchOperation = .importDisabled; self.batchCancellationRequested = false; self.batchProgress = (0, count)
         self.tableView.reloadData()
         Task { @MainActor [self] in
             do {
-                let summary = try await self.service.importBatch(from: urls,
+                let selection = try await staging.value
+                self.pendingCopies = nil
+                let summary = try await self.service.importBatch(selection,
                     isCancelled: { [weak self] in self?.batchCancellationRequested ?? true },
                     progress: { [weak self] completed, total in
                         self?.batchProgress = (completed, total)
                         self?.reloadActionRows([2])
                     })
                 self.finishBatchUI()
-                let message = "Installed disabled: \(summary.succeeded) · Failed: \(summary.failed) · Skipped: \(summary.skipped) · Not attempted: \(summary.cancelled)\n\nReport: \(summary.logPath)"
-                self.showBatchCompletion(title: "Import batch finished", message: message)
+                let message = "Установлено выключенными: \(summary.succeeded) · Ошибки: \(summary.failed) · Пропущено: \(summary.skipped) · Отменено: \(summary.cancelled)\n\nОтчёт: \(summary.logPath)"
+                self.showBatchCompletion(title: "Импорт завершён", message: message)
             } catch {
                 self.finishBatchUI()
                 self.show(error)
@@ -838,10 +851,12 @@ import UniformTypeIdentifiers
     }
 
     private func finishBatchUI() {
+        self.pendingCopies = nil
         self.batchRunning = false; self.batchOperation = nil; self.batchCancellationRequested = false; self.batchProgress = nil
         self.batchSelecting = false; self.selectedPluginIDs.removeAll()
         self.tableView.allowsMultipleSelection = false
-        self.tableView.reloadData()
+        self.reloadList()
+        self.pluginMenu.refresh()
         self.refreshLatestBatchLog()
     }
 

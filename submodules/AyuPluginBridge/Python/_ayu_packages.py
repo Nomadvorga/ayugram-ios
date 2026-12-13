@@ -936,7 +936,7 @@ def load_package(runtime, path, filename="plugin.elyx", expected_id=None):
             raise _reject("Plugin ID does not match trusted expected ID")
         if plugin_id in runtime.scopes:
             raise bridge.BridgeError("ALREADY_LOADED", "Unload the current plugin generation first")
-        if len(runtime.scopes) >= 32:
+        if len(runtime.scopes) >= bridge.MAX_LOADED_PLUGINS:
             raise bridge.BridgeError("RESOURCE_LIMIT", "Loaded plugin limit reached")
         capabilities = runtime._capabilities()
         if runtime.scopes and runtime.capabilities != capabilities:

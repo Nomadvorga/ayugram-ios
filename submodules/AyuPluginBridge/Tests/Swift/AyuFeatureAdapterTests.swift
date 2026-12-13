@@ -3,6 +3,16 @@ import XCTest
 @testable import AyuPluginBridge
 
 final class AyuFeatureAdapterTests: XCTestCase {
+    func testSourcePinsAcceptOnlyCRLFPairsAndKeepReviewHashExact() {
+        let original = AyuPluginSourceDigest(Data("alpha\nbeta\ngamma\rdelta\n".utf8))
+        let mixed = AyuPluginSourceDigest(Data("alpha\r\nbeta\ngamma\rdelta\r\n".utf8))
+        XCTAssertNotEqual(original.raw, mixed.raw)
+        XCTAssertTrue(mixed.matches(original.raw))
+        for text in ["alpha\nbeta\ngamma\ndelta\n", "alpha\r\nbeta \ngamma\rdelta\n", "alpha\r\nbeta\ngamma\rdelta", "\u{FEFF}alpha\nbeta\ngamma\rdelta\n"] {
+            XCTAssertFalse(AyuPluginSourceDigest(Data(text.utf8)).matches(original.raw))
+        }
+    }
+
     func testNativeArchiveRequiresOriginalDigestAndExtension() throws {
         let digest = "9d585409602ce53bf8312679e24ab573bd623a5382366045f85919c25c5bf5c6"
         let record = try XCTUnwrap(AyuNativePluginCatalog.packageRecord(extension: "eaf", sha256: digest))

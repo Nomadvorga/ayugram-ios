@@ -102,35 +102,65 @@ final class AyuPluginBatchTests: XCTestCase {
         }
     }
 
-    func testFiveHundredTerminalEntriesRemainWithinBoundedReport() async throws {
+    func testSDKBlockersKeepTheirOwnCodesAndNeverBecomePinFailures() {
+        var record = AyuInstalledPlugin(id: "fixture", name: "Example", version: "1", blockers: ["MEMBER: absent"])
+        let findings: AyuBridgeValue = .object(["blockers": .array([
+            .object(["code": .string("MEMBER"), "detail": .string("org.telegram.ui.ActionBar.Theme.key_missing")]),
+            .object(["code": .string("PACKAGE"), "detail": .string("private archive detail")])
+        ])])
+        XCTAssertEqual(AyuPluginService.batchBlockers(record: record, report: findings), [
+            .init(code: "MEMBER", identifier: "org.telegram.ui.ActionBar.Theme.key_missing"),
+            .init(code: "PACKAGE", identifier: nil)])
+        XCTAssertEqual(AyuPluginService.batchBlockers(record: record, report: .null).first?.code, "PREFLIGHT")
+        record.blockers = [AyuNativePluginCatalog.blocker(for: record.id)]
+        XCTAssertEqual(AyuPluginService.batchBlockers(record: record, report: .null).first?.code, "ADAPTER_SOURCE")
+    }
+
+    func testFileErrorsHaveClosedDiagnostics() {
+        guard case .sourceMissing = AyuPluginService.readFailure(CocoaError(.fileReadNoSuchFile)),
+              case .sourceDenied = AyuPluginService.readFailure(CocoaError(.fileReadNoPermission)),
+              case .sourceHandles = AyuPluginService.readFailure(NSError(domain: NSPOSIXErrorDomain, code: Int(EMFILE))),
+              case .sourceRead = AyuPluginService.readFailure(CocoaError(.fileReadUnknown)) else { return XCTFail() }
+    }
+
+    func testAllTerminalEntriesRemainWithinBoundedReport() async throws {
         try await self.fixture { root in
             let journal = AyuPluginBatchJournal(root: root, sourceRoot: root, batchID: "large")
             try await journal.open()
-            let blocker = AyuPluginBatchBlocker(code: "SDK_MEMBER", identifier: "android.view.View.setAlpha")
-            for index in 0..<500 {
+            let blocker = AyuPluginBatchBlocker(code: "MEMBER", identifier: String(repeating: "a", count: 192))
+            let count = AyuPluginCapacity.maximumInstalledPlugins
+            for index in 0..<count {
                 let id = "plugin\(index)"
-                let context = AyuPluginBatchLoadContext(sourceSHA256: String(repeating: "a", count: 64), pluginVersion: "1.0.0", blockers: [blocker])
-                for phase in [AyuPluginBatchPhase.queued, .readSource, .inspect, .runtimePrepare, .runtimeLoad, .cleanup] {
+                let context = AyuPluginBatchLoadContext(sourceSHA256: String(repeating: "a", count: 64), pluginVersion: "1.0.0", blockers: Array(repeating: blocker, count: 13))
+                for phase in [AyuPluginBatchPhase.queued, .inspect] {
                     try await journal.append(pluginID: id, pluginName: id, phase: phase, result: "started", context: context, fileIndex: index + 1)
                 }
                 try await journal.append(pluginID: id, pluginName: id, phase: .runtimeLoad, result: "failed", diagnostic: .unsupported,
                     durationMilliseconds: 12, context: context, fileIndex: index + 1)
             }
-            let summary = AyuPluginBatchSummary(batchID: "large", requested: 500, logPath: journal.url.path)
+            let summary = AyuPluginBatchSummary(batchID: "large", requested: count, logPath: journal.url.lastPathComponent)
             try await journal.append(phase: .summary, result: "completed", totals: summary)
             let data = try AyuPluginBatchJournal.readReport(at: journal.url, within: root)
             XCTAssertLessThanOrEqual(data.count, AyuPluginBatchJournal.maximumFileBytes)
             let lines = try self.reportLines(at: journal.url, root: root)
-            XCTAssertEqual(lines.filter { $0["result"] as? String == "failed" }.count, 500)
+            XCTAssertEqual(lines.filter { $0["result"] as? String == "failed" }.count, count)
+            XCTAssertEqual(lines.last?["phase"] as? String, "summary")
+            XCTAssertGreaterThan(lines.last?["phaseEntriesOmitted"] as? Int ?? 0, 0)
         }
     }
 
-    func testMetadataCapIsDeterministicAndAllowsExactlyFiveHundred() {
-        let urls = (0..<501).map { URL(fileURLWithPath: "/tmp/metadata-\(String(format: "%03d", 500 - $0)).json") }
+    func testMetadataCapAndLastPendingReservation() {
+        let limit = AyuPluginCapacity.maximumInstalledPlugins
+        XCTAssertEqual(limit, AyuPluginRegistryBridge.maximumRecords)
+        XCTAssertTrue(AyuPluginCapacity.canReserveImport(installed: limit - 2, pending: 1))
+        XCTAssertFalse(AyuPluginCapacity.canReserveImport(installed: limit - 1, pending: 1))
+        XCTAssertFalse(AyuPluginCapacity.canReserveImport(installed: limit, pending: 0))
+        XCTAssertTrue(AyuPluginCapacity.canReserveImport(installed: limit, pending: 0, replacingExisting: true))
+        let urls = (0...limit).map { URL(fileURLWithPath: "/tmp/metadata-\(String(format: "%04d", limit - $0)).json") }
         let bounded = AyuPluginCapacity.boundedMetadataURLs(urls)
-        XCTAssertEqual(bounded.count, 500)
-        XCTAssertEqual(bounded.first?.lastPathComponent, "metadata-000.json")
-        XCTAssertEqual(bounded.last?.lastPathComponent, "metadata-499.json")
+        XCTAssertEqual(bounded.count, limit)
+        XCTAssertEqual(bounded.first?.lastPathComponent, "metadata-0000.json")
+        XCTAssertEqual(bounded.last?.lastPathComponent, "metadata-1023.json")
     }
 
     func testRetentionKeepsNewestSevenBeforeNewReport() async throws {
