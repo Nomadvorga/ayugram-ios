@@ -165,7 +165,9 @@ jobs:
 
       - name: Simulator onboarding smoke
         if: success() && contains(env.CONFIGURATION, '_sim_arm64')
-        timeout-minutes: 12
+        timeout-minutes: 42
+        env:
+          AYU_PLUGIN_PROBE: '1'
         run: |
           python3 tools/extera_simulator_smoke.py \
             --ipa build/artifacts/AyuGram.ipa \

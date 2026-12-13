@@ -261,7 +261,54 @@ class Smoke:
             self.report["crashes"] = crashes
             if crashes:
                 raise RuntimeError("Crash reports found for the smoke app")
+            if os.environ.get("AYU_PLUGIN_PROBE") == "1":
+                self.plugin_probe(bundle)
             self.report["status"] = "passed"
+
+    def plugin_probe(self, bundle):
+        self.report["scope"] = "onboarding, synthetic send hook, disabled corpus import, cold restore"
+        data = Path(self.simctl("get_app_container", self.device, bundle, "data").strip())
+        corpus = data / "Documents/corpus"
+        corpus.mkdir(parents=True)
+        files = sorted(f for f in Path("plugins").iterdir() if f.suffix.lower() in (".plugin", ".elyx", ".eaf"))
+        if len(files) != 506:
+            raise RuntimeError(f"Unexpected corpus size {len(files)}")
+        for i, path in enumerate(files):
+            shutil.copyfile(path, corpus / f"{i:04d}{path.suffix}")
+        (self.output / "corpus.json").write_text(json.dumps([p.name for p in files]))
+        result = data / "Documents/probe.json"
+
+        def launch(name, *args):
+            self.simctl("terminate", self.device, bundle)
+            result.unlink(missing_ok=True)
+            text = self.simctl("launch", self.device, bundle, "--ayu-plugin-probe", *args)
+            self.pid = int(text.strip().split(":")[-1])
+            deadline = time.monotonic() + 900
+            while time.monotonic() < deadline:
+                self.verify_alive()
+                if result.exists():
+                    payload = result.read_bytes()
+                    (self.output / (name + ".json")).write_bytes(payload)
+                    report = json.loads(payload)
+                    if report["phase"] in ("failed", "done"):
+                        print(name, {k:v for k,v in report.items() if k not in ("ids", "native")}, flush=True)
+                        return report
+                time.sleep(2)
+            raise RuntimeError(f"Timeout during {name}")
+
+        try:
+            first = launch("import")
+            second = launch("restore", "--ayu-restore")
+        finally:
+            for log in (data / "Library/Application Support/AyuPlugins/BatchLogs").glob("batch-*.jsonl"):
+                shutil.copyfile(log, self.output / log.name)
+        batch = first.get("batch", {})
+        if (first["phase"] != "done" or second["phase"] != "done" or batch.get("requested") != len(files)
+                or batch["failed"] or batch["cancelled"] or batch["succeeded"] != len(first["ids"])
+                or batch["succeeded"] + batch["skipped"] != len(files) or first["active"] or second["active"]
+                or any(first[k] != second[k] for k in ("ids", "native", "blocked"))
+                or not all(first.get(k) for k in ("modify", "cancel", "unload"))):
+            raise RuntimeError("Plugin verification failed, see import.json, restore.json and batch journal")
 
     def finish(self):
         errors = []

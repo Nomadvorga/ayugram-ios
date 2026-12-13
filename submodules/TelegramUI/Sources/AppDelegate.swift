@@ -357,6 +357,11 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         precondition(!testIsLaunched)
         testIsLaunched = true
+        #if targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("--ayu-plugin-probe") {
+            Task { @MainActor in await AyuSimulatorProbe.run() }
+        }
+        #endif
         NSLog("[SG.Launch] didFinishLaunching") // MARK: AyuGram
         
         let _ = voipTokenPromise.get().start(next: { token in
