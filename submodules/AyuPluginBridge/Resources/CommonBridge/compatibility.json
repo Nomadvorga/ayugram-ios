@@ -46,7 +46,7 @@
     "Integration/AyuPluginNotifications.swift": "56a7dad29edbe1a7e1195f2092bac4062e1501abcfc73df93ff64d57a7b34b69",
     "Integration/AyuPluginPeerPhotos.swift": "1ffd70156d00ea11369b2f9d50e2e28362c23815c8ba2c34e27e87ba0fe4d590",
     "Integration/AyuPluginProgressDialog.swift": "2b17269fc7ae45a3ec079910b3589bd22ad4773f68df32dfb71ce03d8a8c38c6",
-    "Integration/AyuPluginRegistryBridge.swift": "f04862bff6a737d3a49296d6b32a12bf906536e5a5ae2300010157c9c2eff836",
+    "Integration/AyuPluginRegistryBridge.swift": "675e9c97675a50729dd867391e411ca209bc5655215c26e2d241f70ee4328a32",
     "Integration/AyuPluginResourceLocator.swift": "fab037821d012f5cd2af18549fc62882ef2e8657e6d5dc934a3192d3a394d0a2",
     "Integration/AyuPluginResources.swift": "5400b2310903b12140d6c3046cd7196a77d84fe220c785c7e2386e2adbcb42fc",
     "Integration/AyuPluginRippleView.swift": "2f66a77f3fbf2ebb0c4895d8542df1a41ab913bdba0ad70af6fdc5d497d71e9a",

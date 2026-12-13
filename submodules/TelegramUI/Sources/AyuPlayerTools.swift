@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import UIKit
 import AVFoundation
 import TelegramCore
@@ -372,7 +373,7 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
         }
         if defaults.bool(forKey: "ayu.plugin.runtime.player_clip") {
             add(self.russian ? "Выбрать клип" : "Choose clip") { tools in
-                let picker = UIDocumentPickerViewController(documentTypes: ["public.movie"], in: .import)
+                let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.movie], asCopy: true)
                 picker.delegate = tools
                 tools.parent?.present(picker, animated: true)
             }

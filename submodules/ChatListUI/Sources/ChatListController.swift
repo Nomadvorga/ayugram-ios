@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import SGSimpleSettings // MARK: AyuGram
 
 import Foundation
@@ -312,7 +313,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             self.present(alert, animated: true)
             return
         }
-        let picker = UIDocumentPickerViewController(documentTypes: ["public.image"], in: .import)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image], asCopy: true)
         self.ayuStoryPicker = picker
         picker.delegate = self
         self.present(picker, animated: true)
@@ -349,7 +350,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     }
 
     func ayuChooseWallpaper() {
-        let picker = UIDocumentPickerViewController(documentTypes: ["public.image"], in: .import)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image], asCopy: true)
         picker.delegate = self
         self.present(picker, animated: true)
     }

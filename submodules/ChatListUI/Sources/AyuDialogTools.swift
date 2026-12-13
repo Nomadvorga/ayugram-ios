@@ -71,7 +71,7 @@ enum AyuDialogTools {
             if Tools.enabled(id) { menu.addAction(UIAlertAction(title: title, style: .default) { _ in action() }) }
         }
         add("custom_fab", "Новое сообщение", compose)
-        add("QuickCloseButton", "Заблокировать приложение") {
+        add("QuickCloseButton", "Заблокировать приложение") { [host] in
             let shared = host.context.sharedContext
             let _ = (shared.accountManager.accessChallengeData() |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak host] view in
                 guard let host, Tools.enabled("QuickCloseButton") else { return }
@@ -90,12 +90,12 @@ enum AyuDialogTools {
         add("settings_wallpaper", "Обои списка чатов") { host.ayuChooseWallpaper() }
         add("story_scheduler", "История по расписанию") { host.ayuPlanStory() }
         add("gift_scheduler", "Отложенный подарок") { checkGift(host, now: Int(Date().timeIntervalSince1970), manage: true) }
-        add("wp", "Добавить WebProxy по ссылке") {
+        add("wp", "Добавить WebProxy по ссылке") { [host] in
             Tools.input(host, title: "WebProxy", hint: "tg://webproxy?…") { link in
                 guard let server = parseWebProxySettingsLink(link) else { Tools.message(host, "WebProxy", "Неверная ссылка", copy: false); return }
                 let alert = UIAlertController(title: "Добавить прокси?", message: server.webProxyAddress ?? server.host, preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-                alert.addAction(UIAlertAction(title: "Добавить", style: .default) { _ in
+                alert.addAction(UIAlertAction(title: "Добавить", style: .default) { [host] _ in
                     let _ = (host.context.sharedContext.accountManager.transaction { transaction -> Bool in
                         updateProxySettingsInteractively(transaction: transaction) { settings in
                             var settings = settings
@@ -109,7 +109,7 @@ enum AyuDialogTools {
                 host.present(alert, animated: true)
             }
         }
-        add("rescue_call", "Имитация звонка по таймеру") {
+        add("rescue_call", "Имитация звонка по таймеру") { [host] in
             Tools.input(host, title: "Через сколько секунд показать вызов?", hint: "1…3600", initial: "15") { [weak host] text in
                 guard let delay = Int(text), (1...3600).contains(delay) else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak host] in
@@ -264,7 +264,7 @@ enum AyuDialogTools {
     private static func support(_ host: ChatListControllerImpl) {
         let alert = UIAlertController(title: "Помощь Telegram", message: "На вопросы в чате поддержки отвечают волонтёры.", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Частые вопросы", style: .default) { _ in host.context.sharedContext.applicationBindings.openUrl("https://telegram.org/faq") })
-        alert.addAction(UIAlertAction(title: "Задать вопрос", style: .default) { _ in
+        alert.addAction(UIAlertAction(title: "Задать вопрос", style: .default) { [host] _ in
             let _ = (host.context.engine.peers.supportPeerId() |> mapToSignal { id -> Signal<EnginePeer?, NoError> in
                 guard let id else { return .single(nil) }
                 return host.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: id))
@@ -323,7 +323,7 @@ enum AyuDialogTools {
             prompt.addTextField { field in field.placeholder = hint; field.autocapitalizationType = .none; field.autocorrectionType = .no }
         }
         prompt.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-        prompt.addAction(UIAlertAction(title: "Найти", style: .default) { [weak prompt] _ in
+        prompt.addAction(UIAlertAction(title: "Найти", style: .default) { [weak prompt, host] _ in
             guard let fields = prompt?.textFields?.map({ ($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }), fields.count == 6 else { return }
             let tags: [String: EngineMessage.Tags] = ["фото": .photo, "видео": .video, "файл": .file, "музыка": .music, "голос": .voiceOrInstantVideo, "ссылка": .webPage, "gif": .gif]
             let tag = tags[fields[3].lowercased()]
@@ -346,7 +346,7 @@ enum AyuDialogTools {
             // Both empty peer filters resolve synchronously. Install the disposable before starting.
             let resolving = MetaDisposable()
             list.request.set(resolving)
-            resolving.set((combineLatest(peer(context, fields[1]), peer(context, fields[2])) |> deliverOnMainQueue).start(next: { [weak list] chat, author in
+            resolving.set((combineLatest(peer(context, fields[1]), peer(context, fields[2])) |> deliverOnMainQueue).start(next: { [weak list, weak host] chat, author in
                 guard let list else { return }
                 guard (fields[1].isEmpty || chat != nil), (fields[2].isEmpty || (author != nil && chat != nil)) else {
                     list.title = "Чат или автор не найден"; list.rows = []; return

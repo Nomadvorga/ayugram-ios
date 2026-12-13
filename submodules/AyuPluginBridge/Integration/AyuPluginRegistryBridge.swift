@@ -309,11 +309,11 @@ extension AyuPluginService {
                 list.addAction(UIAlertAction(title: plugin.name + (plugin.isEnabled ? "" : " · выкл."), style: .default) { [weak presenter] _ in
                     guard let presenter, UserDefaults.standard.bool(forKey: key) else { return }
                     let manager = AyuPluginManagerViewController(service: self)
-                    func show(_ page: UIViewController) {
+                    @MainActor func show(_ page: UIViewController) {
                         let nav = AyuPluginScreenNavigationController(rootViewController: page)
                         presenter.present(nav, animated: true)
                     }
-                    func toggle() {
+                    @MainActor func toggle() {
                         let nav = AyuPluginScreenNavigationController(rootViewController: manager)
                         presenter.present(nav, animated: true) { manager.toggleFromQuickSettings(plugin.id) }
                     }

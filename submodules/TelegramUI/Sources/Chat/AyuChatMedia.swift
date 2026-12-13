@@ -1,3 +1,4 @@
+import UniformTypeIdentifiers
 import UIKit
 import AVFoundation
 import AVKit
@@ -97,7 +98,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
 
     func pick(_ types: [String], action: @escaping (URL) -> Void) {
         guard let root = self.current(self.token)?.view.window?.rootViewController else { return }
-        let picker = UIDocumentPickerViewController(documentTypes: types, in: .import)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types.compactMap { UTType($0) }, asCopy: true)
         self.selected = action
         self.picker = picker
         picker.delegate = self
