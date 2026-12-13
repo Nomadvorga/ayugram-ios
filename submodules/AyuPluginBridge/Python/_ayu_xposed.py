@@ -358,14 +358,18 @@ class Unhook:
 
     def unhook(self):
         hook = self._hook
-        if hook.active and hook.target.point is CHAT_LIFECYCLE:
+        point = hook.target.point
+        routed = point in _DISPATCHERS
+        if hook.active and (point is CHAT_LIFECYCLE or routed):
             from ayu_bridge import runtime
             import _ayu_threads
             if _ayu_threads.off_queue(runtime):
                 return _ayu_threads.marshal(runtime, self.unhook)
-            if hook.store is not _store():
+            if not routed and hook.store is not _store():
                 return
-            if len(hook.store[hook.target]) == 1 and runtime.require().state != "unloading":
+            if routed:
+                _route(point, hook.store, removing=hook)
+            elif len(hook.store[hook.target]) == 1 and runtime.require().state != "unloading":
                 _unsubscribe_chat(hook.target)
         if hook.active:
             hook.active = False
@@ -516,7 +520,7 @@ def _phases(plugin, xposed_hook, before, after, before_filters, after_filters, *
         if isinstance(hook, MethodReplacement) or not isinstance(hook, MethodHook) and callable(replace):
             if observer:
                 from ayu_bridge import UnsupportedAPI
-                raise UnsupportedAPI("A chat visibility observer cannot replace a method")
+                raise UnsupportedAPI("A lifecycle observer cannot replace a method")
 
             def replaced(param):
                 # ``XC_MethodReplacement``: the returned value is the result and the original never runs.
@@ -550,8 +554,8 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     from ayu_bridge import BridgeError, runtime
     import _ayu_operations
     scope = runtime.require()
-    chat = targets[0].point is CHAT_LIFECYCLE
-    if chat:
+    point = targets[0].point
+    if point is CHAT_LIFECYCLE or point in _DISPATCHERS:
         import _ayu_threads
         if _ayu_threads.off_queue(runtime):
             return _ayu_threads.marshal(runtime, _install, plugin, targets, xposed_hook, priority, before, after,
@@ -561,7 +565,8 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     for target in targets:
         if target.point.operation is not None:
             _ayu_operations.require(target.point.operation, f"A hook on {target.label}")
-    phases = _phases(plugin, xposed_hook, before, after, before_filters, after_filters, observer=chat)
+    phases = _phases(plugin, xposed_hook, before, after, before_filters, after_filters,
+                     observer=point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE))
     if phases is None:
         _log(f"Could not determine hook type for {type(xposed_hook).__name__}.")
         return None
@@ -574,12 +579,17 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     store = _store()
     if sum(len(items) for items in store.values()) + len(targets) > MAX_HOOKS:
         raise BridgeError("RESOURCE_LIMIT", "Method hook limit reached")
+    # All overloads of a mapped method share one point. Publish its priority before
+    # installing any callback so host refusal leaves the previous chain intact.
+    priority = PRIORITY_DEFAULT if priority is None else priority
+    if point in _DISPATCHERS:
+        _route(point, store, adding=priority)
     unhooks = []
     for target in targets:
         hook = _Hook()
         hook.target, hook.store, hook.active = target, store, True
         hook.callback, hook.before, hook.after, hook.before_filters, hook.after_filters = phases
-        hook.priority, hook.order = PRIORITY_DEFAULT if priority is None else priority, next(_order)
+        hook.priority, hook.order = priority, next(_order)
         installed = store.setdefault(target, [])
         if target.point is CHAT_LIFECYCLE and not installed:
             _subscribe_chat(target)
@@ -587,9 +597,6 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
         # Xposed runs the higher priority first; equal priorities keep the order they were added in.
         installed.sort(key=lambda item: (-item.priority, item.order))
         unhooks.append(Unhook(hook))
-    for point in dict.fromkeys(target.point for target in targets):
-        if point in _DISPATCHERS:
-            _route(point, store)
     for target in dict.fromkeys(targets):
         if _is_override(target):
             _sync_override(target.point, store)
@@ -747,25 +754,36 @@ _DISPATCHERS = {URL_OPEN_POINT: _deliver_url, REACTION_SEND_POINT: _deliver_reac
                 CALL_START_POINT: _deliver_call}
 
 
-def _route(point, store):
+def _route(point, store, *, adding=None, removing=None):
     """Give the host this generation's dispatcher of ``point``, at its highest hook priority.
 
     Xposed orders the callbacks of every plugin in one list; the host asks plugin by plugin, so a
     plugin stands where its highest-priority hook does.
     """
     from ayu_bridge import runtime
-    import _ayu_threads
-    if _ayu_threads.off_queue(runtime):
-        return _ayu_threads.marshal(runtime, _route, point, store)
-    priority = max(hook.priority for target, hooks in store.items() if target.point is point for hook in hooks)
+    priorities = [hook.priority for target, hooks in store.items() if target.point is point
+                  for hook in hooks if hook is not removing]
+    if adding is not None:
+        priorities.append(adding)
+    # Point dispatchers live until unload. With no remaining hooks they pass through.
+    if not priorities:
+        return
+    priority = max(priorities)
+    if removing is not None and (priority >= removing.priority or store is not _store()
+                                 or runtime.require().state == "unloading"):
+        return
     priority = max(-2 ** 31, min(2 ** 31 - 1, priority))
     route = _lang().scoped_store("xposed_route." + point.name)
     if route.get("priority") == priority:
         return
-    if "callback" not in route:
-        route["callback"] = runtime.callback(_DISPATCHERS[point])
-    runtime.call(point.operation, {"priority": priority, "callback": route["callback"]})
-    route["priority"] = priority
+    callback = route.get("callback") or runtime.callback(_DISPATCHERS[point])
+    try:
+        runtime.call(point.operation, {"priority": priority, "callback": callback})
+    except BaseException:
+        if "callback" not in route:
+            callback.scope.callbacks.pop(callback.callback_id, None)
+        raise
+    route.update(priority=priority, callback=callback)
 
 
 def hook_method(plugin, member, xposed_hook=None, priority=None, *, before=None, after=None,

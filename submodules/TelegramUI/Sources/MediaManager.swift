@@ -275,11 +275,9 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                             nowPlayingInfo[MPMediaItemPropertyTitle] = titleText
                     }
                     
-                    globalControlsArtwork.set(.single(artwork.flatMap({ (account, $0) })))
-                    
                     baseNowPlayingInfo = nowPlayingInfo
-                    
                     localNowPlaying.publish(nowPlayingInfo)
+                    globalControlsArtwork.set(.single(artwork.flatMap({ (account, $0) })))
                 }
                 
                 if previousState != state {
@@ -368,12 +366,13 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                     nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = next.duration as NSNumber
                     switch next.status {
                         case .playing:
-                            nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = 1.0 as NSNumber
+                            nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = next.baseRate as NSNumber
                         case .buffering, .paused:
                             nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = 0.0 as NSNumber
                     }
                     nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = next.timestamp as NSNumber
-                    
+                    // Artwork and live RPC label changes must preserve the latest playback clock.
+                    baseNowPlayingInfo = nowPlayingInfo
                     localNowPlaying.publish(nowPlayingInfo)
                 }
             }
@@ -502,6 +501,11 @@ public final class MediaManagerImpl: NSObject, MediaManager {
         })
         alert.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
         controller.present(alert, animated: true)
+    }
+
+    func ayuMusicQueue(for context: AccountContext) -> PeerMessagesMediaPlaylist? {
+        guard let player = self.musicMediaPlayer, player.type == .music, player.engine.account.id == context.account.id else { return nil }
+        return player.playlist as? PeerMessagesMediaPlaylist
     }
 
     @objc private func ayuPlayerMenu(_ event: Notification) {

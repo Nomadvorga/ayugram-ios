@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreImage
 import CoreMedia
 import CoreVideo
 import Metal
@@ -230,8 +231,12 @@ final class RoundVideoFrameProcessor {
         let disableOverlay: Bool
         let audioBitrate: Int
         let hevc: Bool
+        let photoEffect: String?
 
         init(defaults: UserDefaults = .standard) {
+            let effects = ["CIPhotoEffectMono", "CIPhotoEffectChrome", "CIPhotoEffectNoir", "CIPhotoEffectInstant"]
+            let effectKey = "ayu.plugin.runtime.ayu_round_effects"
+            self.photoEffect = defaults.bool(forKey: effectKey) ? effects[min(3, max(0, defaults.integer(forKey: effectKey + ".filter")))] : nil
             self.disableOverlay = defaults.bool(forKey: "ayu.plugin.runtime.overlay_disabler")
             let custom = "ayu.plugin.runtime.camera_enhancer"
             let preset = "ayu.plugin.runtime.reworked_camera_enhancer"
@@ -289,6 +294,7 @@ final class RoundVideoFrameProcessor {
     private let device: MTLDevice
     private let mediaQueue: DispatchQueue
     private let commandQueue: MTLCommandQueue
+    private let effectPass: (context: CIContext, source: MTLTexture, name: String)?
     private let mode: NeoCameraImpl.RoundVideoMode
     private let plainPipelineState: MTLComputePipelineState
     private let decoration: RoundVideoMetalDecoration?
@@ -356,6 +362,16 @@ final class RoundVideoFrameProcessor {
         self.device = device
         self.mediaQueue = mediaQueue
         self.commandQueue = commandQueue
+        if let name = encoding.photoEffect {
+            // One frame in flight. Keep the input separate from the writer's pooled destination.
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: encoding.side, height: encoding.side, mipmapped: false)
+            descriptor.storageMode = .private
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            guard let source = device.makeTexture(descriptor: descriptor) else { return nil }
+            self.effectPass = (CIContext(mtlDevice: device, options: [.cacheIntermediates: false]), source, name)
+        } else {
+            self.effectPass = nil
+        }
         self.mode = mode
         self.plainPipelineState = plainPipelineState
         self.decoration = decoration
@@ -435,12 +451,13 @@ final class RoundVideoFrameProcessor {
               let primaryInputCbCr = CVMetalTextureGetTexture(primaryTextures.cbcr),
               let secondaryInputY = CVMetalTextureGetTexture(secondaryTextures.y),
               let secondaryInputCbCr = CVMetalTextureGetTexture(secondaryTextures.cbcr),
-              let output = CVMetalTextureGetTexture(outputTexture),
+              let destination = CVMetalTextureGetTexture(outputTexture),
               let commandBuffer = self.commandQueue.makeCommandBuffer() else {
             CVMetalTextureCacheFlush(self.textureCache, 0)
             return
         }
 
+        let output = self.effectPass?.source ?? destination
         commandBuffer.label = "CameraNeo.\(self.mode.rawValue)"
         guard let primaryInput = self.prepareInputTextures(y: primaryInputY, cbcr: primaryInputCbCr, commandBuffer: commandBuffer, secondary: false) else {
             return
@@ -549,6 +566,11 @@ final class RoundVideoFrameProcessor {
             encoder.endEncoding()
         }
 
+        if let pass = self.effectPass {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            guard let image = CIImage(mtlTexture: pass.source, options: [.colorSpace: colorSpace]) else { return }
+            pass.context.render(image.applyingFilter(pass.name), to: destination, commandBuffer: commandBuffer, bounds: image.extent, colorSpace: colorSpace)
+        }
         let retainedPixelBuffers = [primary.pixelBuffer, effectiveSecondary.pixelBuffer, outputPixelBuffer]
         let retainedTextures = [
             primaryTextures.y,

@@ -1214,6 +1214,16 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             }
             var items: [ContextMenuItem] = []
             if let id = id {
+                if AyuProfileTools.enabled("folder_control") {
+                    items.append(.action(ContextMenuActionItem(text: "Скрыть папку", icon: { theme in
+                        generateTintedImage(image: UIImage(systemName: "eye.slash"), color: theme.contextMenu.primaryColor)
+                    }, action: { [weak self] _, finish in
+                        finish(.default)
+                        guard let self, !self.context.isFrozen, AyuProfileTools.enabled("folder_control") else { return }
+                        UserDefaults.standard.set(true, forKey: AyuDialogTools.folderKey(self.context.account.peerId, id))
+                        AyuProfileTools.changed("folder_control")
+                    })))
+                }
                 items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.ChatList_EditFolder, icon: { theme in
                     return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Edit"), color: theme.contextMenu.primaryColor)
                 }, action: { [weak self] c, f in
@@ -3902,7 +3912,8 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             ),
             self.context.engine.peers.currentChatListFilters()
         ).startStandalone(next: { [weak self] config, filters in
-            guard let self, node.currentState.editing, node.currentState.selectedPeerIds == selected else { return }
+            guard let self, !self.context.isFrozen, AyuProfileTools.enabled("add_to_folder"), self.viewIfLoaded?.window != nil,
+                  node === self.chatListDisplayNode.effectiveContainerNode.currentItemNode, node.currentState.editing, node.currentState.selectedPeerIds == selected else { return }
             let limits = config.0?.isPremium == true ? config.2 : config.1
             let strings = self.presentationData.strings
             let sheet = ActionSheetController(presentationData: self.presentationData)
@@ -3914,7 +3925,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             func addOption(_ preset: ChatListFilter?, title: String, count: Int) {
                 items.append(ActionSheetButtonItem(title: title, color: .accent, action: { [weak self, weak sheet] in
                     sheet?.dismissAnimated()
-                    guard let self, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.add_to_folder") else { return }
+                    guard let self, !self.context.isFrozen, AyuProfileTools.enabled("add_to_folder"),
+                          node === self.chatListDisplayNode.effectiveContainerNode.currentItemNode, node.currentState.editing,
+                          node.currentState.selectedPeerIds == selected, node.chatListFilter?.id == sourceId else { return }
                     if count > limits.maxFolderChatsCount {
                         self.push(PremiumLimitScreen(context: self.context, subject: .chatsPerFolder, count: Int32(count), action: { true }))
                     } else if preset == nil && folders.count >= limits.maxFoldersCount {
@@ -3925,8 +3938,10 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                     }
                 }))
             }
+            let hidden = AyuDialogTools.hiddenFolderIds()
             for folder in folders.prefix(Int(limits.maxFoldersCount)) {
-                guard case let .filter(id, title, _, original) = folder, id != sourceId else { continue }
+                guard case let .filter(id, title, _, original) = folder, id != sourceId,
+                      !AyuDialogTools.folderHidden(self.context.account.peerId, id, configured: hidden) else { continue }
                 var data = original
                 let previousCount = data.includePeers.peers.count
                 for id in selected { _ = data.addIncludePeer(peerId: id) }
@@ -4037,20 +4052,17 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
         }
         if let reorderedFilterIds = reorderedFilterIdsValue {
             let _ = (self.context.engine.peers.updateChatListFiltersInteractively { stateFilters in
-                var updatedFilters: [ChatListFilter] = []
-                for id in reorderedFilterIds {
-                    if let index = stateFilters.firstIndex(where: { $0.id == id }) {
-                        updatedFilters.append(stateFilters[index])
-                    }
+                // Keep hidden folders and folders added mid-drag in their server slots.
+                var moved = Set<Int32>()
+                let ordered = reorderedFilterIds.compactMap { id -> ChatListFilter? in
+                    guard moved.insert(id).inserted else { return nil }
+                    return stateFilters.first(where: { $0.id == id })
                 }
-                updatedFilters.append(contentsOf: stateFilters.compactMap { filter -> ChatListFilter? in
-                    if !updatedFilters.contains(where: { $0.id == filter.id }) {
-                        return filter
-                    } else {
-                        return nil
-                    }
-                })
-                return updatedFilters
+                var iterator = ordered.makeIterator()
+                return stateFilters.map { filter in
+                    guard moved.contains(filter.id) else { return filter }
+                    return iterator.next() ?? filter
+                }
             }
             |> deliverOnMainQueue).startStandalone(completed: { [weak self] in
                 guard let strongSelf = self else {
@@ -4460,10 +4472,17 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             let isPremium = peerView.peers[peerView.peerId]?.isPremium
             strongSelf.isPremium = isPremium ?? false
             
-            let hiddenFolders = AyuProfileTools.enabled("folder_control") ? Set(AyuProfileTools.text("folder_control", "hidden_folder_ids").split { $0.isWhitespace || $0 == "," }.compactMap { Int32($0) }) : []
+            let hiddenFolders = AyuDialogTools.hiddenFolderIds()
+            var folderIndex: Int32 = 0
+            var visibleLimit = limits.maxFoldersCount
             let items = countAndFilterItems.1.filter { entry in
                 if case let .filter(id, _, _, _) = entry.0 {
-                    return !hiddenFolders.contains(id) && !(AyuProfileTools.enabled("folder_control") && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.folder_control.local.\(strongSelf.context.account.peerId.toInt64()).\(id)"))
+                    defer { folderIndex += 1 }
+                    if AyuDialogTools.folderHidden(strongSelf.context.account.peerId, id, configured: hiddenFolders) {
+                        // Hidden folders still consume their original server slots.
+                        if folderIndex < limits.maxFoldersCount { visibleLimit -= 1 }
+                        return false
+                    }
                 }
                 return true
             }
@@ -4526,7 +4545,12 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                     selectedEntryId = .all
                 }
             }
-            let filtersLimit = isPremium == false ? limits.maxFoldersCount : nil
+            let filtersLimit = isPremium == false ? visibleLimit : nil
+            if let filtersLimit, case .filter = selectedEntryId,
+               let index = resolvedItems.firstIndex(where: { $0.id == selectedEntryId }), index > Int(filtersLimit) {
+                selectedEntryId = .all
+                resetCurrentEntry = true
+            }
             strongSelf.tabContainerData = (resolvedItems, displayTabsAtBottom, filtersLimit) // MARK: AyuGram
             var availableFilters: [ChatListContainerNodeFilter] = []
             var hasAllChats = false
@@ -4607,6 +4631,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             case .all:
                 updatedFilter = nil
             case let .filter(id):
+                guard !AyuDialogTools.folderHidden(strongSelf.context.account.peerId, id, configured: AyuDialogTools.hiddenFolderIds()) else { return }
                 var found = false
                 var foundValue: ChatListFilter?
                 for filter in filters {
@@ -5343,10 +5368,12 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     }
 
     fileprivate func ayuComposeAction() {
+        guard !self.context.isFrozen else { return }
         guard AyuProfileTools.enabled("custom_fab") else { self.composePressed(); return }
         switch AyuProfileTools.integer("custom_fab", "action") {
+        case 1: return
         case 2: self.activateSearch(filter: .chats, query: nil)
-        case 3: AyuDialogTools.resolve(self, query: AyuProfileTools.text("custom_fab", "chat_id"))
+        case 3: AyuDialogTools.resolve(self, query: AyuProfileTools.text("custom_fab", "chat_id"), plugin: "custom_fab")
         case 4: self.ayuDialogTools()
         default: self.composePressed()
         }
@@ -6873,8 +6900,11 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                     items.append(.separator)
                 }
                 
+                let hidden = AyuDialogTools.hiddenFolderIds()
                 var filterCount = 0
                 for case let .filter(id, title, _, data) in presetList {
+                    defer { filterCount += 1 }
+                    if AyuDialogTools.folderHidden(strongSelf.context.account.peerId, id, configured: hidden) { continue }
                     let filterType = chatListFilterType(data)
                     var badge: ContextMenuActionBadge?
                     var isDisabled = false
@@ -6936,7 +6966,6 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                         }
                     })))
                     
-                    filterCount += 1
                 }
             }
             

@@ -5,6 +5,26 @@ import TelegramCore
 import SwiftSignalKit
 import TelegramPresentationData
 
+private struct AyuGiftTotals {
+    var count = 0
+    var stars: Decimal = 0
+    var usdCents: Decimal = 0
+    var kinds: [Int64: (title: String, count: Int, amount: Decimal)] = [:]
+
+    mutating func record(id: Int64, title: String, stars: Int64 = 0, usdCents: Int64 = 0) {
+        self.count += 1
+        self.stars += Decimal(stars)
+        self.usdCents += Decimal(usdCents)
+        let previous = self.kinds[id]
+        self.kinds[id] = (title, (previous?.count ?? 0) + 1, (previous?.amount ?? 0) + Decimal(stars) + Decimal(usdCents))
+    }
+
+    func description(count: Int, amount: Decimal, collectible: Bool) -> String {
+        let value = collectible ? (amount > 0 ? " · ≈ $\(amount / 100)" : "") : " · \(amount) ★"
+        return "Подарков — \(count)" + value
+    }
+}
+
 extension PeerInfoScreenNode {
     private func ayuOpen(_ peer: EnginePeer, from list: AyuProfileList, profile: Bool) {
         list.navigationController?.dismiss(animated: true) { [weak self] in
@@ -213,30 +233,62 @@ extension PeerInfoScreenNode {
                     gifts?.loadMore()
                     return
                 }
-                list.nextPage = { [weak gifts] in gifts?.loadMore() }
-            }
-            var senders: [EnginePeer.Id: (EnginePeer, Int)] = [:]
-            var kinds: [String: Int] = [:]
-            var anonymous = 0
-            for item in state.gifts {
-                if !item.nameHidden, let sender = item.fromPeer {
-                    senders[sender.id] = (sender, (senders[sender.id]?.1 ?? 0) + 1)
-                } else { anonymous += 1 }
-                switch item.gift {
-                case let .generic(gift): kinds[gift.title ?? "\(gift.price) ★ · \(gift.id)", default: 0] += 1
-                case let .unique(gift): kinds[gift.title, default: 0] += 1
+                list.nextPage = { [weak gifts] in
+                    guard AyuProfileTools.enabled("gift_stats") else { return }
+                    gifts?.loadMore()
                 }
             }
-            var rows = [AyuProfileList.Row("Анонимные или неизвестные", String(anonymous))]
-            for (sender, count) in senders.values.sorted(by: { $0.1 > $1.1 }).prefix(limit) {
-                rows.append(.init(sender.debugDisplayTitle, "Подарков — \(count)", action: { [weak list, weak self] in
-                    if let list { self?.ayuOpen(sender, from: list, profile: true) }
+            var senders: [EnginePeer.Id: EnginePeer] = [:]
+            var totals: [EnginePeer.Id: AyuGiftTotals] = [:]
+            var anonymous = AyuGiftTotals()
+            var collectibles = AyuGiftTotals()
+            for item in state.gifts {
+                switch item.gift {
+                case let .unique(gift):
+                    collectibles.record(id: gift.giftId, title: gift.title, usdCents: gift.valueUsdAmount ?? 0)
+                case let .generic(gift):
+                    let title = gift.title ?? "\(gift.price) ★ · \(gift.id)"
+                    if !item.nameHidden, let sender = item.fromPeer {
+                        senders[sender.id] = sender
+                        totals[sender.id, default: AyuGiftTotals()].record(id: gift.id, title: title, stars: gift.price)
+                    } else {
+                        anonymous.record(id: gift.id, title: title, stars: gift.price)
+                    }
+                }
+            }
+            var rows: [AyuProfileList.Row] = []
+            func append(_ name: String, _ total: AyuGiftTotals, sender: EnginePeer? = nil, collectible: Bool = false) {
+                guard total.count > 0 else { return }
+                let detail = total.description(count: total.count, amount: collectible ? total.usdCents : total.stars, collectible: collectible)
+                rows.append(.init(name, detail, action: { [weak list, weak self] in
+                    guard let list, AyuProfileTools.enabled("gift_stats") else { return }
+                    let breakdown = AyuProfileList(name)
+                    breakdown.rows = total.kinds.sorted { lhs, rhs in
+                        lhs.value.count == rhs.value.count ? lhs.key < rhs.key : lhs.value.count > rhs.value.count
+                    }.map { _, kind in
+                        AyuProfileList.Row(kind.title, total.description(count: kind.count, amount: kind.amount, collectible: collectible))
+                    }
+                    if let sender {
+                        breakdown.button("Профиль") { [weak self, weak breakdown] in
+                            guard let breakdown, AyuProfileTools.enabled("gift_stats") else { return }
+                            self?.ayuOpen(sender, from: breakdown, profile: true)
+                        }
+                    }
+                    breakdown.navigationItem.leftBarButtonItem = nil
+                    list.navigationController?.pushViewController(breakdown, animated: true)
                 }))
             }
-            for (kind, count) in kinds.sorted(by: { $0.value > $1.value }) { rows.append(.init(kind, "Штук — \(count)")) }
+            let ranked = totals.sorted { lhs, rhs in
+                lhs.value.stars == rhs.value.stars ? lhs.key.toInt64() < rhs.key.toInt64() : lhs.value.stars > rhs.value.stars
+            }
+            for (id, total) in ranked.prefix(limit) {
+                if let sender = senders[id] { append(sender.debugDisplayTitle, total, sender: sender) }
+            }
+            append("NFT", collectibles, collectible: true)
+            append("Анонимные или неизвестные", anonymous)
             list.rows = rows
-            list.button("Экспорт") { [weak list] in
-                guard let list else { return }
+            list.button("Экспорт") { [weak list, rows] in
+                guard let list, AyuProfileTools.enabled("gift_stats"), !rows.isEmpty else { return }
                 let text = (list.title ?? "") + "\n" + rows.prefix(exportLimit).map { $0.title + " - " + $0.detail }.joined(separator: "\n")
                 let share = UIActivityViewController(activityItems: [text], applicationActivities: nil)
                 share.popoverPresentationController?.barButtonItem = list.navigationItem.rightBarButtonItem

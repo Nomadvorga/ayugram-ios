@@ -37,6 +37,17 @@ func archiveContextMenuItems(context: AccountContext, group: EngineChatList.Grou
             })))
         }
         
+        if group == .archive, chatListController != nil, AyuProfileTools.enabled("archive_folders") {
+            items.append(.action(ContextMenuActionItem(text: "Папки архива", icon: { theme in
+                generateTintedImage(image: UIImage(systemName: "folder"), color: theme.contextMenu.primaryColor)
+            }, action: { [weak chatListController] controller, _ in
+                controller?.dismiss(completion: { [weak chatListController] in
+                    guard let host = chatListController, host.context === context, !context.isFrozen,
+                          host.viewIfLoaded?.window != nil, AyuProfileTools.enabled("archive_folders") else { return }
+                    AyuDialogTools.panel(host, archive: true)
+                })
+            })))
+        }
         let settings = chatArchiveSettingsPreference?.get(ChatArchiveSettings.self) ?? ChatArchiveSettings.default
         let isPinned = !settings.isHiddenByDefault
         items.append(.action(ContextMenuActionItem(text: isPinned ? strings.ChatList_Context_HideArchive : strings.ChatList_Context_UnhideArchive, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: isPinned ? "Chat/Context Menu/Unpin": "Chat/Context Menu/Pin"), color: theme.contextMenu.primaryColor) }, action: { [weak chatListController] _, f in
@@ -251,7 +262,9 @@ func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id, promoI
                         if canEditFolderMembership && !hasRemoveFromFolder && peerGroup != nil {
                             var hasFolders = false
                             
-                            for case let .filter(_, _, _, data) in filters {
+                            let hiddenFolders = AyuDialogTools.hiddenFolderIds()
+                            for case let .filter(id, _, _, data) in filters {
+                                if AyuDialogTools.folderHidden(context.account.peerId, id, configured: hiddenFolders) { continue }
                                 let predicate = chatListFilterPredicate(filter: data, accountPeerId: context.account.peerId)
                                 if predicate.includes(peer: peer._asPeer(), groupId: .root, isRemovedFromTotalUnreadCount: isMuted, isUnread: isUnread, isContact: isContact, messageTagSummaryResult: false) {
                                     continue
@@ -276,7 +289,8 @@ func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id, promoI
                                     updatedItems.append(.separator)
                                     
                                     for filter in filters {
-                                        if case let .filter(_, title, _, data) = filter {
+                                        if case let .filter(id, title, _, data) = filter {
+                                            if AyuDialogTools.folderHidden(context.account.peerId, id, configured: hiddenFolders) { continue }
                                             let predicate = chatListFilterPredicate(filter: data, accountPeerId: context.account.peerId)
                                             if predicate.includes(peer: peer._asPeer(), groupId: .root, isRemovedFromTotalUnreadCount: isMuted, isUnread: isUnread, isContact: isContact, messageTagSummaryResult: false) {
                                                 continue
@@ -311,6 +325,7 @@ func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id, promoI
                                                 return generateTintedImage(image: UIImage(bundleImageName: imageName), color: theme.contextMenu.primaryColor)
                                             }, action: { c, f in
                                                 c?.dismiss(completion: {
+                                                    guard !context.isFrozen, !AyuDialogTools.folderHidden(context.account.peerId, id, configured: AyuDialogTools.hiddenFolderIds()) else { return }
                                                     let isPremium = limitsData.0?.isPremium ?? false
                                                     let (_, limits, premiumLimits) = limitsData
                                                     
@@ -342,9 +357,9 @@ func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id, promoI
                                                         var filters = filters
                                                         for i in 0 ..< filters.count {
                                                             if filters[i].id == filter.id {
-                                                                if case let .filter(id, title, emoticon, data) = filter {
+                                                                if case let .filter(id, title, emoticon, data) = filters[i] {
                                                                     var updatedData = data
-                                                                    let _ = updatedData.addIncludePeer(peerId: peer.id)
+                                                                    guard updatedData.addIncludePeer(peerId: peer.id), updatedData.includePeers.peers.count <= (isPremium ? premiumLimit : limit) else { return filters }
                                                                     filters[i] = .filter(id: id, title: title, emoticon: emoticon, data: updatedData)
                                                                 }
                                                                 break
@@ -388,6 +403,29 @@ func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id, promoI
                         
                         let archiveEnabled = !isSavedMessages && peerId != EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(777000)) /* && peerId == context.account.peerId // MARK: AyuGram */
                         if let group = peerGroup {
+                            if group == .archive, let host = chatListController, AyuProfileTools.enabled("archive_folders") {
+                                items.append(.action(ContextMenuActionItem(text: "Папка в архиве", icon: { theme in
+                                    generateTintedImage(image: UIImage(systemName: "folder"), color: theme.contextMenu.primaryColor)
+                                }, action: { [weak host] controller, _ in
+                                    controller?.dismiss(completion: { [weak host] in
+                                        guard let host, host.context === context else { return }
+                                        AyuDialogTools.editArchiveFolder(host, presenter: host, peerId: peerId)
+                                    })
+                                })))
+                            }
+                            if AyuProfileTools.enabled("x_pins"), promoInfo == nil {
+                                let account = context.account.peerId
+                                let pinned = AyuProfileTools.value("x_pins", account, peerId) != nil
+                                if !isPinned || pinned {
+                                    items.append(.action(ContextMenuActionItem(text: pinned ? "Открепить локально" : "Закрепить локально", icon: { theme in
+                                        generateTintedImage(image: UIImage(systemName: pinned ? "pin.slash" : "pin"), color: theme.contextMenu.primaryColor)
+                                    }, action: { _, finish in
+                                        defer { finish(.default) }
+                                        guard !context.isFrozen, context.account.peerId == account, AyuProfileTools.enabled("x_pins") else { return }
+                                        AyuProfileTools.save(pinned ? nil : String(Int(Date().timeIntervalSince1970 * 1000)), "x_pins", account, peerId)
+                                    })))
+                                }
+                            }
                             if archiveEnabled {
                                 let isArchived = group == .archive
                                 items.append(.action(ContextMenuActionItem(text: isArchived ? strings.ChatList_Context_Unarchive : strings.ChatList_Context_Archive, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: isArchived ? "Chat/Context Menu/Unarchive" : "Chat/Context Menu/Archive"), color: theme.contextMenu.primaryColor) }, action: { _, f in

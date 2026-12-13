@@ -68,7 +68,12 @@ enum AyuDialogTools {
     static func show(_ host: ChatListControllerImpl, load: @escaping () -> Void, compose: @escaping () -> Void) {
         let menu = UIAlertController(title: "Инструменты списка", message: nil, preferredStyle: .actionSheet)
         func add(_ id: String, _ title: String, _ action: @escaping () -> Void) {
-            if Tools.enabled(id) { menu.addAction(UIAlertAction(title: title, style: .default) { _ in action() }) }
+            if Tools.enabled(id) {
+                menu.addAction(UIAlertAction(title: title, style: .default) { [weak host] _ in
+                    guard let host, !host.context.isFrozen, host.viewIfLoaded?.window != nil, Tools.enabled(id) else { return }
+                    action()
+                })
+            }
         }
         add("custom_fab", "Новое сообщение", compose)
         add("QuickCloseButton", "Заблокировать приложение") { [host] in
@@ -146,7 +151,7 @@ enum AyuDialogTools {
         add("advanced_search", "Расширенный поиск") { search(host, multiple: false) }
         add("search_plus", "Мультипоиск") { search(host, multiple: true) }
         add("search_plus", "Найти по ID, телефону или @username") {
-            Tools.input(host, title: "Поиск собеседника", hint: "+7…, ID или @username") { resolve(host, query: $0) }
+            Tools.input(host, title: "Поиск собеседника", hint: "+7…, ID или @username") { resolve(host, query: $0, plugin: "search_plus") }
         }
         add("gift_search", "Поиск подарков") { AyuGiftBrowser.catalog(context: host.context, controller: host) }
         add("folder_control", "Показать или скрыть папки") { folders(host) }
@@ -160,25 +165,40 @@ enum AyuDialogTools {
         host.present(menu, animated: true)
     }
 
+    static func editArchiveFolder(_ host: ChatListControllerImpl, presenter: UIViewController, peerId: EnginePeer.Id, completion: @escaping () -> Void = {}) {
+        let account = host.context.account.peerId
+        guard !host.context.isFrozen, presenter.viewIfLoaded?.window != nil, Tools.enabled("archive_folders") else { return }
+        Tools.input(presenter, title: "Папка в архиве", hint: "Пусто для сброса", initial: Tools.value("archive_folders", account, peerId) ?? "") { [weak host] value in
+            guard let host, !host.context.isFrozen, host.context.account.peerId == account, Tools.enabled("archive_folders") else { return }
+            Tools.save(String(value.prefix(64)), "archive_folders", account, peerId)
+            completion()
+        }
+    }
+
     static func panel(_ host: ChatListControllerImpl, archive: Bool) {
+        guard !host.context.isFrozen, Tools.enabled(archive ? "archive_folders" : "side_panel") else { return }
         let list = AyuProfileList(archive ? "Папки архива" : "Чаты")
         list.show(host)
         list.request.set((host.context.account.postbox.transaction { transaction -> [EnginePeer] in
             transaction.getChatListPeers(groupId: archive ? Namespaces.PeerGroup.archive : .root, filterPredicate: nil, additionalFilter: nil).map(EnginePeer.init)
         } |> deliverOnMainQueue).start(next: { [weak host, weak list] peers in
-            guard let host, let list else { return }
+            guard let host, let list, !host.context.isFrozen, Tools.enabled(archive ? "archive_folders" : "side_panel") else { return }
             let account = host.context.account.peerId
+            let hidden = ayuHiddenDialogNames()
             let rows = peers.compactMap { peer -> AyuProfileList.Row? in
-                if Tools.value("hidethechat", account, peer.id) != nil { return nil }
+                if Tools.value("hidethechat", account, peer.id) != nil || hidden.contains(String(peer.id.id._internalGetInt64Value())) || hidden.contains(peer.addressName?.lowercased() ?? "") { return nil }
                 let folder = Tools.value("archive_folders", account, peer.id) ?? "Без папки"
-                return .init(peer.compactDisplayTitle, archive ? folder : (peer.addressName ?? ""), hold: { [weak list] in
-                    guard let list, archive else { return }
-                    Tools.input(list.navigationController?.topViewController ?? list, title: "Папка в архиве", hint: "Пусто для сброса", initial: Tools.value("archive_folders", account, peer.id) ?? "") { [weak list] value in
-                        Tools.save(String(value.prefix(64)), "archive_folders", account, peer.id)
+                return .init(peer.compactDisplayTitle, archive ? folder : (peer.addressName ?? ""), hold: { [weak host, weak list] in
+                    guard let host, let list, archive else { return }
+                    editArchiveFolder(host, presenter: list.navigationController?.topViewController ?? list, peerId: peer.id) { [weak list] in
                         list?.navigationController?.dismiss(animated: true)
                     }
                 }, action: { [weak host, weak list] in
-                    list?.navigationController?.dismiss(animated: true) { if let host { open(host, peer: peer) } }
+                    list?.navigationController?.dismiss(animated: true) {
+                        guard let host, host.context.account.peerId == account, !host.context.isFrozen,
+                              Tools.enabled(archive ? "archive_folders" : "side_panel") else { return }
+                        open(host, peer: peer)
+                    }
                 })
             }
             if archive {
@@ -254,9 +274,12 @@ enum AyuDialogTools {
             if case let .result(peer) = result { return peer }; return nil
         } |> take(1)
     }
-    static func resolve(_ host: ChatListControllerImpl, query: String) {
+    static func resolve(_ host: ChatListControllerImpl, query: String, plugin: String) {
+        guard Tools.enabled(plugin), !host.context.isFrozen else { return }
+        let account = host.context.account.peerId
         let _ = (peer(host.context, query) |> deliverOnMainQueue).startStandalone(next: { [weak host] value in
-            guard let host else { return }
+            guard let host, host.context.account.peerId == account, !host.context.isFrozen, Tools.enabled(plugin),
+                  host.viewIfLoaded?.window != nil, UIApplication.shared.applicationState == .active else { return }
             if let value { open(host, peer: value) } else { Tools.message(host, "Чат не найден", query, copy: false) }
         })
     }
@@ -277,16 +300,33 @@ enum AyuDialogTools {
         host.present(alert, animated: true)
     }
 
-    private static func folders(_ host: ChatListControllerImpl) {
+    static func hiddenFolderIds() -> Set<Int32> {
+        guard Tools.enabled("folder_control") else { return [] }
+        return Set(Tools.text("folder_control", "hidden_folder_ids").split { $0.isWhitespace || $0 == "," }.compactMap { Int32($0) })
+    }
+
+    static func folderKey(_ account: EnginePeer.Id, _ id: Int32) -> String {
+        "ayu.plugin.runtime.folder_control.local.\(account.toInt64()).\(id)"
+    }
+
+    static func folderHidden(_ account: EnginePeer.Id, _ id: Int32, configured: Set<Int32>) -> Bool {
+        Tools.enabled("folder_control") && (configured.contains(id) || UserDefaults.standard.bool(forKey: folderKey(account, id)))
+    }
+
+    static func folders(_ host: ChatListControllerImpl) {
         let list = AyuProfileList("Папки")
         list.show(host)
         let account = host.context.account.peerId
-        list.request.set((host.context.engine.peers.currentChatListFilters() |> deliverOnMainQueue).start(next: { [weak list] filters in
+        list.request.set((host.context.engine.peers.currentChatListFilters() |> deliverOnMainQueue).start(next: { [weak list, weak host] filters in
+            guard let host, !host.context.isFrozen, Tools.enabled("folder_control") else { return }
+            let configured = hiddenFolderIds()
             list?.rows = filters.compactMap { filter -> AyuProfileList.Row? in
                 guard case let .filter(id, title, _, _) = filter else { return nil }
-                let key = "ayu.plugin.runtime.folder_control.local.\(account.toInt64()).\(id)"
+                let key = folderKey(account, id)
                 let hidden = UserDefaults.standard.bool(forKey: key)
-                return AyuProfileList.Row(title.text, "ID \(id) · " + (hidden ? "Показать" : "Скрыть"), action: { [weak list] in
+                let action = configured.contains(id) ? "Скрыто в настройках плагина" : (hidden ? "Показать" : "Скрыть")
+                return AyuProfileList.Row(title.text, "ID \(id) · " + action, action: { [weak list, weak host] in
+                    guard let host, !host.context.isFrozen, host.context.account.peerId == account, Tools.enabled("folder_control"), !hiddenFolderIds().contains(id) else { return }
                     UserDefaults.standard.set(!hidden, forKey: key)
                     Tools.changed("folder_control")
                     list?.navigationController?.dismiss(animated: true)
@@ -317,6 +357,7 @@ enum AyuDialogTools {
     }
 
     private static func search(_ host: ChatListControllerImpl, multiple: Bool) {
+        let plugin = multiple ? "search_plus" : "advanced_search"
         let separator = Tools.text("search_plus", "multi_separator", "|")
         let prompt = UIAlertController(title: multiple ? "Мультипоиск" : "Расширенный поиск", message: "Типы: фото, видео, файл, музыка, голос, ссылка, gif", preferredStyle: .alert)
         for hint in [multiple ? "Слово \(separator) другое слово" : "Текст", "Чат · @username или ID", "Автор в чате · @username или ID", "Тип медиа", "С даты ГГГГ-ММ-ДД", "По дату ГГГГ-ММ-ДД"] {
@@ -324,6 +365,7 @@ enum AyuDialogTools {
         }
         prompt.addAction(UIAlertAction(title: "Отмена", style: .cancel))
         prompt.addAction(UIAlertAction(title: "Найти", style: .default) { [weak prompt, host] _ in
+            guard Tools.enabled(plugin), !host.context.isFrozen, host.viewIfLoaded?.window != nil else { return }
             guard let fields = prompt?.textFields?.map({ ($0.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }), fields.count == 6 else { return }
             let tags: [String: EngineMessage.Tags] = ["фото": .photo, "видео": .video, "файл": .file, "музыка": .music, "голос": .voiceOrInstantVideo, "ссылка": .webPage, "gif": .gif]
             let tag = tags[fields[3].lowercased()]
@@ -356,13 +398,14 @@ enum AyuDialogTools {
                 var cursors: [String: SearchMessagesState] = [:]
                 var matches: [EngineMessage.Id: EngineMessage] = [:]
                 func page(_ terms: Set<String>, in list: AyuProfileList) {
+                    guard Tools.enabled(plugin), !context.isFrozen else { return }
                     list.title = "Поиск…"
                     let requests = terms.map { term in
                         context.engine.messages.searchMessages(location: location, query: term, state: cursors[term], limit: 100)
                         |> map { result, state in (term, result, state) }
                     }
                     list.request.set((combineLatest(requests) |> deliverOnMainQueue).start(next: { [weak list] results in
-                        guard let list else { return }
+                        guard let list, Tools.enabled(plugin), !context.isFrozen else { return }
                         var pending = Set<String>()
                         for (term, result, state) in results {
                             for message in result.messages { matches[message.id] = EngineMessage(message) }
@@ -377,7 +420,7 @@ enum AyuDialogTools {
                             let target = message.enginePeers[message.id.peerId] ?? chat
                             let date = df.string(from: Date(timeIntervalSince1970: TimeInterval(message.timestamp)))
                             return AyuProfileList.Row((target?.compactDisplayTitle ?? "Чат") + " · " + date, message.text.isEmpty ? "Медиа" : message.text, action: { [weak list, weak rowHost = host] in
-                                guard let host = rowHost, let list else { return }
+                                guard let host = rowHost, let list, Tools.enabled(plugin), !context.isFrozen, host.context === context else { return }
                                 guard let target else { Tools.message(list, "Чат недоступен", date, copy: false); return }
                                 context.engine.messages.ensureMessagesAreLocallyAvailable(messages: [message])
                                 list.navigationController?.dismiss(animated: true) { open(host, peer: target, message: message.id) }

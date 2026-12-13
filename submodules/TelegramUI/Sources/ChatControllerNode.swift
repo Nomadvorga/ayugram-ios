@@ -992,6 +992,9 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         self.textInputPanelNode = ChatTextInputPanelNode(context: context, presentationInterfaceState: chatPresentationInterfaceState, presentationContext: ChatPresentationContext(context: context, backgroundNode: backgroundNode), presentController: { [weak self] controller in
             self?.interfaceInteraction?.presentController(controller, nil)
         })
+        self.textInputPanelNode?.beginQuickStickerSelection = { [weak self] in
+            self?.controller?.beginAyuQuickStickerSelection()
+        }
         self.textInputPanelNode?.mediaItemViewFactory = { items, existing in
             // In-place update: reuse the existing container (surviving photo/video cells keep their bound fetch,
             // no re-flash) across add-more / delete-one; else build a fresh one.
@@ -3899,6 +3902,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         self.selectedMessages = chatPresentationInterfaceState.interfaceState.selectionState?.selectedIds
         
         var textStateUpdated = false
+        let ayuDraftChanged = self.chatPresentationInterfaceState.interfaceState.effectiveInputState != chatPresentationInterfaceState.interfaceState.effectiveInputState
         if let textInputPanelNode = self.textInputPanelNode {
             let wasEmpty = self.chatPresentationInterfaceState.interfaceState.effectiveInputState.inputText.length != 0
             let isEmpty = chatPresentationInterfaceState.interfaceState.effectiveInputState.inputText.length != 0
@@ -3909,9 +3913,14 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             self.chatPresentationInterfaceState = self.chatPresentationInterfaceState.updatedInterfaceState { $0.withUpdatedEffectiveInputState(textInputPanelNode.inputTextState) }
         }
         
+        // The panel can already hold the new value. A same-height edit or caret move then skips layout.
         let presentationReadyUpdated = self.chatPresentationInterfaceState.presentationReady != chatPresentationInterfaceState.presentationReady
-        
-        if (self.chatPresentationInterfaceState != chatPresentationInterfaceState && chatPresentationInterfaceState.presentationReady) || textStateUpdated || forceLayout {
+        let needsLayout = (self.chatPresentationInterfaceState != chatPresentationInterfaceState && chatPresentationInterfaceState.presentationReady) || textStateUpdated || forceLayout
+        if ayuDraftChanged && !needsLayout {
+            self.refreshAyuCommands(chatPresentationInterfaceState.interfaceState.effectiveInputState.content.plainText)
+            self.controller?.updateAyuInputAccessories(frame: self.currentInputPanelFrame())
+        }
+        if needsLayout {
             self.onLayoutCompletions.append(completion)
             
             let themeUpdated = presentationReadyUpdated || (self.chatPresentationInterfaceState.theme !== chatPresentationInterfaceState.theme)
@@ -3941,7 +3950,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             
             let updateInputTextState = self.chatPresentationInterfaceState.interfaceState.effectiveInputState != chatPresentationInterfaceState.interfaceState.effectiveInputState
             self.chatPresentationInterfaceState = chatPresentationInterfaceState
-            self.refreshAyuCommands(chatPresentationInterfaceState.interfaceState.effectiveInputState.inputText.string)
+            self.refreshAyuCommands(chatPresentationInterfaceState.interfaceState.effectiveInputState.content.plainText)
             self.updateNavigationBarPassthroughTouches()
 
             self.updateRichMediaPreuploadNeeds()
@@ -5223,13 +5232,14 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     @objc private func commandSettingsChanged(_ event: Notification) {
         guard event.object as? String == "plugins_command_scanner" || (event.name == AyuPluginService.didChange && self.commandQuery != nil) else { return }
         self.commandQuery = nil
-        self.refreshAyuCommands(self.chatPresentationInterfaceState.interfaceState.effectiveInputState.inputText.string)
+        self.refreshAyuCommands(self.chatPresentationInterfaceState.interfaceState.effectiveInputState.content.plainText)
     }
 
     private func refreshAyuCommands(_ text: String) {
         let key = "ayu.plugin.runtime.plugins_command_scanner"
         let defaults = UserDefaults.standard
-        guard text.utf8.count <= 64, !text.isEmpty, defaults.bool(forKey: key), let trigger = defaults.string(forKey: key + ".trigger_command"), !trigger.isEmpty, text.hasPrefix(trigger), !text.contains(where: { $0.isWhitespace }), self.chatPresentationInterfaceState.interfaceState.editMessage == nil else {
+        guard text.utf8.count <= 64, !text.isEmpty, defaults.bool(forKey: key), let trigger = defaults.string(forKey: key + ".trigger_command"), !trigger.isEmpty, text.hasPrefix(trigger), !text.contains(where: { $0.isWhitespace }), self.chatPresentationInterfaceState.interfaceState.editMessage == nil,
+              self.chatPresentationInterfaceState.interfaceState.effectiveInputState.content.ayuIsPlainDraft else {
             self.commandTask?.cancel()
             self.commandTask = nil
             self.commandStrip?.removeFromSuperview()
@@ -5283,7 +5293,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     @objc private func pickAyuCommand(_ sender: UIButton) {
         guard let command = sender.currentTitle, let query = self.commandQuery, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugins_command_scanner") else { return }
         self.interfaceInteraction?.updateTextInputStateAndMode { current, mode in
-            guard current.inputText.string == query else { return (current, mode) }
+            guard current.content.ayuIsPlainDraft, current.content.plainText == query else { return (current, mode) }
             let text = NSAttributedString(string: command == ".dg" ? command : command + " ")
             return (ChatTextInputState(inputText: text, selectionRange: text.length..<text.length), mode)
         }
@@ -5310,7 +5320,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             guard let self, self.chatLocation == location, self.chatPresentationInterfaceState.interfaceState.editMessage == nil,
                   self.chatPresentationInterfaceState.interfaceState.forwardMessageIds == nil else { return }
             self.interfaceInteraction?.updateTextInputStateAndMode { current, mode in
-                guard current.inputText.string == text else { return (current, mode) }
+                guard current.content.ayuIsPlainDraft, current.content.plainText == text else { return (current, mode) }
                 return (ChatTextInputState(inputText: string, selectionRange: string.length..<string.length), mode)
             }
         }
@@ -5378,7 +5388,9 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         guard let textInputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode else {
             return
         }
-        if self.chatPresentationInterfaceState.interfaceState.editMessage == nil, self.chatPresentationInterfaceState.interfaceState.forwardMessageIds == nil, self.handleAyuLocalCommand(textInputPanelNode.inputTextState.inputText.string) { return }
+        let localDraft = textInputPanelNode.inputTextState.content
+        if self.chatPresentationInterfaceState.interfaceState.editMessage == nil, self.chatPresentationInterfaceState.interfaceState.forwardMessageIds == nil,
+           localDraft.ayuIsPlainDraft, self.handleAyuLocalCommand(localDraft.plainText) { return }
         self.historyNode.justSentTextMessage = true
         
         if let richTextInputNode = textInputPanelNode.richTextInputNode, richTextInputNode.isInputFirstResponder {

@@ -606,7 +606,7 @@ public final class MediaGridView: UIView {
         return self.changeLog.filter { $0.version > version }.map { $0.changes }
     }
 
-    public func updateLayout(size: CGSize, safeInsets: UIEdgeInsets, isLandscape: Bool, transition duration: TimeInterval) {
+    public func updateLayout(size: CGSize, safeInsets: UIEdgeInsets, isLandscape: Bool, transition duration: TimeInterval, rotationLevel: MediaGridLevel? = nil) {
         let previousLandscape = self.isLandscape
         self.isLandscape = isLandscape
         let insets = UIEdgeInsets(top: self.geometryInsets.top, left: safeInsets.left, bottom: safeInsets.bottom, right: safeInsets.right)
@@ -621,7 +621,7 @@ public final class MediaGridView: UIView {
         self.stopMotion()
         let previousLevel = self.level
         if rotates {
-            let target = self.level.rotated(toLandscape: isLandscape, within: self.availableLevels)
+            let target = rotationLevel?.nearest(within: self.availableLevels) ?? self.level.rotated(toLandscape: isLandscape, within: self.availableLevels)
             if target != self.level {
                 self.level = target
                 self.layoutLevel = target

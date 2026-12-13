@@ -934,6 +934,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     private let translatorPlusDisposable = MetaDisposable()
     private var translatorPlusRequest: TranslatorPlus?
     private var translatorPlusObserver: NSObjectProtocol?
+    private var translationVisibilityObserver: NSObjectProtocol?
     public var needsQuickTranslateButton: Bool = false /* SGSimpleSettings.defaultValues[SGSimpleSettings.Keys.quickTranslateButton.rawValue] as! Bool*/
     //
     
@@ -1205,6 +1206,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     deinit {
         self.translatorPlusDisposable.dispose()
         if let observer = self.translatorPlusObserver { NotificationCenter.default.removeObserver(observer) }
+        if let observer = self.translationVisibilityObserver { NotificationCenter.default.removeObserver(observer) }
         self.exteraSummaryBridge?.cancel()
         self.summaryRequestDisposable.dispose()
         if let observer = self.summaryPolicyObserver { NotificationCenter.default.removeObserver(observer) }
@@ -1469,6 +1471,12 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     
     override public func didLoad() {
         super.didLoad()
+        self.translationVisibilityObserver = NotificationCenter.default.addObserver(forName: TranslatorPlus.visibilityChanged, object: nil, queue: .main) { [weak self] event in
+            guard let self, let item = self.item, event.object as? EngineMessage.Id == item.message.id,
+                  event.userInfo?["account"] as? EnginePeer.Id == item.context.account.peerId else { return }
+            self.cancelTranslatorPlus()
+            item.controllerInteraction.requestMessageUpdate(item.message.id, false, nil)
+        }
         self.translatorPlusObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
             guard event.object as? String == "translatorplus", let self, let item = self.item else { return }
             self.cancelTranslatorPlus()
@@ -8219,7 +8227,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     }
     
     private static func translatorPlus(_ item: ChatMessageItem) -> TranslatorPlus? {
-        guard TranslatorPlus.enabled, item.associatedData.translateToLanguage == nil,
+        guard TranslatorPlus.enabled, !item.presentationData.isPreview, item.associatedData.translateToLanguage == nil,
               !item.controllerInteraction.summarizedMessageIds.contains(item.message.id),
               !item.message.attributes.contains(where: { $0 is QuickTranslationMessageAttribute }),
               item.message.adAttribute == nil, externalSummaryContentAllowed(item),
@@ -8236,21 +8244,23 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
     }
 
     private func translateInline(_ item: ChatMessageItem) {
-        guard self.translatorPlusRequest == nil, let request = Self.translatorPlus(item) else { return }
-        if request.toggleCached() {
-            item.controllerInteraction.requestMessageUpdate(item.message.id, false, nil)
+        if self.translatorPlusRequest != nil {
+            self.cancelTranslatorPlus()
             return
         }
+        guard let request = Self.translatorPlus(item), !request.toggleCached() else { return }
         self.translatorPlusRequest = request
         self.updateParentMessageIsTranslating(true)
         self.translatorPlusDisposable.set((request.translate()
+        |> then(.single(nil))
+        |> take(1)
+        |> timeout(45.0, queue: .mainQueue(), alternate: .single(nil))
         |> deliverOnMainQueue).start(next: { [weak self] result in
             guard let self, self.translatorPlusRequest == request else { return }
             self.cancelTranslatorPlus()
             guard let current = self.item, Self.translatorPlus(current) == request else { return }
             if let result, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 request.display(result)
-                current.controllerInteraction.requestMessageUpdate(current.message.id, false, nil)
             } else if let parent = current.controllerInteraction.navigationController()?.topViewController as? ViewController {
                 let message = self.summaryText("Translation unavailable. Check the language and provider in TranslatorPlus.", "Перевод недоступен. Проверьте язык и сервис в TranslatorPlus.", item: current)
                 let alert = UIAlertController(title: "TranslatorPlus", message: message, preferredStyle: .alert)

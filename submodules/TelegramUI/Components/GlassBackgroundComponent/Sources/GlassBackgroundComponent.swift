@@ -727,6 +727,8 @@ public class GlassBackgroundView: UIView {
         }
         self.addSubview(self.contentContainer)
         NotificationCenter.default.addObserver(self, selector: #selector(self.ayuGlassChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuGlassChanged(_:)), name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuGlassChanged(_:)), name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil)
         if let legacyHighlightContainerView = self.legacyHighlightContainerView {
             self.addSubview(legacyHighlightContainerView)
         }
@@ -776,7 +778,10 @@ public class GlassBackgroundView: UIView {
     }
 
     @objc private func ayuGlassChanged(_ event: Notification) {
-        guard let id = event.object as? String, ["square_liquid_glass", "visual_ecstasy", "glassify", "liquid_glass"].contains(id), let layout = self.exteraLayout else { return }
+        if event.name == Notification.Name("AyuPluginRuntimeChanged") {
+            guard let id = event.object as? String, ["square_liquid_glass", "visual_ecstasy", "glassify", "liquid_glass"].contains(id) else { return }
+        }
+        guard let layout = self.exteraLayout else { return }
         self.params = nil
         self.update(size: layout.size, shape: layout.shape, isDark: layout.isDark, tintColor: layout.tint, isInteractive: layout.interactive, isVisible: layout.visible, transition: .immediate)
     }
@@ -791,7 +796,7 @@ public class GlassBackgroundView: UIView {
             let original = shape.cornerRadii(for: size)
             func radius(_ key: String) -> CGFloat { CGFloat(defaults.integer(forKey: square + "." + key)) }
             switch defaults.integer(forKey: square + ".radius_mode") {
-            case 1: shape = .roundedRect(cornerRadius: radius("fixed_radius"))
+            case 1: shape = .roundedRect(cornerRadius: min(radius("fixed_radius"), max(0, min(size.width, size.height) * 0.5)))
             case 2: shape = .customRoundedRect(cornerRadii: CornerRadii(topLeft: radius("radius_top_left"), topRight: radius("radius_top_right"), bottomLeft: radius("radius_bottom_left"), bottomRight: radius("radius_bottom_right")))
             default:
                 let factor = radius("radius_multiplier") / 100
@@ -817,7 +822,8 @@ public class GlassBackgroundView: UIView {
             // Rebuild the effect when energy/accessibility changes with identical geometry/tint.
             self.params = nil
         }
-        let isInteractive = (isInteractive || (fork && defaults.bool(forKey: "ayu.plugin.runtime.liquid_glass.interactive"))) && glassAllowed && !UIAccessibility.isReduceMotionEnabled
+        let requestedInteraction = fork ? (defaults.object(forKey: "ayu.plugin.runtime.liquid_glass.interactive") as? Bool ?? true) : isInteractive
+        let isInteractive = requestedInteraction && glassAllowed && !UIAccessibility.isReduceMotionEnabled
         
         if let glassHighlightRecognizer = self.glassHighlightRecognizer {
             glassHighlightRecognizer.isEnabled = isInteractive

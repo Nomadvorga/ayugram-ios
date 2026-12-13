@@ -152,6 +152,7 @@ final class AddGiftsScreenComponent: Component {
 
             let environment = environment[EnvironmentType.self].value
             self.environment = environment
+            giftsListView.parentController = environment.controller() as? AddGiftsScreen
             
             self.component = component
             self.state = state

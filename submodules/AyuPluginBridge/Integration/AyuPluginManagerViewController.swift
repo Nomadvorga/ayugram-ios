@@ -121,6 +121,16 @@ import UniformTypeIdentifiers
     private var iconGeneration = 0
     private let searchBar = UISearchBar()
     private var searching = false
+    private enum StatusFilter: String, CaseIterable {
+        case all = "Все", enabled = "Включённые", disabled = "Выключенные", errors = "С ошибками"
+    }
+    private enum PluginOrder: String, CaseIterable {
+        case standard = "По умолчанию", ascending = "По имени А–Я", descending = "По имени Я–А", enabled = "Сначала включённые"
+    }
+    private var statusFilter = StatusFilter.all
+    private var pluginOrder = PluginOrder.standard
+    private var sorterEnabled: Bool { UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.sorter_plus") }
+    private var filtersEnabled: Bool { self.sorterEnabled || AyuManagerSearch.enabled("enable_plugin_filter_pills") }
     private var query = ""
     private var prepared = false
     private var arranged: (native: [AyuInstalledPlugin], python: [AyuInstalledPlugin])?
@@ -179,8 +189,36 @@ import UniformTypeIdentifiers
         self.pluginMenu.refresh()
     }
     private func updateSearchBar() {
+        if !self.filtersEnabled { self.statusFilter = .all }
+        if !self.sorterEnabled { self.pluginOrder = .standard }
+        self.searchBar.showsBookmarkButton = self.filtersEnabled && !self.batchRunning && !self.batchSelecting
+        let active = self.statusFilter != .all || self.pluginOrder != .standard
+        self.searchBar.setImage(UIImage(systemName: active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"), for: .bookmark, state: .normal)
         let showsSearch = self.engine && (self.searching || !self.service.plugins.isEmpty)
         if showsSearch != (self.tableView.tableHeaderView != nil) { self.tableView.tableHeaderView = showsSearch ? self.searchBar : nil }
+    }
+    public func searchBarBookmarkButtonClicked(_ searchBar: UISearchBar) {
+        guard self.filtersEnabled, !self.batchRunning, !self.batchSelecting else { return }
+        searchBar.resignFirstResponder()
+        let sheet = UIAlertController(title: "Фильтр и порядок плагинов", message: nil, preferredStyle: .actionSheet)
+        for filter in StatusFilter.allCases {
+            sheet.addAction(UIAlertAction(title: (filter == self.statusFilter ? "✓ " : "") + filter.rawValue, style: .default) { [weak self] _ in
+                self?.statusFilter = filter
+                self?.reloadList()
+            })
+        }
+        if self.sorterEnabled {
+            for order in PluginOrder.allCases {
+                sheet.addAction(UIAlertAction(title: (order == self.pluginOrder ? "✓ " : "") + order.rawValue, style: .default) { [weak self] _ in
+                    self?.pluginOrder = order
+                    self?.reloadList()
+                })
+            }
+        }
+        sheet.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        sheet.popoverPresentationController?.sourceView = searchBar
+        sheet.popoverPresentationController?.sourceRect = searchBar.bounds
+        self.presentManaged(sheet)
     }
     @objc private func showQuickSettings() { self.service.presentQuickSettings(from: self, inChat: false) }
 
@@ -313,14 +351,32 @@ import UniformTypeIdentifiers
         if let arranged = self.arranged { return arranged }
         let key = "ayu.plugin.runtime.kangel_plugins_manager"
         let enabled = UserDefaults.standard.bool(forKey: key)
-        let search = enabled && UserDefaults.standard.bool(forKey: key + ".search_author") && self.searching
+        let enhanced = AyuManagerSearch.enabled("enable_enhanced_plugin_search")
+        let search = self.searching && (enhanced || (enabled && UserDefaults.standard.bool(forKey: key + ".search_author")))
         let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
         var all = AyuPluginListOrder.arrange(self.service.plugins, pinned: self.pins.ids, query: self.searching && !search ? self.query : nil,
                                              searchIDs: self.searchIDs)
         if search && !query.isEmpty {
-            all = all.filter { plugin in [plugin.name, plugin.id, plugin.author ?? ""].contains { $0.localizedCaseInsensitiveContains(query) } }
+            all = all.filter { plugin in
+                var fields = [plugin.name, plugin.id, plugin.author ?? ""]
+                if enhanced { fields += [plugin.description ?? "", plugin.version] }
+                return fields.joined(separator: " ").localizedCaseInsensitiveContains(query)
+            }
         }
-        if enabled {
+        switch self.statusFilter {
+        case .all: break
+        case .enabled: all.removeAll { !$0.isEnabled }
+        case .disabled: all.removeAll { $0.isEnabled }
+        case .errors: all.removeAll { $0.error == nil && $0.blockers.isEmpty }
+        }
+        if self.pluginOrder != .standard {
+            let pinned = Set(self.pins.ids)
+            all.sort { lhs, rhs in
+                if pinned.contains(lhs.id) || pinned.contains(rhs.id) { return pinned.contains(lhs.id) && !pinned.contains(rhs.id) }
+                if self.pluginOrder == .enabled { return lhs.isEnabled && !rhs.isEnabled }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == (self.pluginOrder == .ascending ? .orderedAscending : .orderedDescending)
+            }
+        } else if enabled {
             let order = UserDefaults.standard.integer(forKey: key + ".order")
             let pinned = Set(self.pins.ids)
             if order != 0 {
@@ -338,6 +394,9 @@ import UniformTypeIdentifiers
     }
     private var nativePlugins: [AyuInstalledPlugin] { self.listed.native }
     private var pythonPlugins: [AyuInstalledPlugin] { self.listed.python }
+    private var visibleBatchCandidates: [AyuInstalledPlugin] {
+        (self.nativePlugins + self.pythonPlugins).filter(\.availableForBatchEnable)
+    }
     /// One placeholder row closes the Python section when there is nothing to list.
     private var showsEmptyState: Bool { self.prepared && self.nativePlugins.isEmpty && self.pythonPlugins.isEmpty }
     private func indexPath(ofPlugin id: String) -> IndexPath? {
@@ -419,7 +478,7 @@ import UniformTypeIdentifiers
     }
     private func emptyCell(for indexPath: IndexPath) -> UITableViewCell {
         guard let cell = self.tableView.dequeueReusableCell(withIdentifier: AyuPluginEmptyCell.reuseIdentifier, for: indexPath) as? AyuPluginEmptyCell else { return UITableViewCell() }
-        if self.searching {
+        if self.searching || self.statusFilter != .all {
             cell.configure(emoji: "🔎", picture: self.placeholder(for: "🔎"), player: self.placeholderPlayer(for: "🔎"), title: nil, message: "Плагины не найдены.", buttonTitle: nil)
         } else {
             cell.configure(emoji: "📂", picture: self.placeholder(for: "📂"), player: self.placeholderPlayer(for: "📂"), title: "Плагинов пока нет", message: "Откройте файл .plugin, .elyx или .eaf в чате или импортируйте его здесь.", buttonTitle: "Импортировать плагин")
@@ -444,7 +503,7 @@ import UniformTypeIdentifiers
                 cell.textLabel?.text = "Импортировать .plugin, .elyx, .eaf"; cell.imageView?.image = UIImage(systemName: "square.and.arrow.down")
             case 1:
                 if self.batchSelecting {
-                    let available = self.service.plugins.filter(\.availableForBatchEnable)
+                    let available = self.visibleBatchCandidates
                     let allSelected = !self.selectedPluginIDs.isEmpty && Set(self.selectedPluginIDs).isSuperset(of: available.map(\.id))
                     cell.textLabel?.text = allSelected ? "Очистить выбор" : "Выбрать все доступные (\(available.count))"
                     cell.imageView?.image = UIImage(systemName: allSelected ? "xmark.circle" : "checkmark.circle")
@@ -519,7 +578,7 @@ import UniformTypeIdentifiers
             case 1:
                 guard !self.batchRunning else { return }
                 if self.batchSelecting {
-                    let available = self.service.plugins.filter(\.availableForBatchEnable)
+                    let available = self.visibleBatchCandidates
                     if Set(self.selectedPluginIDs).isSuperset(of: available.map(\.id)) {
                         self.selectedPluginIDs.removeAll()
                     } else {
@@ -533,7 +592,7 @@ import UniformTypeIdentifiers
                     self.batchSelecting = true
                     self.selectedPluginIDs.removeAll()
                     self.tableView.allowsMultipleSelection = true
-                    self.tableView.reloadData()
+                    self.reloadList()
                 }
             case 2:
                 if self.batchRunning {
@@ -972,11 +1031,21 @@ import UniformTypeIdentifiers
     }
 }
 
-@MainActor final class AyuPluginSettingsViewController: UITableViewController {
+private enum AyuManagerSearch {
+    static func enabled(_ option: String) -> Bool {
+        let key = "ayu.plugin.runtime.quantahut"
+        let defaults = UserDefaults.standard
+        return defaults.bool(forKey: key) && (defaults.object(forKey: key + "." + option) as? Bool ?? true)
+    }
+}
+
+@MainActor final class AyuPluginSettingsViewController: UITableViewController, UISearchBarDelegate {
     private let service: AyuPluginService
     private let plugin: AyuInstalledPlugin
     private let subpageCallback: String?
     private var rows: [AyuPluginSetting] = []
+    private var visibleIndices: [Int] = []
+    private let searchBar = UISearchBar()
     private var loading = false
     private var reloadRequested = false
     private var pendingReloadGeneration: String?
@@ -998,16 +1067,49 @@ import UniformTypeIdentifiers
         self.tableView.estimatedRowHeight = 64
         self.tableView.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.longPressed(_:))))
         NotificationCenter.default.addObserver(self, selector: #selector(self.settingsChanged(_:)), name: AyuPluginNativeHost.settingsDidChange, object: self.service.host)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.runtimeChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        self.searchBar.placeholder = "Поиск по настройкам"
+        self.searchBar.searchBarStyle = .minimal
+        self.searchBar.autocorrectionType = .no
+        self.searchBar.autocapitalizationType = .none
+        self.searchBar.delegate = self
+        self.searchBar.sizeToFit()
+        self.tableView.keyboardDismissMode = .onDrag
+        self.updateSearch()
         // A plugin can open this screen on its own, without the manager below it.
         if self.navigationController?.viewControllers.first === self {
             self.navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(self.closePressed))
         }
     }
     @objc private func closePressed() { self.dismiss(animated: true) }
+    @objc private func runtimeChanged(_ notification: Notification) {
+        guard notification.object as? String == "quantahut" else { return }
+        self.updateSearch()
+    }
+    private func updateSearch() {
+        let enabled = AyuManagerSearch.enabled("enable_plugin_settings_search")
+        if !enabled { self.searchBar.resignFirstResponder(); self.searchBar.text = nil }
+        self.tableView.tableHeaderView = enabled ? self.searchBar : nil
+        self.filterRows()
+    }
+    func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) { self.filterRows() }
+    func searchBarSearchButtonClicked(_ searchBar: UISearchBar) { searchBar.resignFirstResponder() }
+    private func filterRows() {
+        let query = (self.searchBar.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let aliases = AyuManagerSearch.enabled("enable_link_alias_search")
+        self.visibleIndices = self.rows.indices.filter { index in
+            if query.isEmpty { return true }
+            let row = self.rows[index]
+            let fields: [String?] = [row.text, row.key, row.descriptor["subtext"].string, row.descriptor["hint"].string,
+                          aliases ? row.descriptor["link_alias"].string : nil]
+            return fields.contains { $0?.localizedCaseInsensitiveContains(query) == true }
+        }
+        self.tableView.reloadData()
+    }
     @objc private func longPressed(_ recognizer: UILongPressGestureRecognizer) {
         guard recognizer.state == .began, !self.loading,
-              let indexPath = self.tableView.indexPathForRow(at: recognizer.location(in: self.tableView)), self.rows.indices.contains(indexPath.row) else { return }
-        let row = self.rows[indexPath.row]
+              let indexPath = self.tableView.indexPathForRow(at: recognizer.location(in: self.tableView)), self.visibleIndices.indices.contains(indexPath.row) else { return }
+        let row = self.rows[self.visibleIndices[indexPath.row]]
         guard row.descriptor["enabled"] != .bool(false), self.service.longPress(row, pluginID: self.plugin.id) else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         self.reload()
@@ -1065,6 +1167,8 @@ import UniformTypeIdentifiers
             self.navigationController?.pushViewController(page, animated: true)
             return
         }
+        self.searchBar.text = nil
+        self.filterRows()
         let indexPath = IndexPath(row: index, section: 0)
         self.highlightedRow = index
         self.tableView.reloadRows(at: [indexPath], with: .none)
@@ -1084,28 +1188,32 @@ import UniformTypeIdentifiers
     private func finishRowOperation() {
         self.loading = false
         self.tableView.isUserInteractionEnabled = true
-        self.tableView.reloadData()
+        self.filterRows()
         if self.reloadRequested {
             self.reloadRequested = false
             self.reload()
         }
     }
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { self.rows.count }
-    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? { self.rows.isEmpty ? (self.loading ? "Загрузка…" : "Плагин не предоставил настройки.") : nil }
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { self.visibleIndices.count }
+    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        if self.rows.isEmpty { return self.loading ? "Загрузка…" : "Плагин не предоставил настройки." }
+        return self.visibleIndices.isEmpty ? "Ничего не найдено" : nil
+    }
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let row = self.rows[indexPath.row], cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+        let index = self.visibleIndices[indexPath.row]
+        let row = self.rows[index], cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
         cell.textLabel?.text = row.text; cell.detailTextLabel?.text = String((row.descriptor["subtext"].string ?? "").prefix(512))
         cell.textLabel?.numberOfLines = 0; cell.detailTextLabel?.numberOfLines = 0
         cell.textLabel?.font = .preferredFont(forTextStyle: .body); cell.detailTextLabel?.font = .preferredFont(forTextStyle: .subheadline)
         cell.textLabel?.adjustsFontForContentSizeCategory = true; cell.detailTextLabel?.adjustsFontForContentSizeCategory = true
         cell.textLabel?.isEnabled = row.descriptor["enabled"] != .bool(false)
-        if indexPath.row == self.highlightedRow { cell.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.25) }
+        if index == self.highlightedRow { cell.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.25) }
         if row.descriptor["destructive"] == .bool(true) { cell.textLabel?.textColor = .systemRed }
         else if row.descriptor["accent"] == .bool(true) { cell.textLabel?.textColor = .systemBlue }
         cell.selectionStyle = ["Header", "Divider", "Switch"].contains(row.type) ? .none : .default
         if row.type == "Header" { cell.textLabel?.font = .preferredFont(forTextStyle: .headline) }
         else if row.type == "Switch" {
-            let toggle = UISwitch(); toggle.isOn = row.value == .bool(true); toggle.tag = indexPath.row
+            let toggle = UISwitch(); toggle.isOn = row.value == .bool(true); toggle.tag = index
             toggle.isEnabled = row.descriptor["enabled"] != .bool(false)
             toggle.addTarget(self, action: #selector(self.switchChanged(_:)), for: .valueChanged); cell.accessoryView = toggle
         } else if row.type == "Selector", let index = row.value.integer, let items = row.descriptor["items"].array, index >= 0, index < Int64(items.count) { cell.detailTextLabel?.text = items[Int(index)].string; cell.accessoryType = .disclosureIndicator }
@@ -1116,8 +1224,14 @@ import UniformTypeIdentifiers
     @objc private func switchChanged(_ sender: UISwitch) { guard self.rows.indices.contains(sender.tag) else { return }; self.save(sender.tag, .bool(sender.isOn)) }
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard !self.loading, self.rows.indices.contains(indexPath.row) else { return }
-        let row = self.rows[indexPath.row]; guard row.descriptor["enabled"] != .bool(false) else { return }
+        guard !self.loading, self.visibleIndices.indices.contains(indexPath.row) else { return }
+        let index = self.visibleIndices[indexPath.row]
+        let row = self.rows[index]; guard row.descriptor["enabled"] != .bool(false) else { return }
+        self.searchBar.resignFirstResponder()
+        if row.type == "Switch" {
+            self.save(index, .bool(row.value != .bool(true)))
+            return
+        }
         if let callback = row.descriptor["create_sub_fragment"]["$callback"].string {
             let page = AyuPluginSettingsViewController(service: self.service, plugin: self.plugin, subpageCallback: callback, title: row.text)
             self.navigationController?.pushViewController(page, animated: true)
@@ -1147,15 +1261,32 @@ import UniformTypeIdentifiers
                 field.delegate = filter; field.addTarget(filter, action: #selector(AyuPluginSettingsLengthFilter.editingChanged(_:)), for: .editingChanged)
             }
             alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-            alert.addAction(UIAlertAction(title: "Сохранить", style: .default) { [weak self, weak alert] _ in self?.save(indexPath.row, .string(AyuPluginSettingsTextLimit.stored(alert?.textFields?.first?.text ?? "", limit: limit))) }); self.present(alert, animated: true)
+            alert.addAction(UIAlertAction(title: "Сохранить", style: .default) { [weak self, weak alert] _ in self?.save(index, .string(AyuPluginSettingsTextLimit.stored(alert?.textFields?.first?.text ?? "", limit: limit)), expected: row) }); self.present(alert, animated: true)
         } else if row.type == "Selector", let items = row.descriptor["items"].array, items.count <= 128 {
             let alert = UIAlertController(title: row.text, message: nil, preferredStyle: .actionSheet)
-            for (index, item) in items.enumerated() { alert.addAction(UIAlertAction(title: String((item.string ?? "—").prefix(128)), style: .default) { [weak self] _ in self?.save(indexPath.row, .integer(Int64(index))) }) }
+            for (choice, item) in items.enumerated() { alert.addAction(UIAlertAction(title: String((item.string ?? "—").prefix(128)), style: .default) { [weak self] _ in self?.save(index, .integer(Int64(choice)), expected: row) }) }
             alert.addAction(UIAlertAction(title: "Отмена", style: .cancel)); alert.popoverPresentationController?.sourceView = tableView.cellForRow(at: indexPath) ?? tableView; self.present(alert, animated: true)
         }
     }
-    private func save(_ index: Int, _ value: AyuBridgeValue) {
-        guard self.rows.indices.contains(index), !self.loading else { self.tableView.reloadData(); return }
+    private func save(_ originalIndex: Int, _ value: AyuBridgeValue, expected: AyuPluginSetting? = nil) {
+        let index: Int
+        // An alert can outlive a settings notification that rearranged the page.
+        if let expected {
+            guard let key = expected.key else { return }
+            let matches = self.rows.indices.filter { candidate in
+                let row = self.rows[candidate]
+                return row.key == key && row.type == expected.type
+                    && row.descriptor["native_generation"] == expected.descriptor["native_generation"]
+                    && row.descriptor["items"] == expected.descriptor["items"]
+                    && row.descriptor["max_length"] == expected.descriptor["max_length"]
+            }
+            if matches.contains(originalIndex) { index = originalIndex }
+            else if matches.count == 1, let current = matches.first { index = current }
+            else { return }
+        } else {
+            index = originalIndex
+        }
+        guard self.rows.indices.contains(index), !self.loading, self.rows[index].descriptor["enabled"] != .bool(false) else { self.tableView.reloadData(); return }
         self.loading = true; self.tableView.isUserInteractionEnabled = false
         let row = self.rows[index]
         Task {

@@ -595,7 +595,7 @@ final class GiftsListView: UIView {
                 switch product.gift {
                 case let .generic(gift):
                     subject = .starGift(gift: gift, price: "# \(gift.price)")
-                    peer = product.fromPeer.flatMap { .peer($0) } ?? .anonymous
+                    peer = product.nameHidden ? .anonymous : (product.fromPeer.flatMap { .peer($0) } ?? .anonymous)
                     
                     if let availability = gift.availability {
                         ribbonText = params.presentationData.strings.PeerInfo_Gifts_OneOf(compactNumericCountString(Int(availability.total), decimalSeparator: params.presentationData.dateTimeFormat.decimalSeparator)).string
@@ -804,8 +804,16 @@ final class GiftsListView: UIView {
                                     self.parentController?.push(controller)
                                 }
                             },
-                            contextAction: self.isReordering || self.canSelect ? nil : { [weak self] view, gesture in
+                            contextAction: self.isReordering || (self.canSelect && !self.showGifter) ? nil : { [weak self] view, gesture in
                                 guard let self else {
+                                    return
+                                }
+                                if self.canSelect {
+                                    gesture.cancel()
+                                    guard AyuProfileTools.enabled("gifter_avatar"), let parent = self.parentController,
+                                          parent.viewIfLoaded?.window != nil, parent.navigationController?.topViewController === parent,
+                                          let current = self.starsProducts?.first(where: { $0 == product }) else { return }
+                                    parent.push(GiftViewScreen(context: self.context, subject: .profileGift(self.peerId, current)))
                                     return
                                 }
                                 self.contextAction?(product, view, gesture)

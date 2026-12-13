@@ -38,6 +38,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     private var picker: UIDocumentPickerViewController?
     private var network: URLSessionTask?
     private var selected: ((URL) -> Void)?
+    private var draftStillCurrent: (() -> Bool)?
     private var observer: NSObjectProtocol?
     var folders: [String: Set<MessageId>] = [:]
 
@@ -55,6 +56,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         self.token = UUID()
         self.plugin = ""
         self.selected = nil
+        self.draftStillCurrent = nil
         self.preview?.dismiss(animated: false)
         self.afterPreview = nil
         self.picker?.delegate = nil
@@ -96,6 +98,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
 
     private func current(_ token: UUID) -> ChatControllerImpl? {
         guard token == self.token, let chat, chat.ayuScope == self.scope, chat.viewIfLoaded?.window != nil, AyuChatOption.enabled(self.plugin), UIApplication.shared.applicationState == .active else { return nil }
+        guard self.draftStillCurrent?() != false else { return nil }
         return chat
     }
 
@@ -277,10 +280,64 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         }
     }
 
-    private func render(_ source: AVAsset, start: Double, split: Bool, sound: URL?) {
+    func mixDraft(_ draft: ChatInterfaceMediaDraftState) {
+        guard let chat = self.current(self.token) else { return }
+        let recorder = chat.videoRecorderValue
+        self.draftStillCurrent = { [weak chat, weak recorder] in
+            guard let chat, chat.presentationInterfaceState.interfaceState.mediaDraftState == draft,
+                  !chat.presentationInterfaceState.interfaceState.silentPosting, chat.presentationInterfaceState.interfaceState.sendMessageEffect == nil else { return false }
+            if case .video = draft { return chat.videoRecorderValue === recorder && recorder?.canMixDraft == true }
+            return true
+        }
+        self.pick(["public.audio"]) { [weak self, token] sound in
+            guard let self, let chat = self.current(token) else { return }
+            switch draft {
+            case .video:
+                guard let asset = chat.videoRecorderValue?.recordingDraft(), asset.duration.seconds >= 1, asset.duration.seconds <= 60,
+                      !asset.tracks(withMediaType: .video).isEmpty else { chat.ayuChoices("Не удалось подготовить кружок"); return }
+                self.render(asset, start: 0, split: false, sound: sound)
+            case let .audio(audio):
+                guard audio.duration.isFinite, audio.duration <= 1200,
+                      let path = chat.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id(audio.resource.id)) else { chat.ayuChoices("Запись недоступна или слишком длинная"); return }
+                let url = self.temp("m4a")
+                self.conversion.set((convertOpusToAAC(sourcePath: path, allocateTempFile: { url.path }) |> deliverOnMainQueue).start(next: { [weak self] path in
+                    guard let self, let chat = self.current(token) else { return }
+                    guard let path else { chat.ayuChoices("Не удалось подготовить аудио"); return }
+                    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+                    let start = audio.trimRange?.lowerBound ?? 0
+                    let end = min(audio.trimRange?.upperBound ?? audio.duration, asset.duration.seconds)
+                    guard start >= 0, end.isFinite, end > start, !asset.tracks(withMediaType: .audio).isEmpty else { chat.ayuChoices("Нет аудиодорожки"); return }
+                    self.render(asset, start: start, split: false, sound: sound, end: end)
+                }))
+            }
+        }
+    }
+
+    func splitDraft(_ draft: AVComposition) {
+        guard let chat = self.current(self.token), let recorder = chat.videoRecorderValue,
+              case let .video(state) = chat.presentationInterfaceState.interfaceState.mediaDraftState,
+              draft.duration.seconds.isFinite, draft.duration.seconds >= 1, !draft.tracks(withMediaType: .video).isEmpty else { return }
+        let trim = state.trimRange
+        self.draftStillCurrent = { [weak chat, weak recorder] in
+            guard let chat, let recorder, chat.videoRecorderValue === recorder, recorder.requiresSplit,
+                  case let .video(current) = chat.presentationInterfaceState.interfaceState.mediaDraftState,
+                  current.trimRange == trim,
+                  !chat.presentationInterfaceState.interfaceState.silentPosting, chat.presentationInterfaceState.interfaceState.sendMessageEffect == nil else { return false }
+            return true
+        }
+        self.render(draft, start: 0, split: true, sound: nil)
+    }
+
+    static func segmentLength(remaining: Double) -> Double {
+        // Leave at least one second for a final note, even just past a minute boundary.
+        return remaining > 60 && remaining < 61 ? remaining - 1 : min(60, remaining)
+    }
+
+    private func render(_ source: AVAsset, start: Double, split: Bool, sound: URL?, end: Double? = nil) {
         guard let chat = self.current(self.token) else { return }
         let video = source.tracks(withMediaType: .video).first
-        let length = min(video == nil ? 1200 : 60, source.duration.seconds - start)
+        let remaining = (end ?? source.duration.seconds) - start
+        let length = split ? Self.segmentLength(remaining: remaining) : min(video == nil ? 1200 : 60, remaining)
         let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), duration: CMTime(seconds: length, preferredTimescale: 600))
         let composition = AVMutableComposition()
         var instruction: AVMutableVideoComposition?
@@ -335,7 +392,12 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
                 if video == nil { self.encodeVoice(output); return }
                 let next = start + length
                 self.confirm(output, duration: length, video: true, start: start) { [weak self] in
-                    guard let self, let chat = self.current(token), split, next < source.duration.seconds - 0.05 else { return }
+                    guard let self, let chat = self.current(token) else { return }
+                    if next >= source.duration.seconds - 0.05 {
+                        self.stop()
+                        return
+                    }
+                    guard split else { return }
                     chat.ayuChoices("Следующая часть", rows: [("Подготовить", { [weak self] in
                         guard let self, self.current(token) != nil else { return }
                         self.render(source, start: next, split: true, sound: nil)
@@ -360,7 +422,10 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
                 guard let self, let chat = self.current(token) else { try? FileManager.default.removeItem(at: output); return }
                 self.reader = nil
                 guard let duration else { chat.ayuChoices("Не удалось создать голосовое"); return }
-                self.confirm(output, duration: duration, video: false, start: 0, completion: {})
+                self.confirm(output, duration: duration, video: false, start: 0) { [weak self] in
+                    guard let self, self.current(token) != nil else { return }
+                    self.stop()
+                }
             }
         }
     }
@@ -424,7 +489,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
                 root?.present(nav, animated: true) { player.player?.play() }
             }))
         }
-        rows.append(("Отправить", { [weak self] in
+        let send: () -> Void = { [weak self] in
             guard let self, let chat = self.current(token) else { return }
             guard chat.ayuMediaAllowed(video: video), !chat.pluginBlocksRecording(isVideo: video) else { chat.ayuChoices("Отправка недоступна"); return }
             guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), !data.isEmpty, data.count <= 64 * 1024 * 1024 else { chat.ayuChoices("Файл недоступен или больше 64 МБ"); return }
@@ -435,8 +500,14 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
             let file = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: randomId), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: video ? "video/mp4" : "audio/ogg", size: Int64(data.count), attributes: attributes, alternativeRepresentations: [])
             chat.sendMessages([.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: file), threadId: chat.chatLocation.threadId, replyToMessageId: chat.presentationInterfaceState.interfaceState.replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])])
             completion()
+        }
+        rows.append(("Отправить", { [weak self] in
+            guard let chat = self?.current(token) else { return }
+            if !chat.ayuConfirmSending(video ? .round : .voice, send: send) { send() }
         }))
-        chat.ayuChoices(video ? "Кружок" : "Голосовое", message: "\(Int(start))–\(Int(start + duration)) с", rows: rows)
+        // The asynchronous send hook can decline an enqueue. Keep the source draft available.
+        let note = self.draftStillCurrent == nil ? "" : "\nИсходная запись останется в черновике."
+        chat.ayuChoices(video ? "Кружок" : "Голосовое", message: "\(Int(start))–\(Int(start + duration)) с" + note, rows: rows)
     }
 
     private weak var preview: UINavigationController?
@@ -449,12 +520,11 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     private func transcriptionChat(_ token: UUID, message: Message, file: TelegramMediaFile) -> ChatControllerImpl? {
         guard self.token == token else { return nil }
         guard let chat = self.current(token), chat.ayuMediaReadable(message) else { self.stop(); return nil }
-        if self.plugin == "whisper_transcribe" {
-            guard file.ayuTranscribableAudio, let live = chat.ayuHistory().first(where: { $0.id == message.id }),
-                  chat.ayuMediaReadable(live), live.media.contains(where: { ($0 as? TelegramMediaFile)?.resource.id == file.resource.id }) else {
-                self.stop()
-                return nil
-            }
+        guard self.plugin != "whisper_transcribe" || file.ayuTranscribableAudio,
+              let live = chat.ayuHistory().first(where: { $0.id == message.id }),
+              chat.ayuMediaReadable(live), live.media.contains(where: { ($0 as? TelegramMediaFile)?.resource.id == file.resource.id }) else {
+            self.stop()
+            return nil
         }
         return chat
     }
@@ -561,7 +631,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
 
 private extension TelegramMediaFile {
     var ayuTranscribableAudio: Bool {
-        self.isVoice || (AyuChatOption.flag("whisper_transcribe.audioFiles", true) && (self.isMusic || self.mimeType.lowercased().hasPrefix("audio/")))
+        self.isVoice || self.isInstantVideo || (AyuChatOption.flag("whisper_transcribe.audioFiles", true) && (self.isMusic || self.mimeType.lowercased().hasPrefix("audio/")))
     }
 }
 

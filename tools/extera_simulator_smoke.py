@@ -66,7 +66,8 @@ def select_device(runtimes, devices, minimum):
 
 def verify_plugin_reports(first, second):
     # Independent inventory of the 506 checked-in files. Four IDs occur twice.
-    expected = 'cc87073b8de52a2868d4fd3b048dc5a164d826c0223d3eded60a320a57016d6c'
+    # The native descriptor stores PremiumDialogCards as premium_dialog_cards.
+    expected = '02a2df411e7f8ce69d72f2de1d89a141105de015a31023da2c7605147ae47bd3'
     ids = first.get('ids', [])
     batch = first.get('batch', {})
     if (first.get('phase') != 'done' or second.get('phase') != 'done'
@@ -75,7 +76,8 @@ def verify_plugin_reports(first, second):
             or len(ids) != 502 or hashlib.sha256('\n'.join(sorted(ids)).encode()).hexdigest() != expected
             or first.get('active') != 0 or second.get('active') != 0
             or any(k not in first or first[k] != second.get(k) for k in ('ids', 'native', 'blocked'))
-            or not all(first.get(k) is True for k in ('modify', 'cancel', 'unload'))):
+            or first.get('registeredAfterDisable') is not False or first.get('legacyAfterDisable') is not False
+            or not all(first.get(k) is True for k in ('registered', 'modify', 'cancel', 'unload'))):
         raise RuntimeError('Plugin verification failed, see import.json, restore.json and batch journal')
 
 

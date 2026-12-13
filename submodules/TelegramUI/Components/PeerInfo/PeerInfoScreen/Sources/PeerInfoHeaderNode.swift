@@ -1319,6 +1319,8 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         
         var displayStandardTitle = false
         self.ayuCopyUsername = nil
+        let hideProfilePhone = AyuProfileTools.enabled("custom_profile") && AyuProfileTools.flag("custom_profile", "hide_phone", false)
+        let hideProfileUsername = AyuProfileTools.enabled("custom_profile") && AyuProfileTools.flag("custom_profile", "hide_username", false)
         
         if let peer = peer {
             var title: String
@@ -1338,7 +1340,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 title = AyuProfileTools.alias(self.context.account.peerId, peer.id) ?? title
                 let key = "ayu.plugin.runtime.uname-in-name"
                 let defaults = UserDefaults.standard
-                if case .user = peer, let username = peer.addressName, !username.isEmpty, defaults.bool(forKey: key) {
+                if !hideProfileUsername, case .user = peer, let username = peer.addressName, !username.isEmpty, defaults.bool(forKey: key) {
                     let template = (defaults.string(forKey: key + ".uname-in-name.template") ?? "{o} | @{u}").trimmingCharacters(in: .whitespacesAndNewlines)
                     let formatted = template.replacingOccurrences(of: "{u}", with: username).replacingOccurrences(of: "{o}", with: title)
                     if !formatted.isEmpty { title = formatted }
@@ -1354,9 +1356,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             }
             // MARK: AyuGram
             if title.isEmpty {
-                if case let .user(user) = peer, let phone = user.phone, !SGSimpleSettings.shared.hidePhoneInSettings {
+                if !hideProfilePhone, case let .user(user) = peer, let phone = user.phone, !SGSimpleSettings.shared.hidePhoneInSettings {
                     title = formatPhoneNumber(context: self.context, number: AyuProfileNumber.display(phone, account: self.context.account.peerId, peer: user.id))
-                } else if let addressName = peer.addressName {
+                } else if !hideProfileUsername, let addressName = peer.addressName {
                     title = "@\(addressName)"
                 } else {
                     title = "_"
@@ -1382,13 +1384,13 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             if self.isSettings, case let .user(user) = peer {
                 // MARK: AyuGram
                 var formattedPhone = formatPhoneNumber(context: self.context, number: AyuProfileNumber.display(user.phone ?? "", account: self.context.account.peerId, peer: user.id))
-                if !formattedPhone.isEmpty && SGSimpleSettings.shared.hidePhoneInSettings {
+                if hideProfilePhone || SGSimpleSettings.shared.hidePhoneInSettings {
                     formattedPhone = ""
                 }
 
                 var subtitle = formattedPhone
 
-                if let mainUsername = user.addressName, !mainUsername.isEmpty {
+                if !hideProfileUsername, let mainUsername = user.addressName, !mainUsername.isEmpty {
                     if !subtitle.isEmpty {
                         subtitle = "\(subtitle) • @\(mainUsername)"
                     } else {

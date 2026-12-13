@@ -186,6 +186,15 @@ func mediaPickerIsChatAttachmentDefaultAssets(isAssets: Bool, isDefaultMode: Boo
     return isAssets && isDefaultMode && !forCollage
 }
 
+func mediaPickerAttachmentColumns(isLandscape: Bool, defaults: UserDefaults = .standard) -> Int? {
+    let prefix = "ayu.plugin.runtime.attach_gallery_grid"
+    guard defaults.bool(forKey: prefix) else { return nil }
+    let separate = isLandscape && defaults.bool(forKey: prefix + ".separate_landscape")
+    let requested = defaults.object(forKey: prefix + (separate ? ".columns_landscape" : ".columns")) as? Int ?? 5
+    // Compact levels require a zoom before selection.
+    return requested <= 1 ? 1 : (requested <= 3 ? 3 : 5)
+}
+
 enum MediaPickerGridModeKind: Equatable {
     case chatAttachment
     case story

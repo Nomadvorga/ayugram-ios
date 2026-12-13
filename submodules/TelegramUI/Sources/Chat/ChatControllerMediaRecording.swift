@@ -198,7 +198,7 @@ extension ChatControllerImpl {
                     isScheduledMessages = true
                 }
                 
-                var isBot = false
+                let isBot = (self.presentationInterfaceState.renderedPeer?.peer as? TelegramUser)?.botInfo != nil
                 
                 var allowLiveUpload = false
                 var viewOnceAvailable = false
@@ -209,14 +209,12 @@ extension ChatControllerImpl {
                     allowLiveUpload = true
                 }
                 
-                if let user = self.presentationInterfaceState.renderedPeer?.peer as? TelegramUser, user.botInfo != nil {
-                    isBot = true
-                }
+                let longRounds = !isScheduledMessages && AyuChatOption.enabled("unlimited_rounds") && self.ayuMediaAllowed(video: true)
                 
                 let controller = VideoMessageCameraScreen(
                     context: self.context,
                     updatedPresentationData: self.updatedPresentationData,
-                    allowLiveUpload: allowLiveUpload,
+                    allowLiveUpload: allowLiveUpload && !longRounds,
                     viewOnceAvailable: viewOnceAvailable,
                     inputPanelFrame: (currentInputPanelFrame, self.chatDisplayNode.inputNode != nil),
                     chatNode: self.chatDisplayNode.historyNode,
@@ -275,6 +273,13 @@ extension ChatControllerImpl {
                         self.sendMessages(transformedMessages)
                     }
                 )
+                controller.allowsLongRounds = longRounds
+                controller.canSendRegularVideo = { [weak self] in
+                    guard let self, self.ayuMediaAllowed(video: true), let peer = self.presentationInterfaceState.renderedPeer?.peer else { return false }
+                    if let channel = peer as? TelegramChannel { return channel.hasBannedPermission(.banSendVideos) == nil }
+                    if let group = peer as? TelegramGroup { return !group.hasBannedPermission(.banSendVideos) }
+                    return peer is TelegramUser
+                }
                 controller.onResume = { [weak self] in
                     guard let self else {
                         return
@@ -311,11 +316,16 @@ extension ChatControllerImpl {
             updatedAction = .preview
             ayuConfirmViewOnceValue = viewOnce
         }
-        let ayuConfirmViewOnce = ayuConfirmViewOnceValue
+        var requestedPreviewConfirmation = false
+        if case .send = updatedAction, let recorder = self.videoRecorderValue,
+           recorder.requiresSplit || (AyuChatOption.enabled("rounds_manager") && AyuChatOption.flag("rounds_manager.Editor", true)) {
+            updatedAction = .preview
+        }
         let ayuAskToSendPreview: () -> Void = { [weak self] in
-            guard let self, let viewOnce = ayuConfirmViewOnce else {
+            guard let self, let viewOnce = ayuConfirmViewOnceValue, !requestedPreviewConfirmation else {
                 return
             }
+            requestedPreviewConfirmation = true
             let _ = self.ayuConfirmSending(ayuConfirmationKind, send: { [weak self] in
                 self?.interfaceInteraction?.sendRecordedMedia(false, viewOnce)
             })
@@ -747,7 +757,8 @@ extension ChatControllerImpl {
         repeatPeriod: Int32? = nil,
         viewOnce: Bool = false,
         messageEffect: ChatSendMessageEffect? = nil,
-        postpone: Bool = false
+        postpone: Bool = false,
+        skipSoundpad: Bool = false
     ) {
         self.chatDisplayNode.updateRecordedMediaDeleted(false)
         
@@ -755,6 +766,29 @@ extension ChatControllerImpl {
             return
         }
         
+        let isVideo: Bool
+        switch recordedMediaPreview {
+        case .audio: isVideo = false
+        case .video: isVideo = true
+        }
+        let soundpad = isVideo ? "ayu_soundpad" : "voice_soundpad"
+        if !skipSoundpad, AyuChatOption.enabled(soundpad), !viewOnce, silentPosting != true, scheduleTime == nil,
+           repeatPeriod == nil, messageEffect == nil, !postpone, self.presentationInterfaceState.subject != .scheduledMessages,
+           !self.presentationInterfaceState.interfaceState.silentPosting, self.presentationInterfaceState.interfaceState.sendMessageEffect == nil,
+           !isVideo || (self.videoRecorderValue?.canMixDraft == true && self.videoRecorderValue?.requiresSplit == false),
+           self.ayuMediaAllowed(video: isVideo) {
+            let scope = self.ayuScope
+            self.ayuChoices("Запись", rows: [("Отправить без наложения", { [weak self] in
+                guard let self, self.ayuScope == scope, self.presentationInterfaceState.interfaceState.mediaDraftState == recordedMediaPreview,
+                      self.ayuMediaAllowed(video: isVideo), !self.pluginBlocksRecording(isVideo: isVideo) else { return }
+                self.sendMediaRecording(silentPosting: silentPosting, skipSoundpad: true)
+            }), ("Наложить звук из файлов", { [weak self] in
+                guard let self, self.ayuScope == scope, self.presentationInterfaceState.interfaceState.mediaDraftState == recordedMediaPreview,
+                      AyuChatOption.enabled(soundpad), self.ayuMediaAllowed(video: isVideo) else { return }
+                self.ayuChatTools.extras.media.begin(self, soundpad).mixDraft(recordedMediaPreview)
+            })])
+            return
+        }
         switch recordedMediaPreview {
         case let .audio(audio):
             self.audioRecorder.set(.single(nil))
@@ -826,6 +860,17 @@ extension ChatControllerImpl {
             donateSendMessageIntent(account: self.context.account, sharedContext: self.context.sharedContext, intentContext: .chat, peerIds: [peerId])
         case .video:
             guard let videoRecorderValue = self.videoRecorderValue else {
+                return
+            }
+            if videoRecorderValue.requiresSplit {
+                guard !viewOnce, silentPosting != true, scheduleTime == nil, repeatPeriod == nil, messageEffect == nil, !postpone,
+                      !self.presentationInterfaceState.interfaceState.silentPosting, self.presentationInterfaceState.interfaceState.sendMessageEffect == nil,
+                      AyuChatOption.enabled("unlimited_rounds"), self.ayuMediaAllowed(video: true),
+                      let draft = videoRecorderValue.recordingDraft() else {
+                    self.ayuChoices("Для длинной записи нужна обычная отправка по частям")
+                    return
+                }
+                self.ayuChatTools.extras.media.begin(self, "unlimited_rounds").splitDraft(draft)
                 return
             }
             videoRecorderValue.sendVideoRecording(silentPosting: silentPosting, scheduleTime: scheduleTime, repeatPeriod: repeatPeriod, messageEffect: messageEffect)

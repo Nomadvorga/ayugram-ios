@@ -700,7 +700,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
             _availableFilters.removeAll { $0 == .all }
         }
         let endless = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.endlessFoldersScroll")
-        let allCount: Int32 = endless && !_availableFilters.contains(.all) ? 0 : 1
+        let allCount: Int32 = _availableFilters.contains(.all) ? 1 : 0
         let filtersLimit = self.filtersLimit.map { $0 + allCount } ?? Int32(_availableFilters.count)
         let maxFilterIndex = min(Int(filtersLimit), _availableFilters.count) - 1
         let wraps = endless && maxFilterIndex > 0
@@ -852,7 +852,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     }
                 } else {
                     if abs(translation.x) > layout.size.width / 2.0 {
-                        directionIsToRight = wraps ? translation.x < 0 : translation.x > layout.size.width / 2.0
+                        directionIsToRight = translation.x < 0
                     }
                 }
                 
@@ -873,7 +873,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     return
                 }
                 var applyNodeAsCurrent: ChatListFilterTabEntryId?
-                if wraps && recognizer.state == .cancelled {
+                if recognizer.state == .cancelled || maxFilterIndex < 0 {
                     directionIsToRight = nil
                 }
                 if wraps, recognizer.state == .ended, let forward = directionIsToRight,
@@ -1071,6 +1071,17 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     }
 
     public func switchToFilter(id: ChatListFilterTabEntryId, animated: Bool = true, completion: (() -> Void)? = nil) {
+        if case let .filter(folderId) = id {
+            if AyuDialogTools.folderHidden(self.context.account.peerId, folderId, configured: AyuDialogTools.hiddenFolderIds()) {
+                completion?()
+                return
+            }
+            if let limit = self.filtersLimit, let index = self.availableFilters.firstIndex(where: { $0.id == id }), index > Int(limit) {
+                self.displayFilterLimit?()
+                completion?()
+                return
+            }
+        }
         self.onFilterSwitch?()
         if id != self.selectedId, let index = self.availableFilters.firstIndex(where: { $0.id == id }) {
             if let itemNode = self.itemNodes[id] {

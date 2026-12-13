@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from unittest import mock
 
 from pymembers_fixtures import CONTEXT, HostCase, entry  # puts the SDK on the path
 import ayu_bridge as bridge
@@ -54,6 +55,34 @@ class UrlOpenRouteTests(HostCase):
             plugin.hook_all_methods(browser, "openUrl", before=plugin.note("high"), priority=90)
         self.assertEqual([route["priority"] for route in self.routes], [50, 90])
         self.assertEqual(len({route["callback"]["$callback"] for route in self.routes}), 1)
+
+    def test_host_refusal_preserves_the_previous_chain_and_allows_retry(self):
+        scope = self.load(imports=IMPORTS, body=BODY)
+        plugin = scope.instance
+        url = "https://example.org/"
+        with bridge.runtime.context(scope):
+            browser = scope.module.find_class(BROWSER)
+            callbacks = set(scope.callbacks)
+            failure = bridge.BridgeError("RESOURCE_LIMIT", "busy")
+            with mock.patch.object(bridge.runtime, "call", side_effect=failure), self.assertRaises(bridge.BridgeError):
+                plugin.hook_all_methods(browser, "openUrl", before=plugin.note("failed"))
+            self.assertEqual(set(scope.callbacks), callbacks)
+            low, = plugin.hook_all_methods(browser, "openUrl", before=plugin.note("low"), priority=10)
+            high, = plugin.hook_all_methods(browser, "openUrl", before=plugin.note("high"), priority=80)
+            with mock.patch.object(bridge.runtime, "call", side_effect=failure), self.assertRaises(bridge.BridgeError):
+                high.unhook()
+        self.ask(scope, url)
+        self.assertEqual(plugin.seen, [("high", url), ("low", url)])
+        with bridge.runtime.context(scope):
+            high.unhook()
+            high.unhook()
+        self.ask(scope, url)
+        self.assertEqual(plugin.seen[2:], [("low", url)])
+        self.assertEqual([item["priority"] for item in self.routes], [10, 80, 10])
+        with bridge.runtime.context(scope):
+            low.unhook()
+        self.assertEqual(self.ask(scope, url), {"url": url})
+        self.assertEqual(len(plugin.seen), 3)
 
     def test_the_dispatcher_answers_with_the_url_a_rewrite_or_a_cancellation(self):
         scope = self.load(imports=IMPORTS, body=BODY)

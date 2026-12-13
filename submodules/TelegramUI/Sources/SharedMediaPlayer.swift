@@ -112,7 +112,9 @@ private enum SharedMediaPlaybackItem: Equatable {
 }
 
 final class SharedMediaPlayer {
-    private var ayuCounted = false
+    private var ayuSession = AyuListenCounts.Session()
+    private var ayuStatsEnabled = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboys_music_stats")
+    private var ayuWaveEnabled = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.my_wave")
     private var ayuFadingPlayer: MediaPlayer?
     private weak var context: AccountContext?
     private weak var mediaManager: MediaManager?
@@ -204,8 +206,22 @@ final class SharedMediaPlayer {
         self.type = type
         if type == .music {
             self.waveObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
-                guard let self, event.object as? String == "my_wave" else { return }
+                guard let self, let id = event.object as? String else { return }
+                if id == "aj_music_plus", !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.aj_music_plus") {
+                    (self.playlist as? PeerMessagesMediaPlaylist)?.ayuClearQueue()
+                    return
+                }
+                if id == "femboys_music_stats" {
+                    let enabled = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboys_music_stats")
+                    if enabled != self.ayuStatsEnabled {
+                        self.ayuSession.finish(account: String(describing: self.engine.account.id))
+                        self.ayuStatsEnabled = enabled
+                    }
+                    return
+                }
+                guard id == "my_wave" else { return }
                 let enabled = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.my_wave")
+                self.ayuWaveEnabled = enabled
                 self.playlist.setOrder(enabled ? .random : self.preferredOrder)
                 self.playlist.setLooping(enabled ? .all : self.preferredLooping)
             }
@@ -230,7 +246,7 @@ final class SharedMediaPlayer {
                     if strongSelf.type == .music, strongSelf.stateValue?.item != nil, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ok_playlists") {
                         strongSelf.scheduledStartTime = 0
                     }
-                    strongSelf.ayuCounted = false
+                    strongSelf.ayuSession.finish(account: String(describing: strongSelf.engine.account.id))
                     if let playbackItem = strongSelf.playbackItem {
                         switch playbackItem {
                             case let .audio(player):
@@ -381,10 +397,6 @@ final class SharedMediaPlayer {
                         |> deliverOnMainQueue).startStrict(next: { next in
                             if let strongSelf = self {
                                 strongSelf.playlist.onItemPlaybackStarted(item)
-                                if strongSelf.type == .music, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboys_music_stats"), !strongSelf.ayuCounted {
-                                    strongSelf.ayuCounted = true
-                                    AyuListenCounts.increment(account: strongSelf.engine.account.id, skipped: false)
-                                }
                             }
                         }))
                     } else {
@@ -405,7 +417,15 @@ final class SharedMediaPlayer {
         
         self.playbackStateValueDisposable = (self.playbackState
         |> deliverOnMainQueue).startStrict(next: { [weak self] value in
-            self?._playbackStateValue = value
+            guard let self else { return }
+            self._playbackStateValue = value
+            guard self.type == .music, self.ayuStatsEnabled || self.ayuWaveEnabled,
+                  case let .item(state) = value, state.item.playbackData?.type == .music,
+                  areSharedMediaPlaylistItemIdsEqual(state.item.id, self.stateValue?.item?.id) else { return }
+            let status = state.status
+            let rate: Double
+            if case .playing = status.status { rate = status.baseRate } else { rate = 0 }
+            self.ayuSession.update(account: String(describing: self.engine.account.id), position: status.timestamp, duration: status.duration, clock: CACurrentMediaTime(), rate: rate, seek: status.seekId, stats: self.ayuStatsEnabled)
         })
 
         self.inForegroundDisposable = (inForeground
@@ -464,6 +484,7 @@ final class SharedMediaPlayer {
     }
     
     deinit {
+        self.ayuSession.finish(account: String(describing: self.engine.account.id))
         if let waveObserver { NotificationCenter.default.removeObserver(waveObserver) }
         self.stateDisposable?.dispose()
         self.markItemAsPlayedDisposable.dispose()
@@ -505,13 +526,15 @@ final class SharedMediaPlayer {
     func control(_ action: SharedMediaPlayerControlAction) {
         switch action {
             case .next:
-                if self.type == .music, self.ayuCounted, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboys_music_stats"), case let .item(state) = self._playbackStateValue, let position = self.ayuPosition(for: state.item), position < min(30, state.status.duration * 0.3) {
-                    AyuListenCounts.increment(account: self.engine.account.id, skipped: true)
-                }
-                if self.type == .music, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.my_wave"),
-                   let playlist = self.playlist as? PeerMessagesMediaPlaylist, case let .item(state) = self._playbackStateValue,
-                   state.order == .random, let position = self.ayuPosition(for: state.item), position < min(30, state.status.duration * 0.3) {
-                    playlist.ayuSkipTrack()
+                if self.type == .music, case let .item(state) = self._playbackStateValue,
+                   let position = self.ayuPosition(for: state.item), position < state.status.duration * 0.3 {
+                    if self.ayuStatsEnabled && position < 30 {
+                        self.ayuSession.skip(account: String(describing: self.engine.account.id))
+                    }
+                    if self.ayuWaveEnabled, self.ayuSession.listened >= 1, state.order == .random,
+                       let playlist = self.playlist as? PeerMessagesMediaPlaylist {
+                        playlist.ayuSkipTrack()
+                    }
                 }
                 self.scheduledPlaybackAction = .play
                 self.playlist.control(.next)
@@ -564,6 +587,7 @@ final class SharedMediaPlayer {
     }
     
     func stop() {
+        self.ayuSession.finish(account: String(describing: self.engine.account.id))
         self.ayuFadingPlayer?.pause()
         self.ayuFadingPlayer = nil
         if let playbackItem = self.playbackItem {

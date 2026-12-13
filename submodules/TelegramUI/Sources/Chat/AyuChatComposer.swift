@@ -1,4 +1,5 @@
 import Foundation
+import LocalizedPeerData
 import UIKit
 import AccountContext
 import TelegramCore
@@ -14,6 +15,26 @@ import TelegramPresentationData
 
 private struct AyuDraftShelf: Codable {
     var drafts: [ChatTextInputState]
+}
+
+extension ChatInputContent {
+    var ayuIsPlainDraft: Bool {
+        self.blocks.allSatisfy { block in
+            guard case let .paragraph(paragraph) = block, paragraph.style == .body, paragraph.list == nil else { return false }
+            return paragraph.runs.allSatisfy { $0.attributes == ChatInputInlineAttributes() }
+        }
+    }
+}
+
+private func ayuShortcutToken(_ text: String, caret: Int) -> (String, NSRange)? {
+    guard caret > 0, caret <= text.utf16.count,
+          let prefix = Range(NSRange(location: 0, length: caret), in: text),
+          prefix.upperBound == text.endIndex || text[prefix.upperBound].isWhitespace else { return nil }
+    let before = text[prefix]
+    let start = before.lastIndex(where: { $0.isWhitespace }).map { text.index(after: $0) } ?? text.startIndex
+    let word = start ..< prefix.upperBound
+    guard !word.isEmpty else { return nil }
+    return (String(text[word]), NSRange(word, in: text))
 }
 
 private let ayuFormats = ["Без формата", "Спойлер", "Жирный", "Курсив", "Жирный курсив", "Моно", "Зачёркнутый", "Подчёркнутый", "Цитата"]
@@ -33,6 +54,15 @@ func ayuCyrillicText(_ text: String) -> String {
 private func ayuStyleCharacter(_ c: Character, russian: Int, english: Int) -> String {
     guard c.unicodeScalars.count == 1, let scalar = c.unicodeScalars.first else { return String(c) }
     let code = Int(scalar.value)
+    if (48...57).contains(code) {
+        if russian == 2 { return String(c) + "\u{0320}" }
+        let base: Int
+        if russian == 1 || english == 1 { base = 0x1d7f6 }
+        else if english == 4 { base = 0x1d7ec }
+        else if english == 5 { base = 0x1d7ce }
+        else { return String(c) }
+        if let value = UnicodeScalar(base + code - 48) { return String(value) }
+    }
     if russian != 0, (0x410...0x44f).contains(code) || code == 1025 || code == 1105 {
         if russian == 2 { return String(c) + "\u{0320}" }
         let lower = String(c).lowercased()
@@ -61,11 +91,18 @@ extension ChatControllerImpl {
             let original = input.string as NSString
             for token in (tokens?.matches(in: input.string, range: NSRange(location: 0, length: input.length)) ?? []).reversed() {
                 let word = original.substring(with: token.range)
-                if word.contains("@") || word.contains("://") || word.hasPrefix("#") || word.hasPrefix("/") || word.contains(".") && word.contains(where: { $0.isASCII && $0.isLetter }) { continue }
+                let core = word.trimmingCharacters(in: .punctuationCharacters)
+                if word.contains("@") || word.contains("://") || word.hasPrefix("#") || word.hasPrefix("/") || core.contains(".") && word.contains(where: { $0.isASCII && $0.isLetter }) { continue }
+                let wordRu = ru != 0 && word.unicodeScalars.contains(where: { (0x410...0x44f).contains($0.value) || $0.value == 1025 || $0.value == 1105 }) ? ru : 0
+                let hasLatin = word.contains(where: { $0.isASCII && $0.isLetter })
+                let wordEn = latin || hasLatin ? en : 0
+                let styleDigits = wordRu != 0 || hasLatin
                 input.enumerateAttributes(in: token.range, options: .reverse) { attrs, range, _ in
                     if attrs[ChatTextInputAttributes.customEmoji] != nil || attrs[ChatTextInputAttributes.textMention] != nil || attrs[ChatTextInputAttributes.textUrl] != nil || attrs[ChatTextInputAttributes.monospace] != nil { return }
+                    if let block = attrs[ChatTextInputAttributes.block] as? ChatTextInputTextQuoteAttribute, case .code = block.kind { return }
                     let value = original.substring(with: range).map { c in
-                        ayuStyleCharacter(latin ? (ayuLatinTable[c] ?? c) : c, russian: ru, english: en)
+                        if !styleDigits && c.isNumber { return String(c) }
+                        return ayuStyleCharacter(latin ? (ayuLatinTable[c] ?? c) : c, russian: wordRu, english: wordEn)
                     }.joined()
                     result.replaceCharacters(in: range, with: NSAttributedString(string: value, attributes: attrs))
                 }
@@ -110,9 +147,13 @@ extension ChatControllerImpl {
             ("draft_shelf", "Черновики", "doc.on.doc", { $0.ayuDraftMenu() }),
             ("quick_stickers", "Недавние стикеры", "face.smiling", { $0.ayuRecentStickerMenu() })
         ]
-        if !self.presentationInterfaceState.interfaceState.composeInputState.isEmpty {
+        let input = self.presentationInterfaceState.interfaceState
+        if self.presentationInterfaceState.subject == nil, !input.composeInputState.isEmpty, input.composeInputState.content.isEntityExpressible(options: []), input.forwardMessageIds == nil {
             actions.append(("send_file_text", "Отправить текст файлом", "doc.text", { chat in
-                let text = chat.presentationInterfaceState.interfaceState.composeInputState.content.plainText
+                let current = chat.presentationInterfaceState.interfaceState
+                guard chat.presentationInterfaceState.subject == nil, current.composeInputState == input.composeInputState, current.replyMessageSubject == input.replyMessageSubject,
+                      current.editMessage == nil, current.forwardMessageIds == nil, current.mediaDraftState == nil else { return }
+                let text = current.composeInputState.content.plainText
                 guard !text.isEmpty else { return }
                 chat.ayuSendFile(Data(text.utf8), name: "message.txt", mime: "text/plain", plugin: "send_file_text", confirm: true)
             }))
@@ -216,6 +257,8 @@ extension ChatControllerImpl {
     }
 
     private func ayuRecentStickerMenu() {
+        guard self.ayuCanPickSticker, AyuChatOption.enabled("quick_stickers") else { return }
+        let input = self.presentationInterfaceState.interfaceState
         let files = self.ayuChatTools.extras.recent
         guard !files.isEmpty else {
             self.ayuChoices("Недавние стикеры", message: "Сначала отправьте стикер из клавиатуры")
@@ -251,7 +294,9 @@ extension ChatControllerImpl {
                 item.showSticker(file, context: self.context, size: 68)
                 item.performTap = { [weak self, weak picker] in
                     picker?.dismiss(animated: true) { [weak self] in
-                        guard let self, self.ayuScope == scope, self.viewIfLoaded?.window != nil else { return }
+                        guard let self, self.ayuScope == scope, self.viewIfLoaded?.window != nil,
+                              self.presentationInterfaceState.interfaceState.composeInputState == input.composeInputState,
+                              self.presentationInterfaceState.interfaceState.replyMessageSubject == input.replyMessageSubject else { return }
                         self.ayuSendSticker(file, plugin: "quick_stickers")
                     }
                 }
@@ -270,9 +315,99 @@ extension ChatControllerImpl {
         self.viewIfLoaded?.window?.rootViewController?.present(navigation, animated: true)
     }
 
+    private var ayuCanPickSticker: Bool {
+        let state = self.presentationInterfaceState
+        guard state.subject == nil, !self.context.isFrozen, canSendMessagesToChat(state), !state.isNotAccessible, !state.isPremiumRequiredForMessaging,
+              state.interfaceState.editMessage == nil, state.interfaceState.forwardMessageIds == nil,
+              state.interfaceState.selectionState == nil, state.interfaceState.mediaDraftState == nil,
+              state.inputTextPanelState.mediaRecordingState == nil, state.search == nil,
+              let peer = state.renderedPeer?.peer else { return false }
+        if let channel = peer as? TelegramChannel, channel.hasBannedPermission(.banSendStickers, ignoreDefault: canBypassRestrictions(chatPresentationInterfaceState: state)) != nil { return false }
+        if let group = peer as? TelegramGroup, group.hasBannedPermission(.banSendStickers) { return false }
+        return true
+    }
+
+    func beginAyuQuickStickerSelection() -> ((UILongPressGestureRecognizer) -> Void)? {
+        guard AyuChatOption.enabled("quick_stickers"), self.ayuCanPickSticker,
+              let frame = self.chatDisplayNode.currentInputPanelFrame(), self.viewIfLoaded?.window != nil else { return nil }
+        let host: UIView = self.chatDisplayNode.view
+        let files = self.ayuChatTools.extras.recent
+        let columns = min(files.count, 5, Int((host.bounds.width - 24) / 56))
+        guard columns > 0 else { self.ayuRecentStickerMenu(); return nil }
+        let rows = (files.count + columns - 1) / columns
+        let width = CGFloat(columns) * 56
+        let height = CGFloat(rows) * 56
+        guard frame.minY - height > host.safeAreaInsets.top + 12 else { self.ayuRecentStickerMenu(); return nil }
+        let grid = UIView(frame: CGRect(x: host.bounds.midX - width / 2, y: frame.minY - height - 8, width: width, height: height))
+        grid.isUserInteractionEnabled = false
+        grid.backgroundColor = self.presentationInterfaceState.theme.chat.inputPanel.panelBackgroundColor
+        grid.layer.cornerRadius = 14
+        let cells = files.enumerated().map { index, file -> AyuComposerButton in
+            let cell = AyuComposerButton(frame: CGRect(x: CGFloat(index % columns) * 56, y: height - CGFloat(index / columns + 1) * 56, width: 56, height: 56))
+            cell.layer.cornerRadius = 14
+            cell.showSticker(file, context: self.context, size: 46)
+            grid.addSubview(cell)
+            return cell
+        }
+        host.addSubview(grid)
+        let scope = self.ayuScope
+        let input = self.presentationInterfaceState.interfaceState
+        let feedback = UISelectionFeedbackGenerator()
+        var selected: Int?
+        return { [weak self] gesture in
+            guard let self, self.ayuScope == scope, grid.window != nil, grid.superview === self.chatDisplayNode.view,
+                  self.chatDisplayNode.currentInputPanelFrame() == frame, self.ayuCanPickSticker, AyuChatOption.enabled("quick_stickers"),
+                  self.presentationInterfaceState.interfaceState.composeInputState == input.composeInputState,
+                  self.presentationInterfaceState.interfaceState.replyMessageSubject == input.replyMessageSubject else {
+                grid.removeFromSuperview()
+                return
+            }
+            let point = gesture.location(in: grid)
+            let index = cells.firstIndex { $0.frame.contains(point) }
+            if gesture.state == .changed {
+                if selected != index {
+                    if let selected { cells[selected].backgroundColor = nil }
+                    if let index {
+                        cells[index].backgroundColor = self.presentationInterfaceState.theme.chat.inputPanel.panelControlAccentColor.withAlphaComponent(0.25)
+                        feedback.selectionChanged()
+                    }
+                    selected = index
+                }
+            } else if gesture.state != .began {
+                grid.removeFromSuperview()
+                if gesture.state == .ended, let index, selected == index {
+                    self.ayuSendSticker(files[index], plugin: "quick_stickers")
+                }
+            }
+        }
+    }
+
     private func ayuSendSticker(_ file: TelegramMediaFile, plugin: String) {
-        guard AyuChatOption.enabled(plugin), canSendMessagesToChat(self.presentationInterfaceState), self.presentationInterfaceState.interfaceState.editMessage == nil, !self.context.isFrozen else { return }
+        guard AyuChatOption.enabled(plugin), self.ayuCanPickSticker else { return }
         let _ = self.controllerInteraction?.sendSticker(.standalone(media: file), false, false, nil, plugin == "sticker_hints_ecubz", nil, nil, nil, [])
+    }
+
+    private func ayuShortcutSuggestion(_ draft: ChatTextInputState) -> (String, NSRange)? {
+        guard draft.selectionRange.isEmpty, draft.content.ayuIsPlainDraft,
+              let (word, range) = ayuShortcutToken(draft.content.plainText, caret: draft.selectionRange.lowerBound) else { return nil }
+        let rules = AyuChatOption.text("EasyShortcuts.rules").components(separatedBy: CharacterSet(charactersIn: "\n;"))
+        for line in rules.reversed() {
+            let pair = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard pair.count == 2, pair[0] == word, !pair[1].isEmpty else { continue }
+            let now = Date()
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "HH:mm"
+            let time = formatter.string(from: now)
+            formatter.dateFormat = "dd.MM.yyyy"
+            let peer = self.presentationInterfaceState.renderedPeer?.chatMainPeer.flatMap(EnginePeer.init)
+            let title = peer?.compactDisplayTitle ?? ""
+            let id = peer.map { String($0.id.id._internalGetInt64Value()) } ?? ""
+            let values = ["{time}": time, "{date}": formatter.string(from: now), "{ct}": title, "{chat}": title, "{cid}": id, "{peer}": id, "{chatid}": id]
+            let result = values.reduce(pair[1]) { $0.replacingOccurrences(of: $1.key, with: $1.value) }
+            return result.isEmpty || result == word ? nil : (result, range)
+        }
+        return nil
     }
 
     func updateAyuInputAccessories(frame: CGRect?) {
@@ -281,17 +416,19 @@ extension ChatControllerImpl {
         if AyuChatOption.enabled("melodic_piano_typing") {
             extras.native.typing(state.interfaceState.composeInputState.content.length)
         }
-        let plugins = ["floating_attach_button", "fast_answers", "sticker_bar", "sticker_hints_ecubz"]
-        guard let frame, frame.minY > 44, plugins.contains(where: AyuChatOption.enabled), self.isNodeLoaded,
+        let plugins = ["floating_attach_button", "fast_answers", "sticker_bar", "sticker_hints_ecubz", "draft_shelf", "formatsend", "send_file_text", "smart_sender", "EasyShortcuts"]
+        guard let frame, frame.minY > 44, state.subject == nil, plugins.contains(where: AyuChatOption.enabled), self.isNodeLoaded,
               self.chatDisplayNode.canShowAyuInputAccessories,
               state.interfaceState.editMessage == nil, state.interfaceState.selectionState == nil, state.search == nil,
-              canSendMessagesToChat(state), state.inputTextPanelState.mediaRecordingState == nil else {
+              canSendMessagesToChat(state), state.inputTextPanelState.mediaRecordingState == nil, state.interfaceState.mediaDraftState == nil else {
             extras.bar?.isHidden = true
             return
         }
         let draft = state.interfaceState.composeInputState
         let text = draft.content.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let signature = self.ayuScope + "|" + draft.content.plainText
+        let scope = self.ayuScope
+        let plain = draft.content.ayuIsPlainDraft
+        let signature = "\(scope)|\(plain)|\(draft.selectionRange)|\(state.interfaceState.forwardMessageIds != nil)|\(draft.content.isEntityExpressible(options: []))|\(draft.content.plainText)"
         let bar = extras.bar ?? UIScrollView()
         if extras.bar == nil {
             extras.bar = bar
@@ -318,32 +455,74 @@ extension ChatControllerImpl {
                 x = item.frame.maxX + 5
                 bar.addSubview(item)
             }
-            if !draft.isEmpty, AyuChatOption.enabled("floating_attach_button") {
-                button("＋ Вложение") { [weak self] in
-                    guard AyuChatOption.enabled("floating_attach_button") else { return }
-                    self?.presentAttachmentMenu(subject: .default)
+            if AyuChatOption.enabled("EasyShortcuts"), let (expansion, range) = self.ayuShortcutSuggestion(draft) {
+                button(expansion) { [weak self] in
+                    guard let self, self.ayuScope == scope, AyuChatOption.enabled("EasyShortcuts"),
+                          self.presentationInterfaceState.interfaceState.editMessage == nil,
+                          self.presentationInterfaceState.interfaceState.composeInputState == draft else { return }
+                    self.updateTextInputState(draft.replacingFlatRange(range, with: expansion))
                 }
             }
-            if AyuChatOption.enabled("fast_answers"), text.count >= AyuChatOption.int("fast_answers.min_len", 2, 1...20), text.count <= 256, draft.content.allMedia.isEmpty {
+            if !draft.isEmpty, AyuChatOption.enabled("floating_attach_button") {
+                button("＋ Вложение") { [weak self] in
+                    guard let self, self.ayuScope == scope, self.chatDisplayNode.canShowAyuInputAccessories,
+                          AyuChatOption.enabled("floating_attach_button"), self.presentationInterfaceState.interfaceState.editMessage == nil else { return }
+                    self.presentAttachmentMenu(subject: .default)
+                }
+            }
+            if plain, AyuChatOption.enabled("fast_answers"), text.count >= AyuChatOption.int("fast_answers.min_len", 2, 1...20), text.count <= 256 {
                 let contains = AyuChatOption.enabled("fast_answers.text_search")
                 let answers = AyuChatOption.lines("fast_answers.entries", "Привет!|Спасибо!|Хорошо|Напишу позже")
                 for answer in answers.filter({ contains ? $0.localizedCaseInsensitiveContains(text) : $0.lowercased().hasPrefix(text.lowercased()) }).prefix(6) where answer != text {
                     button(answer) { [weak self] in
-                        guard let self, AyuChatOption.enabled("fast_answers") else { return }
+                        guard let self, self.ayuScope == scope, AyuChatOption.enabled("fast_answers"), self.presentationInterfaceState.interfaceState.editMessage == nil else { return }
                         let current = self.presentationInterfaceState.interfaceState.composeInputState
                         guard current.content == draft.content else { return }
                         self.updateTextInputState(current.replacingFlatRange(NSRange(location: 0, length: current.content.length), with: answer))
                     }
                 }
             }
-            if AyuChatOption.enabled("sticker_hints_ecubz"), !text.isEmpty {
+            if plain, AyuChatOption.enabled("sticker_hints_ecubz"), !text.isEmpty {
                 let sensitive = AyuChatOption.enabled("sticker_hints_ecubz.case_sensitive")
                 for (word, file) in extras.bindings where sensitive ? word == text : word.lowercased() == text.lowercased() {
-                    button("", sticker: file) { [weak self] in self?.ayuSendSticker(file, plugin: "sticker_hints_ecubz") }
+                    button("", sticker: file) { [weak self] in
+                        guard let self, self.ayuScope == scope, self.presentationInterfaceState.interfaceState.composeInputState == draft,
+                              self.ayuChatTools.extras.bindings[word]?.fileId == file.fileId else { return }
+                        self.ayuSendSticker(file, plugin: "sticker_hints_ecubz")
+                    }
                 }
             }
             if draft.isEmpty, AyuChatOption.enabled("sticker_bar"), AyuChatOption.flag("sticker_bar.panel_enabled", true) {
-                for file in extras.stickers { button("", sticker: file) { [weak self] in self?.ayuSendSticker(file, plugin: "sticker_bar") } }
+                for file in extras.stickers {
+                    button("", sticker: file) { [weak self] in
+                        guard let self, self.ayuScope == scope, self.presentationInterfaceState.interfaceState.composeInputState.isEmpty,
+                              AyuChatOption.flag("sticker_bar.panel_enabled", true) else { return }
+                        self.ayuSendSticker(file, plugin: "sticker_bar")
+                    }
+                }
+            }
+            if AyuChatOption.enabled("draft_shelf") || AyuChatOption.enabled("formatsend") || AyuChatOption.enabled("send_file_text") || AyuChatOption.enabled("smart_sender") {
+                var actions = self.ayuComposerActions()
+                if !draft.isEmpty, state.interfaceState.forwardMessageIds == nil, self.chatLocation.peerId?.namespace == Namespaces.Peer.CloudUser, AyuChatOption.enabled("smart_sender") {
+                    actions.append(contentsOf: self.ayuVisualActions().filter { $0.0 == "smart_sender" })
+                }
+                for (id, title, _, _) in actions where id != "quick_stickers" && AyuChatOption.enabled(id) {
+                    button(id == "smart_sender" ? "После прочтения" : title) { [weak self] in
+                        guard let self, self.ayuScope == scope, AyuChatOption.enabled(id), self.chatDisplayNode.canShowAyuInputAccessories,
+                              self.presentationInterfaceState.interfaceState.composeInputState == draft,
+                              self.presentationInterfaceState.interfaceState.editMessage == nil else { return }
+                        let choices = id == "smart_sender" ? self.ayuVisualActions() : self.ayuComposerActions()
+                        guard let choice = choices.first(where: { $0.0 == id }) else { return }
+                        if id == "smart_sender", self.ayuChatTools.extras.native.waiting != nil {
+                            self.ayuChoices("После прочтения", rows: [(choice.1, { [weak self] in
+                                guard let self, self.ayuScope == scope, self.ayuChatTools.extras.native.waiting != nil else { return }
+                                self.ayuChatTools.extras.native.waiting = nil
+                            })])
+                        } else {
+                            choice.3(self)
+                        }
+                    }
+                }
             }
             bar.contentSize = CGSize(width: x, height: 36)
             bar.contentOffset = .zero

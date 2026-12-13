@@ -9,6 +9,7 @@ import TelegramCore
 import TelegramPresentationData
 import TelegramUIPreferences
 import AccountContext
+import PeerMessagesMediaPlaylist
 import DirectionalPanGesture
 import ChatPresentationInterfaceState
 import ChatControllerInteraction
@@ -978,13 +979,13 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         let controlsBottomInsets = layout.bottomEdgeSideInsets()
         let controlsLeftInset: CGFloat = layout.safeInsets.left != layout.safeInsets.right ? controlsBottomInsets.left : 0.0
         let controlsRightInset: CGFloat = layout.safeInsets.left != layout.safeInsets.right ? controlsBottomInsets.right : 0.0
-        let controlsHeight = self.controlsNode.updateLayout(width: layout.size.width, leftInset: controlsLeftInset, rightInset: controlsRightInset, bottomInset: layout.intrinsicInsets.bottom, maxHeight: layout.size.height, savedMusic: self.isSaved, transition: transition)
+        let layoutTopInset = max(layout.statusBarHeight ?? 0.0, layout.safeInsets.top)
+        let controlsHeight = self.controlsNode.updateLayout(width: layout.size.width, leftInset: controlsLeftInset, rightInset: controlsRightInset, bottomInset: layout.intrinsicInsets.bottom, maxHeight: layout.size.height - layoutTopInset - self.effectiveHeaderHeight, savedMusic: self.isSaved, transition: transition)
 
         let controlsFrame = CGRect(origin: CGPoint(x: 0.0, y: layout.size.height - controlsHeight), size: CGSize(width: layout.size.width, height: controlsHeight))
         let controlsTransition = self.controlsNode.frame.width > 0.0 ? transition : .immediate
         controlsTransition.updateFrame(node: self.controlsNode, frame: controlsFrame)
 
-        let layoutTopInset: CGFloat = max(layout.statusBarHeight ?? 0.0, layout.safeInsets.top)
         // The playlist keeps 16pt clear of a side strip (iPhone Duo), so its rows and header stay out of the strip and of
         // the status corner above it when the sheet rises to the top; 16pt on each side otherwise.
         let listSideMargins = layout.listSideMargins(base: 16.0)
@@ -1527,6 +1528,17 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
             }
             
             var items: [ContextMenuItem] = []
+            self.controlsNode.appendAyuTrackActions(to: &items, message: message)
+            if let manager = context.sharedContext.mediaManager as? MediaManagerImpl,
+               let playlist = manager.ayuMusicQueue(for: context), let queued = playlist.ayuQueued(message) {
+                let russian = presentationData.strings.baseLanguageCode.hasPrefix("ru")
+                let label = queued ? (russian ? "Убрать из очереди" : "Remove from queue") : (russian ? "Играть следующим" : "Play next")
+                items.append(.action(ContextMenuActionItem(text: label, icon: { _ in nil }, action: { [weak manager, weak playlist] _, dismiss in
+                    dismiss(.default)
+                    guard let playlist, manager?.ayuMusicQueue(for: context) === playlist else { return }
+                    playlist.ayuSetQueued(message, queued: !queued)
+                })))
+            }
             if canSaveToProfile || canSaveToSavedMessages {
                 items.append(
                     .action(ContextMenuActionItem(text: presentationData.strings.MediaPlayer_ContextMenu_SaveTo, icon: { theme in return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/DownloadTone"), color: theme.contextMenu.primaryColor) }, action: { [weak self] c, _ in

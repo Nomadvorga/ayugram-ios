@@ -2406,7 +2406,7 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
             let bounds = CGRect(origin: CGPoint(), size: CGSize(width: layout.size.width, height: layout.size.height))
             let innerBounds = CGRect(origin: CGPoint(), size: CGSize(width: layout.size.width, height: layout.size.height))
             
-            let itemsPerRow: Int
+            var itemsPerRow: Int
             if case .compact = layout.metrics.widthClass {
                 self._ready.set(.single(true))
                 switch layout.orientation {
@@ -2417,6 +2417,9 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                 }
             } else {
                 itemsPerRow = 3
+            }
+            if self.gridHost.consumesEntries, controller.gridModeKind == .chatAttachment, let columns = mediaPickerAttachmentColumns(isLandscape: itemsPerRow == 5) {
+                itemsPerRow = columns
             }
             let width = layout.size.width - layout.safeInsets.left - layout.safeInsets.right
             let itemSpacing: CGFloat = 1.0

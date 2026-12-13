@@ -547,6 +547,20 @@ class ActivityLifecycleTests(IntentCase):
         self.assertEqual(new.instance.seen, [])
         self.assertEqual(len(self.reads), 3)
 
+    def test_dynamic_replacement_is_refused_before_it_can_observe_the_event(self):
+        scope = self.load(imports=IMPORTS, body=self.BODY)
+
+        class Replacement:
+            def replace_hooked_method(self, param):
+                scope.instance.seen.append("replacement")
+
+        with bridge.runtime.context(scope):
+            activity = scope.module.find_class(ACTIVITY)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                scope.instance.hook_all_methods(activity, "onPause", Replacement())
+        self.emit(scope, "PAUSE")
+        self.assertEqual(scope.instance.seen, ["PAUSE", ("onPause", None)])
+
     def test_missing_account_still_delivers_the_normal_event(self):
         scope = self.load(imports=IMPORTS, body=self.BODY)
         self.available = False

@@ -702,23 +702,33 @@ open class ChatMessageItemView: ListViewItemNode, ChatMessageItemNodeProtocol {
         return flags
     }
 
-    public func ayuHiddenForwardAction() -> InternalBubbleTapAction? {
+    private var ayuHiddenForwardName: String? {
         guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.HiddenForwardNameCopy"),
               let item = self.item, item.controllerInteraction.tapMessage == nil,
+              !item.presentationData.isPreview, !item.associatedData.isCopyProtectionEnabled,
+              item.message.id.namespace == Namespaces.Message.Cloud, item.message.id.peerId.namespace != Namespaces.Peer.SecretChat,
+              !item.message.isCopyProtected(), !item.message.containsSecretMedia,
+              !item.message.isRestricted(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }),
+              !item.message.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaExpiredContent }),
               let info = item.message.forwardInfo, info.author == nil, info.source == nil, info.sourceMessageId == nil,
               let name = info.authorSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
             return nil
         }
+        return name
+    }
+
+    public func ayuHiddenForwardAction() -> InternalBubbleTapAction? {
+        guard let name = self.ayuHiddenForwardName, let id = self.item?.message.id else { return nil }
         return .action(InternalBubbleTapAction.Action { [weak self] in
-            guard let self, let parent = item.controllerInteraction.navigationController()?.topViewController as? ViewController else { return }
+            guard let self, let item = self.item, item.message.id == id, self.ayuHiddenForwardName == name,
+                  let parent = item.controllerInteraction.navigationController()?.topViewController as? ViewController else { return }
             let strings = item.presentationData.strings
             let alert = UIAlertController(title: name, message: nil, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: strings.Common_Cancel, style: .cancel))
             alert.addAction(UIAlertAction(title: strings.Conversation_ContextMenuCopy, style: .default) { [weak self] _ in
+                guard let self, let current = self.item, current.message.id == id, self.ayuHiddenForwardName == name else { return }
                 UIPasteboard.general.string = name
-                if let self, self.item?.message.id == item.message.id {
-                    item.controllerInteraction.displayMessageTooltip(item.message.id, strings.Conversation_TextCopied, false, self, nil)
-                }
+                current.controllerInteraction.displayMessageTooltip(id, strings.Conversation_TextCopied, false, self, nil)
             })
             parent.present(alert, animated: true)
         })

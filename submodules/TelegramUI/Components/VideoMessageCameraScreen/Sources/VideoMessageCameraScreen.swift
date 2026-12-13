@@ -349,7 +349,7 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
         }
         
         func toggleViewOnce() {
-            guard let controller = self.getController() else {
+            guard let controller = self.getController(), controller.cameraState.duration < 60 else {
                 return
             }
             controller.updateCameraState({ $0.updatedIsViewOnceEnabled(!$0.isViewOnceEnabled) }, transition: .easeInOut(duration: 0.2))
@@ -497,7 +497,7 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
                             if isFirstRecording {
                                 controller.node.setupLiveUpload(filePath: recordingData.filePath)
                             }
-                            if duration > 59.5 {
+                            if duration > controller.recordingLimit - 0.5 {
                                 controller.onStop()
                             }
                         }
@@ -610,7 +610,7 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
             var showRecordMore = false
             if component.isPreviewing {
                 showViewOnce = true
-                if component.totalDuration < 59.0 {
+                if component.totalDuration < (component.getController()?.recordingLimit ?? 60) - 1 {
                     showRecordMore = true
                     viewOnceOffset = 67.0
                 } else {
@@ -633,6 +633,9 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
                 showViewOnce = true
             } else if showViewOnce {
                 state.didDisplayViewOnce = true
+            }
+            if component.cameraState.duration >= 60 || component.totalDuration >= 60 {
+                showViewOnce = false
             }
             
             if !component.isPreviewing {
@@ -1841,7 +1844,7 @@ public class VideoMessageCameraScreen: ViewController {
             }
             
             self.progressView.frame = previewBounds
-            self.progressView.value = CGFloat(self.cameraState.duration / 60.0)
+            self.progressView.value = CGFloat(self.cameraState.duration / (self.controller?.recordingLimit ?? 60))
             
             transition.setAlpha(view: self.additionalPreviewView, alpha: self.cameraState.position == .front ? 1.0 : 0.0)
             
@@ -1991,6 +1994,33 @@ public class VideoMessageCameraScreen: ViewController {
     public let recordingStatus: RecordingStatus
 
     public var onStop: () -> Void = {
+    }
+
+    public var canSendRegularVideo: (() -> Bool)?
+    public var allowsLongRounds = false
+    public var requiresSplit: Bool {
+        return self.allowsLongRounds && !self.cameraState.isViewOnceEnabled && (self.node.previewState?.composition.duration.seconds ?? self.cameraState.duration) > 59.5
+    }
+    fileprivate var recordingLimit: Double {
+        return self.allowsLongRounds && !self.cameraState.isViewOnceEnabled ? 600 : 60
+    }
+
+    // Only expose a stopped, non-ephemeral draft, with the user's trim already applied.
+    public var canMixDraft: Bool {
+        return !self.cameraState.isViewOnceEnabled && !self.didSend && self.node.previewState != nil
+    }
+
+    public func recordingDraft() -> AVComposition? {
+        guard self.canMixDraft, let preview = self.node.previewState else { return nil }
+        guard let trim = preview.trimRange else { return preview.composition }
+        let result = AVMutableComposition()
+        let range = CMTimeRange(start: CMTime(seconds: trim.lowerBound, preferredTimescale: 600), end: CMTime(seconds: trim.upperBound, preferredTimescale: 600))
+        do {
+            try result.insertTimeRange(range, of: preview.composition, at: .zero)
+            return result
+        } catch {
+            return nil
+        }
     }
     
     public var onResume: () -> Void = {
@@ -2164,13 +2194,6 @@ public class VideoMessageCameraScreen: ViewController {
         } else {
             if self.cameraState.duration > 0.5 {
                 if skipAction {
-                    return
-                }
-                if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.rounds_manager"),
-                   UserDefaults.standard.object(forKey: "ayu.plugin.runtime.rounds_manager.Editor") as? Bool ?? true,
-                   silentPosting != true, scheduleTime == nil, repeatPeriod == nil, messageEffect == nil {
-                    guard !self.waitingForNextResult else { return }
-                    _ = self.stopVideoRecording()
                     return
                 }
                 self.isSendingImmediately = true
@@ -2358,7 +2381,7 @@ public class VideoMessageCameraScreen: ViewController {
                     context.engine.resources.storeCachedRepresentation(resource: EngineMediaResource(resource), representation: CachedVideoFirstFrameRepresentation(), data: data)
                 }
 
-                let asVideo = !self.cameraState.isViewOnceEnabled && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.rounds_manager") && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.rounds_manager.rndVideo")
+                let asVideo = !self.cameraState.isViewOnceEnabled && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.rounds_manager") && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.rounds_manager.rndVideo") && self.canSendRegularVideo?() == true
                 let media = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: nil, resource: resource, previewRepresentations: previewRepresentations, videoThumbnails: [], immediateThumbnailData: nil, mimeType: "video/mp4", size: nil, attributes: [.FileName(fileName: "video.mp4"), .Video(duration: finalDuration, size: outputDimensions, flags: asVideo ? [] : [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: [])
                 
                 var attributes: [EngineMessage.Attribute] = []

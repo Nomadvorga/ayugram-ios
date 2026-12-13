@@ -1318,7 +1318,11 @@ func peerInfoScreenData(
                             default:
                                 break
                             }
-                            return PeerInfoStatusData(text: text, isActivity: isActivity, isHiddenStatus: isHiddenStatus, key: nil)
+                            var status = PeerInfoStatusData(text: text, isActivity: isActivity, isHiddenStatus: isHiddenStatus, key: nil)
+                            if !isActivity, case let .present(until) = presence.status, until > 0, until <= Int32(timestamp) {
+                                status.exactLastSeen = until
+                            }
+                            return status
                         } else {
                             return nil
                         }

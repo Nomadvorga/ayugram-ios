@@ -102,6 +102,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     private let runtimeUI = AyuRuntimeSurface()
     private let hiddenDialogs = MetaDisposable()
     private var inspectionGesture: UILongPressGestureRecognizer?
+    private var restoreInspectionColor: (() -> Void)?
     private var exteraNavigationObserver: NSObjectProtocol?
     private var exteraOriginalLayout: ContainerViewLayout?
     private var exteraLegacyTabs = (contacts: true, calls: true, news: false)
@@ -138,6 +139,15 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         self.presentationData = context.sharedContext.currentPresentationData.with { $0 }
         
         super.init(mode: .automaticMasterDetail, theme: NavigationControllerTheme(presentationTheme: self.presentationData.theme))
+        self.pluginDecorations.openPlugins = { [weak self] in
+            guard let self, self.viewIfLoaded?.window != nil else { return }
+            if let tab = self.pluginTab, let index = self.rootTabController?.controllers.firstIndex(where: { $0 === tab }) {
+                self.rootTabController?.selectedIndex = index
+            } else {
+                self.pushViewController(ayuPluginManagerController(context: self.context))
+            }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuMotionPreferenceChanged), name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
         self.pluginChangeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
             guard let self, let id = event.object as? String else { return }
             if id == "plugstonav" { self.applyExteraNavigation(force: true) }
@@ -215,6 +225,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     }
     
     deinit {
+        self.restoreInspectionColor?()
         self.hiddenDialogs.dispose()
         if let observer = self.pluginChangeObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = self.exteraNavigationObserver { NotificationCenter.default.removeObserver(observer) }
@@ -237,6 +248,8 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     }
 
     private func updateInspectionGesture() {
+        self.restoreInspectionColor?()
+        self.restoreInspectionColor = nil
         guard let view = self.viewIfLoaded else { return }
         let enabled = ["color_inspector", "hook_inspector"].contains { UserDefaults.standard.bool(forKey: "ayu.plugin.runtime." + $0) }
         if enabled, self.inspectionGesture == nil {
@@ -258,11 +271,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         let hierarchy = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.hook_inspector")
         guard colors || hierarchy else { return }
         func hex(_ color: UIColor?) -> String {
-            guard let color else { return "—" }
-            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-            guard color.resolvedColor(with: target.traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a) else { return "—" }
-            func byte(_ v: CGFloat) -> Int { Int((max(0, min(1, v)) * 255).rounded()) }
-            return String(format: "#%02X%02X%02X%02X", byte(r), byte(g), byte(b), byte(a))
+            return AyuColorInspector.hex(color, traits: target.traitCollection) ?? "—"
         }
         var info: [String] = []
         var current: UIView? = target
@@ -273,24 +282,44 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             info.append(line)
             current = item.superview
         }
-        if colors { info.insert("Tint " + hex(target.tintColor), at: 0) }
+        var sample: String?
+        if colors {
+            info.insert("Tint " + hex(target.tintColor), at: 0)
+            if let label = target as? UILabel { info.insert("Text " + hex(label.textColor), at: 0) }
+            if let pixel = AyuColorInspector.sample(self.view, at: gesture.location(in: self.view)) {
+                sample = hex(pixel)
+                info.insert("Pixel " + hex(pixel), at: 0)
+            }
+        }
         let report = info.joined(separator: "\n")
         let alert = UIAlertController(title: "Инспектор интерфейса", message: report, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Скопировать", style: .default) { _ in UIPasteboard.general.string = report })
         if colors {
-            alert.addTextField { field in field.placeholder = "Временный цвет фона #RRGGBB" }
-            alert.addAction(UIAlertAction(title: "Показать на 5 секунд", style: .default) { [weak target, weak alert] _ in
-                guard let target, let value = alert?.textFields?.first?.text?.trimmingCharacters(in: CharacterSet(charactersIn: " #")), value.count == 6, let rgb = UInt32(value, radix: 16) else { return }
+            if let sample {
+                alert.addAction(UIAlertAction(title: "Скопировать \(sample)", style: .default) { _ in UIPasteboard.general.string = sample })
+            }
+            alert.addTextField { field in field.placeholder = "Цвет фона #RGB, #RRGGBB, #AARRGGBB" }
+            alert.addAction(UIAlertAction(title: "Показать на 5 секунд", style: .default) { [weak self, weak target, weak alert] _ in
+                guard let self, let target, target.window != nil, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.color_inspector"), let value = alert?.textFields?.first?.text, let color = AyuColorInspector.parse(value) else { return }
+                self.restoreInspectionColor?()
                 let before = target.backgroundColor
-                let color = UIColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255, blue: CGFloat(rgb & 255) / 255, alpha: 1)
                 target.backgroundColor = color
-                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak target] in
+                var active = true
+                let restore = { [weak target] in
+                    guard active else { return }
+                    active = false
                     if target?.backgroundColor == color { target?.backgroundColor = before }
                 }
+                self.restoreInspectionColor = restore
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { restore() }
             })
         }
         alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
         self.present(alert, animated: true)
+    }
+
+    @objc private func ayuMotionPreferenceChanged() {
+        self.updateAtmosphericSnow()
     }
 
     private func updateAtmosphericSnow() {
@@ -319,6 +348,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             guard let self else { return }
             self.pushViewController(self.context.sharedContext.makeChatController(context: self.context, chatLocation: .peer(id: id), subject: nil, botStart: nil, mode: .standard(.default), params: nil))
         }
+        self.pluginDecorations.isRussian = self.presentationData.strings.baseLanguageCode.hasPrefix("ru")
         self.pluginDecorations.update(in: self.view, visible: self.atmosphericVisible && self.atmosphericApplicationActive && !self.atmosphericHasOverlay && self.presentedViewController == nil, chats: controller is ChatListController)
         // A navigation/ancestor-visibility event also rechecks the already registered, typed glass/profile hosts.
         AtmosphericHost.shared.refresh()

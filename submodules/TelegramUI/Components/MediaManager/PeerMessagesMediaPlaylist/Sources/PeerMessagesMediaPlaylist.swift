@@ -410,6 +410,44 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
     
     private var playbackStack = PlaybackStack()
 
+    private var ayuUpcoming: [EngineMessage.Id] = []
+
+    /// Return queue membership only for tracks in the active music list.
+    public func ayuQueued(_ message: EngineRawMessage) -> Bool? {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.aj_music_plus"), !self.loadingItem,
+              let current = self.currentItem?.current, current.id != message.id,
+              MessageMediaPlaylistItem(message: current, isSavedMusic: false).playbackData?.type == .music,
+              MessageMediaPlaylistItem(message: message, isSavedMusic: false).playbackData?.type == .music else { return nil }
+        switch self.messagesLocation {
+        case .messages where current.id.peerId == message.id.peerId, .custom, .savedMusic:
+            return self.ayuUpcoming.contains(message.id)
+        default:
+            return nil
+        }
+    }
+
+    /// Explicit requests precede shuffle and ordinary forward navigation.
+    public func ayuSetQueued(_ message: EngineRawMessage, queued: Bool) {
+        guard self.ayuQueued(message) != nil else { return }
+        self.ayuUpcoming.removeAll { $0 == message.id }
+        if queued { self.ayuUpcoming.insert(message.id, at: 0) }
+    }
+
+    /// Drop any pending requests when Music+ is disabled.
+    public func ayuClearQueue() {
+        self.ayuUpcoming.removeAll()
+    }
+
+    private func skipUnavailableRequest() {
+        // A custom list may emit synchronously. Install its disposable before advancing again.
+        self.loadingItem = true
+        Queue.mainQueue().async { [weak self] in
+            guard let self else { return }
+            self.loadingItem = false
+            self.control(.next)
+        }
+    }
+
     private var waveKey: String { "ayu.plugin.runtime.my_wave.skipped.\(self.context.account.id)" }
 
     private var waveSkipped: [EngineMessage.Id]? {
@@ -487,6 +525,11 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
                 }
                 if !self.loadingItem {
                     if let currentItem = self.currentItem {
+                        if case .next = action, !self.ayuUpcoming.isEmpty, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.aj_music_plus") {
+                            let id = self.ayuUpcoming.removeFirst()
+                            self.loadItem(anchor: .messageId(id), navigation: .later, reversed: self.order == .reversed, queued: true)
+                            return
+                        }
                         let navigation: PeerMessagesMediaPlaylistNavigation
                         switch self.order {
                             case .regular:
@@ -577,7 +620,7 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
         }
     }
     
-    private func loadItem(anchor: PeerMessagesMediaPlaylistLoadAnchor, navigation: PeerMessagesMediaPlaylistNavigation, reversed: Bool) {
+    private func loadItem(anchor: PeerMessagesMediaPlaylistLoadAnchor, navigation: PeerMessagesMediaPlaylistNavigation, reversed: Bool, queued: Bool = false) {
         self.loadingItem = true
         self.updateState()
         
@@ -617,18 +660,21 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
                                 assert(strongSelf.loadingItem)
                                 
                                 strongSelf.loadingItem = false
-                                if let (message, aroundMessages) = messageAndAroundMessages {
-                                    strongSelf.playbackStack.clear()
+                                if let (message, aroundMessages) = messageAndAroundMessages, !queued || strongSelf.ayuQueued(message) != nil {
+                                    if !queued { strongSelf.playbackStack.clear() }
                                     strongSelf.playbackStack.push(message.id)
                                     strongSelf.currentItem = (message, aroundMessages)
                                     strongSelf.playedToEnd = false
+                                } else if queued {
+                                    strongSelf.skipUnavailableRequest()
+                                    return
                                 } else {
                                     strongSelf.playedToEnd = true
                                 }
                                 strongSelf.updateState()
                             }
                         }))
-                    case let .custom(messages, _, at, _, _):
+                    case let .custom(messages, _, _, _, _):
                         self.navigationDisposable.set((messages
                         |> take(1)
                         |> deliverOnMainQueue).startStrict(next: { [weak self] messages in
@@ -638,8 +684,8 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
                             assert(self.loadingItem)
                             
                             self.loadingItem = false
-                            if let message = messages.0.first(where: { $0.id == at }) {
-                                self.playbackStack.clear()
+                            if let message = messages.0.first(where: { $0.id == messageId }), !queued || self.ayuQueued(message) != nil {
+                                if !queued { self.playbackStack.clear() }
                                 self.playbackStack.push(message.id)
                                 if let (message, aroundMessages, _) = navigatedMessageFromMessages(messages.0, anchorIndex: message.index, position: .exact) {
                                     self.currentItem = (message, aroundMessages)
@@ -647,6 +693,9 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
                                     self.currentItem = (message, [])
                                 }
                                 self.playedToEnd = false
+                            } else if queued {
+                                self.skipUnavailableRequest()
+                                return
                             } else {
                                 self.currentItem = nil
                                 self.playedToEnd = true

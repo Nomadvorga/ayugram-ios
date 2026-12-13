@@ -151,7 +151,15 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
         var expansionStatusBarTurned: Bool = true
         var isVertical: Bool = false
     }
-    private var interactivePop: InteractivePop?
+    private var interactivePop: InteractivePop? {
+        didSet {
+            if self.interactivePop == nil {
+                self.ayuSwipeTrail?.reset()
+                self.ayuSwipeTrail = nil
+            }
+        }
+    }
+    private var ayuSwipeTrail: AyuMotionTrail?
 
     public func beginVerticalExpansionPop(anchor: CGPoint) -> Bool {
         guard self.interactivePop == nil else {
@@ -426,6 +434,15 @@ public final class NavigationContainer: ASDisplayNode, ASGestureRecognizerDelega
         pop.tracker.addSample(time: time, translation: translation, velocity: velocity, isChange: true)
         self.interactivePop = pop
         coordinator.trackInteractivePop(pop.target)
+        let key = "ayu.plugin.runtime.motion_blur_fx"
+        let defaults = UserDefaults.standard
+        if abs(velocity) > 320, defaults.bool(forKey: key), !UIAccessibility.isReduceMotionEnabled, !UIAccessibility.isReduceTransparencyEnabled {
+            let intensity = CGFloat(defaults.object(forKey: key + ".blur_intensity") as? Int ?? 40) / 100
+            if self.ayuSwipeTrail == nil { self.ayuSwipeTrail = AyuMotionTrail() }
+            self.ayuSwipeTrail?.sample(in: coordinator.topNode.view, offset: CGPoint(x: max(-24, min(24, -velocity / 60)), y: 0), intensity: intensity * min(1, abs(velocity) / 1800))
+        } else {
+            self.ayuSwipeTrail?.reset()
+        }
     }
 
     func interactivePopEnded(translation: CGFloat, velocity: CGFloat, isCancelled: Bool, time: Double = CACurrentMediaTime(), translationY: CGFloat = 0.0, velocityY: CGFloat = 0.0) {

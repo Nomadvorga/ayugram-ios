@@ -210,7 +210,9 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     private let ayuCoverNode = TransformImageNode()
     private var ayuLoadingCover = false
     var ayuArtworkChanged: ((UIImage?) -> Void)?
-    var ayuClipChanged: ((URL?) -> Void)?
+    var ayuClipChanged: ((URL?) -> Void)? {
+        didSet { self.ayuClipChanged?(self.ayuHasMusic && !self.ayuVanilla ? self.ayuTools?.currentClip : nil) }
+    }
     private var ayuClock: (Double, Double, Double) = (0, 0, 0)
     var ayuClockChanged: ((Double, Double, Double) -> Void)? {
         didSet { self.ayuClockChanged?(self.ayuClock.0, self.ayuClock.1, self.ayuClock.2) }
@@ -251,7 +253,40 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     }
 
     @objc private func ayuTrackActions(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began, let parent = self.getParentController(), self.ayuHasMusic else { return }
+        guard gesture.state == .began else { return }
+        self.presentAyuTrackActions()
+    }
+
+    func appendAyuTrackActions(to items: inout [ContextMenuItem], message: EngineRawMessage) {
+        guard let id = self.currentItemId as? PeerMessagesMediaPlaylistItemId, id.messageId == message.id, let tools = self.ayuTools else { return }
+        let russian = self.presentationData.strings.baseLanguageCode.hasPrefix("ru")
+        func add(_ label: String, action: @escaping (OverlayAudioPlayerControlsNode) -> Void) {
+            items.append(.action(ContextMenuActionItem(text: label, icon: { _ in nil }, action: { [weak self, weak tools] controller, _ in
+                controller?.dismiss(completion: { [weak self, weak tools] in
+                    guard let self, let tools, self.ayuTools === tools else { return }
+                    action(self)
+                })
+            })))
+        }
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.fullscreen_music_player"), !self.ayuVanilla, self.ayuFullCover != nil {
+            add(russian ? "Открыть обложку" : "Show full cover") { node in
+                _ = node.ayuReopen?()
+            }
+        }
+        if OverlayAudioPlayerLyricsNode.pluginEnabled && !self.lyricsButton.isHidden {
+            add(russian ? "Текст песни" : "Lyrics") { node in
+                guard OverlayAudioPlayerLyricsNode.pluginEnabled else { return }
+                node.lyricsButtonPressed()
+            }
+        }
+        let plugins = ["femboyaudioscope", "femboys_music_stats", "player_clip"] + (tools.canExport ? ["lyrics_genius", "nowMediaRn", "nowfy", "music_editor"] : [])
+        if plugins.contains(where: { UserDefaults.standard.bool(forKey: "ayu.plugin.runtime." + $0) }) {
+            add(russian ? "Действия с треком" : "Track actions") { $0.presentAyuTrackActions() }
+        }
+    }
+
+    private func presentAyuTrackActions() {
+        guard let parent = self.getParentController(), self.ayuHasMusic else { return }
         var position = self.currentPosition
         if let (time, rate) = self.ayuTrackClock { position += (CACurrentMediaTime() - time) * rate }
         guard case let .music(title, artist, _, _, _) = self.displayData else { return }
@@ -789,7 +824,9 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         self.albumArtNode.view.addGestureRecognizer(actions)
         self.updateAyuPlayer()
         
-        self.albumArtNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.albumArtTap(_:))))
+        let coverTap = UITapGestureRecognizer(target: self, action: #selector(self.albumArtTap(_:)))
+        coverTap.require(toFail: actions)
+        self.albumArtNode.view.addGestureRecognizer(coverTap)
         
         let backwardLongPressGestureRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(self.seekBackwardLongPress(_:)))
         backwardLongPressGestureRecognizer.minimumPressDuration = 0.3
@@ -1075,8 +1112,10 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         if !self.lyricsEnabled || !isMusic {
             self.lyricsVisible = false
         }
-        let lyricsDisplayed = self.lyricsVisible && self.isExpanded
-        let lyricsHeight: CGFloat = lyricsDisplayed ? 220.0 : 0.0
+        let controlsHeight = Self.heightForLayout(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, maxHeight: maxHeight, isExpanded: self.isExpanded, savedMusic: savedMusic)
+        let availableHeight = maxHeight - controlsHeight
+        let lyricsDisplayed = self.lyricsVisible && availableHeight >= 44.0
+        let lyricsHeight: CGFloat = lyricsDisplayed ? min(220.0, availableHeight) : 0.0
 
         let finalPanelHeight = OverlayAudioPlayerControlsNode.heightForLayout(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, maxHeight: maxHeight, isExpanded: self.isExpanded, savedMusic: savedMusic, lyricsHeight: lyricsHeight)
         let panelHeight = OverlayAudioPlayerControlsNode.heightForLayout(width: width, leftInset: leftInset, rightInset: rightInset, bottomInset: bottomInset, maxHeight: maxHeight, isExpanded: self.isExpanded, savedMusic: nil, lyricsHeight: lyricsHeight)
@@ -1124,7 +1163,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         let qualityRight = width - sideInset - rightInset - rateRightOffset - 76.0
         self.qualityLabel.frame = CGRect(x: qualityLeft, y: scrubberVerticalOrigin + (infoSize.height > 0 ? 31 : 19), width: max(0, qualityRight - qualityLeft), height: 16)
         transition.updateFrame(node: self.rateButton, frame: CGRect(origin: CGPoint(x: width - sideInset - rightInset - rateRightOffset - 38.0, y: scrubberVerticalOrigin + 10.0 + rightLabelVerticalOffset - 6.0 + UIScreenPixel), size: CGSize(width: 24.0, height: 44.0)))
-        self.lyricsButton.isHidden = !isMusic
+        self.lyricsButton.isHidden = !isMusic || !self.lyricsEnabled || availableHeight < 44.0
         self.lyricsButton.icon = generateTintedImage(image: UIImage(bundleImageName: "Chat List/Search/Music"), color: self.lyricsVisible ? self.presentationData.theme.list.itemAccentColor : self.presentationData.theme.list.itemPrimaryTextColor)
         transition.updateFrame(node: self.lyricsButton, frame: CGRect(origin: CGPoint(x: width - sideInset - rightInset - rateRightOffset - 38.0 - 32.0, y: scrubberVerticalOrigin + 10.0 + rightLabelVerticalOffset - 6.0 + UIScreenPixel), size: CGSize(width: 24.0, height: 44.0)))
         

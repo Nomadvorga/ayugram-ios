@@ -14,7 +14,7 @@ enum AyuQuotifyPlus {
                 input[split.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    static func handle(_ command: String, argument: String, parent: ChatControllerImpl) -> Bool {
+    static func handle(_ command: String, argument: String, parent: ChatControllerImpl, selectedMessage: EngineMessage? = nil) -> Bool {
         guard command == ".q" || command == ".fq", AyuChatOption.enabled(id) else { return false }
         func explain(_ message: String) -> Bool {
             let alert = UIAlertController(title: "Quotify+", message: message, preferredStyle: .alert)
@@ -25,13 +25,15 @@ enum AyuQuotifyPlus {
 
         let state = parent.presentationInterfaceState
         let subject = state.interfaceState.replyMessageSubject
-        let reply = state.replyMessage.map(EngineMessage.init).flatMap { $0.id == subject?.messageId ? $0 : nil }
+        let reply = selectedMessage ?? state.replyMessage.map(EngineMessage.init).flatMap { $0.id == subject?.messageId ? $0 : nil }
+        var source: EngineMessage?
         let text: String
         let author: String
         if command == ".q" {
-            guard let subject, let reply else { return explain("Ответьте на сообщение командой .q или .q Имя автора.") }
+            guard let reply else { return explain("Ответьте на сообщение командой .q или .q Имя автора.") }
             guard parent.ayuMayCopy(reply._asMessage()) else { return explain("Копирование этого сообщения недоступно.") }
-            if let quote = subject.quote {
+            source = reply
+            if selectedMessage == nil, let quote = subject?.quote {
                 guard quote.richText == nil, !quote.text.isEmpty, reply.text.contains(quote.text) else {
                     return explain("Выбранный фрагмент недоступен. Выберите текст заново или ответьте на всё сообщение.")
                 }
@@ -49,6 +51,7 @@ enum AyuQuotifyPlus {
             }
             text = body
             if name.isEmpty, let reply, parent.ayuMayCopy(reply._asMessage()) {
+                source = reply
                 author = reply.author?.debugDisplayTitle ?? ""
             } else {
                 author = name
@@ -59,6 +62,11 @@ enum AyuQuotifyPlus {
             return explain("Цитата слишком длинная. Сократите текст или имя, уберите лишние переносы или уменьшите шрифт.")
         }
         let preview = AyuQuotePreview()
+        let scope = parent.ayuScope
+        preview.canShare = { [weak parent, source] in
+            guard let parent, parent.ayuScope == scope else { return false }
+            return source.map { parent.ayuMayCopy($0._asMessage()) } ?? true
+        }
         preview.imageView.image = image
         preview.imageView.accessibilityLabel = [text, author].filter { !$0.isEmpty }.joined(separator: ", ")
         preview.title = command == ".fq" ? "Своя цитата" : "Цитата"
@@ -131,6 +139,7 @@ enum AyuQuotifyPlus {
 
 private final class AyuQuotePreview: UIViewController {
     let imageView = UIImageView()
+    var canShare: () -> Bool = { false }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -155,7 +164,7 @@ private final class AyuQuotePreview: UIViewController {
     }
 
     @objc private func shareImage() {
-        guard let image = imageView.image, AyuChatOption.enabled("quotify_plus") else { return }
+        guard let image = imageView.image, AyuChatOption.enabled("quotify_plus"), self.canShare() else { return }
         let sheet = UIActivityViewController(activityItems: [image], applicationActivities: nil)
         sheet.popoverPresentationController?.barButtonItem = navigationItem.rightBarButtonItem
         present(sheet, animated: true)

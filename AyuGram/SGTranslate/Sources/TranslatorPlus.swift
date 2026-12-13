@@ -4,6 +4,8 @@ import SwiftSignalKit
 
 /// Identifies a single user-selected translation, including the revision of the source text.
 public struct TranslatorPlus: Hashable {
+    /// Notify other visible copies of this message without putting its text in the notification.
+    public static let visibilityChanged = Notification.Name("AyuTranslatorPlusVisibilityChanged")
     private static let prefix = "ayu.plugin.runtime.translatorplus"
     private static let languages = ["", "ru", "en", "uk", "de", "fr", "es", "it", "pt", "tr", "zh", "ja", "ko", "ar", "pl"]
     private enum Provider: Int { case apple, google, yandex }
@@ -19,7 +21,7 @@ public struct TranslatorPlus: Hashable {
     }
 
     public init?(account: EnginePeer.Id, message: EngineMessage.Id, text: String, target: String) {
-        guard Self.enabled, !text.isEmpty else { return nil }
+        guard Self.enabled, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let defaults = UserDefaults.standard
         let index = defaults.integer(forKey: Self.prefix + ".language")
         guard Self.languages.indices.contains(index), let provider = Provider(rawValue: defaults.integer(forKey: Self.prefix + ".provider")) else { return nil }
@@ -62,27 +64,39 @@ public struct TranslatorPlus: Hashable {
     public func toggleCached() -> Bool {
         let cache = Self.cache
         cache.lock.lock()
-        defer { cache.lock.unlock() }
-        guard let entry = cache.entries[self] else { return false }
+        guard let entry = cache.entries[self] else {
+            cache.lock.unlock()
+            return false
+        }
         if entry.visible && !UserDefaults.standard.bool(forKey: Self.prefix + ".cache") {
             cache.entries.removeValue(forKey: self)
             cache.order.removeAll { $0 == self }
         } else {
             cache.entries[self] = (entry.text, !entry.visible)
+            cache.order.removeAll { $0 == self }
+            cache.order.append(self)
         }
+        cache.lock.unlock()
+        NotificationCenter.default.post(name: Self.visibilityChanged, object: self.message, userInfo: ["account": self.account])
         return true
     }
 
     public func display(_ result: String) {
         let cache = Self.cache
         cache.lock.lock()
-        defer { cache.lock.unlock() }
+        var removed: TranslatorPlus?
         cache.order.removeAll { $0 == self }
         cache.order.append(self)
         cache.entries[self] = (result, true)
         if cache.order.count > 128 {
-            cache.entries.removeValue(forKey: cache.order.removeFirst())
+            let oldest = cache.order.removeFirst()
+            if cache.entries.removeValue(forKey: oldest)?.visible == true { removed = oldest }
         }
+        cache.lock.unlock()
+        if let removed {
+            NotificationCenter.default.post(name: Self.visibilityChanged, object: removed.message, userInfo: ["account": removed.account])
+        }
+        NotificationCenter.default.post(name: Self.visibilityChanged, object: self.message, userInfo: ["account": self.account])
     }
 
     /// Only called on a button press. Never fall back to another service.

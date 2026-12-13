@@ -200,6 +200,36 @@ private func cancelContextGestures(view: UIView) {
     }
 }
 
+/// One short-lived, noninteractive afterimage per moving surface.
+final class AyuMotionTrail {
+    private weak var image: UIView?
+    private var lastSample: CFTimeInterval = 0
+
+    func reset() {
+        self.image?.removeFromSuperview()
+        self.image = nil
+        self.lastSample = 0
+    }
+
+    func sample(in view: UIView, offset: CGPoint, intensity: CGFloat) {
+        let now = CACurrentMediaTime()
+        guard now - self.lastSample >= 0.06, view.window != nil, !view.bounds.isEmpty else { return }
+        self.reset()
+        self.lastSample = now
+        guard let image = view.snapshotView(afterScreenUpdates: false) else { return }
+        image.frame = view.bounds
+        image.isUserInteractionEnabled = false
+        image.accessibilityElementsHidden = true
+        image.alpha = min(1, intensity) * 0.5
+        view.addSubview(image)
+        self.image = image
+        UIView.animate(withDuration: 0.09, delay: 0, options: [.curveEaseOut, .allowUserInteraction], animations: {
+            image.transform = CGAffineTransform(translationX: offset.x, y: offset.y)
+            image.alpha = 0
+        }, completion: { _ in image.removeFromSuperview() })
+    }
+}
+
 open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestureRecognizerDelegate {
     public struct ScrollingIndicatorState {
         public struct Item {
@@ -570,6 +600,9 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         self.scroller.isHidden = true
         self.scroller.delegate = self.wrappedScrollViewDelegate
         NotificationCenter.default.addObserver(self, selector: #selector(self.ayuMotionChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuResetMotion), name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuResetMotion), name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuResetMotion), name: UIApplication.willResignActiveNotification, object: nil)
         self.ayuConfigureMotion()
         self.scroller.scrollsToTop = false
         self.view.addSubview(self.scroller)
@@ -923,7 +956,14 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
     private var ayuMotionView: UIVisualEffectView?
     private var ayuMotionAnimator: UIViewPropertyAnimator?
     private var ayuBaseTransform: CATransform3D?
-    private var ayuTrailTime: CFTimeInterval = 0
+    private var ayuAfterimage: AyuMotionTrail?
+    private var ayuIdleTimer: Foundation.Timer?
+    private var ayuOverscrollTransform: CATransform3D?
+
+    override open func didExitHierarchy() {
+        self.ayuResetMotion()
+        super.didExitHierarchy()
+    }
 
     @objc private func ayuMotionChanged(_ notification: Notification) {
         guard let id = notification.object as? String, ["ios_overscroll", "fake_motion_blur", "motion_blur_fx"].contains(id) else { return }
@@ -943,7 +983,12 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
         self.ayuTrail = strength("motion_blur_fx", "blur_intensity", 40)
     }
 
-    private func ayuResetMotion() {
+    @objc private func ayuResetMotion() {
+        self.ayuOverscrollTransform = nil
+        self.ayuIdleTimer?.invalidate()
+        self.ayuIdleTimer = nil
+        self.ayuAfterimage?.reset()
+        self.ayuAfterimage = nil
         if let base = self.ayuBaseTransform {
             self.layer.sublayerTransform = base
             self.ayuBaseTransform = nil
@@ -955,29 +1000,55 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
     }
 
     private func ayuApplyMotion(_ scroll: UIScrollView, delta: CGFloat) {
-        guard self.ayuStretch + self.ayuBlur + self.ayuTrail > 0, !UIAccessibility.isReduceMotionEnabled, scroll.isDragging || scroll.isDecelerating || self.ayuBaseTransform != nil else { return }
+        guard self.ayuStretch + self.ayuBlur + self.ayuTrail > 0 else { return }
+        guard !UIAccessibility.isReduceMotionEnabled, scroll.isDragging || scroll.isDecelerating else {
+            self.ayuResetMotion()
+            return
+        }
         let height = max(1, scroll.bounds.height)
         let y = scroll.contentOffset.y
         let overflow = min(0, y) + max(0, y - max(0, scroll.contentSize.height - height))
-        let speed = min(1, abs(delta) / 36)
-        let stretch = self.ayuStretch * min(0.14, abs(overflow) / height) + self.ayuTrail * speed * 0.035
+        let distance = scroll.isDragging ? scroll.panGestureRecognizer.velocity(in: scroll).y / -60 : delta
+        let speed = min(1, abs(distance) / 36)
+        let transparent = !UIAccessibility.isReduceTransparencyEnabled
+        let trail = transparent ? self.ayuTrail : 0
+        let overscroll = self.ayuStretch * min(0.14, abs(overflow) / height)
+        let stretch = overscroll + trail * speed * 0.035
+        self.ayuOverscrollTransform = nil
         if stretch > 0 {
             let base = self.ayuBaseTransform ?? self.layer.sublayerTransform
             self.ayuBaseTransform = base
-            let shift = overflow == 0 ? 0 : (overflow < 0 ? 1 : -1) * height * stretch / 2
+            let shift = (overflow < 0 ? 1 : -1) * height * overscroll / 2
+            if overscroll > 0 {
+                self.ayuOverscrollTransform = CATransform3DScale(CATransform3DTranslate(base, 0, shift, 0), 1, 1 + overscroll, 1)
+            }
             self.layer.sublayerTransform = CATransform3DScale(CATransform3DTranslate(base, 0, shift, 0), 1, 1 + stretch, 1)
         } else if let base = self.ayuBaseTransform {
             self.layer.sublayerTransform = base
             self.ayuBaseTransform = nil
         }
-        if self.ayuBlur > 0 && !UIAccessibility.isReduceTransparencyEnabled {
+        // A finger can stop without ending the drag. Clear residual blur even
+        // when UIKit sends no further scroll callbacks in tracking mode.
+        if self.ayuBlur + self.ayuTrail == 0 { return }
+        guard transparent, speed > 0.01 else {
+            self.ayuClearVelocityEffects()
+            return
+        }
+        if let timer = self.ayuIdleTimer {
+            timer.fireDate = Date(timeIntervalSinceNow: 0.09)
+        } else {
+            let timer = Foundation.Timer(timeInterval: 0.09, repeats: false) { [weak self] _ in self?.ayuClearVelocityEffects() }
+            RunLoop.main.add(timer, forMode: .common)
+            self.ayuIdleTimer = timer
+        }
+        if self.ayuBlur > 0 {
             if self.ayuMotionView == nil {
                 let overlay = UIVisualEffectView(effect: nil)
                 overlay.isUserInteractionEnabled = false
                 overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 overlay.frame = self.view.bounds
                 self.view.addSubview(overlay)
-                let animator = UIViewPropertyAnimator(duration: 1, curve: .linear) { overlay.effect = UIBlurEffect(style: .light) }
+                let animator = UIViewPropertyAnimator(duration: 1, curve: .linear) { overlay.effect = UIBlurEffect(style: .regular) }
                 animator.startAnimation()
                 animator.pauseAnimation()
                 self.ayuMotionAnimator = animator
@@ -985,13 +1056,22 @@ open class ListViewImpl: ASDisplayNode, ListView, ASScrollViewDelegate, ASGestur
             }
             self.ayuMotionAnimator?.fractionComplete = self.ayuBlur * speed * 0.32
         }
-        if self.ayuTrail > 0, speed > 0.15, CACurrentMediaTime() - self.ayuTrailTime > 0.06, let ghost = self.view.snapshotView(afterScreenUpdates: false) {
-            self.ayuTrailTime = CACurrentMediaTime()
-            ghost.frame = self.view.bounds.offsetBy(dx: 0, dy: min(20, max(-20, delta)))
-            ghost.alpha = speed * self.ayuTrail * 0.5
-            ghost.isUserInteractionEnabled = false
-            self.view.addSubview(ghost)
-            UIView.animate(withDuration: 0.09, animations: { ghost.alpha = 0 }, completion: { _ in ghost.removeFromSuperview() })
+        if trail > 0, speed > 0.15 {
+            if self.ayuAfterimage == nil { self.ayuAfterimage = AyuMotionTrail() }
+            self.ayuAfterimage?.sample(in: self.view, offset: CGPoint(x: 0, y: min(20, max(-20, distance))), intensity: speed * trail)
+        }
+    }
+
+    private func ayuClearVelocityEffects() {
+        self.ayuIdleTimer?.invalidate()
+        self.ayuIdleTimer = nil
+        self.ayuAfterimage?.reset()
+        self.ayuMotionAnimator?.fractionComplete = 0
+        if let overscroll = self.ayuOverscrollTransform {
+            self.layer.sublayerTransform = overscroll
+        } else if let base = self.ayuBaseTransform {
+            self.layer.sublayerTransform = base
+            self.ayuBaseTransform = nil
         }
     }
 

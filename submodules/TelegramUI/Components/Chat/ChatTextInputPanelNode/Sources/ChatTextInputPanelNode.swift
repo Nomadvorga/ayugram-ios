@@ -516,6 +516,8 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     public var customSendIsDisabled: Bool = false
     public var customInputTextMaxLength: Int?
     public var customSwitchToKeyboard: (() -> Void)?
+    public var beginQuickStickerSelection: (() -> ((UILongPressGestureRecognizer) -> Void)?)?
+    private var trackQuickStickerSelection: ((UILongPressGestureRecognizer) -> Void)?
     public var allowConsecutiveNewlines = true
     
     private var starReactionButton: ComponentView<Empty>?
@@ -606,7 +608,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
                     }
                     if itemAndButton == nil {
                         let button = AccessoryItemIconButton(item: item, theme: currentState.theme, strings: currentState.strings)
-                        button.addTarget(self, action: #selector(self.accessoryItemButtonPressed(_:)), for: .touchUpInside)
+                        self.configureAccessoryButton(button)
                         itemAndButton = (item, button)
                     }
                     updatedButtons.append(itemAndButton!)
@@ -1631,7 +1633,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             let defaults = UserDefaults.standard
             let maxNumberOfLines: Int
             if defaults.bool(forKey: "ayu.plugin.runtime.chatInputLines") {
-                let limit = defaults.integer(forKey: "ayu.plugin.runtime.chatInputLines.max_lines")
+                let limit = defaults.string(forKey: "ayu.plugin.runtime.chatInputLines.max_lines").flatMap(Int.init) ?? 10
                 maxNumberOfLines = max(1, min(50, limit, Int((fieldMaxHeight - 10.0) / 24.0)))
             } else {
                 maxNumberOfLines = max(1, min(12, (Int(fieldMaxHeight - 11.0) - 33) / 22))
@@ -2684,7 +2686,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
                 }
                 if itemAndButton == nil {
                     let button = AccessoryItemIconButton(item: item, theme: interfaceState.theme, strings: interfaceState.strings)
-                    button.addTarget(self, action: #selector(self.accessoryItemButtonPressed(_:)), for: .touchUpInside)
+                    self.configureAccessoryButton(button)
                     itemAndButton = (item, button)
                 }
                 updatedButtons.append(itemAndButton!)
@@ -6578,6 +6580,24 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         self.interfaceInteraction?.stopIncomingStreamingMessage()
     }
     
+    private func configureAccessoryButton(_ button: AccessoryItemIconButton) {
+        button.addTarget(self, action: #selector(self.accessoryItemButtonPressed(_:)), for: .touchUpInside)
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(self.quickStickerHold(_:)))
+        hold.minimumPressDuration = 0.28
+        hold.delegate = self
+        button.addGestureRecognizer(hold)
+    }
+
+    @objc private func quickStickerHold(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state == .began {
+            self.trackQuickStickerSelection = self.beginQuickStickerSelection?()
+        }
+        self.trackQuickStickerSelection?(gesture)
+        if gesture.state != .began && gesture.state != .changed {
+            self.trackQuickStickerSelection = nil
+        }
+    }
+
     @objc func accessoryItemButtonPressed(_ button: UIView) {
         for (item, currentButton) in self.accessoryItemButtons {
             if currentButton === button {
@@ -6797,6 +6817,16 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     
     public func makeAttachmentMenuTransition(accessoryPanelNode: ASDisplayNode?) -> AttachmentInputPanelTransition {
         return AttachmentInputPanelTransition(inputNode: self, accessoryPanelNode: accessoryPanelNode, menuButtonNode: self.menuButton, menuButtonBackgroundView: self.menuButtonBackgroundView, menuIconNode: self.menuButtonIconNode, menuTextNode: self.menuButtonTextNode, prepareForDismiss: { self.menuButtonIconNode.enqueueState(.app, animated: false) })
+    }
+}
+
+extension ChatTextInputPanelNode: UIGestureRecognizerDelegate {
+    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard self.beginQuickStickerSelection != nil, self.trackQuickStickerSelection == nil,
+              UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.quick_stickers"),
+              let (item, _) = self.accessoryItemButtons.first(where: { $0.1 === gestureRecognizer.view }),
+              case .input(true, .stickers) = item else { return false }
+        return true
     }
 }
 

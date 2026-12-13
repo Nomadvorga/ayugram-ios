@@ -1457,6 +1457,56 @@ private struct ChatListSearchMessagesResult {
     let hasMore: Bool
     let totalCount: Int32
     let state: SearchMessagesState
+    var pendingTerms: [String: SearchMessagesState]? = nil
+}
+
+private func ayuSearchTerms(_ query: String) -> [String] {
+    guard AyuProfileTools.enabled("search_plus") else { return [query] }
+    let separator = AyuProfileTools.text("search_plus", "multi_separator", "|").trimmingCharacters(in: .whitespacesAndNewlines)
+    var terms: [String] = []
+    for part in query.components(separatedBy: separator.isEmpty ? "|" : separator) {
+        let term = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !term.isEmpty, !terms.contains(term) { terms.append(term) }
+        if terms.count > 8 { return [query] }
+    }
+    return terms.count > 1 ? terms : [query]
+}
+
+// Keep one cursor per term inside the existing location context. The next location
+// must never inherit the first location's peer, date, folder or pagination state.
+private func ayuSearchPage(context: AccountContext, location: SearchMessagesLocation, query: String, terms: [String], previous: ChatListSearchMessagesResult?) -> Signal<ChatListSearchMessagesResult, NoError> {
+    if terms.count == 1 {
+        return context.engine.messages.searchMessages(location: location, query: query, state: previous?.state, limit: previous == nil ? 50 : 80)
+        |> map { result, state in
+            ChatListSearchMessagesResult(query: query, messages: result.messages.map { EngineMessage($0) }.sorted { $0.index > $1.index }, readStates: result.readStates.mapValues { EnginePeerReadCounters(state: $0, isMuted: false) }, threadInfo: result.threadInfo, hasMore: !result.completed, totalCount: result.totalCount, state: state)
+        }
+    }
+    guard AyuProfileTools.enabled("search_plus"), !context.isFrozen else { return .complete() }
+    let requests = terms.compactMap { term -> Signal<(String, SearchMessagesResult, SearchMessagesState), NoError>? in
+        let cursor = previous?.pendingTerms?[term]
+        if previous != nil, cursor == nil { return nil }
+        return context.engine.messages.searchMessages(location: location, query: term, state: cursor, limit: previous == nil ? 50 : 80)
+        |> map { result, state in (term, result, state) }
+    }
+    guard !requests.isEmpty else { return .complete() }
+    return combineLatest(requests)
+    |> map { pages -> ChatListSearchMessagesResult in
+        let (_, _, state) = pages[0]
+        var messages: [EngineMessage.Id: EngineMessage] = [:]
+        var counters = previous?.readStates ?? [:]
+        var threads = previous?.threadInfo ?? [:]
+        var pending: [String: SearchMessagesState] = [:]
+        if let previous {
+            for message in previous.messages { messages[message.id] = message }
+        }
+        for (term, page, cursor) in pages {
+            for message in page.messages { messages[message.id] = EngineMessage(message) }
+            for (id, readState) in page.readStates { counters[id] = EnginePeerReadCounters(state: readState, isMuted: false) }
+            threads.merge(page.threadInfo) { _, new in new }
+            if !page.completed, previous?.pendingTerms?[term] != cursor { pending[term] = cursor }
+        }
+        return ChatListSearchMessagesResult(query: query, messages: messages.values.sorted { $0.index > $1.index }, readStates: counters, threadInfo: threads, hasMore: !pending.isEmpty, totalCount: Int32(clamping: messages.count), state: state, pendingTerms: pending)
+    }
 }
 
 private struct ChatListSearchMessagesContext {
@@ -2868,26 +2918,16 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                     context.engine.accountData.addAppLogEvent(type: "search_global_query")
                 }
 
-                let searchSignals: [Signal<(SearchMessagesResult, SearchMessagesState), NoError>]
-
-                if key == .globalPosts {
-                    searchSignals = [context.engine.messages.searchMessages(location: .general(scope: .globalPosts(allowPaidStars: approvedGlobalPostQueryState?.price), groupId: nil, tags: nil, minDate: nil, maxDate: nil, folderId: nil, communityId: nil), query: finalQuery, state: nil, limit: 50)]
+                let terms: [String]
+                if key == .chats, case .chatList = location, requestPeerType == nil, !finalQuery.hasPrefix("#"), !peersFilter.contains(.onlyLocationResults) {
+                    terms = ayuSearchTerms(finalQuery)
                 } else {
-                    searchSignals = searchLocations.map { searchLocation in
-                        return context.engine.messages.searchMessages(location: searchLocation, query: finalQuery, state: nil, limit: 50)
-                    }
+                    terms = [finalQuery]
                 }
-
-                let searchSignal = combineLatest(searchSignals)
-                |> map { results -> [ChatListSearchMessagesResult] in
-                    var mappedResults: [ChatListSearchMessagesResult] = []
-                    for resultData in results {
-                        let (result, updatedState) = resultData
-
-                        mappedResults.append(ChatListSearchMessagesResult(query: finalQuery, messages: result.messages.map({ EngineMessage($0) }).sorted(by: { $0.index > $1.index }), readStates: result.readStates.mapValues { EnginePeerReadCounters(state: $0, isMuted: false) }, threadInfo: result.threadInfo, hasMore: !result.completed, totalCount: result.totalCount, state: updatedState))
-                    }
-                    return mappedResults
-                }
+                let pageLocations = key == .globalPosts ? allSearchLocations : searchLocations
+                let searchSignal = combineLatest(pageLocations.map { searchLocation in
+                    ayuSearchPage(context: context, location: searchLocation, query: finalQuery, terms: terms, previous: nil)
+                })
 
                 let loadMore = searchContexts.get()
                 |> mapToSignal { searchContexts -> Signal<([FoundRemoteMessages], Bool), NoError> in
@@ -2902,10 +2942,8 @@ final class ChatListSearchListPaneNode: ASDisplayNode, ChatListSearchPaneNode {
                                 }
                             }
                             if let _ = searchContext.loadMoreIndex {
-                                return context.engine.messages.searchMessages(location: searchLocations[i], query: finalQuery, state: searchContext.result.state, limit: 80)
-                                |> map { result, updatedState -> ChatListSearchMessagesResult in
-                                    return ChatListSearchMessagesResult(query: finalQuery, messages: result.messages.map({ EngineMessage($0) }).sorted(by: { $0.index > $1.index }), readStates: result.readStates.mapValues { EnginePeerReadCounters(state: $0, isMuted: false) }, threadInfo: result.threadInfo, hasMore: !result.completed, totalCount: result.totalCount, state: updatedState)
-                                }
+                                guard pageLocations.indices.contains(i), searchContext.result.query == finalQuery else { return .complete() }
+                                return ayuSearchPage(context: context, location: pageLocations[i], query: finalQuery, terms: terms, previous: searchContext.result)
                                 |> mapToSignal { foundMessages -> Signal<([FoundRemoteMessages], Bool), NoError> in
                                     updateSearchContexts { previous in
                                         let updated = ChatListSearchMessagesContext(result: foundMessages, loadMoreIndex: nil)

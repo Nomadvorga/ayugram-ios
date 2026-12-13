@@ -22,6 +22,7 @@ import AyuPluginBridge
         let manager = FileManager.default
         let dir = manager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let service = AyuPluginService.shared
+        let bridge = AyuPluginTelegramBridge.shared
         var report: [String: Any] = [:]
         func save(_ phase: String) throws {
             report["phase"] = phase
@@ -29,8 +30,13 @@ import AyuPluginBridge
         }
         func send(_ text: String) async -> (String?, Bool) {
             await withCheckedContinuation { continuation in
-                service.applySendHooks(message: text, caption: nil, peerID: 123, accountIndex: 0) { result, _, cancelled in
-                    continuation.resume(returning: (result, cancelled))
+                var message = AyuPluginTelegramHookedMessage(peer: 123)
+                message.message = text
+                bridge.interceptSendMessage(account: 0, message: message) { decision in
+                    switch decision {
+                    case let .send(result, _): continuation.resume(returning: (result.message, false))
+                    case .cancel: continuation.resume(returning: (nil, true))
+                    }
                 }
             }
         }
@@ -46,14 +52,20 @@ import AyuPluginBridge
                     try await service.importPlugin(from: file)
                     try save("hookEnable")
                     try await service.enable("ayu_ci_probe")
+                    report["legacyRegistered"] = service.hasSendHooks
+                    report["registered"] = bridge.hasSendMessageHooks
                     try save("hookDispatch")
                     let edit = await send("hello")
+                    report["editResult"] = edit.0 ?? "<nil>"
                     report["modify"] = edit.0 == "HELLO" && !edit.1
                     let cancel = await send("stop")
+                    report["stopResult"] = cancel.0 ?? "<nil>"
                     report["cancel"] = cancel.1
                     try await service.disable("ayu_ci_probe")
                     let disabled = await send("hello")
-                    report["unload"] = disabled.0 == "hello" && !disabled.1 && !service.hasSendHooks
+                    report["legacyAfterDisable"] = service.hasSendHooks
+                    report["registeredAfterDisable"] = bridge.hasSendMessageHooks
+                    report["unload"] = disabled.0 == "hello" && !disabled.1 && !service.hasSendHooks && !bridge.hasSendMessageHooks
                 } catch { report["hookError"] = (error as? AyuPluginService.Failure)?.localizedDescription ?? "fixture failed" }
                 if service.plugins.contains(where: { $0.id == "ayu_ci_probe" }) { try await service.delete("ayu_ci_probe") }
                 try save("batch")

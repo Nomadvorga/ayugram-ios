@@ -1,5 +1,7 @@
 import UIKit
 import Display
+import EmojiStatusSelectionComponent
+import EntityKeyboard
 import TelegramCore
 import SwiftSignalKit
 import AccountContext
@@ -47,7 +49,12 @@ func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: 
                     let formatter = DateFormatter()
                     formatter.timeZone = timeZone
                     formatter.dateFormat = "HH:mm · EEE · VV"
-                    add("contact_time", formatter.string(from: Date()))
+                    var label = formatter.string(from: Date())
+                    if let status = data.status, !status.isHiddenStatus, !status.isActivity, let timestamp = status.exactLastSeen {
+                        formatter.dateFormat = "dd.MM HH:mm"
+                        label += " · Последний визит: " + formatter.string(from: Date(timeIntervalSince1970: TimeInterval(timestamp)))
+                    }
+                    add("contact_time", label)
                 } else { add("contact_time", "Местное время · выбрать часовой пояс") }
             }
             if Tools.enabled("user_info_saver") {
@@ -135,10 +142,51 @@ extension PeerInfoScreenNode {
                 Tools.save(String(Int(Date().timeIntervalSince1970) + minutes * 60), id, account, peer.id)
             }
         case "custom_emoji_nick":
-            Tools.input(host, title: "Эмодзи контакта на этом устройстве", hint: "ID эмодзи или пусто для сброса", initial: current ?? "") { value in
-                guard value.isEmpty || (Int64(value) ?? 0) > 0 else { return }
+            guard data.isContact, case .user = peer, peer.id != account else { return }
+            let save: (String?) -> Void = { [weak self] value in
+                guard let self, Tools.enabled(id), self.data?.isContact == true, self.data?.peer?.id == peer.id,
+                      self.context.account.peerId == account else { return }
                 Tools.save(value, id, account, peer.id)
             }
+            let alert = UIAlertController(title: "Эмодзи контакта на этом устройстве", message: nil, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Выбрать эмодзи", style: .default) { [weak self] _ in
+                guard let self, Tools.enabled(id), let host = self.controller else { return }
+                let selected = Tools.nicknameBadge(account, peer.id)?.fileId
+                var selection = Set<EngineMedia.Id>()
+                if let selected { selection.insert(EngineMedia.Id(namespace: Namespaces.Media.CloudFile, id: selected)) }
+                let picker = EmojiStatusSelectionController(
+                    context: self.context,
+                    mode: .backgroundSelection(completion: { file in
+                        guard let file, file.fileId.id > 0 else { return }
+                        save(String(file.fileId.id))
+                    }),
+                    sourceView: self.headerNode.titleNodeContainer.view,
+                    emojiContent: EmojiPagerContentComponent.emojiInputData(
+                        context: self.context, animationCache: self.context.animationCache, animationRenderer: self.context.animationRenderer,
+                        isStandalone: false, subject: .emoji, hasTrending: false, topReactionItems: [], areUnicodeEmojiEnabled: false,
+                        areCustomEmojiEnabled: true, chatPeerId: peer.id, selectedItems: selection, premiumIfSavedMessages: false
+                    ),
+                    currentSelection: selected,
+                    destinationItemView: { nil }
+                )
+                self.emojiStatusSelectionController?.dismiss()
+                self.emojiStatusSelectionController = picker
+                host.present(picker, in: .window(.root))
+            })
+            alert.addTextField { field in
+                field.placeholder = "ID эмодзи"
+                field.keyboardType = .numberPad
+                field.text = current
+            }
+            alert.addAction(UIAlertAction(title: "Применить ID", style: .default) { [weak alert] _ in
+                guard let text = alert?.textFields?.first?.text, let fileId = Int64(text), fileId > 0 else { return }
+                save(String(fileId))
+            })
+            if current != nil {
+                alert.addAction(UIAlertAction(title: "Сбросить", style: .destructive) { _ in save(nil) })
+            }
+            alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+            host.present(alert, animated: true)
         case "x_pins", "hidethechat":
             Tools.save(current == nil ? String(Int(Date().timeIntervalSince1970 * 1000)) : nil, id, account, peer.id)
         case "local_contact_override":
@@ -147,14 +195,21 @@ extension PeerInfoScreenNode {
             }
         case "contact_time":
             let list = AyuProfileList("Часовой пояс")
+            let now = Date()
+            let clock = DateFormatter()
+            clock.dateFormat = "HH:mm · ZZZZ"
             list.rows = TimeZone.knownTimeZoneIdentifiers.sorted().map { zone in
                 let tz = TimeZone(identifier: zone)
-                return .init(zone, tz?.localizedName(for: .standard, locale: .current) ?? "", action: { [weak list] in
+                clock.timeZone = tz
+                let detail = clock.string(from: now) + " · " + (tz?.localizedName(for: .generic, locale: .current) ?? "")
+                return .init(zone, detail, action: { [weak list] in
+                    guard Tools.enabled(id) else { return }
                     Tools.save(zone, id, account, peer.id)
                     list?.navigationController?.dismiss(animated: true)
                 })
             }
             list.button("Сбросить") { [weak list] in
+                guard Tools.enabled(id) else { return }
                 Tools.save(nil, id, account, peer.id)
                 list?.navigationController?.dismiss(animated: true)
             }

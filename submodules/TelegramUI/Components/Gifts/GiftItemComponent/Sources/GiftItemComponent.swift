@@ -1358,12 +1358,13 @@ public final class GiftItemComponent: Component {
                 }
             }
             
-            if let peer = component.peer, (!component.isPinned || component.showsPinnedSender) && component.mode != .select {
+            if let peer = component.peer, component.showsPinnedSender || (!component.isPinned && component.mode != .select) {
                 let avatarNode: AvatarNode
                 if let current = self.avatarNode {
                     avatarNode = current
                 } else {
                     avatarNode = AvatarNode(font: avatarPlaceholderFont(size: 8.0))
+                    avatarNode.view.isUserInteractionEnabled = false
                     self.addSubview(avatarNode.view)
                     self.avatarNode = avatarNode
                 }
@@ -1375,7 +1376,8 @@ public final class GiftItemComponent: Component {
                     avatarNode.setPeer(context: component.context, theme: component.theme, peer: nil, overrideImage: .anonymousSavedMessagesIcon(isColored: true))
                 }
                 
-                avatarNode.frame = CGRect(origin: CGPoint(x: 5.0, y: component.isPinned ? 28.0 : 5.0), size: CGSize(width: 20.0, height: 20.0))
+                let avatarY: CGFloat = component.mode == .select ? 33.0 : (component.isPinned ? 28.0 : 5.0)
+                avatarNode.frame = CGRect(origin: CGPoint(x: 5.0, y: avatarY), size: CGSize(width: 20.0, height: 20.0))
             } else if let avatarNode = self.avatarNode {
                 self.avatarNode = nil
                 avatarNode.view.removeFromSuperview()

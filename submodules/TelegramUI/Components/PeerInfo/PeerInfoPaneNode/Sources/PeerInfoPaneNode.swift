@@ -105,6 +105,7 @@ public struct PeerInfoStatusData: Equatable {
     public var text: String
     public var isActivity: Bool
     public var isHiddenStatus: Bool
+    public var exactLastSeen: Int32? = nil
     public var hasHiddenCommunityPrefix: Bool
     public var key: PeerInfoPaneKey?
     

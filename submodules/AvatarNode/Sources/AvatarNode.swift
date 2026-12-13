@@ -104,6 +104,14 @@ public final class AvatarNodeParameters: NSObject {
     }
 }
 
+private func ayuMonoColors(theme: PresentationTheme?) -> [UIColor]? {
+    let defaults = UserDefaults.standard
+    guard defaults.bool(forKey: "ayu.plugin.runtime.monocolorui") else { return nil }
+    let accent = theme?.list.itemAccentColor ?? UIColor.systemBlue
+    let gradient = defaults.object(forKey: "ayu.plugin.runtime.monocolorui.gradient") as? Bool ?? true
+    return [accent, gradient ? accent.mixedWith(.black, alpha: 0.28) : accent]
+}
+
 public func calculateAvatarColors(context: AccountContext?, explicitColorIndex: Int?, peerId: EnginePeer.Id?, nameColor: PeerColor?, icon: AvatarNodeIcon, theme: PresentationTheme?) -> [UIColor] {
     let colorIndex: Int
     if let explicitColorIndex = explicitColorIndex {
@@ -121,10 +129,8 @@ public func calculateAvatarColors(context: AccountContext?, explicitColorIndex: 
     }
     
     let colors: [UIColor]
-    if icon == .none, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.monocolorui") {
-        let accent = theme?.list.itemAccentColor ?? UIColor.systemBlue
-        let gradient = UserDefaults.standard.object(forKey: "ayu.plugin.runtime.monocolorui.gradient") as? Bool ?? true
-        return [accent, gradient ? accent.mixedWith(.black, alpha: 0.28) : accent]
+    if icon == .none, let mono = ayuMonoColors(theme: theme) {
+        return mono
     }
     if icon != .none {
         if case .deletedIcon = icon {
@@ -1574,6 +1580,12 @@ public final class AvatarNode: ASDisplayNode {
         }
         
         public init(theme: PresentationTheme) {
+            if let mono = ayuMonoColors(theme: theme) {
+                self.unseenColors = mono
+                self.unseenCloseFriendsColors = mono.map { $0.mixedWith(.white, alpha: 0.22) }
+                self.seenColors = mono.map { $0.withAlphaComponent(0.35) }
+                return
+            }
             self.unseenColors = [theme.chatList.storyUnseenColors.topColor, theme.chatList.storyUnseenColors.bottomColor]
             self.unseenCloseFriendsColors = [theme.chatList.storyUnseenPrivateColors.topColor, theme.chatList.storyUnseenPrivateColors.bottomColor]
             self.seenColors = [theme.chatList.storySeenColors.topColor, theme.chatList.storySeenColors.bottomColor]

@@ -19,12 +19,43 @@ func ayuReactionName(_ reaction: MessageReaction.Reaction) -> String {
     }
 }
 
-private func ayuReactionCount(_ message: Message, emoji: String? = nil) -> Int {
+private func ayuReactionCount(_ message: Message, emoji: String? = nil, customOnly: Bool = false) -> Int {
     let attribute = message.attributes.compactMap { $0 as? ReactionsMessageAttribute }.first
     return attribute?.reactions.reduce(0) { total, entry in
+        if customOnly {
+            guard case .custom = entry.value else { return total }
+        }
         if let emoji, ayuReactionName(entry.value).replacingOccurrences(of: "\u{FE0F}", with: "") != emoji { return total }
         return total + Int(entry.count)
     } ?? 0
+}
+
+private func ayuCopyBody(_ message: Message) -> String {
+    var marker: String?
+    for media in message.media {
+        if media is TelegramMediaAction { return "" }
+        if media is TelegramMediaImage { marker = "Фото" }
+        if media is TelegramMediaPoll { marker = "Опрос" }
+        if media is TelegramMediaMap { marker = "Геопозиция" }
+        if media is TelegramMediaContact { marker = "Контакт" }
+        if let file = media as? TelegramMediaFile {
+            if file.isSticker { marker = "Стикер" }
+            else if file.isVoice { marker = "Голосовое сообщение" }
+            else if file.isInstantVideo { marker = "Видеосообщение" }
+            else if file.isMusic { marker = "Музыка" }
+            else if file.isAnimated { marker = "GIF" }
+            else if file.isVideo { marker = "Видео" }
+            else { marker = file.fileName ?? "Файл" }
+        }
+    }
+    guard let marker else { return message.text }
+    return "[\(marker)]" + (message.text.isEmpty ? "" : "\n" + message.text)
+}
+
+private func ayuReplyExcerpt(_ text: String, limit: Int) -> String {
+    let line = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    guard limit > 0, line.count > limit else { return line }
+    return String(line.prefix((limit + 1) / 2)) + "…" + String(line.suffix(limit / 2))
 }
 
 private func ayuMessageLabel(_ message: Message) -> String {
@@ -53,6 +84,38 @@ extension ChatControllerImpl {
     func ayuMayCopy(_ message: Message) -> Bool {
         let state = self.presentationInterfaceState
         return !state.copyProtectionEnabled && !state.myCopyProtectionEnabled && !message.isCopyProtected() && !message.containsSecretMedia && message.id.peerId.namespace != Namespaces.Peer.SecretChat && !Namespaces.Message.allEphemeral.contains(message.id.namespace)
+            && !message.isRestricted(platform: "ios", contentSettings: self.context.currentContentSettings.with { $0 })
+            && !message.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaExpiredContent })
+    }
+
+    private func ayuFormattedCopy(_ message: Message) -> String? {
+        guard self.ayuMayCopy(message) else { return nil }
+        var body = ayuCopyBody(message)
+        guard !body.isEmpty else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "dd/MM/yyyy HH:mm:ss"
+        let timestamps = AyuChatOption.flag("formatted_copy.copy_timestamp_enabled", true)
+        func heading(_ source: Message) -> String {
+            let prefix = timestamps ? "[" + formatter.string(from: Date(timeIntervalSince1970: Double(source.timestamp))) + "] " : ""
+            return prefix + (source.author?.debugDisplayTitle ?? "#\(source.id.id)") + ":"
+        }
+        var lines = [heading(message)]
+        if let info = message.forwardInfo, let sender = info.author?.debugDisplayTitle ?? info.authorSignature ?? info.source?.debugDisplayTitle, !sender.isEmpty {
+            lines.append("Переслано от \(sender):")
+        }
+        if let reply = message.attributes.compactMap({ $0 as? ReplyMessageAttribute }).first,
+           reply.messageId.peerId == message.id.peerId, let original = message.associatedMessages[reply.messageId], self.ayuMayCopy(original) {
+            let quote = reply.quote?.text
+            let source = quote.flatMap { !$0.isEmpty && original.text.contains($0) ? $0 : nil } ?? ayuCopyBody(original)
+            let excerpt = ayuReplyExcerpt(source, limit: AyuChatOption.int("formatted_copy.reply_quote_limit", 180, 0...1000))
+            if !excerpt.isEmpty {
+                lines.append("↳ " + heading(original) + " " + excerpt)
+                if let first = body.first(where: { !$0.isWhitespace }), !"-–—".contains(first) { body = "— " + body }
+            }
+        }
+        lines.append(body)
+        return lines.joined(separator: "\n")
     }
 
     func ayuExtraMessageItems(_ message: Message) -> [ContextMenuItem] {
@@ -78,18 +141,17 @@ extension ChatControllerImpl {
             add("todo_list", "Редактировать задачи", "checklist") { $0.openTodoEditing(messageId: message.id, itemId: nil, append: false) }
         }
         guard self.ayuMayCopy(message) else { return rows }
-        if !message.text.isEmpty {
+        if AyuChatOption.enabled("formatted_copy"), !ayuCopyBody(message).isEmpty {
             add("formatted_copy", "Копировать с автором", "doc.on.doc") { chat in
-                guard chat.ayuMayCopy(message) else { return }
-                var title = message.author?.debugDisplayTitle ?? "#\(message.id.id)"
-                if AyuChatOption.flag("formatted_copy.copy_timestamp_enabled", true) {
-                    title += " · " + DateFormatter.localizedString(from: Date(timeIntervalSince1970: Double(message.timestamp)), dateStyle: .short, timeStyle: .short)
+                guard let text = chat.ayuFormattedCopy(message) else { return }
+                UIPasteboard.general.string = text
+            }
+        }
+        if !message.text.isEmpty {
+            if AyuChatOption.flag("quotify_plus.show_quote_context_menu", true) {
+                add("quotify_plus", "Создать цитату", "quote.bubble") { chat in
+                    _ = AyuQuotifyPlus.handle(".q", argument: "", parent: chat, selectedMessage: EngineMessage(message))
                 }
-                let limit = AyuChatOption.int("formatted_copy.reply_quote_limit", 180, 0...1000)
-                if limit > 0, let reply = message.attributes.compactMap({ $0 as? ReplyMessageAttribute }).first, let original = message.associatedMessages[reply.messageId], chat.ayuMayCopy(original), !original.text.isEmpty {
-                    title += "\n> " + String(original.text.prefix(limit)).replacingOccurrences(of: "\n", with: "\n> ")
-                }
-                UIPasteboard.general.string = title + "\n" + message.text
             }
             add("LatRussLang", "Показать кириллицей", "character.book.closed") { chat in
                 let value = ayuCyrillicText(message.text)
@@ -97,17 +159,37 @@ extension ChatControllerImpl {
             }
         }
         add("extended_message_details", "Сведения о сообщении", "info.circle") { chat in
+            guard chat.ayuMayCopy(message) else { return }
+            let scope = chat.ayuScope
             var fields: [String: Any] = ["id": message.id.id, "namespace": message.id.namespace, "peer": String(message.id.peerId.toInt64()), "timestamp": message.timestamp, "utf16": message.text.utf16.count, "reactions": ayuReactionCount(message), "media": message.media.map { String(describing: type(of: $0)) }, "attributes": message.attributes.map { String(describing: type(of: $0)) }]
             if let author = message.author { fields["author"] = String(author.id.toInt64()) }
             if let group = message.groupingKey { fields["album"] = String(group) }
+            fields["forwardedAt"] = message.forwardInfo?.date
+            fields["deletedAt"] = message.ayuDeletedDate
+            if !message.flags.contains(.Incoming) { fields["readAt"] = AyuReadDates.shared.readDate(messageId: message.id) }
+            for attribute in message.attributes {
+                if let edited = attribute as? EditedMessageAttribute, !edited.isHidden { fields["editedAt"] = edited.date }
+                if let views = attribute as? ViewCountMessageAttribute { fields["views"] = views.count }
+                if let forwards = attribute as? ForwardCountMessageAttribute { fields["forwards"] = forwards.count }
+                if let reply = attribute as? ReplyMessageAttribute { fields["replyTo"] = reply.messageId.id }
+            }
             if let file = message.media.compactMap({ $0 as? TelegramMediaFile }).first {
                 fields["file"] = String(file.fileId.id)
                 fields["mime"] = file.mimeType
                 fields["name"] = file.fileName
                 fields["bytes"] = file.size
+                fields["duration"] = file.duration
+                fields["width"] = file.dimensions?.width
+                fields["height"] = file.dimensions?.height
+            } else if let image = message.media.compactMap({ $0 as? TelegramMediaImage }).first, let representation = largestImageRepresentation(image.representations) {
+                fields["width"] = representation.dimensions.width
+                fields["height"] = representation.dimensions.height
             }
             guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted, .sortedKeys]), let report = String(data: data, encoding: .utf8) else { return }
-            chat.ayuChoices("Сведения", message: report, rows: [("Копировать JSON", { UIPasteboard.general.string = report })])
+            chat.ayuChoices("Сведения", message: report, rows: [("Копировать JSON", { [weak chat] in
+                guard let chat, chat.ayuScope == scope, AyuChatOption.enabled("extended_message_details"), chat.ayuMayCopy(message) else { return }
+                UIPasteboard.general.string = report
+            })])
         }
         if let sticker = message.media.compactMap({ $0 as? TelegramMediaFile }).first(where: { $0.isSticker }) {
             add("sticker_hints_ecubz", "Привязать стикер к фразе", "text.bubble") { chat in
@@ -201,15 +283,33 @@ extension ChatControllerImpl {
         page(nil, previous: 0)
     }
 
-    private func ayuRankReactions(_ emoji: String?) {
+    private func ayuRankReactions(_ emoji: String?, customOnly: Bool = false) {
         let limit = AyuChatOption.int("reaction_finder.msg_limit", 500, 1...5000)
         let normalized = emoji?.replacingOccurrences(of: "\u{FE0F}", with: "")
         self.ayuReadHistory(plugin: "reaction_finder", limit: limit) { chat, messages in
-            let ranked = messages.map { ($0, ayuReactionCount($0, emoji: normalized)) }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
-            let rows: [(String, () -> Void)] = ranked.prefix(20).map { message, count in
-                ("\(count) · " + ayuMessageLabel(message), { [weak chat] in chat?.ayuJump(message.id) })
+            var totals: [String: Int] = [:]
+            var ranked: [(Message, Int)] = []
+            for message in messages {
+                guard let attribute = message.attributes.compactMap({ $0 as? ReactionsMessageAttribute }).first else { continue }
+                for entry in attribute.reactions where entry.count > 0 {
+                    totals[ayuReactionName(entry.value), default: 0] += Int(entry.count)
+                }
+                let count = ayuReactionCount(message, emoji: normalized, customOnly: customOnly)
+                if count > 0 { ranked.append((message, count)) }
             }
-            chat.ayuChoices(emoji ?? "Все реакции", message: "Проверено сообщений — \(messages.count)", rows: rows)
+            ranked.sort { $0.1 == $1.1 ? $0.0.index > $1.0.index : $0.1 > $1.1 }
+            let scope = chat.ayuScope
+            let rows: [(String, () -> Void)] = ranked.prefix(20).map { message, count in
+                let label = chat.ayuMayCopy(message) ? ayuMessageLabel(message) : "#\(message.id.id)"
+                return ("\(count) · " + label, { [weak chat] in
+                    guard let chat, chat.ayuScope == scope, AyuChatOption.enabled("reaction_finder") else { return }
+                    chat.ayuJump(message.id)
+                })
+            }
+            let summary = totals.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+                .prefix(8).map { "\($0.key) × \($0.value)" }.joined(separator: "  ")
+            let title = customOnly ? "Пользовательские реакции" : (emoji ?? "Все реакции")
+            chat.ayuChoices(title, message: "Проверено сообщений — \(messages.count)\nВсего реакций — \(totals.values.reduce(0, +))\n\(summary)", rows: rows)
         }
     }
 
@@ -226,6 +326,23 @@ extension ChatControllerImpl {
             }),
             ("reaction_finder", "Топ по реакциям", "heart", { chat in
                 var options: [(String, () -> Void)] = [("Все реакции", { [weak chat] in chat?.ayuRankReactions(nil) })]
+                options.append(("Все пользовательские реакции", { [weak chat] in chat?.ayuRankReactions(nil, customOnly: true) }))
+                options.append(("Ввести эмодзи или #ID", { [weak chat] in
+                    chat?.ayuAsk("Эмодзи или #ID") { [weak chat] input in
+                        guard !input.isEmpty else { return }
+                        chat?.ayuRankReactions(input)
+                    }
+                }))
+                var seen = Set<String>()
+                for message in chat.ayuHistory() {
+                    guard seen.count < 12 else { break }
+                    guard let reactions = message.attributes.compactMap({ $0 as? ReactionsMessageAttribute }).first else { continue }
+                    for entry in reactions.reactions where seen.count < 12 {
+                        guard case .custom = entry.value else { continue }
+                        let emoji = ayuReactionName(entry.value)
+                        if seen.insert(emoji).inserted { options.append((emoji, { [weak chat] in chat?.ayuRankReactions(emoji) })) }
+                    }
+                }
                 for part in AyuChatOption.text("reaction_finder.quick_emojis").split(separator: ",").prefix(40) {
                     let emoji = part.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !emoji.isEmpty { options.append((emoji, { [weak chat] in chat?.ayuRankReactions(emoji) })) }

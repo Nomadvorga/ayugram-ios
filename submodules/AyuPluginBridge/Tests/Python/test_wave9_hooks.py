@@ -356,7 +356,7 @@ class CallStartWiringTests(unittest.TestCase):
             else:
                 self.assertIn("startCall(true)", source[gate:gate + 260], path)
                 self.assertEqual(source.count("startCall(true)"), 1, path)
-        callers = [str(path.relative_to(root)) for path in root.rglob("*.swift")
+        callers = [path.relative_to(root).as_posix() for path in root.rglob("*.swift")
                    if "engine.calls.createGroupCall(peerId:" in path.read_text(encoding="utf-8", errors="ignore")]
         self.assertEqual(sorted(callers), sorted(list(sites) + ["TelegramCallsUI/Sources/PresentationGroupCall.swift"]))
 

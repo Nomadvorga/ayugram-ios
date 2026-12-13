@@ -186,7 +186,7 @@ final class AyuPlayerStage: UIView {
     private var itemObservation: NSKeyValueObservation?
     private var readiness: NSKeyValueObservation?
     private var clock: (position: Double, time: Double, rate: Double) = (0, 0, 0)
-    private var foreground = true
+    private var foreground = UIApplication.shared.applicationState == .active
     private var url: URL?
     private var showingList = false
 
@@ -342,9 +342,10 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
             })
         }
         if defaults.bool(forKey: "ayu.plugin.runtime.femboys_music_stats") {
-            add("Статистика прослушиваний") { tools in
-                let stats = AyuListenCounts.summary(account: tools.ayuAccount)
-                let alert = UIAlertController(title: "Музыка", message: stats, preferredStyle: .alert)
+            add(self.russian ? "Статистика прослушиваний" : "Listening statistics") { tools in
+                guard defaults.bool(forKey: "ayu.plugin.runtime.femboys_music_stats") else { return }
+                let stats = AyuListenCounts.summary(account: tools.ayuAccount, russian: tools.russian)
+                let alert = UIAlertController(title: tools.russian ? "Музыка" : "Music", message: stats, preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "OK", style: .cancel))
                 tools.parent?.present(alert, animated: true)
             }
@@ -373,12 +374,14 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
         }
         if defaults.bool(forKey: "ayu.plugin.runtime.player_clip") {
             add(self.russian ? "Выбрать клип" : "Choose clip") { tools in
+                guard defaults.bool(forKey: "ayu.plugin.runtime.player_clip") else { return }
                 let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.movie], asCopy: true)
                 picker.delegate = tools
                 tools.parent?.present(picker, animated: true)
             }
             if self.currentClip != nil {
                 add(self.russian ? "Удалить клип" : "Remove clip") { tools in
+                    guard defaults.bool(forKey: "ayu.plugin.runtime.player_clip") else { return }
                     if let url = tools.currentClip { try? FileManager.default.removeItem(at: url) }
                     defaults.removeObject(forKey: tools.key)
                     tools.changed?()
@@ -387,6 +390,7 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
         }
         if defaults.bool(forKey: "ayu.plugin.runtime.femboyaudioscope"), let file {
             add(self.russian ? "Информация о треке" : "Track information") { tools in
+                guard defaults.bool(forKey: "ayu.plugin.runtime.femboyaudioscope") else { return }
                 tools.inspect(file: file, path: path, duration: duration)
             }
         }
@@ -470,7 +474,10 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
                 if let key = item.commonKey, let text = item.stringValue { result.append("\(key.rawValue) · \(text.prefix(128))") }
             }
             let text = result.joined(separator: "\n")
-            DispatchQueue.main.async { self?.message(text) }
+            DispatchQueue.main.async {
+                guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboyaudioscope") else { return }
+                self?.message(text)
+            }
         }
     }
 

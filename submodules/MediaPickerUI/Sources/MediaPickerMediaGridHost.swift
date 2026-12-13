@@ -748,21 +748,18 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
         self.headerNode.bounds = CGRect(origin: CGPoint(x: 0.0, y: -headerHeight), size: CGSize(width: layoutState.size.width, height: headerHeight))
         let insets = layoutState.insets
         gridView.geometryInsets = UIEdgeInsets(top: max(0.0, insets.top - headerHeight), left: insets.left, bottom: insets.bottom, right: insets.right)
+        let preferredColumns = self.mode.isZoomEnabled ? mediaPickerAttachmentColumns(isLandscape: layoutState.isLandscape) : nil
         if self.levelInitializedGrid !== gridView {
             self.levelInitializedGrid = gridView
             var columns = mediaPickerGridInitialLevelColumns(carriedColumns: self.level?.columns, isLandscape: layoutState.isLandscape)
-            if self.level == nil, self.mode.isZoomEnabled, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.attach_gallery_grid") {
-                let defaults = UserDefaults.standard
-                let key = layoutState.isLandscape && defaults.bool(forKey: "ayu.plugin.runtime.attach_gallery_grid.separate_landscape") ? "columns_landscape" : "columns"
-                let requested = defaults.object(forKey: "ayu.plugin.runtime.attach_gallery_grid." + key) as? Int ?? 5
-                // Only these levels allow selection. Compact levels require a tap to zoom first.
-                columns = requested <= 1 ? 1 : (requested <= 3 ? 3 : 5)
+            if self.level == nil, let preferredColumns {
+                columns = preferredColumns
             }
             let level = MediaGridLevel(rawValue: columns) ?? MediaGridLevel.defaultLevel(isLandscape: layoutState.isLandscape)
             self.level = level
             gridView.setLevel(level, animated: false)
         }
-        gridView.updateLayout(size: layoutState.size, safeInsets: insets, isLandscape: layoutState.isLandscape, transition: duration)
+        gridView.updateLayout(size: layoutState.size, safeInsets: insets, isLandscape: layoutState.isLandscape, transition: duration, rotationLevel: preferredColumns.flatMap { MediaGridLevel(rawValue: $0) })
         gridView.layoutIfNeeded()
         self.updateOverlays()
         self.updateDownloadTracking()

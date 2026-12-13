@@ -1,7 +1,9 @@
-import UIKit
 import Darwin
+import UIKit
 
-final class AyuRootDecorations {
+final class AyuRootDecorations: NSObject, UIContextMenuInteractionDelegate {
+    var openPlugins: (() -> Void)?
+    var isRussian = false
     private let defaults = UserDefaults.standard
     private let ram = "ayu.plugin.runtime.ram_info_pill"
     private let snow = "ayu.plugin.runtime.custom_snow"
@@ -10,11 +12,22 @@ final class AyuRootDecorations {
     private var timer: Timer?
     private var batteryOwner = false
 
+    override init() {
+        super.init()
+        for name in [UIDevice.batteryLevelDidChangeNotification, UIDevice.batteryStateDidChangeNotification, UIApplication.didReceiveMemoryWarningNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: name, object: nil)
+        }
+    }
+
     deinit { reset() }
 
     func reset() {
         emitter?.removeFromSuperlayer()
         emitter = nil
+        resetPill()
+    }
+
+    private func resetPill() {
         timer?.invalidate()
         timer = nil
         pill?.removeFromSuperview()
@@ -33,7 +46,10 @@ final class AyuRootDecorations {
                 emitter = layer
             }
         } else { emitter?.removeFromSuperlayer(); emitter = nil }
-        guard defaults.bool(forKey: ram), defaults.bool(forKey: ram + ".enable_pill") || defaults.bool(forKey: ram + ".enable_battery") else { return }
+        guard defaults.bool(forKey: ram), defaults.bool(forKey: ram + ".enable_pill") || defaults.bool(forKey: ram + ".enable_battery") else {
+            resetPill()
+            return
+        }
         if pill == nil {
             let label = UILabel()
             label.textAlignment = .center
@@ -41,7 +57,10 @@ final class AyuRootDecorations {
             label.backgroundColor = UIColor.black.withAlphaComponent(0.65)
             label.layer.cornerRadius = 9
             label.clipsToBounds = true
-            label.isUserInteractionEnabled = false
+            label.isUserInteractionEnabled = true
+            label.accessibilityTraits = .button
+            label.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(refresh)))
+            label.addInteraction(UIContextMenuInteraction(delegate: self))
             pill = label
             view.addSubview(label)
             if defaults.bool(forKey: ram + ".enable_battery"), !UIDevice.current.isBatteryMonitoringEnabled {
@@ -57,14 +76,33 @@ final class AyuRootDecorations {
         }
     }
 
-    private func refresh() {
+    func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        guard let label = pill, label === interaction.view else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, weak label] _ in
+            guard let self, let label, self.pill === label else { return nil }
+            let refresh = UIAction(title: self.isRussian ? "Обновить" : "Refresh", image: UIImage(systemName: "arrow.clockwise")) { [weak self, weak label] _ in
+                guard let label, self?.pill === label else { return }
+                self?.refresh()
+            }
+            let settings = UIAction(title: self.isRussian ? "Плагины" : "Plugins", image: UIImage(systemName: "gear")) { [weak self, weak label] _ in
+                guard let label, self?.pill === label else { return }
+                self?.openPlugins?()
+            }
+            return UIMenu(title: label.text ?? "", children: [refresh, settings])
+        }
+    }
+
+    @objc private func refresh() {
+        guard pill != nil else { return }
         var parts: [String] = []
         if defaults.bool(forKey: ram + ".enable_pill") {
             var stats = vm_statistics64()
             var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
             let capacity = Int(count)
+            let host = mach_host_self()
+            defer { mach_port_deallocate(mach_task_self_, host) }
             let result = withUnsafeMutablePointer(to: &stats) { ptr in
-                ptr.withMemoryRebound(to: integer_t.self, capacity: capacity) { host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count) }
+                ptr.withMemoryRebound(to: integer_t.self, capacity: capacity) { host_statistics64(host, HOST_VM_INFO64, $0, &count) }
             }
             if result == KERN_SUCCESS {
                 let total = ProcessInfo.processInfo.physicalMemory
