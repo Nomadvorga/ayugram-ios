@@ -221,7 +221,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     }
 
     func subtitles(_ file: TelegramMediaFile) {
-        guard let chat = self.current(self.token), let path = chat.context.account.postbox.mediaBox.completedResourcePath(file.resource, pathExtension: (file.fileName as NSString?)?.pathExtension ?? "mp4") else { self.chat?.ayuChoices("Сначала загрузите видео"); return }
+        guard let chat = self.current(self.token), let path = chat.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id(file.resource.id), pathExtension: (file.fileName as NSString?)?.pathExtension ?? "mp4") else { self.chat?.ayuChoices("Сначала загрузите видео"); return }
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         guard let group = asset.mediaSelectionGroup(forMediaCharacteristic: .legible), !group.options.isEmpty else { chat.ayuChoices("iOS не нашла встроенных субтитров"); return }
         chat.ayuChoices("Субтитры", rows: group.options.map { option in
@@ -431,7 +431,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     }
 
     func transcribe(_ message: Message, file: TelegramMediaFile) {
-        guard let chat = self.current(self.token), chat.ayuMediaReadable(message), let path = chat.context.account.postbox.mediaBox.completedResourcePath(file.resource) else { self.chat?.ayuChoices("Сначала загрузите запись"); return }
+        guard let chat = self.current(self.token), chat.ayuMediaReadable(message), let path = chat.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id(file.resource.id)) else { self.chat?.ayuChoices("Сначала загрузите запись"); return }
         let url = self.temp("m4a")
         let token = self.token
         SFSpeechRecognizer.requestAuthorization { [weak self] result in

@@ -18,6 +18,7 @@ submodules/AccountContext/Sources/FetchMediaUtils.swift
 submodules/AccountContext/Sources/UniversalVideoNode.swift
 submodules/AvatarNode/Sources/AvatarNode.swift
 submodules/AvatarNode/Sources/PeerAvatar.swift
+submodules/ChatListUI/Sources/AyuDialogTools.swift
 submodules/ChatListUI/Sources/ChatListController.swift
 submodules/ChatListUI/Sources/ChatListSearchListPaneNode.swift
 submodules/ChatListUI/Sources/Node/ChatListNodeLocation.swift
@@ -75,6 +76,18 @@ submodules/TelegramUI/Components/StickerPickerScreen/Sources/StickerPickerScreen
 submodules/TelegramUI/Components/Stories/StoryContainerScreen/Sources/StoryChatContent.swift
 submodules/TelegramUI/Components/TelegramAccountAuxiliaryMethods/Sources/TelegramAccountAuxiliaryMethods.swift
 submodules/TelegramUI/Sources/AppDelegate.swift
+submodules/TelegramUI/Sources/AyuCommandTools.swift
+submodules/TelegramUI/Sources/Chat/AyuChatComposer.swift
+submodules/TelegramUI/Sources/Chat/AyuChatExtras.swift
+submodules/TelegramUI/Sources/Chat/AyuChatFiles.swift
+submodules/TelegramUI/Sources/Chat/AyuChatMedia.swift
+submodules/TelegramUI/Sources/Chat/AyuChatMessages.swift
+submodules/TelegramUI/Sources/Chat/AyuHistoryRules.swift
+submodules/TelegramUI/Sources/Chat/AyuNativeChatState.swift
+submodules/TelegramUI/Sources/Chat/AyuNativeHistory.swift
+submodules/TelegramUI/Sources/Chat/AyuNativeLibrary.swift
+submodules/TelegramUI/Sources/Chat/AyuNativeText.swift
+submodules/TelegramUI/Sources/Chat/ChatControllerAyuChatTools.swift
 submodules/TelegramUI/Sources/ChatController.swift
 submodules/TelegramUI/Sources/ChatControllerContentData.swift
 submodules/TelegramUI/Sources/ChatControllerNode.swift

@@ -130,7 +130,7 @@ extension ChatControllerImpl {
         result.append(("local_db_analysis", "Анализ локальной истории", "chart.bar", { chat in
             let messages = chat.ayuCloudWindow
             let files = messages.flatMap { $0.media }.compactMap { $0 as? TelegramMediaFile }
-            let cached = files.filter { chat.context.account.postbox.mediaBox.completedResourcePath($0.resource) != nil }
+            let cached = files.filter { chat.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id($0.resource.id)) != nil }
             let bytes = cached.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
             chat.ayuChoices("В загруженной истории", message: "Сообщений: \(messages.count)\nАвторов: \(Set(messages.compactMap { $0.author?.id }).count)\nФайлов в кеше: \(cached.count)/\(files.count)\n\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
         }))

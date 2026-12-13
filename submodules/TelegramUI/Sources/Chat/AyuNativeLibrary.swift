@@ -166,7 +166,7 @@ extension ChatControllerImpl {
     private func ayuCachedURL(_ file: TelegramMediaFile, message: Message) -> URL? {
         let suffix = (file.fileName as NSString?)?.pathExtension ?? ""
         let ext = !suffix.isEmpty && suffix.count < 12 && suffix.allSatisfy({ $0.isLetter || $0.isNumber }) ? suffix : (file.isAnimatedSticker ? "tgs" : file.isVideoSticker ? "webm" : file.isSticker ? "webp" : file.isVideo ? "mp4" : "bin")
-        guard self.ayuReusable(message), let path = self.context.account.postbox.mediaBox.completedResourcePath(file.resource, pathExtension: ext) else {
+        guard self.ayuReusable(message), let path = self.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id(file.resource.id), pathExtension: ext) else {
             self.ayuChoices("Сначала загрузите файл в чате")
             return nil
         }

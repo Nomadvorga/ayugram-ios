@@ -42,7 +42,7 @@ extension ChatControllerImpl {
                 guard let self, self.ayuScope == scope, self.ayuCanRepostFile(plugin), AyuChatOption.enabled(plugin) else { return }
                 let id = Int64.random(in: Int64.min ... Int64.max)
                 let resource = LocalFileMediaResource(fileId: id)
-                self.context.account.postbox.mediaBox.storeResourceData(resource.id, data: data)
+                self.context.engine.resources.storeResourceData(id: EngineMediaResource.Id(resource.id), data: data)
                 let file = TelegramMediaFile(fileId: MediaId(namespace: Namespaces.Media.LocalFile, id: id), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: mime, size: Int64(data.count), attributes: [.FileName(fileName: name)], alternativeRepresentations: [])
                 let message = EnqueueMessage.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: file), threadId: self.chatLocation.threadId, replyToMessageId: self.presentationInterfaceState.interfaceState.replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])
                 self.sendMessages([message], media: true, postpone: postpone)
@@ -101,12 +101,12 @@ extension ChatControllerImpl {
     }
 
     func ayuExportSticker(_ file: TelegramMediaFile, from message: Message, plugin: String) {
-        let box = self.context.account.postbox.mediaBox
+        let box = self.context.engine.resources
         let scope = self.ayuScope
         let ready = { [weak self] in
             guard let self, self.ayuScope == scope, self.ayuMayCopy(message), AyuChatOption.enabled(plugin), let root = self.viewIfLoaded?.window?.rootViewController else { return }
             let ext = file.mimeType == "video/webm" ? "webm" : (file.isAnimatedSticker ? "tgs" : "webp")
-            guard let path = box.completedResourcePath(file.resource, pathExtension: ext) else { self.ayuChoices("Файл стикера недоступен"); return }
+            guard let path = box.completedResourcePath(id: EngineMediaResource.Id(file.resource.id), pathExtension: ext) else { self.ayuChoices("Файл стикера недоступен"); return }
             let url = URL(fileURLWithPath: path)
             if plugin == "save_emoji" {
                 root.present(UIDocumentPickerViewController(url: url, in: .exportToService), animated: true)
@@ -117,7 +117,7 @@ extension ChatControllerImpl {
                 root.present(sheet, animated: true)
             }
         }
-        if box.completedResourcePath(file.resource) != nil { ready(); return }
+        if box.completedResourcePath(id: EngineMediaResource.Id(file.resource.id)) != nil { ready(); return }
         let reference: MediaResourceReference = .media(media: .message(message: MessageReference(message), media: file), resource: file.resource)
         self.ayuChatTools.extras.export.set((fetchedMediaResource(mediaBox: box, userLocation: .other, userContentType: .other, reference: reference)
         |> deliverOnMainQueue).start(error: { [weak self] _ in self?.ayuChoices("Ошибка загрузки стикера") }, completed: ready))

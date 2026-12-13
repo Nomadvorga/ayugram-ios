@@ -178,17 +178,17 @@ extension ChatControllerImpl {
                 fail(true)
                 return
             }
-            let box = self.context.account.postbox.mediaBox
+            let box = self.context.engine.resources
             let share = { [weak self] in
                 guard let self, self.chatLocation.peerId == peerId, let window = self.view.window, let root = window.rootViewController,
                       UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.download_chat_wallpaper") else { return }
-                guard let path = box.completedResourcePath(reference.resource, pathExtension: ext), FileManager.default.fileExists(atPath: path) else { fail(false); return }
+                guard let path = box.completedResourcePath(id: EngineMediaResource.Id(reference.resource.id), pathExtension: ext), FileManager.default.fileExists(atPath: path) else { fail(false); return }
                 let sheet = UIActivityViewController(activityItems: [URL(fileURLWithPath: path)], applicationActivities: nil)
                 sheet.popoverPresentationController?.sourceView = window
                 sheet.popoverPresentationController?.sourceRect = CGRect(x: window.bounds.midX, y: window.bounds.midY, width: 1, height: 1)
                 root.present(sheet, animated: true)
             }
-            if box.completedResourcePath(reference.resource) != nil {
+            if box.completedResourcePath(id: EngineMediaResource.Id(reference.resource.id)) != nil {
                 share()
             } else {
                 work.add((fetchedMediaResource(mediaBox: box, userLocation: .other, userContentType: .other, reference: reference)
