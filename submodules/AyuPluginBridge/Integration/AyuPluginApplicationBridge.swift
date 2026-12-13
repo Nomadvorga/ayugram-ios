@@ -432,8 +432,8 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         self.lock.unlock()
         return .prepared(AyuBridgeProviderResult(.value(.null), rollback: {
             self.lock.lock(); self.scrollReservations.removeValue(forKey: token); self.lock.unlock()
-        }, commit: { _ in
-            DispatchQueue.main.async {
+        }, commit: { [self] _ in
+            DispatchQueue.main.async { [self] in
                 self.lock.lock()
                 let pending = self.scrollReservations.removeValue(forKey: token)
                 self.lock.unlock()

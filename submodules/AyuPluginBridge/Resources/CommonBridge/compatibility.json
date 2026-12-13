@@ -26,7 +26,7 @@
     "Integration/AyuFeatureCatalog.swift": "f4bc7b70f00e927c48e612b76bc3ea1a6a40c0cf4610cfef9c7db9228f0d0a89",
     "Integration/AyuGroupMentionsAdapter.swift": "56c54a4dee5d1147d5cb0e10b2e939c97f7a27854b21acd5803a3807b42ccbd9",
     "Integration/AyuNativePluginAdapter.swift": "5060acb0aa91b2b6d91bfc3bb03e0e7864f0ec57a64be57ea1423b71f11dacf9",
-    "Integration/AyuPluginApplicationBridge.swift": "b453b2dcfa09fcf4ddf8de78879db7d9691c48d120b2486629df7c065383cddb",
+    "Integration/AyuPluginApplicationBridge.swift": "5f15ff5ccd403c7f15075bf6c821cb9946f100fe0c34f9a5964a4099d3ef7da7",
     "Integration/AyuPluginBatch.swift": "f6d7b48c201393c5f80852885c077e2f123f747ec4b13b7b726be9f761d8d308",
     "Integration/AyuPluginCell.swift": "672124024b00d300d6c7ba2ab6c15717c96867777f353d59068d312352fb85ba",
     "Integration/AyuPluginChatLifecycle.swift": "b53b0f67b6f2b071c8a3bb6aba11e3f365d82698ca0700aa42e14deea0a710a4",
