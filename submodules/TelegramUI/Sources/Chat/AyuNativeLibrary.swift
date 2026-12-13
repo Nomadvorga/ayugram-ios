@@ -138,7 +138,7 @@ extension ChatControllerImpl {
         }))
         actions.append(("chat_storage", "Сохранить файл чата в Файлы", "folder", { chat in
             guard let url = chat.ayuCachedURL(file, message: m) else { return }
-            let picker = UIDocumentPickerViewController(url: url, in: .exportToService)
+            let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
             chat.view.window?.rootViewController?.present(picker, animated: true)
         }))
         if !file.isPremiumSticker && !file.isCustomEmoji && (sticker || gif || m.attributes.contains(where: { $0 is InlineBotMessageAttribute })) {

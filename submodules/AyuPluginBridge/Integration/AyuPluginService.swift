@@ -57,7 +57,7 @@ public struct AyuPluginImportPreview: Sendable {
         do { return AyuPluginService(provider: provider, classRegistry: try application.classRegistry()) }
         catch { preconditionFailure("Invalid compiled application adapters") }
     }()
-    public static let didChange = Notification.Name("AyuPluginServiceDidChange")
+    nonisolated public static let didChange = Notification.Name("AyuPluginServiceDidChange")
     nonisolated static let groupMentionsID = "group_mentions"
     nonisolated static let groupMentionsSHA256 = "25ae71486b29481d57cc36eaf40e931522a655227d2870dfc898174b8d96f28e"
     nonisolated static let unsupportedBlocker = "Плагин требует возможности, которые ещё не реализованы в этой версии iOS-моста."

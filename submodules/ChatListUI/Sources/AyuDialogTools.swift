@@ -73,8 +73,8 @@ enum AyuDialogTools {
         add("custom_fab", "Новое сообщение", compose)
         add("QuickCloseButton", "Заблокировать приложение") { [host] in
             let shared = host.context.sharedContext
-            let _ = (shared.accountManager.accessChallengeData() |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak host] view in
-                guard let host, Tools.enabled("QuickCloseButton") else { return }
+            let _ = (shared.accountManager.accessChallengeData() |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak callbackHost = host] view in
+                guard let host = callbackHost, Tools.enabled("QuickCloseButton") else { return }
                 if view.data.isLockable {
                     shared.appLockContext.lock()
                 } else {
@@ -102,22 +102,22 @@ enum AyuDialogTools {
                             if !settings.servers.contains(server) { settings.servers.append(server) }
                             return settings
                         }
-                    } |> deliverOnMainQueue).startStandalone(next: { [weak host] _ in
-                        if let host { host.push(host.context.sharedContext.makeProxySettingsController(context: host.context)) }
+                    } |> deliverOnMainQueue).startStandalone(next: { [weak callbackHost = host] _ in
+                        if let host = callbackHost { host.push(host.context.sharedContext.makeProxySettingsController(context: host.context)) }
                     })
                 })
                 host.present(alert, animated: true)
             }
         }
         add("rescue_call", "Имитация звонка по таймеру") { [host] in
-            Tools.input(host, title: "Через сколько секунд показать вызов?", hint: "1…3600", initial: "15") { [weak host] text in
-                guard let delay = Int(text), (1...3600).contains(delay) else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak host] in
-                    guard let host, Tools.enabled("rescue_call"), host.viewIfLoaded?.window != nil, host.presentedViewController == nil, UIApplication.shared.applicationState == .active else { return }
+            Tools.input(host, title: "Через сколько секунд показать вызов?", hint: "1…3600", initial: "15") { [weak callbackHost = host] text in
+                guard let host = callbackHost, let delay = Int(text), (1...3600).contains(delay) else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak delayedHost = host] in
+                    guard let host = delayedHost, Tools.enabled("rescue_call"), host.viewIfLoaded?.window != nil, host.presentedViewController == nil, UIApplication.shared.applicationState == .active else { return }
                     let call = UIAlertController(title: Tools.text("rescue_call", "name", "Контакт"), message: "Входящий вызов", preferredStyle: .alert)
                     call.addAction(UIAlertAction(title: "Отклонить", style: .destructive))
-                    call.addAction(UIAlertAction(title: "Принять", style: .default) { [weak host] _ in
-                        guard let host else { return }
+                    call.addAction(UIAlertAction(title: "Принять", style: .default) { [weak actionHost = host] _ in
+                        guard let host = actionHost else { return }
                         let active = UIAlertController(title: Tools.text("rescue_call", "name"), message: "Разговор", preferredStyle: .alert)
                         active.addAction(UIAlertAction(title: "Завершить", style: .destructive))
                         host.present(active, animated: true)
@@ -268,8 +268,8 @@ enum AyuDialogTools {
             let _ = (host.context.engine.peers.supportPeerId() |> mapToSignal { id -> Signal<EnginePeer?, NoError> in
                 guard let id else { return .single(nil) }
                 return host.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: id))
-            } |> deliverOnMainQueue).startStandalone(next: { [weak host] peer in
-                guard let host else { return }
+            } |> deliverOnMainQueue).startStandalone(next: { [weak callbackHost = host] peer in
+                guard let host = callbackHost else { return }
                 if let peer { open(host, peer: peer) } else { host.context.sharedContext.applicationBindings.openUrl("https://telegram.org/support") }
             })
         })
@@ -361,7 +361,7 @@ enum AyuDialogTools {
                         context.engine.messages.searchMessages(location: location, query: term, state: cursors[term], limit: 100)
                         |> map { result, state in (term, result, state) }
                     }
-                    list.request.set((combineLatest(requests) |> deliverOnMainQueue).start(next: { [weak list, weak host] results in
+                    list.request.set((combineLatest(requests) |> deliverOnMainQueue).start(next: { [weak list] results in
                         guard let list else { return }
                         var pending = Set<String>()
                         for (term, result, state) in results {
@@ -376,8 +376,8 @@ enum AyuDialogTools {
                         list.rows = messages.map { message in
                             let target = message.enginePeers[message.id.peerId] ?? chat
                             let date = df.string(from: Date(timeIntervalSince1970: TimeInterval(message.timestamp)))
-                            return AyuProfileList.Row((target?.compactDisplayTitle ?? "Чат") + " · " + date, message.text.isEmpty ? "Медиа" : message.text, action: { [weak list, weak host] in
-                                guard let host, let list else { return }
+                            return AyuProfileList.Row((target?.compactDisplayTitle ?? "Чат") + " · " + date, message.text.isEmpty ? "Медиа" : message.text, action: { [weak list, weak rowHost = host] in
+                                guard let host = rowHost, let list else { return }
                                 guard let target else { Tools.message(list, "Чат недоступен", date, copy: false); return }
                                 context.engine.messages.ensureMessagesAreLocallyAvailable(messages: [message])
                                 list.navigationController?.dismiss(animated: true) { open(host, peer: target, message: message.id) }

@@ -181,11 +181,11 @@ extension ChatControllerImpl {
         }
         guard peer.namespace != Namespaces.Peer.SecretChat else { local(); return }
         let location = SearchMessagesLocation.peer(peerId: peer, fromId: nil, tags: nil, reactions: nil, threadId: thread, minDate: since, maxDate: nil)
-        weak var selfRef = self
+        let selfRef: () -> ChatControllerImpl? = { [weak self] in self }
         let request = UUID()
         self.ayuChatTools.extras.historyRequest = request
         func page(_ state: SearchMessagesState?, previous: Int) {
-            guard let owner = selfRef, owner.ayuChatTools.extras.historyRequest == request, owner.ayuScope == scope, AyuChatOption.enabled(plugin) else { return }
+            guard let owner = selfRef(), owner.ayuChatTools.extras.historyRequest == request, owner.ayuScope == scope, AyuChatOption.enabled(plugin) else { return }
             owner.ayuChatTools.extras.historyLoad.set((owner.context.engine.messages.searchMessages(location: location, query: "", state: state, limit: Int32(min(100, limit)))
             |> deliverOnMainQueue).start(next: { [weak owner] result, nextState in
                 guard let owner, owner.ayuChatTools.extras.historyRequest == request, owner.ayuScope == scope, owner.viewIfLoaded?.window != nil, AyuChatOption.enabled(plugin) else { return }

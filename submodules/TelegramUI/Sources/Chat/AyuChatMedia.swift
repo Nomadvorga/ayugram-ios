@@ -176,7 +176,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
             DispatchQueue.main.async {
                 guard let self, let chat = self.current(token) else { try? FileManager.default.removeItem(at: destination); return }
                 guard FileManager.default.fileExists(atPath: destination.path) else { chat.ayuChoices("Не удалось получить медиафайл"); return }
-                let save = UIDocumentPickerViewController(url: destination, in: .exportToService)
+                let save = UIDocumentPickerViewController(forExporting: [destination], asCopy: true)
                 chat.view.window?.rootViewController?.present(save, animated: true)
             }
         }

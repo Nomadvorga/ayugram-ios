@@ -203,14 +203,14 @@ private final class AyuWalkingPet: UILabel {
 private final class AyuWeatherTint: UIView {
     private let gradient = CAGradientLayer()
     private var request: URLSessionDataTask?
-    private var timer: Timer?
+    private var timer: Foundation.Timer?
     private static var cached: (city: String, code: Int, date: Date)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         self.isUserInteractionEnabled = false
         self.layer.addSublayer(self.gradient)
-        self.timer = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in self?.refresh() }
+        self.timer = Foundation.Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in self?.refresh() }
     }
 
     required init?(coder: NSCoder) { return nil }

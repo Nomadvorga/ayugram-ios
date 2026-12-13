@@ -178,7 +178,7 @@ extension ChatControllerImpl {
                 fail(true)
                 return
             }
-            let box = self.context.engine.resources
+            let box = self.context.account.postbox.mediaBox
             let share = { [weak self] in
                 guard let self, self.chatLocation.peerId == peerId, let window = self.view.window, let root = window.rootViewController,
                       UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.download_chat_wallpaper") else { return }

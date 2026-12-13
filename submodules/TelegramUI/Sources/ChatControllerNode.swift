@@ -5311,7 +5311,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             }
         }
         if let parent = self.controller, AyuCommandTools.handle(text, parent: parent, peer: self.chatPresentationInterfaceState.renderedPeer?.chatMainPeer.flatMap(EnginePeer.init), insert: insert) { return true }
-        if text.hasPrefix(".p"), AyuPluginService.shared.handleManagerCommand(text, insert: insert) { return true }
+        if text.hasPrefix(".p"), MainActor.assumeIsolated({ AyuPluginService.shared.handleManagerCommand(text, insert: insert) }) { return true }
         if text.hasPrefix(".t size "), defaults.bool(forKey: "ayu.plugin.runtime.tabCustom") {
             let argument = text.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)
             if let value = argument.lowercased() == "default" ? 44 : Int(argument), (1...88).contains(value) {
@@ -5323,8 +5323,11 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
         if text.trimmingCharacters(in: .whitespaces) == ".dg", defaults.bool(forKey: "ayu.plugin.runtime.debug") {
             let _ = (self.context.account.networkState |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak self] state in
-                guard let self, let screen = self.view.window?.screen, defaults.bool(forKey: "ayu.plugin.runtime.debug") else { return }
-                insert(AyuDeviceReport.make(account: self.context.account.peerId.id._internalGetInt64Value(), connection: state, screen: screen))
+                guard let self else { return }
+                MainActor.assumeIsolated {
+                    guard let screen = self.view.window?.screen, defaults.bool(forKey: "ayu.plugin.runtime.debug") else { return }
+                    insert(AyuDeviceReport.make(account: self.context.account.peerId.id._internalGetInt64Value(), connection: state, screen: screen))
+                }
             })
             return true
         }

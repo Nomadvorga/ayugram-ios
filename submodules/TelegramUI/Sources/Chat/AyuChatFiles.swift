@@ -101,7 +101,7 @@ extension ChatControllerImpl {
     }
 
     func ayuExportSticker(_ file: TelegramMediaFile, from message: Message, plugin: String) {
-        let box = self.context.engine.resources
+        let box = self.context.account.postbox.mediaBox
         let scope = self.ayuScope
         let ready = { [weak self] in
             guard let self, self.ayuScope == scope, self.ayuMayCopy(message), AyuChatOption.enabled(plugin), let root = self.viewIfLoaded?.window?.rootViewController else { return }
@@ -109,7 +109,7 @@ extension ChatControllerImpl {
             guard let path = box.completedResourcePath(id: EngineMediaResource.Id(file.resource.id), pathExtension: ext) else { self.ayuChoices("Файл стикера недоступен"); return }
             let url = URL(fileURLWithPath: path)
             if plugin == "save_emoji" {
-                root.present(UIDocumentPickerViewController(url: url, in: .exportToService), animated: true)
+                root.present(UIDocumentPickerViewController(forExporting: [url], asCopy: true), animated: true)
             } else {
                 let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
                 sheet.popoverPresentationController?.sourceView = self.view
@@ -119,7 +119,7 @@ extension ChatControllerImpl {
         }
         if box.completedResourcePath(id: EngineMediaResource.Id(file.resource.id)) != nil { ready(); return }
         let reference: MediaResourceReference = .media(media: .message(message: MessageReference(message), media: file), resource: file.resource)
-        self.ayuChatTools.extras.export.set((fetchedMediaResource(mediaBox: box, userLocation: .other, userContentType: .other, reference: reference)
+        self.ayuChatTools.extras.export.set((fetchedMediaResource(mediaBox: self.context.account.postbox.mediaBox, userLocation: .other, userContentType: .other, reference: reference)
         |> deliverOnMainQueue).start(error: { [weak self] _ in self?.ayuChoices("Ошибка загрузки стикера") }, completed: ready))
     }
 }
