@@ -29,9 +29,11 @@ enum AyuGiftParser {
             if event.object as? String == id { request?.dispose() }
         }
         // Refresh once. If the network is slow, use the last catalog kept by this account.
-        let refresh = payments.keepStarGiftsUpdated()
-        |> timeout(6.0, queue: Queue.mainQueue(), alternate: .complete())
-        |> map { _ -> [StarGift]? in nil }
+        let refresh = Signal<[StarGift]?, NoError> { subscriber in
+            (payments.keepStarGiftsUpdated()
+            |> timeout(6.0, queue: Queue.mainQueue(), alternate: .complete()))
+            .start(completed: { subscriber.putCompletion() })
+        }
         let catalog = refresh |> then(payments.cachedStarGifts() |> take(1))
         let emoji: Signal<[Int64: TelegramMediaFile], NoError>
         if useEmoji {
