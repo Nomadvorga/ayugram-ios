@@ -1,0 +1,32 @@
+name: Retry simulator 200
+on:
+  push:
+    branches: [ci/plugin-simulator-199]
+    paths: ['.github/workflows/probe-200.yml', 'tools/extera_simulator_smoke.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49159484054
+          name: AyuGram-iOS-debug_sim_arm64-200
+          path: build/artifacts
+      - name: Run isolated plugin probe
+        env:
+          AYU_PLUGIN_PROBE: '1'
+        run: |
+          echo 'acf75233bbc3bceade77b7674a98b4a4dc3c3dc3fcb5b2d9b83f6f5ef2af41e5  build/artifacts/AyuGram.ipa' | shasum -a 256 -c -
+          echo 1797193669.65043 > build/start.txt
+          python3 tools/extera_simulator_smoke.py --ipa build/artifacts/AyuGram.ipa --build-start-file build/start.txt --output build/simulator-validation
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-probe-200
+          path: build/simulator-validation

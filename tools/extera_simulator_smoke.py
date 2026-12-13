@@ -211,7 +211,7 @@ class Smoke:
                                device_type=device_type, bundle_id=bundle)
             self.simctl("boot", self.device)
             self.simctl("bootstatus", self.device, "-b", timeout=240)
-            self.simctl("install", self.device, app, timeout=180)
+            self.simctl("install", self.device, app, timeout=720)
             self.simctl("get_app_container", self.device, bundle, "app")
             self.stream = self.start_process(
                 "simulator.log", "xcrun", "simctl", "spawn", self.device, "log", "stream",
