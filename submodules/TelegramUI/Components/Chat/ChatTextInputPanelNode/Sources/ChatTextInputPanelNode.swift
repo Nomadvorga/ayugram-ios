@@ -518,6 +518,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     public var customSwitchToKeyboard: (() -> Void)?
     public var beginQuickStickerSelection: (() -> ((UILongPressGestureRecognizer) -> Void)?)?
     private var trackQuickStickerSelection: ((UILongPressGestureRecognizer) -> Void)?
+    private lazy var quickStickerDelegate = QuickStickerGestureDelegate(panel: self)
     public var allowConsecutiveNewlines = true
     
     private var starReactionButton: ComponentView<Empty>?
@@ -6584,7 +6585,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         button.addTarget(self, action: #selector(self.accessoryItemButtonPressed(_:)), for: .touchUpInside)
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(self.quickStickerHold(_:)))
         hold.minimumPressDuration = 0.28
-        hold.delegate = self
+        hold.delegate = self.quickStickerDelegate
         button.addGestureRecognizer(hold)
     }
 
@@ -6820,8 +6821,21 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     }
 }
 
-extension ChatTextInputPanelNode: UIGestureRecognizerDelegate {
-    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+private final class QuickStickerGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    private weak var panel: ChatTextInputPanelNode?
+
+    init(panel: ChatTextInputPanelNode) {
+        self.panel = panel
+        super.init()
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        return self.panel?.canBeginQuickStickerSelection(gestureRecognizer) ?? false
+    }
+}
+
+extension ChatTextInputPanelNode {
+    fileprivate func canBeginQuickStickerSelection(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard self.beginQuickStickerSelection != nil, self.trackQuickStickerSelection == nil,
               UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.quick_stickers"),
               let (item, _) = self.accessoryItemButtons.first(where: { $0.1 === gestureRecognizer.view }),
