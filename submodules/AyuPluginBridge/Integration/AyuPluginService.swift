@@ -733,6 +733,17 @@ public struct AyuPluginImportPreview: Sendable {
         catch { throw Failure.storage }
         self.defaults.removeObject(forKey: "AyuPluginBridge.v1." + id)
         if id == "proxy_name_editor" { self.defaults.removeObject(forKey: "AyuPluginBridge.proxy_name_editor.proxy_names") }
+        if id == "local_gift_hider" {
+            for key in self.defaults.dictionaryRepresentation().keys where key.hasPrefix("ayu.plugin.runtime.local_gift_hider.hidden.") {
+                self.defaults.removeObject(forKey: key)
+            }
+        }
+        if id == "profile_wallpaper" {
+            self.defaults.removeObject(forKey: "ayu.plugin.runtime.profile_wallpaper.image_path")
+            if let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent("ayu-profile-wallpaper.jpg"))
+            }
+        }
         // What the plugin's web views stored (cookies, DOM storage, caches) goes with it.
         AyuBridgeWebView.removeWebsiteData(owner: id)
         self.plugins.removeAll { $0.id == id }; self.changed()

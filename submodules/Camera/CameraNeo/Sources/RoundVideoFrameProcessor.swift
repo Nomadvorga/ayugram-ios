@@ -222,8 +222,33 @@ private final class RoundVideoLanczosScaler {
 }
 
 final class RoundVideoFrameProcessor {
-    static let outputWidth = 480
-    static let outputHeight = 480
+    // Snapshot once per recording. The Metal pool, writer and result must agree even
+    // when runtime settings change while the camera is open.
+    struct Encoding: Equatable {
+        let side: Int
+        let bitrate: Int
+        let disableOverlay: Bool
+
+        init(defaults: UserDefaults = .standard) {
+            self.disableOverlay = defaults.bool(forKey: "ayu.plugin.runtime.overlay_disabler")
+            let prefix = "ayu.plugin.runtime.Round_Videos_Configurator"
+            guard defaults.bool(forKey: prefix) else {
+                self.side = 480
+                self.bitrate = 1_200_000
+                return
+            }
+            func index(_ key: String, fallback: Int) -> Int {
+                guard let value = defaults.object(forKey: prefix + "." + key) as? Int, (0 ... 4).contains(value) else {
+                    return fallback
+                }
+                return value
+            }
+            self.side = [128, 256, 384, 512, 640][index("resolution", fallback: 2)]
+            self.bitrate = [600, 800, 1000, 1200, 1400][index("bitrate", fallback: 3)] * 1000
+        }
+    }
+
+    let encoding: Encoding
 
     private let device: MTLDevice
     private let mediaQueue: DispatchQueue
@@ -238,7 +263,8 @@ final class RoundVideoFrameProcessor {
     private var primaryLanczosScaler: RoundVideoLanczosScaler?
     private var secondaryLanczosScaler: RoundVideoLanczosScaler?
 
-    init?(mediaQueue: DispatchQueue, decorationResources: RoundVideoDecorationResources?, mode: NeoCameraImpl.RoundVideoMode) {
+    init?(mediaQueue: DispatchQueue, decorationResources: RoundVideoDecorationResources?, mode: NeoCameraImpl.RoundVideoMode, encoding: Encoding) {
+        self.encoding = encoding
         guard let device = MTLCreateSystemDefaultDevice(), let commandQueue = device.makeCommandQueue() else {
             return nil
         }
@@ -276,8 +302,8 @@ final class RoundVideoFrameProcessor {
         ]
         let pixelBufferAttributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: Self.outputWidth,
-            kCVPixelBufferHeightKey as String: Self.outputHeight,
+            kCVPixelBufferWidthKey as String: encoding.side,
+            kCVPixelBufferHeightKey as String: encoding.side,
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as NSDictionary
         ]
@@ -463,8 +489,8 @@ final class RoundVideoFrameProcessor {
             Self.dispatch(
                 encoder: compositeEncoder,
                 pipelineState: decoration.compositePipelineState,
-                width: Self.outputWidth,
-                height: Self.outputHeight
+                width: self.encoding.side,
+                height: self.encoding.side
             )
             compositeEncoder.endEncoding()
         } else {
@@ -481,8 +507,8 @@ final class RoundVideoFrameProcessor {
             Self.dispatch(
                 encoder: encoder,
                 pipelineState: self.plainPipelineState,
-                width: Self.outputWidth,
-                height: Self.outputHeight
+                width: self.encoding.side,
+                height: self.encoding.side
             )
             encoder.endEncoding()
         }
@@ -498,7 +524,7 @@ final class RoundVideoFrameProcessor {
         self.isRendering = true
         statistics.renderSubmitted += 1
         statistics.pendingRenders += 1
-        if self.mode == .hdLanczos, min(primaryInputY.width, primaryInputY.height) > Self.outputWidth || (secondary != nil && min(secondaryInputY.width, secondaryInputY.height) > Self.outputWidth) {
+        if self.mode == .hdLanczos, min(primaryInputY.width, primaryInputY.height) > self.encoding.side || (secondary != nil && min(secondaryInputY.width, secondaryInputY.height) > self.encoding.side) {
             statistics.lanczosFrames += 1
         }
         if self.decoration != nil {
@@ -563,15 +589,14 @@ final class RoundVideoFrameProcessor {
     }
 
     private func prepareInputTextures(y: MTLTexture, cbcr: MTLTexture, commandBuffer: MTLCommandBuffer, secondary: Bool) -> (y: MTLTexture, cbcr: MTLTexture)? {
-        // VGA is already a 480-pixel square crop. Avoid a redundant filtering pass.
-        guard self.mode == .hdLanczos, min(y.width, y.height) > Self.outputWidth else {
+        guard self.mode == .hdLanczos, min(y.width, y.height) > self.encoding.side else {
             return (y, cbcr)
         }
         let scaler: RoundVideoLanczosScaler
         if let current = secondary ? self.secondaryLanczosScaler : self.primaryLanczosScaler {
             scaler = current
         } else {
-            guard let current = RoundVideoLanczosScaler(device: self.device, width: Self.outputWidth, height: Self.outputHeight) else {
+            guard let current = RoundVideoLanczosScaler(device: self.device, width: self.encoding.side, height: self.encoding.side) else {
                 return nil
             }
             if secondary {
@@ -628,8 +653,8 @@ final class RoundVideoFrameProcessor {
             pixelBuffer,
             nil,
             .bgra8Unorm,
-            Self.outputWidth,
-            Self.outputHeight,
+            self.encoding.side,
+            self.encoding.side,
             0,
             &texture
         ) == kCVReturnSuccess else {

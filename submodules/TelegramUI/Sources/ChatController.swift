@@ -320,6 +320,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     var rightNavigationButton: ChatNavigationButton?
     var secondaryRightNavigationButton: ChatNavigationButton?
     var chatInfoNavigationButton: ChatNavigationButton?
+    let ayuChatTools = AyuChatTools()
     
     var moreBarButton: MoreHeaderButton
     var moreInfoNavigationButton: ChatNavigationButton?
@@ -6567,7 +6568,27 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 // MARK: AyuGram
                 // Android's chat header menu: plugin rows registered for CHAT_ACTION_MENU.
                 let ayuPluginMenu = AyuPluginContextMenuHandle()
-                var ayuItems = strongSelf.exteraAdminHeaderMenuItems(addingTo: items, peerId: peer.id) |> map { ContextController.Items(content: .list($0)) }
+                let pickerEnabled = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.color_picker_plugin")
+                let chatTools = strongSelf.ayuChatToolItems()
+                var ayuItems = strongSelf.exteraAdminHeaderMenuItems(addingTo: items, peerId: peer.id) |> map { ContextController.Items(content: .list($0 + chatTools)) }
+                if pickerEnabled {
+                    ayuItems = ayuItems |> map { [weak strongSelf] value in
+                        guard case var .list(rows) = value.content else { return value }
+                        rows.append(.action(ContextMenuActionItem(text: "Пипетка", icon: { theme in
+                            UIImage(systemName: "eyedropper")?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal)
+                        }, action: { [weak strongSelf] _, dismiss in
+                            dismiss(.dismissWithoutContent)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                guard let chat = strongSelf, let window = chat.view.window, window.isKeyWindow, UIApplication.shared.applicationState == .active,
+                                      UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.color_picker_plugin") else { return }
+                                AyuChatColorPicker.show(in: chat.view)
+                            }
+                        })))
+                        var result = value
+                        result.content = .list(rows)
+                        return result
+                    }
+                }
                 if let ayuPeerId = strongSelf.chatLocation.peerId {
                     ayuItems = AyuPluginContextMenu.appending(to: ayuItems, request: AyuPluginMenuRequest(kind: .chatActionMenu, accountKey: strongSelf.context.account.id.int64, peer: AyuPluginMenuRequest.Peer(namespace: ayuPeerId.namespace._internalGetInt32Value(), id: ayuPeerId.id._internalGetInt64Value())), menu: ayuPluginMenu)
                 }
@@ -7987,8 +8008,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
             }
         }
         
+        self.ayuChatTools.normalBack = nil
         if !chatNavigationStack.isEmpty {
-            self.chatDisplayNode.navigationBar?.backButtonContextAction = { [weak self] sourceView, gesture in
+            self.ayuChatTools.normalBack = { [weak self] sourceView, gesture in
                 guard let strongSelf = self, let navigationController = strongSelf.effectiveNavigationController else {
                     gesture.cancel()
                     return
@@ -8005,6 +8027,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 )
             }
         }
+        self.observeAyuChatTools()
         
         if case .standard(.default) = self.mode, !"".isEmpty {
             let hasBrowserOrWebAppInFront: Signal<Bool, NoError> = .single([])
@@ -8597,6 +8620,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     override public func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         self.pluginChatVisibility(.leaving)
+        self.ayuChatTools.stop()
         self.forwardSideListAppearance(.willDisappear, animated: animated)
 
         self.walletTransferAnimationsVisible = false

@@ -497,6 +497,16 @@ func infoItems(
             }
         }
         
+        if isMyProfile, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.profile_wallpaper") {
+            let russian = presentationData.strings.primaryComponent.languageCode.hasPrefix("ru")
+            items[currentPeerInfoSection]!.append(PeerInfoScreenActionItem(id: "ayuChooseWallpaper", text: russian ? "Выбрать фон профиля" : "Choose Profile Wallpaper", action: interaction.chooseProfileWallpaper))
+            if !(UserDefaults.standard.string(forKey: "ayu.plugin.runtime.profile_wallpaper.image_path") ?? "").isEmpty {
+                items[currentPeerInfoSection]!.append(PeerInfoScreenActionItem(id: "ayuResetWallpaper", text: russian ? "Вернуть стандартный фон" : "Use Default Wallpaper", action: {
+                    UserDefaults.standard.removeObject(forKey: "ayu.plugin.runtime.profile_wallpaper.image_path")
+                    NotificationCenter.default.post(name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+                }))
+            }
+        }
         if !isMyProfile {
             if !data.isContact, user.botInfo == nil {
                 items[currentPeerInfoSection]!.append(PeerInfoScreenActionItem(id: ItemAddToContacts, text: presentationData.strings.PeerInfo_AddToContacts, action: {

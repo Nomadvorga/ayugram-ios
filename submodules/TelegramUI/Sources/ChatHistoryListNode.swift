@@ -5576,6 +5576,11 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         return (dy > 0) == self.rotated ? .up : .down
     }
 
+    @MainActor func ayuAutoScrollStep(_ direction: Int32, distance: CGFloat) -> Bool {
+        guard self.pluginAnimator == nil, self.pluginCanScroll(direction) else { return false }
+        return self.listView.scrollWithDirection(self.pluginDirection(direction), distance: distance)
+    }
+
     @MainActor public func pluginCanScroll(_ direction: Int32) -> Bool {
         guard direction != 0, self.listView.scrollEnabled, !self.isInteractivelyScrollingValue,
               self.selectionPanState == nil, !self.listView.isHoldingScrollTarget else { return false }
@@ -5640,12 +5645,40 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     }
 
     private var selectionScrollSkipUpdate = false
+    private var quickSelectStep: (multiplier: CGFloat, minimum: CGFloat, maximum: CGFloat)?
+
+    func refreshQuickSelect() {
+        let defaults = UserDefaults.standard
+        let key = "ayu.plugin.runtime.quick_select"
+        guard defaults.bool(forKey: key), defaults.object(forKey: key + ".enabled") == nil || defaults.bool(forKey: key + ".enabled") else {
+            self.quickSelectStep = nil
+            return
+        }
+        func number(_ name: String, _ fallback: CGFloat, _ range: ClosedRange<CGFloat>) -> CGFloat {
+            guard let text = defaults.string(forKey: key + "." + name), let number = Double(text), number.isFinite else { return fallback }
+            return min(range.upperBound, max(range.lowerBound, CGFloat(number)))
+        }
+        self.quickSelectStep = (number("speed_multiplier", 4, 0.2 ... 50), number("min_step", 12, 0 ... 500), number("max_step_per_call", 64, 1 ... 256))
+    }
+
     private func setupSelectionScrolling() {
+        self.refreshQuickSelect()
         self.selectionScrollDisplayLink = ConstantDisplayLinkAnimator(update: { [weak self] in
             self?.selectionScrollActivationTimer = nil
             if let strongSelf = self, let delta = strongSelf.selectionScrollDelta {
                 let distance: CGFloat = 15.0 * min(1.0, 0.15 + abs(delta * delta))
                 let direction: ListViewScrollDirection = delta > 0.0 ? .up : .down
+                if let step = strongSelf.quickSelectStep, let location = strongSelf.selectionLastLocation {
+                    // Sample between short rows even when one frame crosses several messages.
+                    var remaining = min(step.maximum, max(step.minimum, distance * step.multiplier))
+                    while remaining > 0, strongSelf.selectionPanState != nil {
+                        let part = min(12, remaining)
+                        guard strongSelf.listView.scrollWithDirection(direction, distance: part) else { break }
+                        strongSelf.handlePanSelection(location: location)
+                        remaining -= part
+                    }
+                    return
+                }
                 let _ = strongSelf.listView.scrollWithDirection(direction, distance: distance)
                 
                 if let location = strongSelf.selectionLastLocation {

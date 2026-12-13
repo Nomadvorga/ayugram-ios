@@ -217,24 +217,28 @@ kernel void compositeRoundVideo(
         uniforms
     );
     float3 darkenedBlur = blurred.sample(textureSampler, outputCoordinate).rgb * 0.25;
-    float circleMask = 1.0 - smoothstep(201.5, 202.5, distance(pixelCoordinate, outputSize * 0.5));
+    // Decoration and atlas coordinates are authored on a 480 px canvas.
+    float2 canvasSize = float2(480.0);
+    float2 canvasPixel = outputCoordinate * canvasSize;
+    float radius = 202.0 * outputSize.x / canvasSize.x;
+    float circleMask = 1.0 - smoothstep(radius - 0.5, radius + 0.5, distance(pixelCoordinate, outputSize * 0.5));
     float3 result = mix(darkenedBlur, sharp, circleMask);
 
     constexpr float watermarkSize = 100.0;
-    float2 watermarkOrigin = outputSize - float2(watermarkSize);
-    if (pixelCoordinate.x >= watermarkOrigin.x && pixelCoordinate.y >= watermarkOrigin.y) {
-        float2 watermarkCoordinate = (pixelCoordinate - watermarkOrigin) / watermarkSize;
+    float2 watermarkOrigin = canvasSize - float2(watermarkSize);
+    if (canvasPixel.x >= watermarkOrigin.x && canvasPixel.y >= watermarkOrigin.y) {
+        float2 watermarkCoordinate = (canvasPixel - watermarkOrigin) / watermarkSize;
         result = sourceOver(watermark.sample(textureSampler, watermarkCoordinate), result);
     }
 
     constexpr float planeSize = 68.0;
-    float2 planeOrigin = float2(0.0, outputSize.y - planeSize);
-    if (pixelCoordinate.x < planeSize && pixelCoordinate.y >= planeOrigin.y) {
+    float2 planeOrigin = float2(0.0, canvasSize.y - planeSize);
+    if (canvasPixel.x < planeSize && canvasPixel.y >= planeOrigin.y) {
         uint frameIndex = uint(uniforms.decoration.x + 0.5);
         uint columns = max(1u, uint(uniforms.decoration.y + 0.5));
         uint column = frameIndex % columns;
         uint row = frameIndex / columns;
-        float2 localCoordinate = pixelCoordinate - planeOrigin;
+        float2 localCoordinate = canvasPixel - planeOrigin;
         float2 atlasPixel = float2(float(column), float(row)) * planeSize + localCoordinate;
         float2 atlasCoordinate = atlasPixel / float2(planeAtlas.get_width(), planeAtlas.get_height());
         result = sourceOver(planeAtlas.sample(textureSampler, atlasCoordinate), result);

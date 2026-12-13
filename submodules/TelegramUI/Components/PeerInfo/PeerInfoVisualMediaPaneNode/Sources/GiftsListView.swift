@@ -29,6 +29,15 @@ import ContextUI
 import DustEffect
 
 final class GiftsListView: UIView {
+    private var runtimeObserver: NSObjectProtocol?
+    private var showGifter = false
+    private let refresh = ValuePromise<Int>(0)
+    private var refreshIndex = 0
+
+    private func refreshProducts() {
+        self.refreshIndex &+= 1
+        self.refresh.set(self.refreshIndex)
+    }
     private let context: AccountContext
     private let peerId: EnginePeer.Id
     let profileGifts: ProfileGiftsContext
@@ -76,6 +85,7 @@ final class GiftsListView: UIView {
 
     private(set) var resultsAreEmpty = false
     private var filteredResultsAreEmpty = false
+    private var allResultsHiddenLocally = false
     
     var onContentUpdated: () -> Void = { }
     
@@ -146,16 +156,21 @@ final class GiftsListView: UIView {
         }
         
         super.init(frame: .zero)
+        self.runtimeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+            self?.refreshProducts()
+        }
                                         
         self.dataDisposable = combineLatest(
             queue: Queue.mainQueue(),
             profileGifts.state,
-            self.reorderedReferencesPromise.get()
-        ).startStrict(next: { [weak self] state, reorderedReferences in
+            self.reorderedReferencesPromise.get(),
+            self.refresh.get()
+        ).startStrict(next: { [weak self] state, reorderedReferences, _ in
             guard let self else {
                 return
             }
             let isFirstTime = self.starsProducts == nil
+            self.showGifter = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.gifter_avatar")
             let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
             self.statusPromise.set(.single(PeerInfoStatusData(text: presentationData.strings.SharedMedia_GiftCount(state.count ?? 0), isActivity: true, key: .gifts)))
             
@@ -196,6 +211,21 @@ final class GiftsListView: UIView {
             
             self.resultsAreEmpty = state.filter == .All && state.gifts.isEmpty && state.dataState != .loading
             self.filteredResultsAreEmpty = state.filter != .All && state.filteredGifts.isEmpty
+            self.allResultsHiddenLocally = false
+            // Never send a locally filtered order back to Telegram.
+            if !self.canSelect, !self.isReordering, self.peerId == self.context.account.peerId, AyuHiddenGifts.enabled {
+                let hidden = AyuHiddenGifts.ids(account: self.peerId)
+                if !hidden.isEmpty {
+                    self.starsProducts = state.filteredGifts.filter { gift in
+                        guard let reference = gift.reference else { return true }
+                        return !hidden.contains(AyuHiddenGifts.id(reference))
+                    }
+                    if self.starsProducts?.isEmpty == true, !state.filteredGifts.isEmpty {
+                        self.filteredResultsAreEmpty = true
+                        self.allResultsHiddenLocally = true
+                    }
+                }
+            }
         
             if !self.didSetReady {
                 self.didSetReady = true
@@ -294,6 +324,7 @@ final class GiftsListView: UIView {
     }
     
     deinit {
+        if let runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) }
         self.dataDisposable?.dispose()
     }
         
@@ -356,6 +387,9 @@ final class GiftsListView: UIView {
                 }
             }
             
+            if self.peerId == self.context.account.peerId, AyuHiddenGifts.enabled {
+                self.refreshProducts()
+            }
             self.updateScrolling(transition: animated ? .spring(duration: 0.4) : .immediate)
         }
     }
@@ -566,7 +600,7 @@ final class GiftsListView: UIView {
                     }
                 case let .unique(gift):
                     subject = .uniqueGift(gift: gift, price: nil)
-                    if !(product.text ?? "").isEmpty && !product.nameHidden {
+                    if (self.showGifter || !(product.text ?? "").isEmpty) && !product.nameHidden {
                         peer = product.fromPeer.flatMap { .peer($0) }
                     } else {
                         peer = nil
@@ -617,6 +651,7 @@ final class GiftsListView: UIView {
                             isHidden: !product.savedToProfile,
                             isSelected: self.selectedItemIds.contains(itemReferenceId),
                             isPinned: !self.canSelect && product.pinnedToTop,
+                            showsPinnedSender: self.showGifter && !product.nameHidden && !self.isReordering,
                             isEditing: self.isReordering && !self.isCollection,
                             mode: self.canSelect && !isAdded ? .select : .profile,
                             action: { [weak self] in
@@ -993,7 +1028,7 @@ final class GiftsListView: UIView {
                     PlainButtonComponent(
                         content: AnyComponent(
                             MultilineTextComponent(
-                                text: .plain(NSAttributedString(string: presentationData.strings.PeerInfo_Gifts_NoResults_ViewAll, font: Font.regular(17.0), textColor: presentationData.theme.list.itemAccentColor)),
+                                text: .plain(NSAttributedString(string: self.allResultsHiddenLocally ? (presentationData.strings.primaryComponent.languageCode.hasPrefix("ru") ? "Вернуть все скрытые подарки" : "Restore All Locally Hidden Gifts") : presentationData.strings.PeerInfo_Gifts_NoResults_ViewAll, font: Font.regular(17.0), textColor: presentationData.theme.list.itemAccentColor)),
                                 horizontalAlignment: .center,
                                 maximumNumberOfLines: 0
                             )
@@ -1003,7 +1038,11 @@ final class GiftsListView: UIView {
                             guard let self else {
                                 return
                             }
-                            self.profileGifts.updateFilter(.All)
+                            if self.allResultsHiddenLocally {
+                                AyuHiddenGifts.update(account: self.peerId, hiding: nil)
+                            } else {
+                                self.profileGifts.updateFilter(.All)
+                            }
                         },
                         animateScale: false
                     )

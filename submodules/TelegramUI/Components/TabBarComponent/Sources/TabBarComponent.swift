@@ -610,6 +610,7 @@ public final class TabBarComponent: Component {
 
         /// Along the bar's axis: where the drag started, where the lens is now, and the item's length.
         private var selectionGestureState: (start: CGFloat, current: CGFloat, itemLength: CGFloat, itemId: AnyHashable)?
+        private var switchedDuringDrag = false
         private var overrideSelectedItemId: AnyHashable?
         private var pendingDoubleTapItem: (id: AnyHashable, previouslySelectedId: AnyHashable?, timer: Foundation.Timer)?
 
@@ -723,6 +724,7 @@ public final class TabBarComponent: Component {
             }
             switch recognizer.state {
             case .began:
+                self.switchedDuringDrag = false
                 if let search = component.search, search.isActive {
                 } else if let location = recognizer.trackedLocation(in: self), let itemId = self.item(at: location), let itemView = self.itemViews[itemId]?.view {
                     if let pendingDoubleTapItemValue = self.pendingDoubleTapItem, pendingDoubleTapItemValue.id != itemId {
@@ -749,6 +751,15 @@ public final class TabBarComponent: Component {
                     let translation = recognizer.translation(in: self)
                     selectionGestureState.current = selectionGestureState.start + (component.axis == .horizontal ? translation.x : translation.y)
                     if let location = recognizer.trackedLocation(in: self), let itemId = self.item(at: location) {
+                        if itemId != selectionGestureState.itemId, component.axis == .horizontal,
+                           UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.instant_tab_switch"),
+                           let item = component.items.first(where: { $0.id == itemId }) {
+                            self.pendingDoubleTapItem?.timer.invalidate()
+                            self.pendingDoubleTapItem = nil
+                            self.switchedDuringDrag = true
+                            self.overrideSelectedItemId = itemId
+                            item.action(false)
+                        }
                         selectionGestureState.itemId = itemId
                     }
                     self.selectionGestureState = selectionGestureState
@@ -759,7 +770,7 @@ public final class TabBarComponent: Component {
                     search.deactivate()
                 } else if let selectionGestureState = self.selectionGestureState {
                     self.selectionGestureState = nil
-                    if case .ended = recognizer.state, let component = self.component {
+                    if case .ended = recognizer.state, !self.switchedDuringDrag, let component = self.component {
                         guard let item = component.items.first(where: { $0.id == selectionGestureState.itemId }) else {
                             return
                         }

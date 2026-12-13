@@ -136,7 +136,8 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
                     }
                 ))
                 let member: PeerInfoMember = .account(peer: EngineRenderedPeer(peer: peer))
-                items[.accounts]!.append(PeerInfoScreenMemberItem(id: member.id, context: mappedContext, enclosingPeer: nil, member: member, badge: badgeCount > 0 ? "\(compactNumericCountString(Int(badgeCount), decimalSeparator: presentationData.dateTimeFormat.decimalSeparator))" : nil, isAccount: true, action: { action in
+                let badge = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.shareui_accountunread") ? (badgeCount >= 1000 ? "999+" : String(badgeCount)) : compactNumericCountString(Int(badgeCount), decimalSeparator: presentationData.dateTimeFormat.decimalSeparator)
+                items[.accounts]!.append(PeerInfoScreenMemberItem(id: member.id, context: mappedContext, enclosingPeer: nil, member: member, badge: badgeCount > 0 ? badge : nil, isAccount: true, action: { action in
                     switch action {
                     case .open:
                         interaction.switchToAccount(peerAccountContext.account.id)

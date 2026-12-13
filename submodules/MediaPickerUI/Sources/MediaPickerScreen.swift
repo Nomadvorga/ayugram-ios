@@ -4092,14 +4092,64 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                             })))
                         }
                     }
+                    if case .assets(_, .default) = self.subject, selectionCount > 0 {
+                        let selected = self.interaction?.selectionState?.selectedItems() as? [TGMediaAsset] ?? []
+                        let assets = selected.compactMap { $0.backingAsset }
+                        let russian = strings.baseLanguageCode.hasPrefix("ru")
+                        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.jpeg_quality"), let photo = assets.first(where: { $0.mediaType == .image }) {
+                            items.append(.action(ContextMenuActionItem(text: russian ? "Качество JPEG" : "JPEG quality", icon: { _ in nil }, action: { [weak self] _, finish in
+                                finish(.default)
+                                guard let self, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.jpeg_quality") else { return }
+                                let preview = PickerJPEGPreview(asset: photo, cancel: strings.Common_Cancel, done: strings.Common_Done)
+                                (self.context.sharedContext.mainWindow?.viewController as? NavigationController)?.topViewController?.present(preview, animated: true, completion: nil)
+                            })))
+                        }
+                        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.delete_from_gallery"), assets.count == Int(selectionCount), assets.allSatisfy({ $0.canPerform(.delete) }) {
+                            let title = russian ? "Удалить из галереи" : "Delete from Photos"
+                            items.append(.action(ContextMenuActionItem(text: title, textColor: .destructive, icon: { theme in
+                                generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Delete"), color: theme.contextMenu.destructiveColor)
+                            }, action: { [weak self] _, finish in
+                                finish(.default)
+                                self?.confirmGalleryDeletion(assets, title: title)
+                            })))
+                        }
+                    }
                     return ContextController.Items(content: .list(items))
                 }
-            
+
                 let contextController = makeContextController(presentationData: self.presentationData, source: .reference(MediaPickerContextReferenceContentSource(controller: self, sourceView: view)), items: items, gesture: gesture)
                 self.presentInGlobalOverlay(contextController)
         }
     }
     
+    private func confirmGalleryDeletion(_ assets: [PHAsset], title: String) {
+        let strings = self.presentationData.strings
+        let text = strings.baseLanguageCode.hasPrefix("ru") ? "Удалить выбранные объекты (\(assets.count)) из медиатеки iCloud и с синхронизированных устройств?" : "Delete the selected items (\(assets.count)) from Photos, including any devices synced with iCloud?"
+        let identifiers = Set(assets.map(\.localIdentifier))
+        self.present(textAlertController(context: self.context, updatedPresentationData: self.updatedPresentationData, title: title, text: text, actions: [
+            TextAlertAction(type: .genericAction, title: strings.Common_Cancel, action: {}),
+            TextAlertAction(type: .destructiveAction, title: strings.Common_Delete, action: { [weak self] in
+                guard let self, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.delete_from_gallery"),
+                      let selection = self.interaction?.selectionState,
+                      let current = selection.selectedItems() as? [TGMediaAsset], current.count == assets.count,
+                      Set(current.compactMap { $0.backingAsset?.localIdentifier }) == identifiers else { return }
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.deleteAssets(assets as NSArray)
+                }, completionHandler: { [weak self] success, error in
+                    DispatchQueue.main.async {
+                        if success {
+                            for item in current {
+                                selection.setItem(item, selected: false, animated: true, sender: nil)
+                            }
+                        } else if let self, let error, (error as NSError).code != NSUserCancelledError {
+                            self.present(textAlertController(context: self.context, updatedPresentationData: self.updatedPresentationData, title: title, text: error.localizedDescription, actions: [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})]), in: .window(.root))
+                        }
+                    }
+                })
+            })
+        ]), in: .window(.root))
+    }
+
     fileprivate func defaultTransitionView() -> UIView? {
         return self.controllerNode.defaultTransitionView()
     }
@@ -4136,6 +4186,109 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
     
     public var mediaPickerContext: AttachmentMediaPickerContext? {
         return MediaPickerContext(controller: self)
+    }
+}
+
+private final class PickerJPEGPreview: UIViewController {
+    private let asset: PHAsset
+    private let imageView = UIImageView()
+    private let label = UILabel()
+    private let slider = UISlider()
+    private let buttons = UIStackView()
+    private var original: UIImage?
+    private var request: PHImageRequestID?
+    private var pending: DispatchWorkItem?
+    private let encoder = DispatchQueue(label: "ayu.jpeg.preview", qos: .userInitiated)
+
+    init(asset: PHAsset, cancel: String, done: String) {
+        self.asset = asset
+        super.init(nibName: nil, bundle: nil)
+        self.modalPresentationStyle = .formSheet
+        self.buttons.distribution = .equalSpacing
+        for (title, action) in [(cancel, #selector(self.cancelPressed)), (done, #selector(self.donePressed))] {
+            let button = UIButton(type: .system)
+            button.setTitle(title, for: .normal)
+            button.addTarget(self, action: action, for: .touchUpInside)
+            self.buttons.addArrangedSubview(button)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        self.pending?.cancel()
+        if let request = self.request { PHImageManager.default().cancelImageRequest(request) }
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        self.view.backgroundColor = .black
+        self.buttons.tintColor = .white
+        self.imageView.contentMode = .scaleAspectFit
+        self.imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        self.imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        self.label.textAlignment = .center
+        self.label.textColor = .white
+        self.slider.minimumValue = 1
+        self.slider.maximumValue = 100
+        self.slider.value = Float(UserDefaults.standard.object(forKey: "ayu.plugin.runtime.jpeg_quality.quality") as? Int ?? 85)
+        self.slider.accessibilityLabel = "JPEG"
+        self.slider.addTarget(self, action: #selector(self.updatePreview), for: .valueChanged)
+        let stack = UIStackView(arrangedSubviews: [self.buttons, self.imageView, self.label, self.slider])
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        self.view.addSubview(stack)
+        let guide = self.view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -20),
+            self.buttons.heightAnchor.constraint(equalToConstant: 44)
+        ])
+        self.updatePreview()
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        self.request = PHImageManager.default().requestImage(for: self.asset, targetSize: CGSize(width: 1280, height: 1280), contentMode: .aspectFit, options: options) { [weak self] image, info in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let image {
+                    self.original = image
+                    self.updatePreview()
+                } else if let error = info?[PHImageErrorKey] as? NSError {
+                    self.label.text = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    @objc private func updatePreview() {
+        let percent = Int(self.slider.value.rounded())
+        self.label.text = "JPEG · \(percent)%"
+        self.slider.accessibilityValue = "\(percent)%"
+        guard let original = self.original else { return }
+        self.pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let data = original.jpegData(compressionQuality: CGFloat(percent) / 100.0), let result = UIImage(data: data) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.original === original, Int(self.slider.value.rounded()) == percent else { return }
+                self.imageView.image = result
+            }
+        }
+        self.pending = work
+        self.encoder.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    @objc private func cancelPressed() {
+        self.dismiss(animated: true)
+    }
+
+    @objc private func donePressed() {
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.jpeg_quality") {
+            NotificationCenter.default.post(name: Notification.Name("AyuJPEGQualitySelected"), object: Int(self.slider.value.rounded()))
+        }
+        self.dismiss(animated: true)
     }
 }
 

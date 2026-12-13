@@ -111,7 +111,6 @@ final class VideoRecordingStatistics {
         fields["device"] = String(describing: DeviceModel.current)
         fields["iOS"] = UIDevice.current.systemVersion
         fields["thermalStart"] = self.thermalStart
-        fields["output"] = "\(RoundVideoFrameProcessor.outputWidth)x\(RoundVideoFrameProcessor.outputHeight)"
         fields["targetFps"] = roundVideoCaptureFrameRate
         fields["inputFormats"] = self.inputFormats.map { "\($0.position == Camera.Position.front.rawValue ? "front" : "back"):\($0.width)x\($0.height)" }.sorted()
         fields["receivedActiveFrames"] = self.activeFramesReceived
@@ -622,14 +621,14 @@ final class VideoRecorder {
         assetWriter.shouldOptimizeForNetworkUse = false
 
         let compressionProperties: [String: Any] = [
-            AVVideoAverageBitRateKey: 1_200_000,
+            AVVideoAverageBitRateKey: self.processor.encoding.bitrate,
             AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
             AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC
         ]
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: RoundVideoFrameProcessor.outputWidth,
-            AVVideoHeightKey: RoundVideoFrameProcessor.outputHeight,
+            AVVideoWidthKey: self.processor.encoding.side,
+            AVVideoHeightKey: self.processor.encoding.side,
             AVVideoCompressionPropertiesKey: compressionProperties,
             AVVideoColorPropertiesKey: RoundVideoFrameProcessor.videoColorProperties(from: firstVideoFrame.source)
         ]
@@ -648,8 +647,8 @@ final class VideoRecorder {
 
         let sourcePixelBufferAttributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: RoundVideoFrameProcessor.outputWidth,
-            kCVPixelBufferHeightKey as String: RoundVideoFrameProcessor.outputHeight,
+            kCVPixelBufferWidthKey as String: self.processor.encoding.side,
+            kCVPixelBufferHeightKey as String: self.processor.encoding.side,
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as NSDictionary
         ]
@@ -1032,6 +1031,7 @@ final class VideoRecorder {
         }
         let fps: Double? = duration > 0.0 && self.statistics.framesWritten > 1 ? Double(self.statistics.framesWritten - 1) / duration : nil
         self.statistics.finish(fields: [
+            "output": "\(self.processor.encoding.side)x\(self.processor.encoding.side)",
             "status": status ?? resultStatus,
             "durationSeconds": duration,
             "writtenFps": fps.map { $0 as Any } ?? NSNull(),

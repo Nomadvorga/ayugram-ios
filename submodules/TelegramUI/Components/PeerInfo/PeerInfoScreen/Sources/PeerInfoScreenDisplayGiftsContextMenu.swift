@@ -53,6 +53,13 @@ extension PeerInfoScreenNode {
         })
         |> map { [weak pane, weak giftsContext, weak self] filter, sorting, canReorder -> ContextController.Items in
             var items: [ContextMenuItem] = []
+            if let pane, pane.locallyHiddenGiftCount > 0 {
+                let label = strings.primaryComponent.languageCode.hasPrefix("ru") ? "Показать скрытые на устройстве" : "Restore Locally Hidden Gifts"
+                items.append(.action(ContextMenuActionItem(text: "\(label) (\(pane.locallyHiddenGiftCount))", textLayout: .twoLinesMax, icon: { _ in nil }, action: { [weak pane] _, finish in
+                    finish(.default)
+                    pane?.restoreLocallyHiddenGifts()
+                })))
+            }
                         
             if hasVisibility {
                 if let pane, case .all = pane.currentCollection {

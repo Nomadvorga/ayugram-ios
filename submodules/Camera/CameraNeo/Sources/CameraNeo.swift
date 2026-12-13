@@ -331,6 +331,7 @@ final class CameraNeo: NSObject, CameraProtocol {
 
             let subscriberActive = Atomic<Bool>(value: true)
             let recordingPrepared = Atomic<Bool>(value: false)
+            let encoding = RoundVideoFrameProcessor.Encoding()
             let beginRecording: (RoundVideoDecorationResources?) -> Void = { [weak self] decorationResources in
                 guard let self else {
                     return
@@ -354,13 +355,13 @@ final class CameraNeo: NSObject, CameraProtocol {
                     }
 
                     let processor: RoundVideoFrameProcessor
-                    if let current = self.frameProcessor {
+                    if let current = self.frameProcessor, current.encoding == encoding {
                         processor = current
-                    } else if let decorationResources, let current = RoundVideoFrameProcessor(mediaQueue: self.mediaQueue, decorationResources: decorationResources, mode: self.roundVideoMode) {
+                    } else if let decorationResources, let current = RoundVideoFrameProcessor(mediaQueue: self.mediaQueue, decorationResources: decorationResources, mode: self.roundVideoMode, encoding: encoding) {
                         self.frameProcessor = current
                         processor = current
                     } else {
-                        guard let current = RoundVideoFrameProcessor(mediaQueue: self.mediaQueue, decorationResources: nil, mode: self.roundVideoMode) else {
+                        guard let current = RoundVideoFrameProcessor(mediaQueue: self.mediaQueue, decorationResources: nil, mode: self.roundVideoMode, encoding: encoding) else {
                             let _ = self.recordingActive.modify { _ in false }
                             let _ = self.recordingStopRequested.modify { _ in false }
                             if subscriberActive.swap(false) {
@@ -411,7 +412,7 @@ final class CameraNeo: NSObject, CameraProtocol {
                                         path: url.path,
                                         thumbnail: thumbnail ?? UIImage(),
                                         isMirrored: false,
-                                        dimensions: CGSize(width: RoundVideoFrameProcessor.outputWidth, height: RoundVideoFrameProcessor.outputHeight)
+                                        dimensions: CGSize(width: encoding.side, height: encoding.side)
                                     ),
                                     additional: nil,
                                     duration: duration,
@@ -431,7 +432,11 @@ final class CameraNeo: NSObject, CameraProtocol {
                 }
             }
 
-            RoundVideoDecorationProvider.shared.prepare(completion: beginRecording)
+            if encoding.disableOverlay {
+                beginRecording(nil)
+            } else {
+                RoundVideoDecorationProvider.shared.prepare(completion: beginRecording)
+            }
 
             let timer = SwiftSignalKit.Timer(timeout: 0.09, repeat: true, completion: { [weak self] in
                 guard let self, subscriberActive.with({ $0 }), recordingPrepared.with({ $0 }) else {

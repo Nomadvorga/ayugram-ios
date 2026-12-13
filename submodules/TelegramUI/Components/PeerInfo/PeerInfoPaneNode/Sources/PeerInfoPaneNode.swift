@@ -5,6 +5,38 @@ import UIKit
 import Display
 import TelegramPresentationData
 
+public enum AyuHiddenGifts {
+    public static var enabled: Bool { UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.local_gift_hider") }
+
+    private static func key(_ account: EnginePeer.Id) -> String {
+        return "ayu.plugin.runtime.local_gift_hider.hidden.\(account.toInt64())"
+    }
+
+    public static func ids(account: EnginePeer.Id) -> Set<String> {
+        return Set(UserDefaults.standard.stringArray(forKey: key(account)) ?? [])
+    }
+
+    public static func id(_ reference: StarGiftReference) -> String {
+        switch reference {
+        case let .message(messageId): return "m_\(messageId.peerId.toInt64())_\(messageId.namespace)_\(messageId.id)"
+        case let .peer(peerId, id): return "p_\(peerId.toInt64())_\(id)"
+        case let .slug(slug): return "s_\(slug)"
+        }
+    }
+
+    public static func update(account: EnginePeer.Id, hiding reference: StarGiftReference?) {
+        guard enabled else { return }
+        var hidden = ids(account: account)
+        if let reference {
+            hidden.insert(id(reference))
+        } else {
+            hidden.removeAll()
+        }
+        UserDefaults.standard.set(hidden.sorted(), forKey: key(account))
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+    }
+}
+
 public enum PeerInfoPaneKey: Int32 {
     case botPreview
     case members

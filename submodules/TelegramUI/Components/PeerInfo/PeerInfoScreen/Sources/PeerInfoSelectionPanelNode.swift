@@ -9,6 +9,17 @@ import ChatPresentationInterfaceState
 import AccountContext
 
 final class PeerInfoSelectionPanelNode: ASDisplayNode {
+    private let selectButton = UIButton(type: .system)
+    var selectBatch: (() -> Void)?
+    var selectBatchTitle = ""
+    var batchPending = false {
+        didSet { self.selectButton.isEnabled = !self.batchPending }
+    }
+    var batchHeight: CGFloat { self.selectBatch == nil ? 0 : 44 }
+
+    @objc private func selectBatchPressed() {
+        self.selectBatch?()
+    }
     private let context: AccountContext
     private let peerId: EnginePeer.Id
     
@@ -193,6 +204,9 @@ final class PeerInfoSelectionPanelNode: ASDisplayNode {
         //self.addSubnode(self.backgroundNode)
         //self.addSubnode(self.separatorNode)
         self.addSubnode(self.selectionPanel)
+        self.selectButton.addTarget(self, action: #selector(self.selectBatchPressed), for: .touchUpInside)
+        self.selectButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        self.view.addSubview(self.selectButton)
     }
     
     func update(layout: ContainerViewLayout, presentationData: PresentationData, transition: ContainedViewLayoutTransition) -> CGFloat {
@@ -204,7 +218,12 @@ final class PeerInfoSelectionPanelNode: ASDisplayNode {
         let bottomInsets = layout.bottomEdgeSideInsets()
         let panelHeight = self.selectionPanel.updateLayout(width: layout.size.width, leftInset: bottomInsets.left, rightInset: bottomInsets.right, bottomInset: layout.intrinsicInsets.bottom, additionalSideInsets: UIEdgeInsets(), maxHeight: layout.size.height, maxOverlayHeight: layout.size.height, isSecondary: false, transition: transition, interfaceState: interfaceState, metrics: layout.metrics, deviceMetrics: layout.deviceMetrics, isMediaInputExpanded: false)
         
-        transition.updateFrame(node: self.selectionPanel, frame: CGRect(origin: CGPoint(), size: CGSize(width: layout.size.width, height: panelHeight)))
+        self.selectButton.isHidden = self.selectBatch == nil
+        self.selectButton.setTitle(self.selectBatchTitle, for: .normal)
+        self.selectButton.setTitleColor(presentationData.theme.list.itemAccentColor, for: .normal)
+        self.selectButton.backgroundColor = presentationData.theme.list.itemBlocksBackgroundColor
+        self.selectButton.frame = CGRect(x: bottomInsets.left, y: 0, width: layout.size.width - bottomInsets.left - bottomInsets.right, height: self.batchHeight)
+        transition.updateFrame(node: self.selectionPanel, frame: CGRect(x: 0, y: self.batchHeight, width: layout.size.width, height: panelHeight))
         
         let panelHeightWithInset = panelHeight + layout.intrinsicInsets.bottom
         
@@ -212,6 +231,6 @@ final class PeerInfoSelectionPanelNode: ASDisplayNode {
         self.backgroundNode.update(size: self.backgroundNode.bounds.size, transition: transition)
         transition.updateFrame(node: self.separatorNode, frame: CGRect(origin: CGPoint(x: 0.0, y: -UIScreenPixel), size: CGSize(width: layout.size.width, height: UIScreenPixel)))
         
-        return panelHeightWithInset
+        return panelHeightWithInset + self.batchHeight
     }
 }

@@ -131,6 +131,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     let avatarOverlayNode: PeerInfoEditingAvatarOverlayNode
     let titleNodeContainer: ASDisplayNode
     let titleNodeRawContainer: ASDisplayNode
+    private var ayuCopyUsername: String? {
+        didSet { self.titleNodeRawContainer.isUserInteractionEnabled = self.ayuCopyUsername != nil }
+    }
     let titleNode: MultiScaleTextNode
     var standardTitle: ComponentView<Empty>?
     
@@ -427,6 +430,8 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         
         self.regularContentNode.addSubnode(self.avatarListNode.listContainerNode.controlsClippingOffsetNode)
         self.regularContentNode.addSubnode(self.titleNodeContainer)
+        self.titleNodeRawContainer.isUserInteractionEnabled = false
+        self.regularContentNode.addSubnode(self.titleNodeRawContainer)
         self.regularContentNode.addSubnode(self.subtitleNodeContainer)
         self.regularContentNode.addSubnode(self.subtitleNodeRawContainer)
         self.regularContentNode.addSubnode(self.usernameNodeContainer)
@@ -512,11 +517,18 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         
         let usernameGestureRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(self.handleUsernameLongPress(_:)))
         self.usernameNodeRawContainer.view.addGestureRecognizer(usernameGestureRecognizer)
+        self.titleNodeRawContainer.view.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.copyProfileUsername(_:))))
         
         let phoneGestureRecognizer = UILongPressGestureRecognizer(target: self, action: #selector(self.handlePhoneLongPress(_:)))
         self.subtitleNodeRawContainer.view.addGestureRecognizer(phoneGestureRecognizer)
     }
     
+    @objc private func copyProfileUsername(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let username = self.ayuCopyUsername else { return }
+        UIPasteboard.general.string = "@" + username
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
     @objc private func handleUsernameLongPress(_ gestureRecognizer: UILongPressGestureRecognizer) {
         if gestureRecognizer.state == .began {
             self.displayCopyContextMenu?(self.usernameNodeRawContainer, !self.isAvatarExpanded, true)
@@ -1304,6 +1316,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         let titleShadowColor: UIColor? = nil
         
         var displayStandardTitle = false
+        self.ayuCopyUsername = nil
         
         if let peer = peer {
             var title: String
@@ -1320,6 +1333,17 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 title = threadData.info.title
             } else {
                 title = peer.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder)
+                let key = "ayu.plugin.runtime.uname-in-name"
+                let defaults = UserDefaults.standard
+                if case .user = peer, let username = peer.addressName, !username.isEmpty, defaults.bool(forKey: key) {
+                    let template = (defaults.string(forKey: key + ".uname-in-name.template") ?? "{o} | @{u}").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let formatted = template.replacingOccurrences(of: "{u}", with: username).replacingOccurrences(of: "{o}", with: title)
+                    if !formatted.isEmpty { title = formatted }
+                    let copyKey = key + ".uname-in-name.copy-on-long-press"
+                    if !state.isEditing && (defaults.object(forKey: copyKey) == nil || defaults.bool(forKey: copyKey)) {
+                        self.ayuCopyUsername = username
+                    }
+                }
             }
             title = title.replacingOccurrences(of: "\u{1160}", with: "").replacingOccurrences(of: "\u{3164}", with: "")
             if title.replacingOccurrences(of: "\u{fe0e}", with: "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2996,6 +3020,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             return result
         }
         
+        if self.ayuCopyUsername != nil, self.regularContentNode.alpha > 0.01, self.titleNodeRawContainer.bounds.contains(self.view.convert(point, to: self.titleNodeRawContainer.view)) {
+            return self.titleNodeRawContainer.view
+        }
         if self.isSettings && self.buttonsContainerNode.alpha != 0.0 {
             if self.subtitleNodeRawContainer.bounds.contains(self.view.convert(point, to: self.subtitleNodeRawContainer.view)) {
                 return self.subtitleNodeRawContainer.view

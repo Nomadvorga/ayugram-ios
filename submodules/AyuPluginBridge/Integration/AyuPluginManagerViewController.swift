@@ -75,6 +75,7 @@ import UniformTypeIdentifiers
     /// nil when there is none. The bridge has no Telegram media, so the app supplies this; without
     /// it no card has an icon. Each icon is asked for once while the screen lives.
     public typealias IconProvider = @MainActor (_ pack: String, _ index: Int, _ completion: @escaping @MainActor (UIImage?) -> Void) -> Void
+    public var openIconPack: ((String) -> Void)?
     public var iconProvider: IconProvider? {
         didSet {
             self.iconGeneration += 1
@@ -353,6 +354,13 @@ import UniformTypeIdentifiers
     private var searchIDs: Bool { self.searching && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.SearchID") }
 
     private func configure(_ cell: AyuPluginCell, with plugin: AyuInstalledPlugin) {
+        cell.openIconPack = nil
+        if !self.batchSelecting, self.openIconPack != nil, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ipo"), let reference = AyuPluginIconReference(plugin.icon) {
+            cell.openIconPack = { [weak self] in
+                guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ipo") else { return }
+                self?.openIconPack?(reference.pack)
+            }
+        }
         cell.configure(plugin, pinned: self.pins.contains(plugin.id),
             selected: self.batchSelecting ? self.selectedPluginIDs.contains(plugin.id) : nil, locked: self.batchRunning, compact: self.compact,
             icon: self.icon(for: plugin), showID: self.searchIDs && AyuPluginListOrder.matchesID(plugin.id, query: self.query))

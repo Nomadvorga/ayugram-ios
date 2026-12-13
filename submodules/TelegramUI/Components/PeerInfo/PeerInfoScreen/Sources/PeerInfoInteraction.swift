@@ -8,6 +8,7 @@ import AccountContext
 import StatisticsUI
 
 final class PeerInfoInteraction {
+    var chooseProfileWallpaper: (() -> Void)?
     let notifyTextCopied: () -> Void
     let openChat: (EnginePeer.Id?) -> Void
     let openUsername: (String, Bool, Promise<Bool>?) -> Void

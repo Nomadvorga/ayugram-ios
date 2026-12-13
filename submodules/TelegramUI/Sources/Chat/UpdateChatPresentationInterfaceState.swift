@@ -50,11 +50,19 @@ extension ChatControllerImpl {
         }
 
         // The sidebar button stays outermost, with Saved Messages' search before it.
-        let rightBarButtons: [UIBarButtonItem]
+        var rightBarButtons: [UIBarButtonItem]
         if self.rightNavigationButton?.action == .toggleSideList {
             rightBarButtons = [self.secondaryRightNavigationButton, self.rightNavigationButton].compactMap { $0?.buttonItem }
         } else {
             rightBarButtons = [self.rightNavigationButton, self.secondaryRightNavigationButton].compactMap { $0?.buttonItem }
+        }
+        if self.ayuCanCall(presentationInterfaceState), let avatar = self.chatInfoNavigationButton?.buttonItem,
+           rightBarButtons.contains(where: { $0 === avatar }) {
+            let call = self.ayuChatTools.callButton
+            call.target = self
+            call.action = #selector(self.ayuCallPressed)
+            call.accessibilityLabel = presentationInterfaceState.strings.Chat_Context_Phone_TelegramVoiceCall
+            rightBarButtons.insert(call, at: 0)
         }
         var rightBarButtonsUpdated = false
         let currentRightBarButtons = self.navigationItem.rightBarButtonItems ?? []

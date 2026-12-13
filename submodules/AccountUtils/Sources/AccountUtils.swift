@@ -16,7 +16,22 @@ public func activeAccountsAndPeers(context: AccountContext, includePrimary: Bool
     |> mapToSignal { primary, activeAccounts, _ -> Signal<((AccountContext, EnginePeer)?, [(AccountContext, EnginePeer, Int32)]), NoError> in
         var accounts: [Signal<(AccountContext, EnginePeer, Int32)?, NoError>] = []
         func accountWithPeer(_ context: AccountContext) -> Signal<(AccountContext, EnginePeer, Int32)?, NoError> {
-            return combineLatest(context.account.postbox.peerView(id: context.account.peerId), renderedTotalUnreadCount(accountManager: sharedContext.accountManager, engine: context.engine))
+            let unreadMode = Signal<Bool, NoError> { subscriber in
+                let refresh = { subscriber.putNext(UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.shareui_accountunread")) }
+                let token = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { event in
+                    if event.object as? String == "shareui_accountunread" { refresh() }
+                }
+                refresh()
+                return ActionDisposable { NotificationCenter.default.removeObserver(token) }
+            }
+            let unread = unreadMode |> mapToSignal { enabled -> Signal<(Int32, RenderedTotalUnreadCountType), NoError> in
+                if enabled {
+                    return context.engine.data.subscribe(TelegramEngine.EngineData.Item.Messages.TotalReadCounters())
+                    |> map { counters in (counters.count(for: .filtered, in: .messages, with: .all), .filtered) }
+                }
+                return renderedTotalUnreadCount(accountManager: sharedContext.accountManager, engine: context.engine)
+            }
+            return combineLatest(context.account.postbox.peerView(id: context.account.peerId), unread)
             |> map { view, totalUnreadCount -> (EnginePeer?, Int32) in
                 return (view.peers[view.peerId].flatMap(EnginePeer.init) ?? EnginePeer.init(TelegramUser(id: view.peerId, accessHash: nil, firstName: "RESTORED", lastName: "\(view.peerId.id._internalGetInt64Value())", username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: UserInfoFlags(), emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)), totalUnreadCount.0)
             }

@@ -38,6 +38,15 @@ import CollectionTabItemComponent
 import EdgeEffect
 
 public final class PeerInfoGiftsPaneNode: ASDisplayNode, PeerInfoPaneNode, UIScrollViewDelegate {
+    public var locallyHiddenGiftCount: Int {
+        guard self.peerId == self.context.account.peerId, AyuHiddenGifts.enabled else { return 0 }
+        return AyuHiddenGifts.ids(account: self.peerId).count
+    }
+
+    public func restoreLocallyHiddenGifts() {
+        guard self.peerId == self.context.account.peerId else { return }
+        AyuHiddenGifts.update(account: self.peerId, hiding: nil)
+    }
     public enum GiftCollection: Equatable {
         case all
         case collection(Int32)
@@ -1007,6 +1016,25 @@ public final class PeerInfoGiftsPaneNode: ASDisplayNode, PeerInfoPaneNode, UIScr
         }
         
         var items: [ContextMenuItem] = []
+        let russian = strings.primaryComponent.languageCode.hasPrefix("ru")
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.gifter_avatar"), !gift.nameHidden, let sender = gift.fromPeer {
+            items.append(.action(ContextMenuActionItem(text: russian ? "Профиль отправителя" : "Sender’s Profile", icon: { theme in
+                generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/User"), color: theme.contextMenu.primaryColor)
+            }, action: { [weak self] _, finish in
+                finish(.default)
+                guard let self, let controller = self.context.sharedContext.makePeerInfoController(context: self.context, updatedPresentationData: nil, peer: sender, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) else { return }
+                self.parentController?.push(controller)
+            })))
+        }
+        if self.peerId == self.context.account.peerId, AyuHiddenGifts.enabled, let reference = gift.reference {
+            items.append(.action(ContextMenuActionItem(text: russian ? "Скрыть на этом устройстве" : "Hide on This Device", icon: { theme in
+                generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Hide"), color: theme.contextMenu.primaryColor)
+            }, action: { [weak self] _, finish in
+                finish(.default)
+                guard let self else { return }
+                AyuHiddenGifts.update(account: self.peerId, hiding: reference)
+            })))
+        }
         if canManage {
             items.append(.action(ContextMenuActionItem(text: strings.PeerInfo_Gifts_Context_AddToCollection, textLayout: .twoLinesMax, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Peer Info/Gifts/AddToCollection"), color: theme.contextMenu.primaryColor) }, action: { [weak self] c, f in
                 var subItems: [ContextMenuItem] = []

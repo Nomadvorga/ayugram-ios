@@ -18,6 +18,18 @@ public func extractImageExtraScans(_ data: Data) -> [Int] {
     }
 }
 
+public func compressOutgoingPhotoToJPEG(_ image: UIImage, tempFilePath: String) -> Data? {
+    let defaults = UserDefaults.standard
+    if defaults.bool(forKey: "ayu.plugin.runtime.jpeg_quality") {
+        let percent = defaults.object(forKey: "ayu.plugin.runtime.jpeg_quality.quality") as? Int ?? 85
+        // The standard MozJPEG path has a fixed quality. Match the picker's UIKit preview.
+        if let data = image.jpegData(compressionQuality: CGFloat(max(1, min(100, percent))) / 100.0) {
+            return data
+        }
+    }
+    return compressImageToJPEG(image, quality: 0.6, tempFilePath: tempFilePath)
+}
+
 public func compressImageToJPEG(_ image: UIImage, quality: Float, tempFilePath: String) -> Data? {
     if let result = compressJPEGData(image, tempFilePath) {
         return result

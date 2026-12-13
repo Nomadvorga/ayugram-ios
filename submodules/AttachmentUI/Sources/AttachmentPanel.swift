@@ -2364,8 +2364,14 @@ final class AttachmentPanel: ASDisplayNode, ASScrollViewDelegate, ASGestureRecog
                 textInputPanelNode.isAIEnabled = true
             }
             textInputPanelNode.interfaceInteraction = self.interfaceInteraction
-            textInputPanelNode.sendMessage = { [weak self] mode, messageEffect in
+            textInputPanelNode.sendMessage = { [weak self, weak textInputPanelNode] mode, messageEffect in
                 if let strongSelf = self {
+                    // Flush the visible attributed caption before the picker snapshots its send plan.
+                    if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.caption_fix"),
+                       strongSelf.textInputPanelNode === textInputPanelNode,
+                       let caption = textInputPanelNode?.inputTextState.inputText, caption.length > 0 {
+                        strongSelf.textUpdated(NSAttributedString(attributedString: caption))
+                    }
                     strongSelf.sendMessagePressed(mode, messageEffect)
                 }
             }

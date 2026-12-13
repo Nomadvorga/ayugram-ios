@@ -5,17 +5,37 @@ import Foundation
 @MainActor final class AyuFeatureAdapter: AyuNativePluginAdapter {
     private let generation = UUID().uuidString
     private var active = false
+    private var settingObserver: NSObjectProtocol?
     private var prefix: String { "ayu.plugin.runtime." + self.pluginID }
 
     override func enable() throws {
         let rows = try self.settings()
         self.active = true
+        let binding: (String, String, ClosedRange<Int>)?
+        switch self.pluginID {
+        case "jpeg_quality": binding = ("AyuJPEGQualitySelected", "quality", 1...100)
+        case "auto_scroll": binding = ("AyuAutoScrollSpeedSelected", "last_speed", 1...30)
+        default: binding = nil
+        }
+        if let (name, key, range) = binding, self.settingObserver == nil, let row = rows.first(where: { $0.key == key }) {
+            self.settingObserver = NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] event in
+                guard let number = event.object as? Int, range.contains(number) else { return }
+                MainActor.assumeIsolated {
+                    guard let self, self.active else { return }
+                    try? self.set(row, value: .string(String(number)))
+                }
+            }
+        }
         self.publish(rows)
     }
 
     override func disable() {
         guard self.active else { return }
         self.active = false
+        if let observer = self.settingObserver {
+            NotificationCenter.default.removeObserver(observer)
+            self.settingObserver = nil
+        }
         self.publish([])
     }
 
@@ -51,6 +71,39 @@ import Foundation
 
     private var fields: [(String, Option)] {
         switch self.pluginID {
+        case "jpeg_quality": return [("quality", .numeric("Качество JPEG (1–100)", 85, 1...100))]
+        case "selall": return [("remove_limit", .toggle("Выбирать больше 100 сообщений по частям", false))]
+        case "profile_wallpaper": return [
+            ("blur", .choice("Размытие", (0...5).map { String($0) })),
+            ("dim_pct", .choice("Затемнение", (0...20).map { "\($0 * 5)%" }, 6)),
+            ("opacity_pct", .choice("Непрозрачность блоков", (0...20).map { "\($0 * 5)%" }, 10))
+        ]
+        case "uname-in-name": return [
+            ("uname-in-name.template", .text("Имя {o} и псевдоним {u}", "{o} | @{u}", 128)),
+            ("uname-in-name.copy-on-long-press", .toggle("Копировать @username удержанием", true))
+        ]
+        case "header_call_button": return [("skip_call_confirm", .toggle("Звонить без подтверждения", false))]
+        case "quick_back": return [
+            ("target_mode", .choice("Куда вернуться", ["Главный экран", "Начало раздела"])),
+            ("vibration", .choice("Вибрация", ["Нет", "Лёгкая", "Средняя", "Сильная"], 2))
+        ]
+        case "quick_select": return [
+            ("enabled", .toggle("Ускорять выделение", true)),
+            ("speed_multiplier", .text("Множитель скорости (0.2–50)", "4.0", 8)),
+            ("min_step", .numeric("Минимальный шаг (0–500)", 12, 0...500)),
+            ("max_step_per_call", .numeric("Шаг выделения (1–256)", 64, 1...256))
+        ]
+        case "auto_scroll": return [
+            ("remember_speed", .toggle("Запоминать скорость", false)),
+            ("last_speed", .numeric("Сохранённая скорость (1–30)", 3, 1...30))
+        ]
+        case "Round_Videos_Configurator": return [
+            ("resolution", .choice("Разрешение, пикс.", ["128", "256", "384", "512", "640"], 2)),
+            ("bitrate", .choice("Битрейт, кбит/с", ["600", "800", "1000", "1200", "1400"], 3))
+        ]
+        case "log_quote": return (4...10).map { count in
+            ("line_\(count)", .text("Отступ для \(count) строк", count == 4 ? "33" : "48", 4))
+        }
         case "round_client_detector": return [
             ("time_badge_enabled", .toggle("Показывать платформу возле времени", true)),
             ("show_technical_details", .toggle("Технические сведения о записи", true))

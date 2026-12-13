@@ -96,6 +96,10 @@ final class AyuPluginCell: UITableViewCell {
     private static let inset: CGFloat = 16
 
     var onAction: ((Action) -> Void)?
+    var openIconPack: (() -> Void)? {
+        didSet { self.iconView.isUserInteractionEnabled = self.openIconPack != nil }
+    }
+    @objc private func iconPressed() { self.openIconPack?() }
 
     private let card = UIView()
     private let iconView = UIImageView()
@@ -173,6 +177,7 @@ final class AyuPluginCell: UITableViewCell {
         self.toggleControl.isAccessibilityElement = true
 
         self.iconView.contentMode = .scaleAspectFit
+        self.iconView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.iconPressed)))
         self.iconView.clipsToBounds = true
         self.iconView.layer.cornerRadius = 8
         self.iconView.layer.cornerCurve = .continuous
@@ -316,6 +321,7 @@ final class AyuPluginCell: UITableViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         self.onAction = nil
+        self.openIconPack = nil
         self.pluginID = nil
         self.stopPlayer()
     }

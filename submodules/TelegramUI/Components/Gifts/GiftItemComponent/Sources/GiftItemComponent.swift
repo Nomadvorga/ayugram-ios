@@ -171,6 +171,7 @@ public final class GiftItemComponent: Component {
     let isSoldOut: Bool
     let isSelected: Bool
     let isPinned: Bool
+    let showsPinnedSender: Bool
     let isEditing: Bool
     let isDateLocked: Bool
     let isPlaceholder: Bool
@@ -201,6 +202,7 @@ public final class GiftItemComponent: Component {
         isSoldOut: Bool = false,
         isSelected: Bool = false,
         isPinned: Bool = false,
+        showsPinnedSender: Bool = false,
         isEditing: Bool = false,
         isDateLocked: Bool = false,
         isPlaceholder: Bool = false,
@@ -230,6 +232,7 @@ public final class GiftItemComponent: Component {
         self.isSoldOut = isSoldOut
         self.isSelected = isSelected
         self.isPinned = isPinned
+        self.showsPinnedSender = showsPinnedSender
         self.isEditing = isEditing
         self.isDateLocked = isDateLocked
         self.isPlaceholder = isPlaceholder
@@ -294,7 +297,7 @@ public final class GiftItemComponent: Component {
         if lhs.isSelected != rhs.isSelected {
             return false
         }
-        if lhs.isPinned != rhs.isPinned {
+        if lhs.isPinned != rhs.isPinned || lhs.showsPinnedSender != rhs.showsPinnedSender {
             return false
         }
         if lhs.isEditing != rhs.isEditing {
@@ -1355,7 +1358,7 @@ public final class GiftItemComponent: Component {
                 }
             }
             
-            if let peer = component.peer, !component.isPinned && component.mode != .select {
+            if let peer = component.peer, (!component.isPinned || component.showsPinnedSender) && component.mode != .select {
                 let avatarNode: AvatarNode
                 if let current = self.avatarNode {
                     avatarNode = current
@@ -1372,7 +1375,7 @@ public final class GiftItemComponent: Component {
                     avatarNode.setPeer(context: component.context, theme: component.theme, peer: nil, overrideImage: .anonymousSavedMessagesIcon(isColored: true))
                 }
                 
-                avatarNode.frame = CGRect(origin: CGPoint(x: 5.0, y: 5.0), size: CGSize(width: 20.0, height: 20.0))
+                avatarNode.frame = CGRect(origin: CGPoint(x: 5.0, y: component.isPinned ? 28.0 : 5.0), size: CGSize(width: 20.0, height: 20.0))
             } else if let avatarNode = self.avatarNode {
                 self.avatarNode = nil
                 avatarNode.view.removeFromSuperview()

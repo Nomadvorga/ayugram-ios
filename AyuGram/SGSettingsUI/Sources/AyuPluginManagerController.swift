@@ -175,6 +175,9 @@ private struct AyuPluginManagerScreen: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AyuPluginManagerViewController {
         let controller = AyuPluginManagerViewController(service: .shared)
         let loader = AyuPluginIconLoader(context: self.context)
+        controller.openIconPack = { [account = self.context] pack in
+            account.sharedContext.openExternalUrl(context: account, urlContext: .generic, url: "https://t.me/addstickers/" + pack, forceExternal: false, presentationData: account.sharedContext.currentPresentationData.with { $0 }, navigationController: nil, dismissInput: {})
+        }
         controller.iconProvider = { pack, index, completion in
             loader.load(pack: pack, index: index, completion: completion)
         }

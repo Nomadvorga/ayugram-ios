@@ -9,6 +9,9 @@ import AyuAtmosphericUI
 
 final class PeerInfoScreenItemSectionContainerNode: ASDisplayNode {
     private let backgroundNode: ASDisplayNode
+    var wallpaperBlockOpacity: CGFloat = 1.0 {
+        didSet { self.backgroundNode.alpha = self.wallpaperBlockOpacity }
+    }
     private let topSeparatorNode: ASDisplayNode
     private let bottomSeparatorNode: ASDisplayNode
     private let itemContainerNode: ASDisplayNode

@@ -313,6 +313,8 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     
     private(set) var validLayout: (ContainerViewLayout, CGFloat)?
     private var profileRuntimeObservers: [NSObjectProtocol] = []
+    private var profileWallpaper: AyuProfileWallpaper?
+    private let batchSearch = MetaDisposable()
     private var atmosphericVisible = false
 
     func updateAtmosphericSurfaceVisibility(_ visible: Bool) {
@@ -1628,9 +1630,16 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
         self.headerNode.displaySavedMusic = { [weak self] in
             self?.displaySavedMusic()
         }
+        if self.isMyProfile {
+            self.interaction.chooseProfileWallpaper = { [weak self] in
+                guard let self, let controller = self.controller else { return }
+                self.profileWallpaper?.choose(from: controller)
+            }
+        }
         for name in ["AyuPluginRuntimeChanged", "AyuProfileNumberChanged"] {
             self.profileRuntimeObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
                 guard let self, let (layout, height) = self.validLayout else { return }
+                self.profileWallpaper?.invalidate()
                 self.containerLayoutUpdated(layout: layout, navigationHeight: height, transition: .immediate)
             })
         }
@@ -2824,6 +2833,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     }
     
     deinit {
+        self.batchSearch.dispose()
         for observer in self.profileRuntimeObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -5759,6 +5769,21 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
             return
         }
         self.validLayout = (layout, navigationHeight)
+        if self.isMyProfile, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.profile_wallpaper") {
+            if self.profileWallpaper == nil {
+                let wallpaper = AyuProfileWallpaper()
+                wallpaper.changed = { [weak self] in
+                    guard let self, let (layout, height) = self.validLayout else { return }
+                    self.containerLayoutUpdated(layout: layout, navigationHeight: height, transition: .immediate)
+                }
+                self.profileWallpaper = wallpaper
+                self.view.insertSubview(wallpaper.view, belowSubview: self.scrollNode.view)
+            }
+            self.profileWallpaper?.update(size: layout.size)
+        } else if let wallpaper = self.profileWallpaper {
+            wallpaper.view.removeFromSuperview()
+            self.profileWallpaper = nil
+        }
         
         self.headerNode.customNavigationContentNode = self.paneContainerNode.currentPane?.node.navigationContentNode
         
@@ -5855,6 +5880,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                     }
                 }
                 let sectionHeight = sectionNode.update(context: self.context, width: sectionWidth, safeInsets: UIEdgeInsets(), hasCorners: !insets.left.isZero, presentationData: self.presentationData, items: sectionItems, transition: transition)
+                sectionNode.wallpaperBlockOpacity = self.profileWallpaper?.blockOpacity ?? 1.0
                 let sectionFrame = CGRect(origin: CGPoint(x: insets.left, y: contentHeight), size: CGSize(width: sectionWidth, height: sectionHeight))
                 if additive {
                     transition.updateFrameAdditive(node: sectionNode, frame: sectionFrame)
@@ -6099,24 +6125,27 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                 }
             }
             selectionPanelNode.selectionPanel.selectedMessages = selectedMessageIds
+            self.configureBatchSelection(selectionPanelNode, selected: selectedMessageIds)
             let panelHeight = selectionPanelNode.update(layout: layout, presentationData: self.presentationData, transition: wasAdded ? .immediate : transition)
             let panelFrame = CGRect(origin: CGPoint(x: 0.0, y: paneContainerSize.height - panelHeight), size: CGSize(width: layout.size.width, height: panelHeight))
+            let overlayFrame = CGRect(x: panelFrame.minX, y: panelFrame.minY + selectionPanelNode.batchHeight, width: panelFrame.width, height: panelFrame.height - selectionPanelNode.batchHeight)
             if wasAdded {
                 selectionPanelNode.frame = panelFrame
                 transition.animatePositionAdditive(node: selectionPanelNode, offset: CGPoint(x: 0.0, y: panelHeight))
                 
                 if let viewForOverlayContent = selectionPanelNode.viewForOverlayContent {
-                    viewForOverlayContent.frame = panelFrame
+                    viewForOverlayContent.frame = overlayFrame
                     transition.animatePositionAdditive(layer: viewForOverlayContent.layer, offset: CGPoint(x: 0.0, y: panelHeight))
                 }
             } else {
                 transition.updateFrame(node: selectionPanelNode, frame: panelFrame)
                 
                 if let viewForOverlayContent = selectionPanelNode.viewForOverlayContent {
-                    transition.updateFrame(view: viewForOverlayContent, frame: panelFrame)
+                    transition.updateFrame(view: viewForOverlayContent, frame: overlayFrame)
                 }
             }
         } else if let selectionPanelNode = self.paneContainerNode.selectionPanelNode {
+            self.batchSearch.set(nil)
             self.paneContainerNode.selectionPanelNode = nil
             transition.updateFrame(node: selectionPanelNode, frame: CGRect(origin: CGPoint(x: 0.0, y: layout.size.height), size: selectionPanelNode.bounds.size), completion: { [weak selectionPanelNode] _ in
                 selectionPanelNode?.removeFromSupernode()
@@ -6166,6 +6195,74 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
         }
     }
     
+    private var batchTag: EngineMessage.Tags? {
+        switch self.paneContainerNode.currentPaneKey {
+        case .media:
+            switch (self.paneContainerNode.currentPane?.node as? PeerInfoVisualMediaPane)?.contentType {
+            case .photo: return .photo
+            case .video: return .video
+            default: return .photoOrVideo
+            }
+        case .files: return .file
+        case .links: return .webPage
+        case .music: return .music
+        case .voice: return .voiceOrInstantVideo
+        case .gifs: return .gif
+        default: return nil
+        }
+    }
+
+    private func configureBatchSelection(_ panel: PeerInfoSelectionPanelNode, selected: Set<EngineMessage.Id>) {
+        let defaults = UserDefaults.standard
+        let unlimited = defaults.bool(forKey: "ayu.plugin.runtime.selall.remove_limit")
+        guard defaults.bool(forKey: "ayu.plugin.runtime.selall"), let tag = self.batchTag, unlimited || selected.count < 100 else {
+            panel.selectBatch = nil
+            panel.batchPending = false
+            self.batchSearch.set(nil)
+            return
+        }
+        let russian = self.presentationData.strings.primaryComponent.languageCode.hasPrefix("ru")
+        let count = unlimited ? 100 : 100 - selected.count
+        panel.selectBatchTitle = russian ? "Выбрать ещё до \(count)" : "Select up to \(count) More"
+        panel.selectBatch = { [weak self, weak panel] in
+            guard let self, let panel, !panel.batchPending else { return }
+            panel.batchPending = true
+            self.loadSelectionPage(panel: panel, tag: tag, selected: selected, count: count, cursor: nil, seen: [:])
+        }
+    }
+
+    private func loadSelectionPage(panel: PeerInfoSelectionPanelNode, tag: EngineMessage.Tags, selected: Set<EngineMessage.Id>, count: Int, cursor: SearchMessagesState?, seen: [EngineMessage.Id: EngineMessage]) {
+        let location = self.sharedMediaChatLocation
+        self.batchSearch.set((self.context.engine.messages.searchMessages(location: .peer(peerId: location.peerId, fromId: nil, tags: tag, reactions: nil, threadId: location.chatLocation.threadId, minDate: nil, maxDate: nil), query: "", state: cursor, limit: 100)
+        |> deliverOnMainQueue).start(next: { [weak self, weak panel] result, next in
+            guard let self, let panel, self.paneContainerNode.selectionPanelNode === panel else { return }
+            guard self.state.selectedMessageIds == selected, self.batchTag == tag, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.selall") else {
+                panel.batchPending = false
+                return
+            }
+            var messages = seen
+            for message in result.messages where message.id.peerId == location.peerId {
+                messages[message.id] = EngineMessage(message)
+            }
+            let candidates = messages.values.filter { !selected.contains($0.id) }
+            if candidates.count < count, !result.completed, messages.count > seen.count {
+                Queue.mainQueue().async { [weak self, weak panel, messages] in
+                    guard let self, let panel, self.paneContainerNode.selectionPanelNode === panel, panel.batchPending else { return }
+                    self.loadSelectionPage(panel: panel, tag: tag, selected: selected, count: count, cursor: next, seen: messages)
+                }
+                return
+            }
+            panel.batchPending = false
+            if candidates.isEmpty {
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            } else {
+                let batch = Array(candidates.sorted { $0.index > $1.index }.prefix(count))
+                self.context.engine.messages.ensureMessagesAreLocallyAvailable(messages: batch)
+                self.chatInterfaceInteraction.toggleMessagesSelection(batch.map { $0.id }, true)
+            }
+        }))
+    }
+
     private func updateBackgroundColor() {
         let color: UIColor
         if self.paneContainerNode.currentPaneKey == .gifts {

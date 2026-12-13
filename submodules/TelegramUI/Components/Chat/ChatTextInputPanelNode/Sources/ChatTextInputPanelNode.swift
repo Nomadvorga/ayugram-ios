@@ -200,6 +200,51 @@ private func makeTextInputTheme(context: AccountContext, interfaceState: ChatPre
 }
 
 public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDelegate, ChatInputTextNodeDelegate {
+    private var quoteAllButton: UIButton?
+
+    private func updateQuoteAllButton(frame: CGRect) {
+        let key = "ayu.plugin.runtime.log_quote"
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: key), let input = self.richTextInputNode,
+              self.inputTextState.inputText.length >= 150, frame.width > 60 else {
+            self.quoteAllButton?.isHidden = true
+            return
+        }
+        let height = input.textHeightForWidth(max(1, input.textFieldFrame.width), rightInset: 0)
+        let lines = min(10, Int(ceil(max(0, height - 10) / 22)))
+        guard lines >= 4 else { self.quoteAllButton?.isHidden = true; return }
+        let button: UIButton
+        if let current = self.quoteAllButton { button = current } else {
+            button = UIButton(type: .system)
+            button.setImage(UIImage(systemName: "text.quote"), for: .normal)
+            button.accessibilityLabel = "Свернуть или снять цитату"
+            button.addTarget(self, action: #selector(self.quoteAllPressed), for: .touchUpInside)
+            self.quoteAllButton = button
+            self.view.addSubview(button)
+        }
+        let value = defaults.string(forKey: key + ".line_\(lines)").flatMap(Int.init) ?? (lines == 4 ? 33 : 48)
+        button.frame = CGRect(x: max(0, frame.minX - 39), y: max(frame.minY, frame.maxY - 36 - CGFloat(max(0, value))), width: 36, height: 36)
+        button.isHidden = frame.height < 72
+        self.view.bringSubviewToFront(button)
+    }
+
+    @objc private func quoteAllPressed() {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.log_quote") else { return }
+        self.interfaceInteraction?.updateTextInputStateAndMode { current, mode in
+            let text = NSMutableAttributedString(attributedString: current.inputText)
+            let range = NSRange(location: 0, length: text.length)
+            var quoted = false
+            text.enumerateAttribute(ChatTextInputAttributes.block, in: range) { value, _, _ in
+                if let block = value as? ChatTextInputTextQuoteAttribute, case .quote = block.kind { quoted = true }
+            }
+            if quoted {
+                text.removeAttribute(ChatTextInputAttributes.block, range: range)
+            } else if text.length >= 150 {
+                text.addAttribute(ChatTextInputAttributes.block, value: ChatTextInputTextQuoteAttribute(kind: .quote, isCollapsed: true), range: range)
+            }
+            return (ChatTextInputState(inputText: text, selectionRange: current.selectionRange), mode)
+        }
+    }
     private enum AudioRecordingRemoveAnimationState {
         case recordingToAttachButton
         case previewToAttachButton
@@ -3398,6 +3443,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         let previousTextInputContainerBackgroundFrame = self.textInputContainerBackgroundView.frame
         let textInputContainerBackgroundFrame = CGRect(x: hideOffset.x + leftInset + textFieldInsets.left, y: hideOffset.y + textFieldInsets.top, width: textInputWidth, height: contentHeight)
         let textInputFrame = textInputContainerBackgroundFrame
+        self.updateQuoteAllButton(frame: textInputFrame)
         
         transition.updateFrame(view: self.accessoryPanelContainer, frame: CGRect(origin: CGPoint(), size: textInputContainerBackgroundFrame.size))
         transition.updateFrame(view: self.textInputContainerBackgroundView, frame: textInputContainerBackgroundFrame)
@@ -5156,7 +5202,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
     }
     
     @objc private func pluginLineLimitChanged(_ notification: Notification) {
-        if notification.object as? String == "persistent_attach_button" {
+        if notification.object as? String == "persistent_attach_button" || notification.object as? String == "log_quote" {
             DispatchQueue.main.async { [weak self] in self?.requestLayout(transition: .immediate) }
             return
         }

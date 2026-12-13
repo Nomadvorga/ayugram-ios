@@ -124,6 +124,7 @@ public final class PeerInfoGiftsCoverComponent: Component {
         private var state: EmptyComponentState?
                 
         private var giftsDisposable: Disposable?
+        private var runtimeObserver: NSObjectProtocol?
         private var gifts: [ProfileGiftsContext.State.StarGift] = []
         private var appliedGiftIds: [Int64] = []
         
@@ -138,6 +139,9 @@ public final class PeerInfoGiftsCoverComponent: Component {
         
         override public init(frame: CGRect) {
             super.init(frame: frame)
+            self.runtimeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+                self?.state?.updated(transition: .immediate)
+            }
             
             self.clipsToBounds = true
             
@@ -166,6 +170,7 @@ public final class PeerInfoGiftsCoverComponent: Component {
         }
         
         deinit {
+            if let runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) }
             self.giftsDisposable?.dispose()
         }
         
@@ -292,7 +297,15 @@ public final class PeerInfoGiftsCoverComponent: Component {
                     
             let iconSize = CGSize(width: 32.0, height: 32.0)
             
-            let giftIds = self.gifts.map { gift in
+            let hidden: Set<String> = component.peerId == component.context.account.peerId && AyuHiddenGifts.enabled ? AyuHiddenGifts.ids(account: component.peerId) : []
+            func visibleGifts() -> [ProfileGiftsContext.State.StarGift] {
+                guard !hidden.isEmpty else { return self.gifts }
+                return self.gifts.filter { gift in
+                    guard let reference = gift.reference else { return true }
+                    return !hidden.contains(AyuHiddenGifts.id(reference))
+                }
+            }
+            let giftIds = visibleGifts().map { gift in
                 if case let .unique(gift) = gift.gift {
                     return gift.id
                 } else {
@@ -364,7 +377,7 @@ public final class PeerInfoGiftsCoverComponent: Component {
                                                                           
             var validIds = Set<AnyHashable>()
             var index = 0
-            for gift in self.gifts.prefix(12) {
+            for gift in visibleGifts().prefix(12) {
                 guard index < self.iconPositions.count else {
                     break
                 }
