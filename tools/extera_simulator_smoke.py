@@ -64,6 +64,21 @@ def select_device(runtimes, devices, minimum):
     raise RuntimeError(f"No available iOS runtime / iPhone pair supports minimum iOS {minimum}")
 
 
+def verify_plugin_reports(first, second):
+    # Independent inventory of the 506 checked-in files. Four IDs occur twice.
+    expected = 'cc87073b8de52a2868d4fd3b048dc5a164d826c0223d3eded60a320a57016d6c'
+    ids = first.get('ids', [])
+    batch = first.get('batch', {})
+    if (first.get('phase') != 'done' or second.get('phase') != 'done'
+            or batch.get('requested') != 506 or batch.get('succeeded') != 502 or batch.get('skipped') != 4
+            or batch.get('failed') != 0 or batch.get('cancelled') != 0
+            or len(ids) != 502 or hashlib.sha256('\n'.join(sorted(ids)).encode()).hexdigest() != expected
+            or first.get('active') != 0 or second.get('active') != 0
+            or any(k not in first or first[k] != second.get(k) for k in ('ids', 'native', 'blocked'))
+            or not all(first.get(k) is True for k in ('modify', 'cancel', 'unload'))):
+        raise RuntimeError('Plugin verification failed, see import.json, restore.json and batch journal')
+
+
 class Smoke:
     def __init__(self, args):
         self.args = args
@@ -302,13 +317,7 @@ class Smoke:
         finally:
             for log in (data / "Library/Application Support/AyuPlugins/BatchLogs").glob("batch-*.jsonl"):
                 shutil.copyfile(log, self.output / log.name)
-        batch = first.get("batch", {})
-        if (first["phase"] != "done" or second["phase"] != "done" or batch.get("requested") != len(files)
-                or batch["failed"] or batch["cancelled"] or batch["succeeded"] != len(first["ids"])
-                or batch["succeeded"] + batch["skipped"] != len(files) or first["active"] or second["active"]
-                or any(first[k] != second[k] for k in ("ids", "native", "blocked"))
-                or not all(first.get(k) for k in ("modify", "cancel", "unload"))):
-            raise RuntimeError("Plugin verification failed, see import.json, restore.json and batch journal")
+        verify_plugin_reports(first, second)
 
     def finish(self):
         errors = []
