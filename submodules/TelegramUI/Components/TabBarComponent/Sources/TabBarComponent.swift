@@ -1336,12 +1336,21 @@ private final class ItemComponent: Component {
         private var setSelectedImageListener: Int?
         private var setBadgeListener: Int?
 
+        @objc private func applyPluginIconSize() {
+            let defaults = UserDefaults.standard, key = "ayu.plugin.runtime.tabCustom"
+            let scale = defaults.bool(forKey: key) ? CGFloat(min(88, max(1, defaults.integer(forKey: key + ".icon_size")))) / 44 : 1
+            for view in [self.imageIcon?.view, self.animationIcon?.view] {
+                view?.transform = CGAffineTransform(scaleX: scale, y: scale)
+            }
+        }
+
         override init(frame: CGRect) {
             self.contextContainerView = ContextExtractedContentContainingView()
 
             super.init(frame: frame)
 
             self.addSubview(self.contextContainerView)
+            NotificationCenter.default.addObserver(self, selector: #selector(self.applyPluginIconSize), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         }
 
         required init?(coder: NSCoder) {
@@ -1632,6 +1641,7 @@ private final class ItemComponent: Component {
                 }
             }
 
+            self.applyPluginIconSize()
             // `_UITabBarItemData`'s stacked title: 10pt medium, semibold when selected (its state 2).
             let titleFont = component.isSelected ? Font.semibold(10.0) : Font.medium(10.0)
             let titleSize = self.title.update(

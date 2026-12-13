@@ -200,7 +200,18 @@ extension ChatControllerImpl {
                 actions.animationCache = self.controllerInteraction?.presentationContext.animationCache
                                                          
                 if canAddMessageReactions(message: EngineMessage(topMessage)), let allowedReactions = allowedReactions, !topReactions.isEmpty {
-                    actions.reactionItems = topReactions.map { ReactionContextItem.reaction(item: $0, icon: .none) }
+                    var displayed = topReactions
+                    if AyuChatOption.enabled("custom_recent_reactions"), !message.areReactionsTags(accountPeerId: self.context.account.peerId) {
+                        let ordered = AyuChatOption.text("custom_recent_reactions.reactions", "❤ 👍 🔥 😁 🎉").split(whereSeparator: { $0.isWhitespace }).map { String($0).replacingOccurrences(of: "\u{fe0f}", with: "") }
+                        var preferred: [ReactionItem] = []
+                        for value in ordered {
+                            if let index = displayed.firstIndex(where: { ayuReactionName($0.reaction.rawValue).replacingOccurrences(of: "\u{fe0f}", with: "") == value }) {
+                                preferred.append(displayed.remove(at: index))
+                            }
+                        }
+                        if !preferred.isEmpty { displayed = preferred + (AyuChatOption.flag("custom_recent_reactions.show_standard", true) ? displayed : []) }
+                    }
+                    actions.reactionItems = displayed.map { ReactionContextItem.reaction(item: $0, icon: .none) }
                     actions.selectedReactionItems = selectedReactions.reactions
                     if message.areReactionsTags(accountPeerId: self.context.account.peerId) {
                         if self.presentationInterfaceState.isPremium {
@@ -315,6 +326,12 @@ extension ChatControllerImpl {
                     case let .twoLists(rows, extra): actions.content = .twoLists(rows + [action], extra)
                     case .custom: break
                     }
+                }
+                let chatItems = self.ayuExtraMessageItems(topMessage)
+                switch actions.content {
+                case let .list(rows): actions.content = .list(rows + chatItems)
+                case let .twoLists(rows, extra): actions.content = .twoLists(rows + chatItems, extra)
+                case .custom: break
                 }
                 var actionsSignal: Signal<ContextController.Items, NoError> = .single(actions)
                 var ayuMenuInvocation: AyuPluginMessageMenuInvocation?
@@ -460,6 +477,12 @@ extension ChatControllerImpl {
                     self?.canReadHistory.set(true)
                 }
                 controller.immediateItemsTransitionAnimation = disableTransitionAnimations
+                if AyuChatOption.enabled("ios_like_selection"), !UIAccessibility.isReduceMotionEnabled {
+                    let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+                    pulse.values = [1.0, 0.96, 1.025, 1.0]
+                    pulse.duration = 0.54 - 0.065 * Double(AyuChatOption.int("ios_like_selection.animations_speed", 3, 1...5))
+                    node.view.layer.add(pulse, forKey: "ayu.selection")
+                }
                 self.currentContextController = controller
                 
                 controller.premiumReactionsSelected = { [weak self, weak controller] in
@@ -474,10 +497,11 @@ extension ChatControllerImpl {
                     self.presentTagPremiumPaywall()
                 }
                 
-                controller.reactionSelected = { [weak self, weak controller] chosenUpdatedReaction, isLarge in
+                controller.reactionSelected = { [weak self, weak controller] chosenUpdatedReaction, requestedLarge in
                     guard let self else {
                         return
                     }
+                    let isLarge = requestedLarge && self.ayuReactionOption("big")
                     
                     guard !self.presentAccountFrozenInfoIfNeeded(delay: true) else {
                         controller?.dismiss(completion: {})
@@ -670,7 +694,7 @@ extension ChatControllerImpl {
                         self.chatDisplayNode.historyNode.forEachItemNode { itemNode in
                             if let itemNode = itemNode as? ChatMessageItemView, let item = itemNode.item {
                                 if item.message.id == message.id {
-                                    if removedReaction == nil && !updatedReactions.isEmpty {
+                                    if removedReaction == nil && !updatedReactions.isEmpty && self.ayuReactionOption("effects") {
                                         itemNode.awaitingAppliedReaction = (chosenReaction, { [weak self, weak itemNode] in
                                             guard let self, let controller = controller else {
                                                 return

@@ -91,6 +91,8 @@ private func stringForDayOfWeek(strings: PresentationStrings, day: Int32, short:
 }
 
 public func stringForShortTimestamp(hours: Int32, minutes: Int32, seconds: Int32? = nil, dateTimeFormat: PresentationDateTimeFormat, formatAsPlainText: Bool = false) -> String {
+    let shift = AyuClockOffset.shared.hours
+    let hours = shift == 0 ? hours : (hours + 24 + shift) % 24
     switch dateTimeFormat.timeFormat {
     case .regular:
         let hourString: String
@@ -129,6 +131,23 @@ public func stringForShortTimestamp(hours: Int32, minutes: Int32, seconds: Int32
         } else {
             return String(format: "%02d:%02d", arguments: [Int(hours), Int(minutes)])
         }
+    }
+}
+
+private final class AyuClockOffset: NSObject {
+    static let shared = AyuClockOffset()
+    private let lock = NSLock()
+    private var offset: Int32 = 0
+    var hours: Int32 { lock.lock(); defer { lock.unlock() }; return offset }
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        refresh()
+    }
+    @objc private func refresh() {
+        let defaults = UserDefaults.standard, key = "ayu.plugin.runtime.local_time_shift"
+        let value = defaults.bool(forKey: key) && defaults.bool(forKey: key + ".enabled") ? max(0, min(48, defaults.integer(forKey: key + ".hour_index"))) - 24 : 0
+        lock.lock(); offset = Int32(value); lock.unlock()
     }
 }
 

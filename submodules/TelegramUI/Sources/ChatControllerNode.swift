@@ -3,6 +3,7 @@ import Foundation
 import SGSimpleSettings
 import SGStrings
 import UIKit
+import AyuPluginBridge
 import AsyncDisplayKit
 import Postbox
 import SwiftSignalKit
@@ -293,6 +294,19 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     private var bottomBackgroundEdgeEffectNode: WallpaperEdgeEffectNode?
     
     private(set) var inputPanelNode: ChatInputPanelNode?
+    private var commandStrip: UIScrollView? {
+        didSet {
+            if (oldValue == nil) != (self.commandStrip == nil) {
+                self.controller?.updateAyuInputAccessories(frame: self.currentInputPanelFrame())
+            }
+        }
+    }
+
+    var canShowAyuInputAccessories: Bool {
+        self.commandStrip == nil && self.inputContextPanelNode == nil && self.accessoryPanelNode == nil && self.secondaryInputPanelNode == nil && self.inputPanelNode != nil && self.inputPanelNode === self.textInputPanelNode
+    }
+    private var commandTask: Task<Void, Never>?
+    private var commandQuery: String?
     private weak var currentDismissedInputPanelNode: ChatInputPanelNode?
     private(set) var secondaryInputPanelNode: ChatInputPanelNode?
     private(set) var accessoryPanelNode: AccessoryPanelNode?
@@ -1097,6 +1111,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
     }
     
     deinit {
+        self.commandTask?.cancel()
         self.interactiveEmojisDisposable?.dispose()
         self.openStickersDisposable?.dispose()
         self.displayVideoUnmuteTipDisposable?.dispose()
@@ -2599,7 +2614,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
         
         var bottomBackgroundEdgeEffectNode: WallpaperEdgeEffectNode?
-        if self.historyNode.rotated && !isOverlay {
+        if self.historyNode.rotated && !isOverlay && !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.tbg") {
             if let current = self.bottomBackgroundEdgeEffectNode {
                 bottomBackgroundEdgeEffectNode = current
             } else {
@@ -2806,7 +2821,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         })
         
         var topBackgroundEdgeEffectNode: WallpaperEdgeEffectNode?
-        if self.historyNode.rotated && !isOverlay {
+        if self.historyNode.rotated && !isOverlay && !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.tbg") {
             if let current = self.topBackgroundEdgeEffectNode {
                 topBackgroundEdgeEffectNode = current
             } else {
@@ -2864,6 +2879,12 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         
         
         var apparentInputPanelFrame = inputPanelFrame
+        if let strip = self.commandStrip {
+            strip.isHidden = inputPanelFrame == nil
+            if let frame = inputPanelFrame {
+                transition.updateFrame(view: strip, frame: CGRect(x: frame.minX, y: frame.minY - 42, width: frame.width, height: 42))
+            }
+        }
         let apparentSecondaryInputPanelFrame = secondaryInputPanelFrame
         var apparentInputBackgroundFrame = inputBackgroundFrame
         var apparentNavigateButtonsFrame = navigateButtonsFrame
@@ -3056,6 +3077,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             }
         }
         
+        self.controller?.updateAyuInputAccessories(frame: apparentInputPanelFrame)
         if let inputPanelNode = self.inputPanelNode, let apparentInputPanelFrame = apparentInputPanelFrame, !inputPanelNode.frame.equalTo(apparentInputPanelFrame) {
             if immediatelyLayoutInputPanelAndAnimateAppearance {
                 inputPanelNode.frame = apparentInputPanelFrame.offsetBy(dx: 0.0, dy: apparentInputPanelFrame.height + previousInputPanelBackgroundFrame.maxY - apparentInputBackgroundFrame.maxY)
@@ -3913,6 +3935,7 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
             
             let updateInputTextState = self.chatPresentationInterfaceState.interfaceState.effectiveInputState != chatPresentationInterfaceState.interfaceState.effectiveInputState
             self.chatPresentationInterfaceState = chatPresentationInterfaceState
+            self.refreshAyuCommands(chatPresentationInterfaceState.interfaceState.effectiveInputState.inputText.string)
             self.updateNavigationBarPassthroughTouches()
 
             self.updateRichMediaPreuploadNeeds()
@@ -5191,10 +5214,129 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
     }
 
+    @objc private func commandSettingsChanged(_ event: Notification) {
+        guard event.object as? String == "plugins_command_scanner" || (event.name == AyuPluginService.didChange && self.commandQuery != nil) else { return }
+        self.commandQuery = nil
+        self.refreshAyuCommands(self.chatPresentationInterfaceState.interfaceState.effectiveInputState.inputText.string)
+    }
+
+    private func refreshAyuCommands(_ text: String) {
+        let key = "ayu.plugin.runtime.plugins_command_scanner"
+        let defaults = UserDefaults.standard
+        guard text.utf8.count <= 64, !text.isEmpty, defaults.bool(forKey: key), let trigger = defaults.string(forKey: key + ".trigger_command"), !trigger.isEmpty, text.hasPrefix(trigger), !text.contains(where: { $0.isWhitespace }), self.chatPresentationInterfaceState.interfaceState.editMessage == nil else {
+            self.commandTask?.cancel()
+            self.commandTask = nil
+            self.commandStrip?.removeFromSuperview()
+            self.commandStrip = nil
+            self.commandQuery = nil
+            return
+        }
+        guard self.commandQuery != text else { return }
+        if self.commandQuery == nil {
+            if !self.observesAyuCommands {
+                self.observesAyuCommands = true
+                NotificationCenter.default.addObserver(self, selector: #selector(self.commandSettingsChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+                NotificationCenter.default.addObserver(self, selector: #selector(self.commandSettingsChanged(_:)), name: AyuPluginService.didChange, object: nil)
+            }
+        }
+        self.commandQuery = text
+        self.commandTask?.cancel()
+        self.commandStrip?.removeFromSuperview()
+        self.commandStrip = nil
+        self.commandTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            let commands = await AyuPluginService.shared.commandSuggestions(prefix: "." + text.dropFirst(trigger.count))
+            guard !Task.isCancelled, !commands.isEmpty, let self, let panel = self.inputPanelNode, let host = panel.view.superview, self.commandQuery == text, defaults.bool(forKey: key) else { return }
+            let strip = UIScrollView(frame: CGRect(x: 0, y: panel.frame.minY - 42, width: host.bounds.width, height: 42))
+            strip.backgroundColor = .secondarySystemBackground
+            strip.autoresizingMask = [.flexibleWidth, .flexibleTopMargin]
+            switch defaults.string(forKey: key + ".theme_style") {
+            case "light": strip.overrideUserInterfaceStyle = .light
+            case "dark": strip.overrideUserInterfaceStyle = .dark
+            default: break
+            }
+            var x: CGFloat = 8
+            for command in commands.prefix(40) {
+                let button = UIButton(type: .system)
+                button.setTitle(command, for: .normal)
+                button.sizeToFit()
+                button.frame = CGRect(x: x, y: 0, width: button.bounds.width + 22, height: 42)
+                button.addTarget(self, action: #selector(self.pickAyuCommand(_:)), for: .touchUpInside)
+                strip.addSubview(button)
+                x = button.frame.maxX
+            }
+            strip.contentSize = CGSize(width: x + 8, height: 42)
+            host.addSubview(strip)
+            self.commandStrip = strip
+        }
+    }
+
+    private var observesAyuCommands = false
+
+    @objc private func pickAyuCommand(_ sender: UIButton) {
+        guard let command = sender.currentTitle, let query = self.commandQuery, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugins_command_scanner") else { return }
+        self.interfaceInteraction?.updateTextInputStateAndMode { current, mode in
+            guard current.inputText.string == query else { return (current, mode) }
+            let text = NSAttributedString(string: command == ".dg" ? command : command + " ")
+            return (ChatTextInputState(inputText: text, selectionRange: text.length..<text.length), mode)
+        }
+    }
+
+    private func handleAyuLocalCommand(_ text: String) -> Bool {
+        let scanner = "ayu.plugin.runtime.plugins_command_scanner"
+        let defaults = UserDefaults.standard
+        let insert: (String) -> Void = { [weak self] value in
+            self?.interfaceInteraction?.updateTextInputStateAndMode { current, mode in
+                guard current.inputText.string == text else { return (current, mode) }
+                let string = NSAttributedString(string: value)
+                return (ChatTextInputState(inputText: string, selectionRange: string.length..<string.length), mode)
+            }
+        }
+        if text.hasPrefix(".t size "), defaults.bool(forKey: "ayu.plugin.runtime.tabCustom") {
+            let argument = text.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let value = argument.lowercased() == "default" ? 44 : Int(argument), (1...88).contains(value) {
+                NotificationCenter.default.post(name: Notification.Name("AyuTabSizeSelected"), object: value)
+                insert("")
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } else { UINotificationFeedbackGenerator().notificationOccurred(.error) }
+            return true
+        }
+        if text.trimmingCharacters(in: .whitespaces) == ".dg", defaults.bool(forKey: "ayu.plugin.runtime.debug") {
+            let _ = (self.context.account.networkState |> take(1) |> deliverOnMainQueue).startStandalone(next: { [weak self] state in
+                guard let self, let screen = self.view.window?.screen, defaults.bool(forKey: "ayu.plugin.runtime.debug") else { return }
+                insert(AyuDeviceReport.make(account: self.context.account.peerId.id._internalGetInt64Value(), connection: state, screen: screen))
+            })
+            return true
+        }
+        guard defaults.bool(forKey: scanner), let trigger = defaults.string(forKey: scanner + ".trigger_command"), !trigger.isEmpty, text == trigger else { return false }
+        Task { @MainActor [weak self] in
+            let commands = await AyuPluginService.shared.commandSuggestions(prefix: ".")
+            guard let self, let parent = self.controller, parent.viewIfLoaded?.window != nil, defaults.bool(forKey: scanner) else { return }
+            let list = UIAlertController(title: "Команды плагинов", message: commands.isEmpty ? "Команды не найдены" : nil, preferredStyle: .actionSheet)
+            switch defaults.string(forKey: scanner + ".theme_style") {
+            case "light": list.overrideUserInterfaceStyle = .light
+            case "dark": list.overrideUserInterfaceStyle = .dark
+            default: break
+            }
+            for command in commands {
+                list.addAction(UIAlertAction(title: command, style: .default) { _ in
+                    if defaults.bool(forKey: scanner) { insert(command == ".dg" ? command : command + " ") }
+                })
+            }
+            list.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+            list.popoverPresentationController?.sourceView = self.view
+            list.popoverPresentationController?.sourceRect = CGRect(x: self.bounds.midX, y: self.bounds.maxY - 50, width: 1, height: 1)
+            parent.present(list, animated: true)
+        }
+        return true
+    }
+
     func sendCurrentMessage(silentPosting: Bool? = nil, scheduleTime: Int32? = nil, repeatPeriod: Int32? = nil, postpone: Bool = false, messageEffect: ChatSendMessageEffect? = nil, sendWithoutFormatting: Bool = false, completion: @escaping () -> Void = {}) {
         guard let textInputPanelNode = self.inputPanelNode as? ChatTextInputPanelNode else {
             return
         }
+        if self.chatPresentationInterfaceState.interfaceState.editMessage == nil, self.chatPresentationInterfaceState.interfaceState.forwardMessageIds == nil, self.handleAyuLocalCommand(textInputPanelNode.inputTextState.inputText.string) { return }
         self.historyNode.justSentTextMessage = true
         
         if let richTextInputNode = textInputPanelNode.richTextInputNode, richTextInputNode.isInputFirstResponder {
@@ -5467,7 +5609,8 @@ class ChatControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     }
                     // Markdown conversion, trim, the 4096 split and each piece's entities:
                     // `chatComposerTextMessages` (TextFormat), shared with the composer harness's send-path oracle.
-                    let textMessages = chatComposerTextMessages(effectiveInputText: effectiveInputText, businessLinkSetup: isBusinessLinkSetup)
+                    let outgoing = sendWithoutFormatting || isBusinessLinkSetup ? effectiveInputText : (self.controller?.ayuStyledText(effectiveInputText) ?? effectiveInputText)
+                    let textMessages = chatComposerTextMessages(effectiveInputText: outgoing, businessLinkSetup: isBusinessLinkSetup)
                     for (text, entities) in textMessages.pieces {
                         do {
                             var attributes: [MessageAttribute] = []

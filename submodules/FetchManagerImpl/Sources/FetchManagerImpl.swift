@@ -786,7 +786,19 @@ public final class FetchManagerImpl: FetchManager {
                 strongSelf.withCategoryContext(category, { context in
                     context.withEntry(id: FetchManagerLocationEntryId(location: location, resourceId: resourceReference.resource.id, locationKey: locationKey), takeNew: { return (mediaReference, resourceReference, statsCategory, strongSelf.takeNextEpisodeId()) }, { entry in
                         assignedEpisode = entry.episode
-                        if userInitiated {
+                        // Keep only complete, manually requested transfers alive after their
+                        // view releases its reference. Explicit cancel/pause still uses the manager.
+                        let defaults = UserDefaults.standard
+                        var keep = false
+                        if case .userInitiated = priority, ranges == RangeSet<Int64>(0 ..< Int64.max), !entry.isPaused {
+                            if defaults.bool(forKey: "ayu.plugin.runtime.shareui_dkta"), case .file = category {
+                                keep = true
+                            }
+                            if defaults.bool(forKey: "ayu.plugin.runtime.shareui_dkta_fixed"), case .message = mediaReference {
+                                keep = true
+                            }
+                        }
+                        if userInitiated || keep {
                             entry.userInitiated = true
                         }
                         let wasPaused = entry.isPaused
@@ -799,7 +811,7 @@ public final class FetchManagerImpl: FetchManager {
                             entry.elevatedPriorityReferenceCount += 1
                         }
                         assignedRangeIndex = entry.ranges.add(ranges)
-                        if userInitiated && !wasPaused {
+                        if (userInitiated || keep) && !wasPaused {
                             let userInitiatedIndex = strongSelf.takeNextUserInitiatedIndex()
                             assignedUserInitiatedIndex = userInitiatedIndex
                             entry.userInitiatedPriorityIndices.removeAll()

@@ -1,0 +1,185 @@
+import UIKit
+import TelegramCore
+import SwiftSignalKit
+
+public enum AyuProfileTools {
+    public static func enabled(_ id: String) -> Bool {
+        UserDefaults.standard.bool(forKey: "ayu.plugin.runtime." + id)
+    }
+
+    public static func text(_ id: String, _ key: String, _ fallback: String = "") -> String {
+        UserDefaults.standard.string(forKey: "ayu.plugin.runtime.\(id).\(key)") ?? fallback
+    }
+
+    public static func integer(_ id: String, _ key: String, _ fallback: Int = 0) -> Int {
+        Int(text(id, key)) ?? fallback
+    }
+
+    public static func flag(_ id: String, _ key: String, _ fallback: Bool = true) -> Bool {
+        let name = "ayu.plugin.runtime.\(id).\(key)"
+        return UserDefaults.standard.object(forKey: name) == nil ? fallback : UserDefaults.standard.bool(forKey: name)
+    }
+
+    public static func key(_ id: String, _ account: EnginePeer.Id, _ peer: EnginePeer.Id) -> String {
+        "ayu.plugin.runtime.\(id).local.\(account.toInt64()).\(peer.toInt64())"
+    }
+
+    public static func value(_ id: String, _ account: EnginePeer.Id, _ peer: EnginePeer.Id) -> String? {
+        guard enabled(id) else { return nil }
+        return UserDefaults.standard.string(forKey: key(id, account, peer))
+    }
+
+    public static func save(_ value: String?, _ id: String, _ account: EnginePeer.Id, _ peer: EnginePeer.Id) {
+        let clean = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        UserDefaults.standard.set(clean.isEmpty ? nil : clean, forKey: key(id, account, peer))
+        changed(id)
+    }
+
+    public static func changed(_ id: String) {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("AyuPluginRuntimeChanged"), object: id)
+        }
+    }
+
+    public static var changes: Signal<Int, NoError> {
+        Signal { subscriber in
+            var generation = 0
+            let token = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { _ in
+                generation &+= 1
+                subscriber.putNext(generation)
+            }
+            subscriber.putNext(0)
+            return ActionDisposable { NotificationCenter.default.removeObserver(token) }
+        }
+    }
+
+    public static func alias(_ account: EnginePeer.Id, _ peer: EnginePeer.Id) -> String? {
+        if let local = value("local_contact_override", account, peer) { return local }
+        if flag("contact_self_name", "contact_self_name_local_mode_v1", false) { return value("contact_self_name", account, peer) }
+        return nil
+    }
+
+    public static func message(_ controller: UIViewController, _ title: String, _ body: String, copy: Bool = true) {
+        let alert = UIAlertController(title: title, message: body, preferredStyle: .alert)
+        if copy { alert.addAction(UIAlertAction(title: "Копировать", style: .default) { _ in UIPasteboard.general.string = body }) }
+        alert.addAction(UIAlertAction(title: "ОК", style: .cancel))
+        controller.present(alert, animated: true)
+    }
+
+    public static func input(_ controller: UIViewController, title: String, hint: String, initial: String = "", submit: @escaping (String) -> Void) {
+        let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
+        alert.addTextField { field in
+            field.placeholder = hint
+            field.text = initial
+            field.clearButtonMode = .always
+            field.autocorrectionType = .no
+            field.autocapitalizationType = .none
+        }
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        alert.addAction(UIAlertAction(title: "ОК", style: .default) { [weak alert] _ in
+            submit(alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        })
+        controller.present(alert, animated: true)
+    }
+}
+
+/// Searchable native sheet used for peer lists, statistics and collectible offers.
+public final class AyuProfileList: UITableViewController, UISearchResultsUpdating {
+    public struct Row {
+        public let title: String
+        public let detail: String
+        public let action: (() -> Void)?
+        public let hold: (() -> Void)?
+        public init(_ title: String, _ detail: String = "", hold: (() -> Void)? = nil, action: (() -> Void)? = nil) {
+            self.title = title
+            self.detail = detail
+            self.hold = hold
+            self.action = action
+        }
+    }
+    private let search = UISearchController(searchResultsController: nil)
+    private var filtered: [Row] = []
+    private var source: [Row] = []
+    private var extra: (() -> Void)?
+    public let request = MetaDisposable()
+    public var retainedContext: AnyObject?
+    // Keep pagination reachable even when the local filter matches no loaded rows.
+    public var nextPage: (() -> Void)? {
+        didSet {
+            guard self.nextPage != nil else { self.tableView.tableFooterView = nil; return }
+            let button = UIButton(type: .system)
+            button.frame = CGRect(x: 0, y: 0, width: self.tableView.bounds.width, height: 50)
+            button.setTitle("Загрузить ещё", for: .normal)
+            button.addTarget(self, action: #selector(loadPage), for: .touchUpInside)
+            self.tableView.tableFooterView = button
+        }
+    }
+    public var rows: [Row] {
+        get { self.source }
+        set { self.source = newValue; self.updateSearchResults(for: self.search) }
+    }
+
+    public init(_ title: String) {
+        super.init(style: .plain)
+        self.title = title
+        self.search.obscuresBackgroundDuringPresentation = false
+        self.search.searchResultsUpdater = self
+        self.navigationItem.searchController = self.search
+        self.navigationItem.hidesSearchBarWhenScrolling = false
+        self.definesPresentationContext = true
+        self.navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(close))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    deinit { self.request.dispose() }
+
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+        self.tableView.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(held(_:))))
+        self.tableView.keyboardDismissMode = .onDrag
+    }
+
+    public func show(_ controller: UIViewController) {
+        controller.present(UINavigationController(rootViewController: self), animated: true)
+    }
+    public func button(_ title: String, action: @escaping () -> Void) {
+        self.extra = action
+        self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: title, style: .plain, target: self, action: #selector(performExtra))
+    }
+    @objc private func performExtra() { self.extra?() }
+    @objc private func close() { self.navigationController?.dismiss(animated: true) }
+    @objc private func held(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let index = self.tableView.indexPathForRow(at: gesture.location(in: self.tableView)) else { return }
+        let row = self.filtered[index.row]
+        if let hold = row.hold { hold() } else { UIPasteboard.general.string = row.title + "\n" + row.detail }
+    }
+    public func updateSearchResults(for searchController: UISearchController) {
+        let words = (searchController.searchBar.text ?? "").split(separator: " ")
+        self.filtered = self.source.filter { row in words.allSatisfy { (row.title + " " + row.detail).localizedCaseInsensitiveContains(String($0)) } }
+        self.tableView.reloadData()
+        let label = UILabel()
+        label.textAlignment = .center
+        label.text = "Нет результатов"
+        self.tableView.backgroundView = self.filtered.isEmpty ? label : nil
+    }
+    public override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { self.filtered.count }
+    public override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "row") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "row")
+        let row = self.filtered[indexPath.row]
+        cell.textLabel?.text = row.title
+        cell.textLabel?.numberOfLines = 2
+        cell.detailTextLabel?.text = row.detail
+        cell.detailTextLabel?.numberOfLines = 4
+        cell.accessoryType = row.action == nil ? .none : .disclosureIndicator
+        return cell
+    }
+    public override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        let row = self.filtered[indexPath.row]
+        if let action = row.action { action() } else { AyuProfileTools.message(self, row.title, row.detail) }
+    }
+    @objc private func loadPage() {
+        let next = self.nextPage
+        self.nextPage = nil
+        next?()
+    }
+}

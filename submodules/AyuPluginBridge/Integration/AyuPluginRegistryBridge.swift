@@ -229,7 +229,7 @@ extension AyuPluginService {
     }
 
     /// The plugin list: the one already in the visible stack of plugin screens, else a new one over the application.
-    func openManager() {
+    public func openManager() {
         guard let presenter = Self.settingsPresenter() else { return }
         if let navigation = presenter.navigationController, let manager = navigation.viewControllers.last(where: { $0 is AyuPluginManagerViewController }) {
             if navigation.topViewController !== manager {
@@ -265,6 +265,50 @@ extension AyuPluginService {
     }
 
     /// The screen appears without its rows; they are serialized afterwards, as for a screen the user opens.
+    public func presentQuickSettings(from presenter: UIViewController, inChat: Bool) {
+        let key = "ayu.plugin.runtime.quick_settings_menu"
+        guard UserDefaults.standard.bool(forKey: key) else { return }
+        Task { @MainActor [weak presenter] in
+            let list = UIAlertController(title: "Быстрые настройки", message: nil, preferredStyle: .actionSheet)
+            let showDisabled = UserDefaults.standard.bool(forKey: key + ".show_disabled_plugins")
+            let showAll = UserDefaults.standard.bool(forKey: key + ".show_plugins_without_settings")
+            let action = inChat ? UserDefaults.standard.integer(forKey: key + ".chat_menu_action") : 0
+            for plugin in self.plugins.sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) {
+                guard !plugin.isBusy, plugin.isEnabled || showDisabled else { continue }
+                if plugin.isEnabled && !showAll && action != 1 {
+                    guard let rows = try? await self.settings(plugin.id), !rows.isEmpty else { continue }
+                }
+                list.addAction(UIAlertAction(title: plugin.name + (plugin.isEnabled ? "" : " · выкл."), style: .default) { [weak presenter] _ in
+                    guard let presenter, UserDefaults.standard.bool(forKey: key) else { return }
+                    let manager = AyuPluginManagerViewController(service: self)
+                    func show(_ page: UIViewController) {
+                        let nav = AyuPluginScreenNavigationController(rootViewController: page)
+                        presenter.present(nav, animated: true)
+                    }
+                    func toggle() {
+                        let nav = AyuPluginScreenNavigationController(rootViewController: manager)
+                        presenter.present(nav, animated: true) { manager.toggleFromQuickSettings(plugin.id) }
+                    }
+                    if action == 1 { toggle() }
+                    else if action == 2 {
+                        let menu = UIAlertController(title: plugin.name, message: plugin.description, preferredStyle: .alert)
+                        if plugin.isEnabled { menu.addAction(UIAlertAction(title: "Настройки", style: .default) { _ in show(AyuPluginSettingsViewController(service: self, plugin: plugin)) }) }
+                        menu.addAction(UIAlertAction(title: plugin.isEnabled ? "Выключить" : "Включить", style: .default) { _ in toggle() })
+                        menu.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+                        presenter.present(menu, animated: true)
+                    } else if plugin.isEnabled { show(AyuPluginSettingsViewController(service: self, plugin: plugin)) }
+                    else { show(manager) }
+                })
+            }
+            guard let presenter, presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil, UserDefaults.standard.bool(forKey: key) else { return }
+            if list.actions.isEmpty { list.message = "Нет доступных настроек" }
+            list.addAction(UIAlertAction(title: "Закрыть", style: .cancel))
+            list.popoverPresentationController?.sourceView = presenter.view
+            list.popoverPresentationController?.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.safeAreaInsets.top, width: 1, height: 1)
+            presenter.present(list, animated: true)
+        }
+    }
+
     func openSettings(pluginID: String, linkAlias: [String]) {
         guard let plugin = self.plugins.first(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }),
               let presenter = Self.settingsPresenter() else { return }

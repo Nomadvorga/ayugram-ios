@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import SwiftSignalKit
 import AVFoundation
 import MobileCoreServices
@@ -203,6 +204,7 @@ public final class MediaManagerImpl: NSObject, MediaManager {
         self.audioSession = sharedAudioSession
         
         super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuPlayerMenu(_:)), name: Notification.Name("AyuPlayerMenu"), object: self)
        
         let combinedPlayersSignal: Signal<(Account, SharedMediaPlayerItemPlaybackStateOrLoading, MediaManagerPlayerType)?, NoError> = combineLatest(queue: Queue.mainQueue(), self.voiceMediaPlayerState, self.musicMediaPlayerState)
         |> map { voice, music -> (Account, SharedMediaPlayerItemPlaybackStateOrLoading, MediaManagerPlayerType)? in
@@ -340,6 +342,7 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                 return .single(nil)
             }
         } |> deliverOnMainQueue).startStrict(next: { image in
+            AyuMiniPlayerGradient.colors = image.map { AyuPlayerAppearance.colors($0) } ?? []
             if var nowPlayingInfo = baseNowPlayingInfo {
                 if let image = image {
                     if #available(iOSApplicationExtension 10.0, iOS 10.0, *) {
@@ -483,6 +486,148 @@ public final class MediaManagerImpl: NSObject, MediaManager {
         }
     }
     
+    private struct LibraryTrack: Codable {
+        let id: EngineMessage.Id
+        let voice: Bool
+        var name: String
+    }
+
+    private func ayuName(from controller: UIViewController, title: String, value: String, russian: Bool, save: @escaping (String) -> Void) {
+        let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
+        alert.addTextField { $0.text = value }
+        alert.addAction(UIAlertAction(title: russian ? "Сохранить" : "Save", style: .default) { [weak alert] _ in
+            let text = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            save(String(text.prefix(100)))
+        })
+        alert.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
+        controller.present(alert, animated: true)
+    }
+
+    @objc private func ayuPlayerMenu(_ event: Notification) {
+        guard let context = event.userInfo?["context"] as? AccountContext,
+              let item = event.userInfo?["item"] as? SharedMediaPlaylistItem,
+              let controller = event.userInfo?["controller"] as? UIViewController,
+              let data = item.playbackData else { return }
+        guard data.type != .instantVideo, controller.presentedViewController == nil else { return }
+        let voice = data.type == .voice
+        let player = voice ? self.voiceMediaPlayer : self.musicMediaPlayer
+        guard let player, player.engine.account.id == context.account.id, let timestamp = player.ayuPosition(for: item) else { return }
+        let defaults = UserDefaults.standard
+        let russian = context.sharedContext.currentPresentationData.with { $0 }.strings.baseLanguageCode.hasPrefix("ru")
+        let menu = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        func add(_ title: String, _ action: @escaping () -> Void) {
+            menu.addAction(UIAlertAction(title: title, style: .default) { [weak self, weak player] _ in
+                guard let self, let player, player === (voice ? self.voiceMediaPlayer : self.musicMediaPlayer), player.ayuPosition(for: item) != nil else { return }
+                action()
+            })
+        }
+        if !voice, defaults.bool(forKey: "ayu.plugin.runtime.music_player_actions_cactus") {
+            add(russian ? "Предыдущий трек" : "Previous track") { player.control(.previous) }
+            add(russian ? "Пауза / продолжить" : "Play / pause") { player.control(.playback(.togglePlayPause)) }
+            add(russian ? "Следующий трек" : "Next track") { player.control(.next) }
+            let step = max(1, min(90, defaults.object(forKey: "ayu.plugin.runtime.music_player_actions_cactus.step") as? Int ?? 15))
+            for seconds in [-step, step] {
+                add("\(seconds > 0 ? "+" : "")\(seconds) s") { player.ayuSeek(by: Double(seconds), for: item) }
+            }
+        }
+        if case let .telegramFile(reference, false, false) = data.source, let message = (item as? MessageMediaPlaylistItem)?.message,
+           message.id.namespace == Namespaces.Message.Cloud, message.id.peerId.namespace != Namespaces.Peer.SecretChat, message.minAutoremoveOrClearTimeout == nil, message.paidContent == nil {
+            let account = String(describing: context.account.id)
+            if voice, defaults.bool(forKey: "ayu.plugin.runtime.voice_chapters") {
+                let key = "ayu.plugin.runtime.voice_chapters.marks.\(account).\(message.id)"
+                let marks = (defaults.array(forKey: key) as? [Int] ?? []).filter { $0 >= 0 && $0 <= Int(Int32.max) }
+                let namesKey = key + ".names"
+                var names = defaults.dictionary(forKey: namesKey) as? [String: String] ?? [:]
+                let second = Int(min(timestamp, Double(Int32.max)))
+                func label(_ mark: Int) -> String { String(format: "%d:%02d", mark / 60, mark % 60) + " " + (names[String(mark)] ?? "") }
+                if !marks.contains(second), marks.count < 50 {
+                    add((russian ? "Добавить метку " : "Add marker ") + label(second)) { [weak self, weak controller] in
+                        guard let controller else { return }
+                        self?.ayuName(from: controller, title: label(second), value: "", russian: russian) { name in
+                            names[String(second)] = name
+                            defaults.set(names, forKey: namesKey)
+                            defaults.set((marks + [second]).sorted(), forKey: key)
+                        }
+                    }
+                }
+                for mark in marks {
+                    add("▶ " + label(mark)) {
+                        player.control(.seek(Double(mark)))
+                        if defaults.object(forKey: "ayu.plugin.runtime.voice_chapters.auto_play_on_seek") as? Bool ?? true { player.control(.playback(.play)) }
+                    }
+                }
+                if !marks.isEmpty {
+                    add(russian ? "Удалить метку…" : "Remove marker…") { [weak controller] in
+                        let list = UIAlertController(title: nil, message: nil, preferredStyle: .alert)
+                        for mark in marks {
+                            list.addAction(UIAlertAction(title: label(mark), style: .destructive) { _ in
+                                names.removeValue(forKey: String(mark))
+                                defaults.set(names, forKey: namesKey)
+                                defaults.set(marks.filter { $0 != mark }, forKey: key)
+                            })
+                        }
+                        list.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
+                        controller?.present(list, animated: true)
+                    }
+                }
+            }
+            if defaults.bool(forKey: "ayu.plugin.runtime.voice_collector") {
+                let key = "ayu.plugin.runtime.voice_collector.library.\(account)"
+                var entries = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([LibraryTrack].self, from: $0) } ?? []
+                if entries.contains(where: { $0.id == message.id }) {
+                    add(russian ? "Убрать из библиотеки" : "Remove from library") {
+                        entries.removeAll { $0.id == message.id }
+                        defaults.set(try? JSONEncoder().encode(entries), forKey: key)
+                    }
+                } else {
+                    add(russian ? "В библиотеку" : "Add to library") {
+                        let name = reference.media.fileName ?? DateFormatter.localizedString(from: Date(timeIntervalSince1970: Double(message.timestamp)), dateStyle: .short, timeStyle: .short)
+                        entries.insert(LibraryTrack(id: message.id, voice: voice, name: name), at: 0)
+                        defaults.set(try? JSONEncoder().encode(Array(entries.prefix(100))), forKey: key)
+                    }
+                }
+                if !entries.isEmpty {
+                    add(russian ? "Библиотека…" : "Library…") { [weak self, weak controller] in
+                        guard let controller else { return }
+                        let list = UIAlertController(title: russian ? "Библиотека" : "Library", message: nil, preferredStyle: .actionSheet)
+                        for entry in entries {
+                            list.addAction(UIAlertAction(title: entry.name, style: .default) { [weak self, weak controller] _ in
+                                let actions = UIAlertController(title: entry.name, message: nil, preferredStyle: .alert)
+                                actions.addAction(UIAlertAction(title: russian ? "Воспроизвести" : "Play", style: .default) { [weak self] _ in
+                                    let playlist = PeerMessagesMediaPlaylist(context: context, location: .singleMessage(entry.id), chatLocationContextHolder: nil)
+                                    self?.setPlaylist((context, playlist), type: entry.voice ? .voice : .music, control: .playback(.play))
+                                })
+                                actions.addAction(UIAlertAction(title: russian ? "Переименовать" : "Rename", style: .default) { [weak self, weak controller] _ in
+                                    guard let controller else { return }
+                                    self?.ayuName(from: controller, title: entry.name, value: entry.name, russian: russian) { name in
+                                        guard !name.isEmpty, let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
+                                        entries[index].name = name
+                                        defaults.set(try? JSONEncoder().encode(entries), forKey: key)
+                                    }
+                                })
+                                actions.addAction(UIAlertAction(title: russian ? "Удалить" : "Remove", style: .destructive) { _ in
+                                    entries.removeAll { $0.id == entry.id }
+                                    defaults.set(try? JSONEncoder().encode(entries), forKey: key)
+                                })
+                                actions.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
+                                controller?.present(actions, animated: true)
+                            })
+                        }
+                        list.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
+                        list.popoverPresentationController?.sourceView = controller.view
+                        list.popoverPresentationController?.sourceRect = CGRect(x: controller.view.bounds.midX, y: controller.view.safeAreaInsets.top + 44, width: 1, height: 1)
+                        controller.present(list, animated: true)
+                    }
+                }
+            }
+        }
+        guard !menu.actions.isEmpty else { return }
+        menu.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
+        menu.popoverPresentationController?.sourceView = controller.view
+        menu.popoverPresentationController?.sourceRect = CGRect(x: controller.view.bounds.midX, y: controller.view.safeAreaInsets.top + 44, width: 1, height: 1)
+        controller.present(menu, animated: true, completion: nil)
+    }
+
     public func setPlaylist(_ playlist: (AccountContext, SharedMediaPlaylist)?, type: MediaManagerPlayerType, control: SharedMediaPlayerControlAction) {
         assert(Queue.mainQueue().isCurrent())
         let inputData: Signal<(AccountContext, SharedMediaPlaylist, MusicPlaybackSettings, MediaPlaybackStoredState?)?, NoError>

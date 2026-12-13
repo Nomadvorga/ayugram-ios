@@ -909,6 +909,26 @@ public final class ChatMediaEditorScreen: ViewController, ChatMediaGalleryContro
         }
 
         private func presentSendMenu(sourceView: UIView, canSendWhenOnline: Bool) {
+            if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.send_as_round_video"), self.sgIsTelescopeButtonVisible,
+               let controller = self.controller, controller.sgCanSendTelescope, !self.isSending, !controller.isDismissing {
+                let strings = self.context.sharedContext.currentPresentationData.with { $0 }.strings
+                let ru = strings.baseLanguageCode.hasPrefix("ru")
+                let active = self.mediaEditor.values.sgSendAsTelescope
+                let title = active ? (ru ? "Обычное видео" : "Regular video") : (ru ? "Сделать кружком" : "Make round video")
+                controller.present(textAlertController(context: self.context, title: nil, text: ru ? "Выберите формат перед отправкой" : "Choose a format before sending", actions: [
+                    TextAlertAction(type: .genericAction, title: strings.Common_Cancel, action: {}),
+                    TextAlertAction(type: .genericAction, title: title, action: { [weak self] in self?.sgTelescopeButtonPressed() }),
+                    TextAlertAction(type: .defaultAction, title: ru ? "Меню отправки" : "Send options", action: { [weak self, weak sourceView] in
+                        guard let sourceView else { return }
+                        self?.presentStandardSendMenu(sourceView: sourceView, canSendWhenOnline: canSendWhenOnline)
+                    })
+                ]), in: .window(.root))
+                return
+            }
+            self.presentStandardSendMenu(sourceView: sourceView, canSendWhenOnline: canSendWhenOnline)
+        }
+
+        private func presentStandardSendMenu(sourceView: UIView, canSendWhenOnline: Bool) {
             guard let controller = self.controller, !self.isSending, !controller.isDismissing else {
                 return
             }

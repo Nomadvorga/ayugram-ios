@@ -50,6 +50,19 @@ public struct NetworkStatusTitle: Equatable {
 }
 
 public final class ChatListTitleView: UIView, NavigationBarTitleView, NavigationBarTitleTransitionNode {
+    private lazy var pluginTitleButton: UIButton = {
+        let button = UIButton(type: .custom)
+        button.accessibilityLabel = "Действие заголовка"
+        button.addTarget(self, action: #selector(self.openTitleAction), for: .touchUpInside)
+        self.addSubview(button)
+        return button
+    }()
+    @objc private func openTitleAction() {
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginTitlePressed"), object: nil)
+    }
+    @objc private func updatePluginTitle() {
+        self.pluginTitleButton.isHidden = !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugins_menu")
+    }
     private let context: AccountContext
     public let titleNode: ImmediateTextNode
     private var telegramLogoNode: ASImageNode?
@@ -329,6 +342,8 @@ public final class ChatListTitleView: UIView, NavigationBarTitleView, Navigation
         }
         
         self.buttonView.addTarget(self, action: #selector(self.buttonPressed), for: .touchUpInside)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.updatePluginTitle), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        self.updatePluginTitle()
         
         self.proxyButton.highligthedChanged = { [weak self] highlighted in
             if let strongSelf = self {
@@ -420,6 +435,8 @@ public final class ChatListTitleView: UIView, NavigationBarTitleView, Navigation
         
         let buttonX = max(0.0, titleFrame.minX - 10.0)
         self.buttonView.frame = CGRect(origin: CGPoint(x: buttonX, y: 0.0), size: CGSize(width: min(titleFrame.maxX + 28.0, size.width) - buttonX, height: size.height))
+        self.pluginTitleButton.frame = CGRect(x: titleFrame.minX, y: 0, width: titleFrame.width, height: size.height)
+        self.bringSubviewToFront(self.pluginTitleButton)
         
         let lockFrame = CGRect(x: titleFrame.minX - 6.0 - 12.0, y: titleFrame.minY + 2.0, width: 2.0, height: 2.0)
         transition.updateFrame(view: self.lockView, frame: lockFrame)

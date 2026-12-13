@@ -1,5 +1,6 @@
 // MARK: AyuGram
 import SGSimpleSettings
+import SGSettingsUI
 //
 import Foundation
 import UIKit
@@ -93,6 +94,9 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     public var accountSettingsController: PeerInfoScreen?
     public var newsController: NewsScreen?
     private var exteraFeedTabController: ViewController?
+    private var pluginTab: ViewController?
+    private var pluginChangeObserver: NSObjectProtocol?
+    private let pluginDecorations = AyuRootDecorations()
     private var exteraNavigationObserver: NSObjectProtocol?
     private var exteraOriginalLayout: ContainerViewLayout?
     private var exteraLegacyTabs = (contacts: true, calls: true, news: false)
@@ -129,6 +133,15 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         self.presentationData = context.sharedContext.currentPresentationData.with { $0 }
         
         super.init(mode: .automaticMasterDetail, theme: NavigationControllerTheme(presentationTheme: self.presentationData.theme))
+        self.pluginChangeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
+            guard let self, let id = event.object as? String else { return }
+            if id == "plugstonav" { self.applyExteraNavigation(force: true) }
+            if id == "custom_snow" || id == "ram_info_pill" {
+                self.pluginDecorations.reset()
+                self.updateAtmosphericSnow()
+            }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(self.pluginTitlePressed), name: Notification.Name("AyuPluginTitlePressed"), object: nil)
 
         self.exteraNavigationObserver = NotificationCenter.default.addObserver(forName: ayuSettingsDidChangeNotification, object: nil, queue: .main, using: { [weak self] _ in
             self?.applyExteraNavigation()
@@ -185,6 +198,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     }
     
     deinit {
+        if let observer = self.pluginChangeObserver { NotificationCenter.default.removeObserver(observer) }
         if let observer = self.exteraNavigationObserver { NotificationCenter.default.removeObserver(observer) }
         self.exteraMenuActionDisposable.dispose()
         self.permissionsDisposable?.dispose()
@@ -224,6 +238,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             page = .other
         }
         host.update(geometry: AtmosphericHostGeometry(rect: self.view.bounds, page: page, visible: self.atmosphericVisible && self.atmosphericApplicationActive))
+        self.pluginDecorations.update(in: self.view, visible: self.atmosphericVisible && self.atmosphericApplicationActive && !self.atmosphericHasOverlay && self.presentedViewController == nil, chats: controller is ChatListController)
         // A navigation/ancestor-visibility event also rechecks the already registered, typed glass/profile hosts.
         AtmosphericHost.shared.refresh()
     }
@@ -408,7 +423,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         self.exteraFeedTabController?.tabBarItem.title = exteraNavigationText("Feed", "Feed", "Лента", language: self.presentationData.strings.baseLanguageCode)
         self.exteraFeedTabController?.tabBarItem.image = UIImage(systemName: "rectangle.stack")
         self.exteraFeedTabController?.tabBarItem.selectedImage = UIImage(systemName: "rectangle.stack.fill")
-        let controllers = visible.compactMap { tab -> ViewController? in
+        var controllers = visible.compactMap { tab -> ViewController? in
             switch tab {
             case .contacts: return self.sgContactsTabController
             case .calls: return self.callListController
@@ -418,6 +433,14 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             case .feed: return self.exteraFeedTabController
             }
         }
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugstonav") {
+            let manager = self.pluginTab ?? ayuPluginManagerController(context: self.context)
+            manager.tabBarItem.title = self.presentationData.strings.baseLanguageCode.hasPrefix("ru") ? "Плагины" : "Plugins"
+            manager.tabBarItem.image = UIImage(systemName: "puzzlepiece.extension")
+            manager.tabBarItem.selectedImage = UIImage(systemName: "puzzlepiece.extension.fill")
+            self.pluginTab = manager
+            controllers.append(manager)
+        } else { self.pluginTab = nil }
         if tabs.controllers.count != controllers.count || !zip(tabs.controllers, controllers).allSatisfy({ pair in pair.0 === pair.1 }) {
             let selected = tabs.currentController.flatMap { current in controllers.contains(where: { $0 === current }) ? nil : controllers.firstIndex(where: { $0 === self.chatListController }) }
             tabs.setControllers(controllers, selectedIndex: selected)
@@ -461,6 +484,19 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             return ExteraNavigationMenuAction(id: id, title: title, symbol: symbol, enabled: item != .wallet || self.context.walletContext != nil)
         }
         return actions
+    }
+
+    @objc private func pluginTitlePressed() {
+        guard self.viewIfLoaded?.window != nil, self.rootTabController?.currentController === self.chatListController,
+              UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugins_menu") else { return }
+        switch UserDefaults.standard.integer(forKey: "ayu.plugin.runtime.plugins_menu.mode") {
+        case 1: self.performExteraMenuAction(ExteraNavigationSettings.MenuItem.savedMessages.rawValue)
+        case 2: self.openSettings(edit: false)
+        case 3: self.performExteraMenuAction(ExteraNavigationSettings.MenuItem.profile.rawValue)
+        default:
+            if let tab = self.pluginTab, let index = self.rootTabController?.controllers.firstIndex(where: { $0 === tab }) { self.rootTabController?.selectedIndex = index }
+            else { self.pushViewController(ayuPluginManagerController(context: self.context)) }
+        }
     }
 
     private func performExteraMenuAction(_ id: String) {

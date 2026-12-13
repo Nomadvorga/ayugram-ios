@@ -180,6 +180,9 @@ final class SharedMediaPlayer {
     private let prefetchDisposable = MetaDisposable()
     
     let type: MediaManagerPlayerType
+    private var waveObserver: NSObjectProtocol?
+    private var preferredOrder: MusicPlaybackSettingsOrder
+    private var preferredLooping: MusicPlaybackSettingsLooping
     
     init(context: AccountContext, mediaManager: MediaManager, inForeground: Signal<Bool, NoError>, engine: TelegramEngine, audioSession: ManagedAudioSession, overlayMediaManager: OverlayMediaManager, playlist: SharedMediaPlaylist, initialOrder: MusicPlaybackSettingsOrder, initialLooping: MusicPlaybackSettingsLooping, initialPlaybackRate: AudioPlaybackRate, playerIndex: Int32, controlPlaybackWithProximity: Bool, type: MediaManagerPlayerType, continueInstantVideoLoopAfterFinish: Bool) {
         self.context = context
@@ -187,13 +190,24 @@ final class SharedMediaPlayer {
         self.engine = engine
         self.audioSession = audioSession
         self.overlayMediaManager = overlayMediaManager
-        playlist.setOrder(initialOrder)
-        playlist.setLooping(initialLooping)
+        self.preferredOrder = initialOrder
+        self.preferredLooping = initialLooping
+        let wave = type == .music && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.my_wave")
+        playlist.setOrder(wave ? .random : initialOrder)
+        playlist.setLooping(wave ? .all : initialLooping)
         self.playlist = playlist
         self.playerIndex = playerIndex
         self.playbackRate = initialPlaybackRate
         self.controlPlaybackWithProximity = controlPlaybackWithProximity
         self.type = type
+        if type == .music {
+            self.waveObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
+                guard let self, event.object as? String == "my_wave" else { return }
+                let enabled = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.my_wave")
+                self.playlist.setOrder(enabled ? .random : self.preferredOrder)
+                self.playlist.setLooping(enabled ? .all : self.preferredLooping)
+            }
+        }
         
         if controlPlaybackWithProximity {
             self.forceAudioToSpeaker = !DeviceProximityManager.shared().currentValue()
@@ -242,6 +256,7 @@ final class SharedMediaPlayer {
                                         let videoNode = OverlayInstantVideoNode(context: context, audioSession: strongSelf.audioSession, manager: mediaManager.universalVideoManager, content: NativeVideoContent(id: .message(item.message.stableId, fileReference.media.fileId), userLocation: .peer(item.message.id.peerId), fileReference: fileReference, enableSound: false, baseRate: rateValue, isAudioVideoMessage: true, captureProtected: item.message.isCopyProtected(), storeAfterDownload: nil), close: { [weak mediaManager] in
                                                 mediaManager?.setPlaylist(nil, type: .voice, control: .playback(.pause))
                                             })
+                                            videoNode.allowFloatingPlayback = !item.message.isCopyProtected() && item.message.minAutoremoveOrClearTimeout == nil && item.message.paidContent == nil && item.message.id.peerId.namespace != Namespaces.Peer.SecretChat
                                             strongSelf.playbackItem = .instantVideo(videoNode)
                                             videoNode.setSoundEnabled(true)
                                         videoNode.setBaseRate(rateValue)
@@ -267,7 +282,7 @@ final class SharedMediaPlayer {
                                                 return
                                             }
                                             strongSelf.scheduledPlaybackAction = .play
-                                            strongSelf.control(.next)
+                                            strongSelf.playlist.control(.next)
                                     }
                                 }
                             }
@@ -388,6 +403,7 @@ final class SharedMediaPlayer {
             case .voice:
                 shouldPause = ExteraMediaSettings.shared.pauseOnMinimizeVoice
             case .instantVideo:
+                if case let .instantVideo(node) = self.playbackItem, case let .item(state) = self._playbackStateValue, case .playing = state.status.status, node.beginFloatingPlayback() { return }
                 shouldPause = ExteraMediaSettings.shared.pauseOnMinimizeRound
             case .music:
                 shouldPause = false
@@ -432,6 +448,7 @@ final class SharedMediaPlayer {
     }
     
     deinit {
+        if let waveObserver { NotificationCenter.default.removeObserver(waveObserver) }
         self.stateDisposable?.dispose()
         self.markItemAsPlayedDisposable.dispose()
         self.inForegroundDisposable?.dispose()
@@ -454,9 +471,29 @@ final class SharedMediaPlayer {
         }
     }
     
+    func ayuPosition(for item: SharedMediaPlaylistItem) -> Double? {
+        guard case let .item(state) = self._playbackStateValue, areSharedMediaPlaylistItemIdsEqual(state.item.id, item.id), state.status.timestamp.isFinite, state.status.duration.isFinite, state.status.duration > 0 else { return nil }
+        let status = state.status
+        var position = status.timestamp
+        if case .playing = status.status, status.generationTimestamp > 0 {
+            position += (CACurrentMediaTime() - status.generationTimestamp) * status.baseRate
+        }
+        return position.isFinite ? min(max(0, position), status.duration) : nil
+    }
+
+    func ayuSeek(by delta: Double, for item: SharedMediaPlaylistItem) {
+        guard let position = self.ayuPosition(for: item), case let .item(state) = self._playbackStateValue else { return }
+        self.control(.seek(min(state.status.duration, max(0, position + delta))))
+    }
+
     func control(_ action: SharedMediaPlayerControlAction) {
         switch action {
             case .next:
+                if self.type == .music, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.my_wave"),
+                   let playlist = self.playlist as? PeerMessagesMediaPlaylist, case let .item(state) = self._playbackStateValue,
+                   state.order == .random, let position = self.ayuPosition(for: state.item), position < min(30, state.status.duration * 0.3) {
+                    playlist.ayuSkipTrack()
+                }
                 self.scheduledPlaybackAction = .play
                 self.playlist.control(.next)
             case .previous:
@@ -488,8 +525,10 @@ final class SharedMediaPlayer {
                     self.scheduledStartTime = timestamp
                 }
             case let .setOrder(order):
+                self.preferredOrder = order
                 self.playlist.setOrder(order)
             case let .setLooping(looping):
+                self.preferredLooping = looping
                 self.playlist.setLooping(looping)
             case let .setBaseRate(baseRate):
                 self.playbackRate = baseRate

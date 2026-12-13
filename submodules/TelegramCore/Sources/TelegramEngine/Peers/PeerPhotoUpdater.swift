@@ -758,6 +758,20 @@ private func clearAccountFallbackPhoto(account: Account) -> Signal<Void, NoError
     }
 }
 
+func _internal_removeProfilePhotos(account: Account, references: [TelegramMediaImageReference]) -> Signal<Int, NoError> {
+    let photos = references.compactMap { reference -> Api.InputPhoto? in
+        guard case let .cloud(id, hash, data) = reference, let data else { return nil }
+        return .inputPhoto(.init(id: id, accessHash: hash, fileReference: Buffer(data: data)))
+    }
+    guard !photos.isEmpty else { return .single(0) }
+    return account.network.request(Api.functions.photos.deletePhotos(id: photos))
+    |> `catch` { _ -> Signal<[Int64], NoError> in .single([]) }
+    |> mapToSignal { deleted -> Signal<Int, NoError> in
+        guard !deleted.isEmpty else { return .single(0) }
+        return refreshAccountPeer(account: account) |> then(.single(())) |> take(1) |> map { _ in deleted.count }
+    }
+}
+
 func _internal_removeAccountPhoto(account: Account, reference: TelegramMediaImageReference?, fallback: Bool) -> Signal<Void, NoError> {
     if let reference = reference {
         switch reference {

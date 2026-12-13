@@ -15,6 +15,9 @@ private final class AudioPlayerRendererBufferContext {
     let timebase: CMTimebase
     let buffer: RingByteBuffer
     var audioLevelPeak: Int16 = 0
+    var visualize = false
+    var musicPeak = 0
+    var musicFrames = 0
     var audioLevelPeakCount: Int = 0
     var audioLevelPeakUpdate: Double = 0.0
     var bufferMaxChannelSampleIndex: Int64 = 0
@@ -132,6 +135,18 @@ private func rendererInputProc(refCon: UnsafeMutableRawPointer, ioActionFlags: U
                                 
                                 var samplePtr = bufferData.advanced(by: dataOffset).assumingMemoryBound(to: Int16.self)
                                 for _ in 0 ..< actualConsumedCount / 4 {
+                                    if context.visualize {
+                                        context.musicPeak = max(context.musicPeak, abs(Int(samplePtr[0])), abs(Int(samplePtr[1])))
+                                        context.musicFrames += 1
+                                        if context.musicFrames == 2205 {
+                                            let value = Float(context.musicPeak) / 32768
+                                            context.musicPeak = 0
+                                            context.musicFrames = 0
+                                            DispatchQueue.main.async {
+                                                NotificationCenter.default.post(name: Notification.Name("AyuMusicLevel"), object: NSNumber(value: value))
+                                            }
+                                        }
+                                    }
                                     var sample: Int16 = samplePtr.pointee
                                     if sample < 0 {
                                         if sample <= -32768 {
@@ -215,7 +230,70 @@ private struct RequestingFramesContext {
     let takeFrame: () -> MediaTrackFrameResult
 }
 
+// Interleaved 44.1 kHz stereo. Only touched from the renderer producer queue.
+private final class AyuPlaybackDSP {
+    private var bass = [Float](repeating: 0, count: 2)
+    private var mid = [Float](repeating: 0, count: 2)
+    private var gain: Float = 1
+    private var refreshAt: UInt64 = 0
+    private var eq = false
+    private var normalize = false
+    private var lowGain: Float = 1
+    private var midGain: Float = 1
+    private var highGain: Float = 1
+    private var target: Float = 0
+    private(set) var visualize = false
+
+    private func refresh(_ defaults: UserDefaults) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now >= refreshAt else { return }
+        refreshAt = now + 250_000_000
+        eq = defaults.bool(forKey: "ayu.plugin.runtime.equalizer")
+        normalize = defaults.bool(forKey: "ayu.plugin.runtime.zwyVolumeNormalizer")
+        visualize = defaults.bool(forKey: "ayu.plugin.runtime.audiovizualizer_plugin")
+        if !eq { bass = [0, 0]; mid = [0, 0] }
+        if !normalize { gain = 1 }
+        func band(_ name: String, _ fallback: Int) -> Float {
+            let db = defaults.object(forKey: "ayu.plugin.runtime.equalizer." + name) as? Int ?? fallback
+            return powf(10, Float(max(-12, min(12, db))) / 20)
+        }
+        lowGain = eq ? band("bass", 3) : 1
+        midGain = eq ? band("mid", 0) : 1
+        highGain = eq ? band("treble", 2) : 1
+        target = Float(min(30, max(5, defaults.object(forKey: "ayu.plugin.runtime.zwyVolumeNormalizer.target") as? Int ?? 15))) * 327.68
+    }
+
+    func render(_ output: inout Data, defaults: UserDefaults = .standard) {
+        refresh(defaults)
+        guard eq || normalize, !output.isEmpty, output.count % 4 == 0 else { return }
+        output.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            guard let base = raw.baseAddress, Int(bitPattern: base) & 1 == 0 else { return }
+            let samples = raw.bindMemory(to: Int16.self)
+            if normalize {
+                var sum: Float = 0
+                for sample in samples { sum += Float(sample) * Float(sample) }
+                let rms = sqrtf(sum / Float(samples.count))
+                let desired = rms < 120 ? 1 : min(3, target / rms)
+                let constant: Float = desired < gain ? 2200 : 35000
+                gain += (desired - gain) * (1 - expf(-Float(samples.count) / constant))
+            }
+            for i in samples.indices {
+                let c = i & 1
+                var x = Float(samples[i])
+                if eq {
+                    bass[c] += 0.026 * (x - bass[c])
+                    mid[c] += 0.39 * (x - mid[c])
+                    x = bass[c] * lowGain + (mid[c] - bass[c]) * midGain + (x - mid[c]) * highGain
+                }
+                if normalize { x *= gain }
+                samples[i] = Int16(clamping: Int(x))
+            }
+        }
+    }
+}
+
 private final class AudioPlayerRendererContext {
+    private var playbackDSP = AyuPlaybackDSP()
     let audioStreamDescription: AudioStreamBasicDescription
     let bufferSizeInSeconds: Int = 5
     let lowWaterSizeInSeconds: Int = 2
@@ -391,9 +469,12 @@ private final class AudioPlayerRendererContext {
     
     fileprivate func flushBuffers(at timestamp: CMTime, completion: () -> Void) {
         assert(audioPlayerRendererQueue.isCurrent())
+        self.playbackDSP = AyuPlaybackDSP()
         
         self.bufferContext.with { context in
             context.buffer.clear()
+            context.musicFrames = 0
+            context.musicPeak = 0
             context.bufferMaxChannelSampleIndex = 0
             context.notifiedLowWater = false
             context.overflowData = Data()
@@ -728,23 +809,22 @@ private final class AudioPlayerRendererContext {
                 break
             }
             
-            let overflowTakenLength = self.bufferContext.with { context -> Int in
+            let overflow = self.bufferContext.with { context -> (Data, Int64)? in
                 let takeLength = min(context.overflowData.count, bytesToRequest)
-                if takeLength != 0 {
-                    if takeLength == context.overflowData.count {
-                        let data = context.overflowData
-                        context.overflowData = Data()
-                        self.enqueueSamples(data, sampleIndex: context.overflowDataMaxChannelSampleIndex - Int64(data.count / (2 * 2)))
-                    } else {
-                        let data = context.overflowData.subdata(in: 0 ..< takeLength)
-                        self.enqueueSamples(data, sampleIndex: context.overflowDataMaxChannelSampleIndex - Int64(context.overflowData.count / (2 * 2)))
-                        context.overflowData.replaceSubrange(0 ..< takeLength, with: Data())
-                    }
+                guard takeLength > 0 else { return nil }
+                let index = context.overflowDataMaxChannelSampleIndex - Int64(context.overflowData.count / 4)
+                if takeLength == context.overflowData.count {
+                    let data = context.overflowData
+                    context.overflowData = Data()
+                    return (data, index)
                 }
-                return takeLength
+                let data = context.overflowData.subdata(in: 0 ..< takeLength)
+                context.overflowData.replaceSubrange(0 ..< takeLength, with: Data())
+                return (data, index)
             }
             
-            if overflowTakenLength != 0 {
+            if var overflow {
+                self.enqueueSamples(&overflow.0, sampleIndex: overflow.1)
                 continue
             }
             
@@ -766,11 +846,13 @@ private final class AudioPlayerRendererContext {
                                     
                                     let bytes = malloc(takeLength)!
                                     CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: takeLength, destination: bytes)
-                                    strongSelf.enqueueSamples(Data(bytesNoCopy: bytes.assumingMemoryBound(to: UInt8.self), count: takeLength, deallocator: .free), sampleIndex: bufferSampleIndex)
+                                    var data = Data(bytesNoCopy: bytes, count: takeLength, deallocator: .free)
+                                    strongSelf.enqueueSamples(&data, sampleIndex: bufferSampleIndex)
                                     
                                     if takeLength < dataLength {
                                         strongSelf.bufferContext.with { context in
                                             let copyOffset = context.overflowData.count
+                                            context.overflowDataMaxChannelSampleIndex = bufferSampleIndex + Int64(dataLength / 4)
                                             context.overflowData.count += dataLength - takeLength
                                             context.overflowData.withUnsafeMutableBytes { buffer -> Void in
                                                 guard let bytes = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
@@ -807,10 +889,13 @@ private final class AudioPlayerRendererContext {
         }
     }
     
-    private func enqueueSamples(_ data: Data, sampleIndex: Int64) {
+    private func enqueueSamples(_ data: inout Data, sampleIndex: Int64) {
         assert(audioPlayerRendererQueue.isCurrent())
+        let music = !self.forAudioVideoMessage && !self.ambient
+        if music { self.playbackDSP.render(&data) }
         
         self.bufferContext.with { context in
+            context.visualize = music && self.playbackDSP.visualize
             let bytesToCopy = min(context.buffer.size - context.buffer.availableBytes, data.count)
             data.withUnsafeBytes { buffer -> Void in
                 guard let bytes = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {

@@ -228,9 +228,45 @@ final class RoundVideoFrameProcessor {
         let side: Int
         let bitrate: Int
         let disableOverlay: Bool
+        let audioBitrate: Int
+        let hevc: Bool
 
         init(defaults: UserDefaults = .standard) {
             self.disableOverlay = defaults.bool(forKey: "ayu.plugin.runtime.overlay_disabler")
+            let custom = "ayu.plugin.runtime.camera_enhancer"
+            let preset = "ayu.plugin.runtime.reworked_camera_enhancer"
+            let useCustom = defaults.bool(forKey: custom) && (defaults.object(forKey: custom + ".enable_round_config") as? Bool ?? true)
+            let usePreset = defaults.bool(forKey: preset)
+            func selected(_ key: String, _ fallback: Int, _ options: [Int]) -> Int {
+                let index = defaults.object(forKey: key) as? Int ?? fallback
+                return options[options.indices.contains(index) ? index : fallback]
+            }
+            self.hevc = usePreset ? defaults.bool(forKey: preset + ".enable_hevc") : useCustom && (defaults.object(forKey: custom + ".enable_hevc") as? Bool ?? true)
+            if usePreset && defaults.bool(forKey: preset + ".custom_mode") {
+                func bounded(_ key: String, _ fallback: Int, _ range: ClosedRange<Int>) -> Int {
+                    let value = defaults.object(forKey: preset + "." + key) as? Int ?? fallback
+                    return min(range.upperBound, max(range.lowerBound, value))
+                }
+                self.side = bounded("resolution_custom", 720, 160...1080) & ~1
+                self.bitrate = bounded("bitrate_video_custom", 1500, 5...10000) * 1000
+                self.audioBitrate = bounded("bitrate_audio_custom", 128, 32...320) * 1000
+                return
+            }
+            self.audioBitrate = useCustom ? selected(custom + ".bitrate_audio", 4, [64, 96, 128, 160, 192, 256, 320]) * 1000 : 64000
+            if usePreset && (defaults.object(forKey: preset + ".enable_round_config") as? Bool ?? true) {
+                let key = preset + ".quality_preset"
+                let side = selected(key, 4, [160, 320, 400, 0, 540, 720, 1080])
+                if side != 0 {
+                    self.side = side
+                    self.bitrate = selected(key, 4, [5, 75, 1111, 1200, 1000, 1500, 2000]) * 1000
+                    return
+                }
+            }
+            if useCustom {
+                self.side = selected(custom + ".resolution", 3, [384, 480, 512, 640])
+                self.bitrate = selected(custom + ".bitrate_video", 3, [1000, 1400, 1600, 1800, 2000, 2300]) * 1000
+                return
+            }
             let prefix = "ayu.plugin.runtime.Round_Videos_Configurator"
             guard defaults.bool(forKey: prefix) else {
                 self.side = 480

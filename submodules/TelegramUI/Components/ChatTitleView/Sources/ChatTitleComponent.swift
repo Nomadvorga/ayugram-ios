@@ -291,6 +291,7 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
                     displayBackground: displayBackground,
                     content: contentData.content,
                     labelsWithoutGlass: contentData.labelsWithoutGlass,
+                    centerText: UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.centered_header"),
                     leadingIcon: contentData.leadingIcon,
                     activities: self.activities,
                     networkState: self.networkState,
@@ -369,6 +370,7 @@ public final class ChatTitleComponent: Component {
     /// Bubble mode off: a title that is only a label (how many messages are selected, forward options…) is not a
     /// button, so it stands without the glass a tappable title has.
     public let labelsWithoutGlass: Bool
+    private let centerText: Bool
     /// An icon before the title, as the chat side list's chats show it (the right avatar gives way to its button).
     public let leadingIcon: ChatTitleLeadingIcon?
     public let activities: Activities?
@@ -386,6 +388,7 @@ public final class ChatTitleComponent: Component {
         displayBackground: Bool,
         content: ChatTitleContent,
         labelsWithoutGlass: Bool = false,
+        centerText: Bool = false,
         leadingIcon: ChatTitleLeadingIcon? = nil,
         activities: Activities?,
         networkState: AccountNetworkState?,
@@ -401,6 +404,7 @@ public final class ChatTitleComponent: Component {
         self.displayBackground = displayBackground
         self.content = content
         self.labelsWithoutGlass = labelsWithoutGlass
+        self.centerText = centerText
         self.leadingIcon = leadingIcon
         self.activities = activities
         self.networkState = networkState
@@ -409,6 +413,7 @@ public final class ChatTitleComponent: Component {
     }
     
     public static func ==(lhs: ChatTitleComponent, rhs: ChatTitleComponent) -> Bool {
+        if lhs.centerText != rhs.centerText { return false }
         if lhs.context !== rhs.context {
             return false
         }
@@ -1438,6 +1443,14 @@ public final class ChatTitleComponent: Component {
                 titleRightIconsWidth += statusIconSize.width + statusIconsSpacing
             }
             
+            if component.centerText {
+                // Reserve equal space for icons on either side so the name aligns with the status line.
+                let inset = max(titleLeftIconsWidth, titleRightIconsWidth)
+                if availableSize.width - 2.0 * (inset + containerSideInset) >= 48.0 {
+                    titleLeftIconsWidth = inset
+                    titleRightIconsWidth = inset
+                }
+            }
             let maxTitleWidth = availableSize.width - titleLeftIconsWidth - titleRightIconsWidth - containerSideInset * 2.0
             
             let titleSize = self.title.update(
@@ -1478,7 +1491,7 @@ public final class ChatTitleComponent: Component {
             if let minSubtitleWidth {
                 contentSize.width = max(contentSize.width, minSubtitleWidth)
             }
-            contentSize.width = max(min(150.0, availableSize.width - containerSideInset * 2.0), contentSize.width)
+            contentSize.width = max(min(component.centerText ? 88.0 : 150.0, availableSize.width - containerSideInset * 2.0), contentSize.width)
             contentSize.height += subtitleSize.height
             
             let containerSize = CGSize(width: contentSize.width + containerSideInset * 2.0, height: 44.0)

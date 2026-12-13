@@ -157,6 +157,7 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
     private let rightMaskNode: ASImageNode
     
     private let currentItemNode: MediaHeaderItemNode
+    private let ayuGradient = AyuMiniPlayerGradient()
     private let previousItemNode: MediaHeaderItemNode
     private let nextItemNode: MediaHeaderItemNode
     
@@ -172,7 +173,7 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
     
     public var displayScrubber: Bool = true {
         didSet {
-            self.scrubbingNode.isHidden = !self.displayScrubber
+            self.scrubbingNode.isHidden = !self.displayScrubber || self.scrollNode.isHidden
         }
     }
     
@@ -211,6 +212,7 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
     
     public var playbackItems: (SharedMediaPlaylistItem?, SharedMediaPlaylistItem?, SharedMediaPlaylistItem?)? {
         didSet {
+            if !arePlaylistItemsEqual(self.playbackItems?.0, oldValue?.0) { self.restoreAyuPanel() }
             if !arePlaylistItemsEqual(self.playbackItems?.0, oldValue?.0) || !arePlaylistItemsEqual(self.playbackItems?.1, oldValue?.1) || !arePlaylistItemsEqual(self.playbackItems?.2, oldValue?.2), let layout = validLayout {
                 self.updateLayout(size: layout.0, leftInset: layout.1, rightInset: layout.2, transition: .immediate)
             }
@@ -337,6 +339,7 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
                 } else {
                     paused = true
                 }
+                if !paused { strongSelf.restoreAyuPanel() }
                 strongSelf.playPauseIconNode.enqueueState(paused ? .play : .pause, animated: true)
                 strongSelf.actionButton.accessibilityLabel = paused ? strongSelf.strings.VoiceOver_Media_PlaybackPlay : strongSelf.strings.VoiceOver_Media_PlaybackPause
             }
@@ -345,6 +348,9 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
     
     override public func didLoad() {
         super.didLoad()
+        self.scrollNode.view.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.ayuPlayerMenu(_:))))
+        NotificationCenter.default.addObserver(self, selector: #selector(self.ayuSettingChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        self.layer.insertSublayer(self.ayuGradient.layer, at: 0)
         
         self.view.disablesInteractiveTransitionGestureRecognizer = true
         self.scrollNode.view.alwaysBounceHorizontal = true
@@ -440,6 +446,7 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
     
     public func updateLayout(size: CGSize, leftInset: CGFloat, rightInset: CGFloat, transition: ContainedViewLayoutTransition) {
         self.validLayout = (size, leftInset, rightInset)
+        self.ayuGradient.update(size: size, music: self.playbackItems?.0?.playbackData?.type == .music)
         
         let minHeight = MediaNavigationAccessoryHeaderNode.minimizedHeight
         
@@ -447,7 +454,7 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
         let constrainedSize = CGSize(width: size.width - inset * 2.0, height: size.height)
         let (titleString, subtitleString, rateButtonHidden) = self.currentItemNode.updateLayout(size: constrainedSize, leftInset: 0.0, rightInset: 0.0, theme: self.theme, strings: self.strings, dateTimeFormat: self.dateTimeFormat, nameDisplayOrder: self.nameDisplayOrder, playbackItem: self.playbackItems?.0, transition: transition)
         self.accessibilityAreaNode.accessibilityLabel = "\(titleString?.string ?? ""). \(subtitleString?.string ?? "")"
-        self.rateButton.isHidden = rateButtonHidden
+        self.rateButton.isHidden = rateButtonHidden || self.scrollNode.isHidden
         
         let _ = self.previousItemNode.updateLayout(size: constrainedSize, leftInset: 0.0, rightInset: 0.0, theme: self.theme, strings: self.strings, dateTimeFormat: self.dateTimeFormat, nameDisplayOrder: self.nameDisplayOrder, playbackItem: self.playbackItems?.1, transition: transition)
         let _ = self.nextItemNode.updateLayout(size: constrainedSize, leftInset: 0.0, rightInset: 0.0, theme: self.theme, strings: self.strings, dateTimeFormat: self.dateTimeFormat, nameDisplayOrder: self.nameDisplayOrder, playbackItem: self.playbackItems?.2, transition: transition)
@@ -495,7 +502,21 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
         self.accessibilityAreaNode.frame = CGRect(origin: CGPoint(x: self.actionButton.frame.maxX, y: 0.0), size: CGSize(width: self.rateButton.frame.minX - self.actionButton.frame.maxX, height: minHeight))
     }
     
+    @objc private func ayuPlayerMenu(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let item = self.playbackItems?.0, let controller = self.getController?() else { return }
+        NotificationCenter.default.post(name: Notification.Name("AyuPlayerMenu"), object: self.context.sharedContext.mediaManager, userInfo: ["context": self.context, "item": item, "controller": controller])
+    }
+
     @objc public func closeButtonPressed() {
+        if case .music = self.playbackItems?.0?.playbackData?.type, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.player_resume"), !self.scrollNode.isHidden {
+            self.context.sharedContext.mediaManager.playlistControl(.playback(.pause), type: .music)
+            self.scrollNode.isHidden = true
+            self.rateButton.isHidden = true
+            self.scrubbingNode.isHidden = true
+            self.actionButton.layer.cornerRadius = 16
+            self.actionButton.backgroundColor = self.theme.rootController.navigationBar.controlColor.withAlphaComponent(0.18)
+            return
+        }
         self.close?()
     }
     
@@ -610,7 +631,22 @@ public final class MediaNavigationAccessoryHeaderNode: ASDisplayNode, ASScrollVi
         self.presentInGlobalOverlay?(contextController)
     }
     
+    @objc private func ayuSettingChanged(_ event: Notification) {
+        if event.object as? String == "player_resume", !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.player_resume") { self.restoreAyuPanel() }
+    }
+
+    private func restoreAyuPanel() {
+        if self.scrollNode.isHidden {
+            self.scrollNode.isHidden = false
+            self.actionButton.layer.cornerRadius = 0
+            self.actionButton.backgroundColor = nil
+            self.scrubbingNode.isHidden = !self.displayScrubber
+            if let layout = self.validLayout { self.updateLayout(size: layout.0, leftInset: layout.1, rightInset: layout.2, transition: .immediate) }
+        }
+    }
+
     @objc public func actionButtonPressed() {
+        self.restoreAyuPanel()
         self.togglePlayPause?()
     }
     

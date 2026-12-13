@@ -120,6 +120,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     let avatarListNode: PeerInfoAvatarListNode
     
     let backgroundBannerView: UIView
+    private var ayuBanner: CAGradientLayer?
     let backgroundCover = ComponentView<Empty>()
     let giftsCover = ComponentView<Empty>()
     var didSetupBackgroundCover = false
@@ -685,7 +686,8 @@ final class PeerInfoHeaderNode: ASDisplayNode {
         let previousPanelStatusData = self.currentPanelStatusData
         self.currentPanelStatusData = panelStatusData.0
         
-        let avatarSize: CGFloat = presentedInFormSheet ? 200.0 : 100.0
+        let customized = AyuProfileTools.enabled("custom_profile") && !isMediaOnly && !state.isEditing
+        let avatarSize: CGFloat = presentedInFormSheet ? 200.0 : (customized ? CGFloat(max(64, min(128, AyuProfileTools.integer("custom_profile", "avatar_size", 100)))) : 100.0)
         self.avatarSize = avatarSize
         
         var contentOffset = contentOffset
@@ -1333,6 +1335,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
                 title = threadData.info.title
             } else {
                 title = peer.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder)
+                title = AyuProfileTools.alias(self.context.account.peerId, peer.id) ?? title
                 let key = "ayu.plugin.runtime.uname-in-name"
                 let defaults = UserDefaults.standard
                 if case .user = peer, let username = peer.addressName, !username.isEmpty, defaults.bool(forKey: key) {
@@ -1362,8 +1365,19 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             //
 
             titleStringText = title
-            titleAttributes = MultiScaleTextState.Attributes(font: Font.medium(28.0), color: .white)
-            smallTitleAttributes = MultiScaleTextState.Attributes(font: Font.medium(28.0), color: .white, shadowColor: titleShadowColor)
+            let forge = AyuProfileTools.enabled("ProfileForge") && !isMediaOnly && !state.isEditing
+            let size = customized ? CGFloat(max(18, min(34, AyuProfileTools.integer("custom_profile", "title_size", 28)))) : 28.0
+            let font: UIFont
+            switch forge ? AyuProfileTools.integer("ProfileForge", "font", 1) : 0 {
+            case 1: font = UIFont.boldSystemFont(ofSize: size)
+            case 2: font = UIFont.italicSystemFont(ofSize: size)
+            case 3: font = UIFont(name: "Georgia-Bold", size: size) ?? Font.medium(size)
+            case 4: font = UIFont(name: "Menlo-Bold", size: size) ?? Font.medium(size)
+            default: font = Font.medium(size)
+            }
+            let color = forge ? ayuProfileColor("title_color", fallback: 0xffffff) : UIColor.white
+            titleAttributes = MultiScaleTextState.Attributes(font: font, color: color)
+            smallTitleAttributes = MultiScaleTextState.Attributes(font: font, color: color, shadowColor: titleShadowColor)
             
             if self.isSettings, case let .user(user) = peer {
                 // MARK: AyuGram
@@ -2564,6 +2578,22 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             }
         }
         
+        if AyuProfileTools.enabled("ProfileForge"), !isMediaOnly, !state.isEditing, !self.isAvatarExpanded {
+            let gradient = self.ayuBanner ?? CAGradientLayer()
+            if gradient.superlayer == nil { self.backgroundBannerView.layer.addSublayer(gradient) }
+            self.ayuBanner = gradient
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            gradient.frame = CGRect(x: 0, y: bannerFrame.height - max(1, apparentBackgroundHeight), width: bannerFrame.width, height: max(1, apparentBackgroundHeight))
+            gradient.colors = [ayuProfileColor("top", fallback: 0x304477).cgColor, ayuProfileColor("bottom", fallback: 0x106d78).cgColor]
+            gradient.startPoint = .zero
+            gradient.endPoint = CGPoint(x: 1, y: 1)
+            gradient.opacity = Float(max(0, min(100, AyuProfileTools.integer("ProfileForge", "opacity", 85)))) / 100
+            CATransaction.commit()
+        } else {
+            self.ayuBanner?.removeFromSuperlayer()
+            self.ayuBanner = nil
+        }
         if let profileGiftsContext, let peer {
             let giftsCoverSize = self.giftsCover.update(
                 transition: ComponentTransition(transition),

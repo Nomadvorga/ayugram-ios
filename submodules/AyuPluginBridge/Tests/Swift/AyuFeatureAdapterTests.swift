@@ -3,6 +3,20 @@ import XCTest
 @testable import AyuPluginBridge
 
 final class AyuFeatureAdapterTests: XCTestCase {
+    func testNativeArchiveRequiresOriginalDigestAndExtension() throws {
+        let digest = "9d585409602ce53bf8312679e24ab573bd623a5382366045f85919c25c5bf5c6"
+        let record = try XCTUnwrap(AyuNativePluginCatalog.packageRecord(extension: "eaf", sha256: digest))
+        XCTAssertEqual(record.id, "audiovizualizer_plugin")
+        XCTAssertEqual(record.packageExtension, "eaf")
+        XCTAssertNotNil(record.nativeAdapter)
+        XCTAssertFalse(record.isEnabled)
+        XCTAssertNil(AyuNativePluginCatalog.packageRecord(extension: "elyx", sha256: digest))
+        XCTAssertNil(AyuNativePluginCatalog.packageRecord(extension: "eaf", sha256: String(digest.dropLast()) + "7"))
+        for other in AyuFeatureCatalog.plugins where other.id != record.id {
+            XCTAssertNil(AyuNativePluginCatalog.packageRecord(extension: "eaf", sha256: other.sha256))
+        }
+    }
+
     @MainActor func testFeatureSettingsAndGenerationOwnership() throws {
         let suite = "feature.test." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

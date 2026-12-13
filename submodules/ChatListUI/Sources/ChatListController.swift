@@ -429,7 +429,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                             glassCornerRadius: ExteraStyleSettings.shared.controlStyle == .material ? 14.0 : nil,
                             //
                             action: { [weak self] _ in
-                                self?.composePressed()
+                                self?.ayuComposeAction()
                             }
                         )
                     }
@@ -4354,9 +4354,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             let settings: ExperimentalUISettings = sharedData.entries[experimentalUISettingsKey]?.get(ExperimentalUISettings.self) ?? ExperimentalUISettings.defaultSettings
             return forceBottom || settings.foldersTabAtBottom
         }
-        |> distinctUntilChanged
+        // Refresh hidden folders even when the tab position stays the same.
         //
-        
+
         self.filterDisposable.set((combineLatest(queue: .mainQueue(),
             displayTabsAtBottomSignal, // MARK: AyuGram
             filterItems,
@@ -4371,7 +4371,13 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             let isPremium = peerView.peers[peerView.peerId]?.isPremium
             strongSelf.isPremium = isPremium ?? false
             
-            let (_, items) = countAndFilterItems
+            let hiddenFolders = AyuProfileTools.enabled("folder_control") ? Set(AyuProfileTools.text("folder_control", "hidden_folder_ids").split { $0.isWhitespace || $0 == "," }.compactMap { Int32($0) }) : []
+            let items = countAndFilterItems.1.filter { entry in
+                if case let .filter(id, _, _, _) = entry.0 {
+                    return !hiddenFolders.contains(id) && !(AyuProfileTools.enabled("folder_control") && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.folder_control.local.\(strongSelf.context.account.peerId.toInt64()).\(id)"))
+                }
+                return true
+            }
             var filterItems: [ChatListFilterTabEntry] = []
             
             for (filter, unreadCount, hasUnmutedUnread) in items {
@@ -4393,7 +4399,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                 resolvedItems = []
             }
             
-            let firstItem = countAndFilterItems.1.first?.0 ?? .allChats
+            let firstItem = items.first?.0 ?? .allChats
             var firstItemEntryId: ChatListFilterTabEntryId // MARK: AyuGram
             switch firstItem {
                 case .allChats:
@@ -4416,7 +4422,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                 if let tabContainerData = strongSelf.tabContainerData {
                     var found = false
                     if let index = tabContainerData.0.firstIndex(where: { $0.id == selectedEntryId }) {
-                        for i in (0 ..< index - 1).reversed() {
+                        for i in (0 ..< index).reversed() {
                             if resolvedItems.contains(where: { $0.id == tabContainerData.0[i].id }) {
                                 selectedEntryId = tabContainerData.0[i].id
                                 found = true
@@ -5239,6 +5245,22 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             self.chatListDisplayNode.mainContainerNode.peerSelected?(target.peer, nil, true, false, nil)
             completion(true)
         })
+    }
+
+    fileprivate func ayuDialogTools() {
+        AyuDialogTools.show(self, load: { [weak self] in
+            self?.chatListDisplayNode.mainContainerNode.currentItemNode.ayuLoadDialogs()
+        }, compose: { [weak self] in self?.composePressed() })
+    }
+
+    fileprivate func ayuComposeAction() {
+        guard AyuProfileTools.enabled("custom_fab") else { self.composePressed(); return }
+        switch AyuProfileTools.integer("custom_fab", "action") {
+        case 2: self.activateSearch(filter: .chats, query: nil)
+        case 3: AyuDialogTools.resolve(self, query: AyuProfileTools.text("custom_fab", "chat_id"))
+        case 4: self.ayuDialogTools()
+        default: self.composePressed()
+        }
     }
 
     @objc fileprivate func composePressed() {
@@ -7257,7 +7279,12 @@ private final class ChatListLocationContext {
             result.append(settingsButton)
         }
         //
-        if let rightButton = self.rightButton {
+        if self.location == .chatList(groupId: .root), AyuDialogTools.available, let parent = self.parentController {
+            result.append(NavigationBarComponent.Button(id: "ayuDialogTools", content: .more, action: { [weak parent] _ in
+                parent?.ayuDialogTools()
+            }, accessibilityLabel: "Инструменты списка"))
+        }
+        if let rightButton = self.rightButton, !(rightButton.id == AnyHashable("compose") && AyuProfileTools.enabled("custom_fab") && AyuProfileTools.integer("custom_fab", "action") == 1) {
             result.append(rightButton)
         }
         if let ayuFolderButton, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.add_to_folder") {
@@ -7847,7 +7874,7 @@ private final class ChatListLocationContext {
                         glassCornerRadius: ExteraStyleSettings.shared.controlStyle == .material ? 14.0 : nil,
                         //
                         action: { [weak self] _ in
-                            self?.parentController?.composePressed()
+                            self?.parentController?.ayuComposeAction()
                         }
                     )
                 }

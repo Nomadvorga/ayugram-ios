@@ -182,7 +182,11 @@ public struct AyuPluginImportPreview: Sendable {
                             record.blockers = ["Нативный адаптер требует исходный Atmospheric Snow 1.0.1 с проверенной контрольной суммой."]
                         }
                     } else if let descriptor = AyuNativePluginCatalog.descriptor(id: record.id) {
-                        if let source = try? Self.read(sourceURL, limit: Self.maximumSourceBytes),
+                        if let ext = record.packageExtension, Self.packageExtensions.contains(ext),
+                           let digest = try? Self.packageDigest(root.appendingPathComponent(record.id + "." + ext)),
+                           let verified = AyuNativePluginCatalog.packageRecord(extension: ext, sha256: digest), verified.id == record.id {
+                            record = verified
+                        } else if record.packageExtension == nil, let source = try? Self.read(sourceURL, limit: Self.maximumSourceBytes),
                            let verified = descriptor.record(for: source) {
                             record = verified
                         } else {
@@ -727,16 +731,22 @@ public struct AyuPluginImportPreview: Sendable {
         let root = self.root
         do { try await Task.detached(priority: .utility) {
             try Self.removeUnpackedPackage(id)
+            if id == "player_clip", let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                let clips = support.appendingPathComponent("AyuPlayerClips", isDirectory: true)
+                if FileManager.default.fileExists(atPath: clips.path) { try FileManager.default.removeItem(at: clips) }
+            }
             for ext in Self.packageExtensions { let path = root.appendingPathComponent(id + "." + ext); if FileManager.default.fileExists(atPath: path.path) { try Self.requireRegularFile(path); try FileManager.default.removeItem(at: path) } }
             for ext in ["plugin", "json"] { let path = root.appendingPathComponent(id + "." + ext); if FileManager.default.fileExists(atPath: path.path) { _ = try Self.read(path, limit: ext == "plugin" ? Self.maximumSourceBytes : 65_536); try FileManager.default.removeItem(at: path) } }
         }.value }
         catch { throw Failure.storage }
         self.defaults.removeObject(forKey: "AyuPluginBridge.v1." + id)
         if id == "proxy_name_editor" { self.defaults.removeObject(forKey: "AyuPluginBridge.proxy_name_editor.proxy_names") }
-        if id == "local_gift_hider" {
-            for key in self.defaults.dictionaryRepresentation().keys where key.hasPrefix("ayu.plugin.runtime.local_gift_hider.hidden.") {
-                self.defaults.removeObject(forKey: key)
-            }
+        let prefix = "ayu.plugin.runtime.\(id)."
+        let storage = ["local_gift_hider": "hidden.", "voice_collector": "library.", "voice_chapters": "marks.", "player_clip": "track."]
+        let chatStorage = ["formatsend": "ayu.chat.format.", "personal_quick_reactions": "ayu.chat.personal.", "smart_bookmark": "ayu.chat.marks."]
+        let extraPrefix = chatStorage[id] ?? storage[id].map { prefix + $0 }
+        for key in self.defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix + "local.") || (extraPrefix.map { key.hasPrefix($0) } ?? false) {
+            self.defaults.removeObject(forKey: key)
         }
         if id == "profile_wallpaper" {
             self.defaults.removeObject(forKey: "ayu.plugin.runtime.profile_wallpaper.image_path")
@@ -998,7 +1008,11 @@ public struct AyuPluginImportPreview: Sendable {
     private func inspect(_ source: ImportedSource) async throws -> (AyuInstalledPlugin, AyuBridgeValue) {
         switch source {
         case let .plugin(text): return try await self.inspect(text)
-        case let .package(archive, fileExtension, _): return try await self.inspectPackage(at: archive, fileExtension: fileExtension)
+        case let .package(archive, fileExtension, digest):
+            if let verified = AyuNativePluginCatalog.packageRecord(extension: fileExtension, sha256: digest) {
+                return (verified, .object([:]))
+            }
+            return try await self.inspectPackage(at: archive, fileExtension: fileExtension)
         }
     }
 
@@ -1071,7 +1085,46 @@ public struct AyuPluginImportPreview: Sendable {
     private func begin(_ id: String) throws { guard Self.validID(id), let row = self.plugins.first(where: { $0.id == id }) else { throw Failure.identity }; guard !row.isBusy else { throw Failure.busy }; self.update(id) { $0.isBusy = true; $0.error = nil } }
     private func finish(_ id: String) { self.update(id) { $0.isBusy = false } }
     private func update(_ id: String, _ change: (inout AyuInstalledPlugin) -> Void) { if let index = self.plugins.firstIndex(where: { $0.id == id }) { change(&self.plugins[index]); self.changed() } }
+    private var commandCache: [String]?
+    private var commandGeneration: UInt64 = 0
+    public func commandSuggestions(prefix: String) async -> [String] {
+        let key = "ayu.plugin.runtime.plugins_command_scanner"
+        guard self.defaults.bool(forKey: key), !prefix.isEmpty else { return [] }
+        let root = self.root
+        let ids = self.plugins.filter { $0.isEnabled && !$0.isBusy && $0.packageExtension == nil }.map(\.id)
+        let hidden = Set((self.defaults.string(forKey: key + ".disabled_commands") ?? "").lowercased().split { $0.isWhitespace || $0 == "," }.map(String.init))
+        let query = prefix.lowercased()
+        func matches(_ commands: [String]) -> [String] {
+            commands.filter { command in
+                let normalized = command.lowercased()
+                return normalized.hasPrefix(query) && !hidden.contains(normalized)
+            }
+        }
+        if let commands = self.commandCache { return matches(commands) }
+        let generation = self.commandGeneration
+        let commands = await Task.detached(priority: .utility) { () -> [String] in
+            guard let regex = try? NSRegularExpression(pattern: #"['"]([.][a-zA-Z0-9_]{1,64})['"]"#) else { return [] }
+            var results = Set<String>()
+            for id in ids {
+                guard let bytes = try? Self.read(root.appendingPathComponent(id + ".plugin"), limit: Self.maximumSourceBytes), let source = String(data: bytes, encoding: .utf8) else { continue }
+                regex.enumerateMatches(in: source, range: NSRange(source.startIndex..., in: source)) { match, _, stop in
+                    guard let match, let range = Range(match.range(at: 1), in: source) else { return }
+                    let command = String(source[range])
+                    results.insert(command)
+                    if results.count >= 256 { stop.pointee = true }
+                }
+                if results.count >= 256 { break }
+            }
+            return results.sorted()
+        }.value
+        guard generation == self.commandGeneration, self.defaults.bool(forKey: key) else { return [] }
+        self.commandCache = commands
+        return matches(commands)
+    }
+
     private func changed() {
+        self.commandCache = nil
+        self.commandGeneration &+= 1
         self.registry.update(self.plugins.map(AyuPluginRegistryRecord.init))
         NotificationCenter.default.post(name: Self.didChange, object: self)
     }

@@ -515,6 +515,7 @@ func updateChatPresentationInterfaceStateImpl(
         }
     }
     
+    let ayuDraftChanged = selfController.presentationInterfaceState.interfaceState.composeInputState != updatedChatPresentationInterfaceState.interfaceState.composeInputState
     selfController.presentationInterfaceState = updatedChatPresentationInterfaceState
     
     selfController.updateSlowmodeStatus()
@@ -587,6 +588,9 @@ func updateChatPresentationInterfaceStateImpl(
     
     if selfController.isNodeLoaded {
         selfController.chatDisplayNode.updateChatPresentationInterfaceState(updatedChatPresentationInterfaceState, transition: transition, interactive: interactive, forceLayout: forceLayout, completion: completion)
+        if ayuDraftChanged {
+            selfController.updateAyuInputAccessories(frame: selfController.chatDisplayNode.currentInputPanelFrame())
+        }
     } else {
         completion(.immediate)
     }

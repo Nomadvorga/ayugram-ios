@@ -350,6 +350,7 @@ final class AuthorizedApplicationContext {
                         }
                     }
                     
+                    let activeConversation = chatIsVisible && firstMessage.flags.contains(.Incoming)
                     if !notify {
                         chatIsVisible = true
                     }
@@ -393,7 +394,7 @@ final class AuthorizedApplicationContext {
                                 if firstMessage.id.peerId == context.account.peerId, !firstMessage.flags.contains(.WasScheduled) {
                                 } else {
                                     if inAppNotificationSettings.playSounds {
-                                        serviceSoundManager.playIncomingMessageSound()
+                                        serviceSoundManager.playIncomingMessageSound(inOpenChat: activeConversation)
                                     }
                                     if inAppNotificationSettings.vibrate {
                                         serviceSoundManager.playVibrationSound()

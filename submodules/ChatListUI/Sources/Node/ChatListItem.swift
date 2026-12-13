@@ -2122,7 +2122,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
             storyState = groupReference.storyState
         }
         // MARK: AyuGram
-        let sgCompactChatList = SGSimpleSettings.shared.compactChatList && !item.interaction.isSideListMode
+        let sgCompactChatList = (SGSimpleSettings.shared.compactChatList || AyuProfileTools.enabled("one_line_chats")) && !item.interaction.isSideListMode
         let sgCompactMessagePreview = SGCompactMessagePreviewLayout.isEnabled() && !item.interaction.isSideListMode
         let sgAvatarScaleDivisor: CGFloat = SGCompactMessagePreviewLayout.avatarScaleDivisor(compactChatList: sgCompactChatList, compactMessagePreview: sgCompactMessagePreview)
         //
@@ -2604,7 +2604,8 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
         
         return { [weak self] (item: ChatListItem, params: ListViewItemLayoutParams, first: Bool, last: Bool, firstWithHeader: Bool, nextIsPinned: Bool, nextHasActiveRevealControls: Bool) -> (ListViewItemNodeLayout, (Bool, Bool) -> Void) in
             // MARK: AyuGram — Side-list rows already fit their content and use inline avatars.
-            let sgCompactChatList = SGSimpleSettings.shared.compactChatList && !item.interaction.isSideListMode
+            let oneLine = AyuProfileTools.enabled("one_line_chats") && !item.interaction.isSideListMode
+            let sgCompactChatList = (SGSimpleSettings.shared.compactChatList || oneLine) && !item.interaction.isSideListMode
             let sgCompactMessagePreview = SGCompactMessagePreviewLayout.isEnabled() && !item.interaction.isSideListMode
             let sgAvatarScaleDivisor: CGFloat = SGCompactMessagePreviewLayout.avatarScaleDivisor(compactChatList: sgCompactChatList, compactMessagePreview: sgCompactMessagePreview)
             //
@@ -3704,7 +3705,9 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         if case let .channel(channel) = itemPeer.peer, channel.flags.contains(.isMonoforum) {
                             titleBadgeText = item.presentationData.strings.ChatList_MonoforumLabel
                         }
-                        titleAttributedString = NSAttributedString(string: displayTitle, font: titleFont, textColor: textColor)
+                        let name = AyuProfileTools.alias(item.context.account.peerId, itemPeer.peerId) ?? displayTitle
+                        let pinned = AyuProfileTools.value("x_pins", item.context.account.peerId, itemPeer.peerId) != nil
+                        titleAttributedString = NSAttributedString(string: (pinned ? "↑ " : "") + name, font: titleFont, textColor: textColor)
                     }
                 case .group:
                     titleAttributedString = NSAttributedString(string: item.presentationData.strings.ChatList_ArchivedChatsTitle, font: titleFont, textColor: theme.titleColor)
@@ -4516,6 +4519,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                 itemHeight += authorSpacing
             }
             itemHeight = itemHeight / (sgCompactChatList ? 1.5 : 1.0) // MARK: AyuGram
+            if oneLine { itemHeight = max(48, max(titleLayout.size.height + 16, avatarDiameter + 8)) }
                         
             // A side-list row centers its title and preview between the paddings.
             let sideListContentOffset: CGFloat = (item.isSideListCompactPeerRow || (item.interaction.isSideListMode && item.interaction.isInlineMode)) ? 4.0 : 0.0
@@ -5053,6 +5057,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         dateDisclosureIconView.removeFromSuperview()
                     }
                     
+                    if oneLine { dateFrame.origin.y = floor((itemHeight - dateFrame.height) / 2) }
                     transition.updateFrame(node: strongSelf.dateNode, frame: dateFrame)
                     
                     var statusOffset: CGFloat = 0.0
@@ -5256,7 +5261,11 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                     }
                     
                     let contentDelta = CGPoint(x: contentRect.origin.x - (strongSelf.titleNode.frame.minX - titleOffset), y: contentRect.origin.y - (strongSelf.titleNode.frame.minY - UIScreenPixel))
-                    let titleFrame = CGRect(origin: CGPoint(x: contentRect.origin.x + titleOffset, y: contentRect.origin.y + UIScreenPixel + sgCompactMessagePreviewVerticalOffset), size: titleLayout.size) // MARK: AyuGram
+                    var titleFrame = CGRect(origin: CGPoint(x: contentRect.origin.x + titleOffset, y: contentRect.origin.y + UIScreenPixel + sgCompactMessagePreviewVerticalOffset), size: titleLayout.size) // MARK: AyuGram
+                    if oneLine {
+                        titleFrame.origin.y = floor((itemHeight - titleFrame.height) / 2)
+                        strongSelf.statusNode.frame.origin.y = floor((itemHeight - statusSize.height) / 2)
+                    }
                     strongSelf.titleNode.frame = titleFrame
                     
                     let authorNodeFrame = CGRect(origin: CGPoint(x: contentRect.origin.x - 1.0, y: contentRect.minY + titleLayout.size.height - 2.0 + sgCompactMessagePreviewVerticalOffset), size: authorLayout) // MARK: AyuGram
@@ -5683,6 +5692,17 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         }
                     }
                     
+                    strongSelf.textNode.textNode.isHidden = oneLine
+                    strongSelf.authorNode.isHidden = oneLine
+                    strongSelf.inputActivitiesNode.isHidden = oneLine
+                    strongSelf.dustNode?.isHidden = oneLine
+                    strongSelf.miniAvatarNode?.isHidden = oneLine
+                    strongSelf.miniAvatarBackgroundNode?.isHidden = oneLine
+                    strongSelf.itemTagList?.view?.isHidden = oneLine
+                    for node in strongSelf.mediaPreviewNodes.values { node.isHidden = oneLine }
+                    strongSelf.dateNode.isHidden = oneLine && AyuProfileTools.flag("one_line_chats", "hide_time")
+                    strongSelf.dateStatusIconNode?.isHidden = strongSelf.dateNode.isHidden
+                    strongSelf.statusNode.isHidden = oneLine && AyuProfileTools.flag("one_line_chats", "hide_checks")
                     if crossfadeContent {
                         strongSelf.authorNode.recursivelyEnsureDisplaySynchronously(true)
                         strongSelf.titleNode.recursivelyEnsureDisplaySynchronously(true)
@@ -6494,6 +6514,37 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
             return
         }
         self.avatarNode.playArchiveAnimation()
+        if AyuProfileTools.enabled("pacman_archive_chance"), !UIAccessibility.isReduceMotionEnabled,
+           Int.random(in: 0..<100) < AyuProfileTools.integer("pacman_archive_chance", "chance_percent", 67) {
+            let host = self.view
+            let trail = UIView(frame: host.bounds)
+            trail.isUserInteractionEnabled = false
+            trail.clipsToBounds = true
+            host.addSubview(trail)
+            let box = UIView(frame: CGRect(x: -36, y: host.bounds.midY - 16, width: 32, height: 32))
+            trail.addSubview(box)
+            for side: CGFloat in [-1, 1] {
+                let jaw = CAShapeLayer()
+                jaw.frame = box.bounds
+                let path = UIBezierPath()
+                path.move(to: CGPoint(x: 16, y: 16))
+                path.addArc(withCenter: CGPoint(x: 16, y: 16), radius: 16, startAngle: 0, endAngle: side * .pi, clockwise: side > 0)
+                path.close()
+                jaw.path = path.cgPath
+                jaw.fillColor = UIColor.systemYellow.cgColor
+                box.layer.addSublayer(jaw)
+                let bite = CABasicAnimation(keyPath: "transform.rotation.z")
+                bite.fromValue = 0
+                bite.toValue = side * 0.48
+                bite.duration = 0.11
+                bite.autoreverses = true
+                bite.repeatCount = 5
+                jaw.add(bite, forKey: "bite")
+            }
+            UIView.animate(withDuration: 1.1, delay: 0, options: [.curveLinear, .allowUserInteraction], animations: {
+                box.frame.origin.x = host.bounds.width + 4
+            }, completion: { _ in trail.removeFromSuperview() })
+        }
     }
     
     override public func animateFrameTransition(_ progress: CGFloat, _ currentValue: CGFloat) {

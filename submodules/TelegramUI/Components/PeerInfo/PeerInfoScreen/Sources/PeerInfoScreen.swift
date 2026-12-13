@@ -315,6 +315,9 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     private var profileRuntimeObservers: [NSObjectProtocol] = []
     private var profileWallpaper: AyuProfileWallpaper?
     private let batchSearch = MetaDisposable()
+    let ayuProfileRequest = MetaDisposable()
+    var ayuTimeTimer: Foundation.Timer?
+    var ayuExport: AyuProfileExport?
     private var atmosphericVisible = false
 
     func updateAtmosphericSurfaceVisibility(_ visible: Bool) {
@@ -1630,6 +1633,8 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
         self.headerNode.displaySavedMusic = { [weak self] in
             self?.displaySavedMusic()
         }
+        self.interaction.ayuProfileAction = { [weak self] id in self?.ayuPerformProfileAction(id) }
+        self.ayuConfigureClock()
         if self.isMyProfile {
             self.interaction.chooseProfileWallpaper = { [weak self] in
                 guard let self, let controller = self.controller else { return }
@@ -1640,6 +1645,8 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
             self.profileRuntimeObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
                 guard let self, let (layout, height) = self.validLayout else { return }
                 self.profileWallpaper?.invalidate()
+                self.ayuConfigureClock()
+                if !AyuProfileTools.enabled("save_selected_files") { self.ayuExport?.cancel() }
                 self.containerLayoutUpdated(layout: layout, navigationHeight: height, transition: .immediate)
             })
         }
@@ -2834,6 +2841,8 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     
     deinit {
         self.batchSearch.dispose()
+        self.ayuProfileRequest.dispose()
+        self.ayuTimeTimer?.invalidate()
         for observer in self.profileRuntimeObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -6126,6 +6135,15 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
             }
             selectionPanelNode.selectionPanel.selectedMessages = selectedMessageIds
             self.configureBatchSelection(selectionPanelNode, selected: selectedMessageIds)
+            selectionPanelNode.exportFiles = nil
+            if !selectedMessageIds.isEmpty, self.ayuCanExport {
+                selectionPanelNode.exportFiles = { [weak self] in
+                    guard let self, self.ayuCanExport, self.ayuExport == nil else { return }
+                    let operation = AyuProfileExport(owner: self)
+                    self.ayuExport = operation
+                    operation.start(selectedMessageIds)
+                }
+            }
             let panelHeight = selectionPanelNode.update(layout: layout, presentationData: self.presentationData, transition: wasAdded ? .immediate : transition)
             let panelFrame = CGRect(origin: CGPoint(x: 0.0, y: paneContainerSize.height - panelHeight), size: CGSize(width: layout.size.width, height: panelHeight))
             let overlayFrame = CGRect(x: panelFrame.minX, y: panelFrame.minY + selectionPanelNode.batchHeight, width: panelFrame.width, height: panelFrame.height - selectionPanelNode.batchHeight)

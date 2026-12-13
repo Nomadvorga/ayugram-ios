@@ -55,6 +55,7 @@ swift_library(
     deps = [
         "//submodules/AppBundle",
         "//submodules/Camera",
+        "//submodules/TelegramAudio",
         "//submodules/Display:Display",
         "//submodules/GZip",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",

@@ -128,6 +128,10 @@ public extension TelegramEngine {
             return _internal_updatePeerPhotoExisting(account: self.account, reference: reference, representations: representations, videoRepresentations: videoRepresentations)
         }
 
+        public func removeProfilePhotos(references: [TelegramMediaImageReference]) -> Signal<Int, NoError> {
+            return _internal_removeProfilePhotos(account: self.account, references: references)
+        }
+
         public func removeAccountPhoto(reference: TelegramMediaImageReference?) -> Signal<Void, NoError> {
             return _internal_removeAccountPhoto(account: self.account, reference: reference, fallback: false)
         }

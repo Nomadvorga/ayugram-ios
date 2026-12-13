@@ -178,7 +178,9 @@ func chatHistoryEntriesForView(
     }
     //
     var count = 0
+    let hiddenByChatFilters = ayuFilteredMessageIds(view.entries.map { $0.message })
     loop: for entry in view.entries {
+        if hiddenByChatFilters.contains(entry.message.id) { continue loop }
         var message = entry.message.withAppliedEphemeralReplacementMessage()
         // MARK: AyuGram
         if !ayuHiddenAuthors.isEmpty, let authorId = message.author?.id, authorId != message.id.peerId, ayuHiddenAuthors.contains(authorId.toInt64()) {

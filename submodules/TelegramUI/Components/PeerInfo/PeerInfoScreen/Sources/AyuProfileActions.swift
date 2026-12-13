@@ -1,0 +1,215 @@
+import UIKit
+import Display
+import TelegramCore
+import SwiftSignalKit
+import AccountContext
+import TelegramPresentationData
+
+private typealias Tools = AyuProfileTools
+
+func ayuProfileColor(_ key: String, fallback: UInt32) -> UIColor {
+    let hex = Tools.text("ProfileForge", key).trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+    return UIColor(rgb: hex.count == 6 ? UInt32(hex, radix: 16) ?? fallback : fallback)
+}
+
+private func ayuProfileDate(_ value: Int32) -> String {
+    DateFormatter.localizedString(from: Date(timeIntervalSince1970: TimeInterval(value)), dateStyle: .medium, timeStyle: .short)
+}
+
+func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: EnginePeer, isMyProfile: Bool, interaction: PeerInfoInteraction) -> [PeerInfoScreenItem] {
+    var items: [PeerInfoScreenItem] = []
+    let account = context.account.peerId
+    func add(_ id: String, _ label: String) {
+        if Tools.enabled(id) {
+            items.append(PeerInfoScreenActionItem(id: "ayu." + id, text: label, action: { interaction.ayuProfileAction?(id) }))
+        }
+    }
+    if peer.id != account, !peer.id.isAnonymousSavedMessages {
+        add("local_contact_override", Tools.value("local_contact_override", account, peer.id).map { "Локальное имя · " + $0 } ?? "Задать локальное имя")
+        add("x_pins", Tools.value("x_pins", account, peer.id) == nil ? "Закрепить локально" : "Открепить локально")
+        add("hidethechat", Tools.value("hidethechat", account, peer.id) == nil ? "Скрыть из списка чатов" : "Вернуть в список чатов")
+    }
+    switch peer {
+    case let .user(user):
+        add("profile_info", "Сведения о профиле")
+        if isMyProfile {
+            add("profile_photo_remover", "Выбрать фотографии для удаления")
+            add("status_adder", "Статус в имени")
+        } else if user.id != account {
+            if data.isContact, let address = user.addressName, !address.isEmpty {
+                add("contact_self_name", Tools.value("contact_self_name", account, peer.id).map { "Публичное имя · " + $0 } ?? "Узнать публичное имя")
+            }
+            if Tools.enabled("contact_time") {
+                let zone = Tools.value("contact_time", account, user.id) ?? (data.cachedData as? CachedUserData)?.businessHours?.timezoneId
+                if let zone, let timeZone = TimeZone(identifier: zone) {
+                    let formatter = DateFormatter()
+                    formatter.timeZone = timeZone
+                    formatter.dateFormat = "HH:mm · EEE · VV"
+                    add("contact_time", formatter.string(from: Date()))
+                } else { add("contact_time", "Местное время · выбрать часовой пояс") }
+            }
+            if Tools.enabled("user_info_saver") {
+                let key = Tools.key("user_info_saver", account, user.id)
+                var saved = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+                let previous = saved
+                if let status = (data.cachedData as? CachedUserData)?.peerStatusSettings {
+                    if let country = status.phoneCountry, !country.isEmpty { saved["Страна номера"] = country }
+                    if let date = status.registrationDate, !date.isEmpty { saved["Регистрация"] = date }
+                    if let date = status.nameChangeDate { saved["Смена имени"] = ayuProfileDate(date) }
+                    if let date = status.photoChangeDate { saved["Смена фото"] = ayuProfileDate(date) }
+                }
+                if saved != previous { UserDefaults.standard.set(saved, forKey: key) }
+                if !saved.isEmpty { add("user_info_saver", "Сохранённые сведения Telegram") }
+            }
+        }
+    case .channel, .legacyGroup:
+        add("channel_inspector", "Сведения о чате и участниках")
+        add("channelstats", "Статистика публикаций")
+        add("participants_channels", "Личные каналы участников")
+    default: break
+    }
+    if data.profileGiftsContext != nil { add("gift_stats", "Статистика подарков") }
+    return items
+}
+
+extension PeerInfoScreenNode {
+    func ayuConfigureClock() {
+        self.ayuTimeTimer?.invalidate()
+        self.ayuTimeTimer = nil
+        guard Tools.enabled("contact_time"), self.peerId != self.context.account.peerId, self.peerId.namespace == Namespaces.Peer.CloudUser else { return }
+        let timer = Foundation.Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            guard let self, self.view.window != nil, let (layout, height) = self.validLayout else { return }
+            self.containerLayoutUpdated(layout: layout, navigationHeight: height, transition: .immediate)
+        }
+        timer.fireDate = Date(timeIntervalSince1970: (floor(Date().timeIntervalSince1970 / 60) + 1) * 60)
+        RunLoop.main.add(timer, forMode: .common)
+        self.ayuTimeTimer = timer
+    }
+
+    func ayuPerformProfileAction(_ id: String) {
+        guard Tools.enabled(id), let host = self.controller, let data = self.data, let peer = data.peer else { return }
+        let account = self.context.account.peerId
+        let current = Tools.value(id, account, peer.id)
+        switch id {
+        case "x_pins", "hidethechat":
+            Tools.save(current == nil ? String(Int(Date().timeIntervalSince1970 * 1000)) : nil, id, account, peer.id)
+        case "local_contact_override":
+            Tools.input(host, title: "Имя на этом устройстве", hint: "Очистите для сброса", initial: current ?? "") { value in
+                Tools.save(String(value.prefix(96)), id, account, peer.id)
+            }
+        case "contact_time":
+            let list = AyuProfileList("Часовой пояс")
+            list.rows = TimeZone.knownTimeZoneIdentifiers.sorted().map { zone in
+                let tz = TimeZone(identifier: zone)
+                return .init(zone, tz?.localizedName(for: .standard, locale: .current) ?? "", action: { [weak list] in
+                    Tools.save(zone, id, account, peer.id)
+                    list?.navigationController?.dismiss(animated: true)
+                })
+            }
+            list.button("Сбросить") { [weak list] in
+                Tools.save(nil, id, account, peer.id)
+                list?.navigationController?.dismiss(animated: true)
+            }
+            list.show(host)
+        case "user_info_saver":
+            let key = Tools.key(id, account, peer.id)
+            let info = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+            let text = info.sorted { $0.key < $1.key }.map { "\($0.key) — \($0.value)" }.joined(separator: "\n")
+            Tools.message(host, "Последние доступные сведения", text)
+        case "contact_self_name":
+            self.ayuPublicName(peer)
+        case "profile_info":
+            self.ayuProfileSummary(peer, data: data)
+        case "channel_inspector": self.ayuInspectChat(peer, data: data)
+        case "channelstats": self.ayuChannelStats(peer)
+        case "participants_channels": self.ayuParticipantChannels(peer)
+        case "profile_photo_remover": if peer.id == account { self.ayuPhotos() }
+        case "status_adder": if peer.id == account, case let .user(user) = peer { self.ayuStatuses(user) }
+        case "gift_stats": if let gifts = data.profileGiftsContext { self.ayuGiftStats(gifts) }
+        default: break
+        }
+    }
+
+    private func ayuPublicName(_ peer: EnginePeer) {
+        guard let host = self.controller, let username = peer.addressName, !username.isEmpty, username.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else { return }
+        let prompt = UIAlertController(title: "Публичное имя", message: "Загрузить публичную страницу t.me/\(username)?", preferredStyle: .alert)
+        prompt.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        prompt.addAction(UIAlertAction(title: "Загрузить", style: .default) { [weak self] _ in
+            guard let self, let url = URL(string: "https://t.me/\(username)") else { return }
+            let session = URLSession(configuration: .ephemeral)
+            let task = session.dataTask(with: URLRequest(url: url, timeoutInterval: 12)) { [weak self] data, response, _ in
+                var title: String?
+                if let data, data.count < 2_000_000, response?.url?.host == "t.me", let html = String(data: data, encoding: .utf8), let match = html.range(of: #"<meta\s+property="og:title"\s+content="[^"]+""#, options: .regularExpression) {
+                    title = html[match].split(separator: "\"").dropLast().last.map(String.init)?.replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
+                }
+                DispatchQueue.main.async { [weak self, title] in
+                    guard let self, let host = self.controller, Tools.enabled("contact_self_name"), self.data?.peer?.addressName == username else { return }
+                    guard let title, !title.isEmpty, !title.hasPrefix("Telegram:") else { Tools.message(host, "Имя недоступно", "@" + username, copy: false); return }
+                    Tools.save(title, "contact_self_name", self.context.account.peerId, peer.id)
+                    Tools.message(host, "@" + username, title)
+                }
+            }
+            self.ayuProfileRequest.set(ActionDisposable { task.cancel(); session.invalidateAndCancel() })
+            task.resume()
+        })
+        host.present(prompt, animated: true)
+    }
+
+    private func ayuProfileSummary(_ peer: EnginePeer, data: PeerInfoScreenData) {
+        guard let host = self.controller, case let .user(user) = peer else { return }
+        let list = AyuProfileList(peer.debugDisplayTitle)
+        let cached = data.cachedData as? CachedUserData
+        var rows = [AyuProfileList.Row("ID", String(peer.id.id._internalGetInt64Value())), .init("Имя", peer.debugDisplayTitle), .init("Тип", user.botInfo != nil ? "Бот" : (peer.isPremium ? "Premium" : "Пользователь"))]
+        if let address = peer.addressName { rows.append(.init("Username", "@" + address)) }
+        if let about = cached?.about { rows.append(.init("О себе", about)) }
+        if let count = cached?.commonGroupCount { rows.append(.init("Общих групп", String(count))) }
+        if let count = cached?.starGiftsCount { rows.append(.init("Подарков", String(count))) }
+        list.rows = rows
+        list.button("Сравнить") { [weak list, weak self] in
+            guard let list, let self else { return }
+            Tools.input(list, title: "Сравнить с профилем", hint: "@username") { [weak list] query in
+                let name = query.trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+                list?.request.set((self.context.engine.peers.resolvePeerByName(name: name, referrer: nil) |> deliverOnMainQueue).start(next: { [weak list] result in
+                    guard let list, case let .result(other) = result else { return }
+                    guard let other, case let .user(second) = other else { Tools.message(list, "Профиль не найден", query, copy: false); return }
+                    func metrics(_ user: TelegramUser) -> String {
+                        let names = user.usernames.filter { $0.isActive }.count
+                        return "\(user.firstName ?? "") \(user.lastName ?? "")\nАктивных адресов — \(names)\nФото — \(user.photo.isEmpty ? "нет" : "есть")\nPremium — \(user.isPremium ? "да" : "нет")"
+                    }
+                    Tools.message(list, "Сравнение профилей", metrics(user) + "\n\n" + metrics(second))
+                }))
+            }
+        }
+        list.show(host)
+    }
+
+    private func ayuStatuses(_ user: TelegramUser) {
+        guard let host = self.controller else { return }
+        let key = Tools.key("status_adder", user.id, user.id)
+        let previous = UserDefaults.standard.dictionary(forKey: key) as? [String: String]
+        let original = previous?["applied"] == user.firstName ? previous?["base"] ?? "" : user.firstName ?? ""
+        let format = Tools.text("status_adder", "name_format", "{status} {name}")
+        let list = AyuProfileList("Статус в имени")
+        let apply: (String) -> Void = { [weak self, weak list] status in
+            guard let self, let list else { return }
+            let name = status.isEmpty ? original : format.replacingOccurrences(of: "{name}", with: original).replacingOccurrences(of: "{status}", with: status)
+            guard !name.isEmpty, name.count <= 64 else { Tools.message(list, "Имя должно содержать от 1 до 64 символов", name, copy: false); return }
+            let confirm = UIAlertController(title: "Изменить публичное имя?", message: name + " " + (user.lastName ?? ""), preferredStyle: .alert)
+            confirm.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+            confirm.addAction(UIAlertAction(title: "Изменить", style: .default) { [weak self, weak list] _ in
+                guard let self, Tools.enabled("status_adder") else { return }
+                UserDefaults.standard.set(["base": original, "applied": name], forKey: key)
+                let _ = self.context.engine.accountData.updateAccountPeerName(firstName: name, lastName: user.lastName ?? "").startStandalone()
+                list?.navigationController?.dismiss(animated: true)
+            })
+            list.present(confirm, animated: true)
+        }
+        let templates = Tools.text("status_adder", "templates", "Занят|На связи|Сплю").split { $0 == "|" || $0.isNewline }
+        list.rows = templates.map { value in .init(String(value), action: { apply(String(value)) }) } + [.init("Убрать статус", original, action: { apply("") })]
+        list.button("Свой") { [weak list] in
+            guard let list else { return }
+            Tools.input(list, title: "Новый статус", hint: "Текст", submit: apply)
+        }
+        list.show(host)
+    }
+}

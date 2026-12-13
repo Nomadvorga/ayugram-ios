@@ -176,7 +176,7 @@ struct AyuNativePluginDescriptor: Sendable {
     var detail: String? = nil
 
     func record(for source: Data) -> AyuInstalledPlugin? {
-        guard source.count <= 1_048_576 else { return nil }
+        guard source.count <= AyuPluginService.maximumSourceBytes else { return nil }
         let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
         guard digest == self.sha256 else { return nil }
         return self.verifiedRecord
@@ -210,8 +210,15 @@ enum AyuNativePluginCatalog {
     private static let byDigest = Dictionary(uniqueKeysWithValues: plugins.map { ($0.sha256, $0) })
     private static let byID = Dictionary(uniqueKeysWithValues: plugins.map { ($0.id, $0) })
 
+    static func packageRecord(extension ext: String, sha256: String) -> AyuInstalledPlugin? {
+        guard ext == "eaf", let descriptor = byDigest[sha256], descriptor.id == "audiovizualizer_plugin" else { return nil }
+        var record = descriptor.verifiedRecord
+        record.packageExtension = ext
+        return record
+    }
+
     static func descriptor(for source: Data) -> AyuNativePluginDescriptor? {
-        guard source.count <= 1_048_576 else { return nil }
+        guard source.count <= AyuPluginService.maximumSourceBytes else { return nil }
         let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
         return self.byDigest[digest]
     }
@@ -223,7 +230,7 @@ enum AyuNativePluginCatalog {
     /// Static text peek only. It never compiles or executes plugin code and is
     /// used to fail closed when a known id arrives with an unaudited source.
     static func declaredID(in source: String) -> String? {
-        guard source.utf8.count <= 1_048_576 else { return nil }
+        guard source.utf8.count <= AyuPluginService.maximumSourceBytes else { return nil }
         let pattern = "(?m)^__id__[ \\t]*=[ \\t]*[\"']([A-Za-z][A-Za-z0-9_-]{1,31})[\"']"
         guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
         let range = NSRange(source.startIndex..<source.endIndex, in: source)

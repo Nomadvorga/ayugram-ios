@@ -10,12 +10,15 @@ import AccountContext
 
 final class PeerInfoSelectionPanelNode: ASDisplayNode {
     private let selectButton = UIButton(type: .system)
+    private let exportButton = UIButton(type: .system)
+    var exportFiles: (() -> Void)?
+    @objc private func exportPressed() { self.exportFiles?() }
     var selectBatch: (() -> Void)?
     var selectBatchTitle = ""
     var batchPending = false {
         didSet { self.selectButton.isEnabled = !self.batchPending }
     }
-    var batchHeight: CGFloat { self.selectBatch == nil ? 0 : 44 }
+    var batchHeight: CGFloat { self.selectBatch == nil && self.exportFiles == nil ? 0 : 44 }
 
     @objc private func selectBatchPressed() {
         self.selectBatch?()
@@ -207,6 +210,8 @@ final class PeerInfoSelectionPanelNode: ASDisplayNode {
         self.selectButton.addTarget(self, action: #selector(self.selectBatchPressed), for: .touchUpInside)
         self.selectButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
         self.view.addSubview(self.selectButton)
+        self.exportButton.addTarget(self, action: #selector(exportPressed), for: .touchUpInside)
+        self.view.addSubview(self.exportButton)
     }
     
     func update(layout: ContainerViewLayout, presentationData: PresentationData, transition: ContainedViewLayoutTransition) -> CGFloat {
@@ -222,7 +227,15 @@ final class PeerInfoSelectionPanelNode: ASDisplayNode {
         self.selectButton.setTitle(self.selectBatchTitle, for: .normal)
         self.selectButton.setTitleColor(presentationData.theme.list.itemAccentColor, for: .normal)
         self.selectButton.backgroundColor = presentationData.theme.list.itemBlocksBackgroundColor
-        self.selectButton.frame = CGRect(x: bottomInsets.left, y: 0, width: layout.size.width - bottomInsets.left - bottomInsets.right, height: self.batchHeight)
+        let available = layout.size.width - bottomInsets.left - bottomInsets.right
+        let exportWidth = self.exportFiles == nil ? 0 : (self.selectBatch == nil ? available : floor(available * 0.42))
+        self.selectButton.titleLabel?.adjustsFontSizeToFitWidth = true
+        self.selectButton.frame = CGRect(x: bottomInsets.left, y: 0, width: available - exportWidth, height: self.batchHeight)
+        self.exportButton.frame = CGRect(x: layout.size.width - bottomInsets.right - exportWidth, y: 0, width: exportWidth, height: self.batchHeight)
+        self.exportButton.isHidden = self.exportFiles == nil
+        self.exportButton.setTitle(presentationData.strings.primaryComponent.languageCode.hasPrefix("ru") ? "В Файлы" : "Save to Files", for: .normal)
+        self.exportButton.setTitleColor(presentationData.theme.list.itemAccentColor, for: .normal)
+        self.exportButton.backgroundColor = self.selectButton.backgroundColor
         transition.updateFrame(node: self.selectionPanel, frame: CGRect(x: 0, y: self.batchHeight, width: layout.size.width, height: panelHeight))
         
         let panelHeightWithInset = panelHeight + layout.intrinsicInsets.bottom

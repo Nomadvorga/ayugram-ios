@@ -858,6 +858,14 @@ final class CameraNeo: NSObject, CameraProtocol {
     }
 
     private func makeVideoDevice(position: Camera.Position) -> AVCaptureDevice? {
+        let defaults = UserDefaults.standard
+        if #available(iOS 13.0, *), position == .back, !self.useMultiCam,
+           defaults.bool(forKey: "ayu.plugin.runtime.reworked_camera_enhancer"),
+           defaults.bool(forKey: "ayu.plugin.runtime.reworked_camera_enhancer.enable_wide_angle"),
+           let wide = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: position),
+           roundVideoCaptureFormat(for: wide, requiresMultiCam: false, mode: self.roundVideoMode, frameRate: roundVideoCaptureFrameRate) != nil {
+            return wide
+        }
         if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) {
             return device
         }
@@ -869,6 +877,9 @@ final class CameraNeo: NSObject, CameraProtocol {
     }
 
     private func supportedCaptureFrameRate(devices: [AVCaptureDevice]) -> Double {
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.camera_enhancer"), UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.camera_enhancer.lock_fps_30") {
+            return roundVideoCaptureFrameRate
+        }
         let requested = self.configuration.roundVideoFrameRate
         guard requested > roundVideoCaptureFrameRate, devices.allSatisfy({ roundVideoCaptureFormat(for: $0, requiresMultiCam: self.useMultiCam, mode: self.roundVideoMode, frameRate: requested) != nil }) else {
             return roundVideoCaptureFrameRate

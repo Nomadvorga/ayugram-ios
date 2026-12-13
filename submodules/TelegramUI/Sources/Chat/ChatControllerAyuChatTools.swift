@@ -13,6 +13,7 @@ import ContextUI
 import PresentationDataUtils
 
 final class AyuChatTools {
+    let extras = AyuChatExtras()
     var normalBack: ((UIView, ContextGesture) -> Void)?
     lazy var callButton = UIBarButtonItem(image: UIImage(bundleImageName: "Chat/Context Menu/Call")?.withRenderingMode(.alwaysTemplate), style: .plain, target: nil, action: nil)
     var observer: NSObjectProtocol?
@@ -26,6 +27,7 @@ final class AyuChatTools {
     }
 
     func stop() {
+        self.extras.stop()
         if let observer = self.observer {
             NotificationCenter.default.removeObserver(observer)
             self.observer = nil
@@ -43,11 +45,13 @@ final class AyuChatTools {
 extension ChatControllerImpl {
     func observeAyuChatTools() {
         if self.ayuChatTools.observer == nil {
-            self.ayuChatTools.observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+            self.ayuChatTools.observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
                 self?.refreshAyuChatTools()
+                self?.refreshAyuExtras(event.object as? String)
             }
         }
         self.refreshAyuChatTools()
+        self.refreshAyuExtras(nil)
     }
 
     private func refreshAyuChatTools() {
@@ -117,7 +121,7 @@ extension ChatControllerImpl {
     func ayuChatToolItems() -> [ContextMenuItem] {
         let ru = self.presentationData.strings.baseLanguageCode.hasPrefix("ru")
         let defaults = UserDefaults.standard
-        var items: [ContextMenuItem] = []
+        var items = self.ayuExtraHeaderItems()
         if defaults.bool(forKey: "ayu.plugin.runtime.auto_scroll") {
             let running = self.ayuChatTools.scrolling != nil
             let title = running ? (ru ? "Остановить прокрутку" : "Stop scrolling") : (ru ? "Автопрокрутка" : "Auto Scroll")

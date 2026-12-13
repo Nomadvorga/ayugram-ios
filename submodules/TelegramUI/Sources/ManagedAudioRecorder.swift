@@ -145,6 +145,7 @@ private let beginToneData: TonePlayerData? = {
 }()
 
 final class ManagedAudioRecorderContext {
+    private var voiceDSP = AyuRecordingDSP(round: false)
     private let id: Int32
     private let micLevel: ValuePromise<Float>
     private let recordingState: ValuePromise<AudioRecordingState>
@@ -439,6 +440,7 @@ final class ManagedAudioRecorderContext {
     
     func start() {
         assert(self.queue.isCurrent())
+        if self.paused { self.voiceDSP = AyuRecordingDSP(round: false) }
         
         self.paused = false
     
@@ -528,6 +530,8 @@ final class ManagedAudioRecorderContext {
     private var resumeData: Data?
     func stop() {
         assert(self.queue.isCurrent())
+        self.processSamples = false
+        self.voiceDSP.restoreMicrophone()
         
         let state = self.oggWriter.pause()
         
@@ -586,8 +590,7 @@ final class ManagedAudioRecorderContext {
             return
         }
         
-        let millisecondsPerPacket = 60
-        let encoderPacketSizeInBytes = 16000 / 1000 * millisecondsPerPacket * 2
+        let encoderPacketSizeInBytes = 48000 / 1000 * 20 * MemoryLayout<Int16>.size
         
         let currentEncoderPacket = malloc(encoderPacketSizeInBytes)!
         defer {
@@ -628,6 +631,9 @@ final class ManagedAudioRecorderContext {
                 self.audioBuffer.append(currentEncoderPacket.assumingMemoryBound(to: UInt8.self), count: currentEncoderPacketSize)
                 break
             } else {
+                let samples = UnsafeMutableBufferPointer(start: currentEncoderPacket.assumingMemoryBound(to: Int16.self), count: currentEncoderPacketSize / 2)
+                self.voiceDSP.monitorMicrophone(samples)
+                self.voiceDSP.apply(samples)
                 self.processWaveformPreview(samples: currentEncoderPacket.assumingMemoryBound(to: Int16.self), count: currentEncoderPacketSize / 2)
                 
                 self.oggWriter.writeFrame(currentEncoderPacket.assumingMemoryBound(to: UInt8.self), frameByteCount: UInt(currentEncoderPacketSize))

@@ -409,6 +409,24 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
     private let loadMoreDisposable = MetaDisposable()
     
     private var playbackStack = PlaybackStack()
+
+    private var waveKey: String { "ayu.plugin.runtime.my_wave.skipped.\(self.context.account.id)" }
+
+    private var waveSkipped: [EngineMessage.Id]? {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.my_wave"), let message = self.currentItem?.current,
+              MessageMediaPlaylistItem(message: message, isSavedMusic: false).playbackData?.type == .music else { return nil }
+        return UserDefaults.standard.data(forKey: self.waveKey).flatMap { try? JSONDecoder().decode([EngineMessage.Id].self, from: $0) } ?? []
+    }
+
+    public func ayuSkipTrack() {
+        guard let message = self.currentItem?.current, message.id.namespace == Namespaces.Message.Cloud,
+              message.id.peerId.namespace != Namespaces.Peer.SecretChat, message.minAutoremoveOrClearTimeout == nil,
+              message.paidContent == nil, !message.isCopyProtected(), var skipped = self.waveSkipped else { return }
+        let defaults = UserDefaults.standard
+        skipped.removeAll { $0 == message.id }
+        skipped.append(message.id)
+        defaults.set(try? JSONEncoder().encode(Array(skipped.suffix(100))), forKey: self.waveKey)
+    }
     
     private var currentItem: (current: EngineRawMessage, around: [EngineRawMessage])?
     private var currentlyObservedMessageId: EngineMessage.Id?
@@ -682,6 +700,12 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
                             
                                 if inputIndex == nil {
                                     if let peerId = chatLocation.peerId {
+                                        if case .random(previous: false) = navigation, let skipped = self.waveSkipped {
+                                            // Only bias forward random picks. Previous still follows the actual listening history.
+                                            let avoided = skipped.filter { $0.peerId == peerId && !playbackStack.set.contains($0) }
+                                            playbackStack.ids.insert(contentsOf: avoided, at: 0)
+                                            playbackStack.set.formUnion(avoided)
+                                        }
                                         inputIndex = self.context.engine.messages.findRandomMessage(peerId: peerId, namespace: Namespaces.Message.Cloud, tag: tagMask, ignoreIds: (playbackStack.ids, playbackStack.set))
                                         |> map { result in
                                             return result ?? index
@@ -797,6 +821,7 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
                                 inputIndex = .single(index)
                             case .random:
                                 var playbackStack = self.playbackStack
+                                let skipped = self.waveSkipped.map { Set($0) }
                                 inputIndex = messages
                                 |> take(1)
                                 |> map { messages, _, _ -> EngineMessage.Index in
@@ -811,6 +836,12 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
                                                 break
                                             }
                                         }
+                                    }
+                                    if let skipped, case .random(previous: false) = navigation {
+                                        let other = messages.filter { $0.id != index.id }
+                                        let preferred = other.filter { !skipped.contains($0.id) }
+                                        let fresh = preferred.filter { !playbackStack.set.contains($0.id) }
+                                        return fresh.randomElement()?.index ?? preferred.randomElement()?.index ?? other.randomElement()?.index ?? index
                                     }
                                     return messages.randomElement()?.index ?? index
                                 }

@@ -227,7 +227,7 @@ func infoItems(
             ))
         }
         
-        if let phone = user.phone ?? ayuCachedProfile.phone, !(SGSimpleSettings.shared.hidePhoneInSettings && isMyProfile) { // MARK: AyuGram
+        if let phone = user.phone ?? ayuCachedProfile.phone, !(SGSimpleSettings.shared.hidePhoneInSettings && isMyProfile), !(AyuProfileTools.enabled("custom_profile") && AyuProfileTools.flag("custom_profile", "hide_phone", false)) { // MARK: AyuGram
             let formattedPhone = formatPhoneNumber(context: context, number: AyuProfileNumber.display(phone, account: context.account.peerId, peer: user.id))
             let label: String
             if formattedPhone.hasPrefix("+888 ") {
@@ -243,7 +243,7 @@ func infoItems(
                 interaction.requestLayout(animated)
             }))
         }
-        if let mainUsername = user.addressName ?? ayuCachedProfile.username { // MARK: AyuGram
+        if let mainUsername = user.addressName ?? ayuCachedProfile.username, !(AyuProfileTools.enabled("custom_profile") && AyuProfileTools.flag("custom_profile", "hide_username", false)) { // MARK: AyuGram
             var additionalUsernames: String?
             let usernames = user.usernames.filter { $0.isActive && $0.username != mainUsername }
             if !usernames.isEmpty {
@@ -1032,6 +1032,10 @@ func infoItems(
     items[.swiftgram]!.append(contentsOf: sgPeerInfoProfileItems(nearestChatParticipant: nearestChatParticipant, data: data, context: context, presentationData: presentationData, interaction: interaction, isMyProfile: isMyProfile)) // MARK: AyuGram
     
     
+    if let peer = data.peer {
+        let tools = ayuProfileActions(context: context, data: data, peer: peer, isMyProfile: isMyProfile, interaction: interaction)
+        items[currentPeerInfoSection]?.append(contentsOf: tools)
+    }
     var result: [(AnyHashable, [PeerInfoScreenItem])] = []
     for section in InfoSection.allCases {
         if let sectionItems = items[section], !sectionItems.isEmpty {

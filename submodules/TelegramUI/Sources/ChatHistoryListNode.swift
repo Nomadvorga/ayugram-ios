@@ -2763,6 +2763,13 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         ]
     }
 
+    func refreshAyuFilteredHistory() {
+        let current = self.currentPresentationData
+        let updated = ChatPresentationData(theme: current.theme, fontSize: current.fontSize, strings: current.strings, dateTimeFormat: current.dateTimeFormat, nameDisplayOrder: current.nameDisplayOrder, disableAnimations: current.disableAnimations, largeEmoji: current.largeEmoji, chatBubbleCorners: current.chatBubbleCorners, animatedEmojiScale: current.animatedEmojiScale, isPreview: current.isPreview)
+        self.currentPresentationData = updated
+        self.chatPresentationDataPromise.set(.single(updated))
+    }
+
     private func scheduleExteraRenderingRefresh() {
         guard !self.exteraRenderingRefreshScheduled else { return }
         self.exteraRenderingRefreshScheduled = true
@@ -2774,10 +2781,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
             let settings = self.currentExteraRenderingSettings()
             guard settings != self.exteraRenderingSettings else { return }
             self.exteraRenderingSettings = settings
-            let current = self.currentPresentationData
-            let updated = ChatPresentationData(theme: current.theme, fontSize: current.fontSize, strings: current.strings, dateTimeFormat: current.dateTimeFormat, nameDisplayOrder: current.nameDisplayOrder, disableAnimations: current.disableAnimations, largeEmoji: current.largeEmoji, chatBubbleCorners: current.chatBubbleCorners, animatedEmojiScale: current.animatedEmojiScale, isPreview: current.isPreview)
-            self.currentPresentationData = updated
-            self.chatPresentationDataPromise.set(.single(updated))
+            self.refreshAyuFilteredHistory()
         }
     }
     
@@ -4613,7 +4617,16 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
                     }
                 }
                 
+                let previousNewest = strongSelf.historyView?.originalView.entries.last?.message.index
                 strongSelf.historyView = transition.historyView
+                if let previousNewest, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.animated_new_messages"),
+                   !UIAccessibility.isReduceMotionEnabled, !transition.insertItems.isEmpty,
+                   transition.historyView.originalView.entries.contains(where: { $0.message.index == previousNewest }) {
+                    strongSelf.forEachVisibleMessageItemNode { node in
+                        guard let message = node.item?.message, message.index > previousNewest, message.flags.contains(.Incoming) else { return }
+                        ayuAnimateIncoming(node.view)
+                    }
+                }
                 
                 let loadState: ChatHistoryNodeLoadState
                 var alwaysHasMessages = false

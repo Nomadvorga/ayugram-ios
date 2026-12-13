@@ -2,9 +2,30 @@ import UIKit
 import UIKitRuntimeUtils
 import AVFoundation
 
+private final class AyuTiming: NSObject {
+    static let shared = AyuTiming()
+    private let lock = NSLock()
+    private var factors = [1.0, 1.0, 1.0]
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        refresh()
+    }
+    @objc private func refresh() {
+        let defaults = UserDefaults.standard, key = "ayu.plugin.runtime.animation_speed"
+        let enabled = defaults.bool(forKey: key) && defaults.bool(forKey: key + ".enabled")
+        let speeds = [1000.0, 2, 1.75, 1.5, 1.25, 1, 0.75, 0.5]
+        let multiplier = 1 / speeds[max(0, min(7, defaults.integer(forKey: key + ".speed_i")))]
+        let values = ["nav", "springs", "scroll"].map { enabled && defaults.bool(forKey: key + "." + $0) ? multiplier : 1.0 }
+        lock.lock(); factors = values; lock.unlock()
+    }
+    func factor(_ index: Int) -> Double { lock.lock(); defer { lock.unlock() }; return factors[index] }
+}
+
 public extension UIView {
-    static func animationDurationFactor() -> Double {
-        return animationDurationFactorImpl()
+    static func animationDurationFactor(file: String = #fileID) -> Double {
+        let index = file.hasSuffix("ListView.swift") || file.hasSuffix("ListViewReorderingItemNode.swift") ? 2 : (file.hasSuffix("CAAnimationUtils.swift") ? 1 : 0)
+        return animationDurationFactorImpl() * AyuTiming.shared.factor(index)
     }
 }
 

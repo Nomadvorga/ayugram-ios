@@ -1017,6 +1017,15 @@ public final class PeerInfoGiftsPaneNode: ASDisplayNode, PeerInfoPaneNode, UIScr
         
         var items: [ContextMenuItem] = []
         let russian = strings.primaryComponent.languageCode.hasPrefix("ru")
+        if AyuProfileTools.enabled("similar_nft"), case let .unique(unique) = gift.gift {
+            items.append(.action(ContextMenuActionItem(text: russian ? "Похожие NFT" : "Similar NFTs", icon: { _ in nil }, action: { [weak self] _, finish in
+                finish(.default)
+                Queue.mainQueue().after(0.3) { [weak self] in
+                    guard let self, let parent = self.parentController else { return }
+                    AyuGiftBrowser.similar(unique, context: self.context, controller: parent)
+                }
+            })))
+        }
         if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.gifter_avatar"), !gift.nameHidden, let sender = gift.fromPeer {
             items.append(.action(ContextMenuActionItem(text: russian ? "Профиль отправителя" : "Sender’s Profile", icon: { theme in
                 generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/User"), color: theme.contextMenu.primaryColor)

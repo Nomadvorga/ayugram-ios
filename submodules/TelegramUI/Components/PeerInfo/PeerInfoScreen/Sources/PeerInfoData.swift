@@ -1651,7 +1651,7 @@ func peerInfoScreenData(
                 context.engine.data.subscribe(TelegramEngine.EngineData.Item.NotificationSettings.Global()),
                 secretChatKeyFingerprint,
                 status,
-                hasStories,
+                combineLatest(hasStories, AyuProfileTools.changes) |> map { value, _ in value },
                 hasStoryArchive,
                 recommendedBots,
                 accountIsPremium,
@@ -1673,10 +1673,11 @@ func peerInfoScreenData(
                 let (businessConnectedBot, walletBalance, agentState) = businessConnectedBotAndWalletBalanceAndAgentState
                 var availablePanes = availablePanes
                 if isMyProfile {
-                    availablePanes?.insert(.stories, at: 0)
+                    let showStories = hasStories != false || !AyuProfileTools.enabled("hide_empty_stories")
+                    if showStories { availablePanes?.insert(.stories, at: 0) }
                     if availablePanes != nil, profileGiftsContext != nil, let cachedData = peerView.cachedData as? CachedUserData {
                         if let starGiftsCount = cachedData.starGiftsCount, starGiftsCount > 0 {
-                            availablePanes?.insert(.gifts, at: 1)
+                            availablePanes?.insert(.gifts, at: showStories ? 1 : 0)
                         }
                     }
                     if let hasStoryArchive, hasStoryArchive {

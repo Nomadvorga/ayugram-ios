@@ -97,6 +97,7 @@ public enum ChatListNodeEntryPromoInfo: Equatable {
 
 enum ChatListNodeEntry: Comparable, Identifiable {
     struct PeerEntryData: Equatable {
+        var ayuOrder = 0
         var index: EngineChatList.Item.Index
         var presentationData: ChatListPresentationData
         var messages: [EngineMessage]
@@ -190,7 +191,7 @@ enum ChatListNodeEntry: Comparable, Identifiable {
         var isSideListAllThreadsItem: Bool = false
         
         static func ==(lhs: PeerEntryData, rhs: PeerEntryData) -> Bool {
-            if lhs.index != rhs.index {
+            if lhs.index != rhs.index || lhs.ayuOrder != rhs.ayuOrder {
                 return false
             }
             if lhs.isSideListAllThreadsItem != rhs.isSideListAllThreadsItem {
@@ -494,6 +495,9 @@ enum ChatListNodeEntry: Comparable, Identifiable {
     }
     
     static func <(lhs: ChatListNodeEntry, rhs: ChatListNodeEntry) -> Bool {
+        if case let .PeerEntry(a) = lhs, case let .PeerEntry(b) = rhs, a.ayuOrder != b.ayuOrder {
+            return a.ayuOrder < b.ayuOrder
+        }
         return lhs.sortIndex < rhs.sortIndex
     }
     

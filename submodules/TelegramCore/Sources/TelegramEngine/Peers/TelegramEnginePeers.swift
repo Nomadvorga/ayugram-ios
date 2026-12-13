@@ -576,6 +576,10 @@ public extension TelegramEngine {
             return _internal_reportAntiSpamFalsePositive(account: self.account, peerId: peerId, messageId: messageId)
         }
 
+        public func peerPhotoPage(peerId: PeerId, offset: Int32) -> Signal<PeerPhotoPage?, NoError> {
+            return _internal_peerPhotoPage(accountPeerId: self.account.peerId, postbox: self.account.postbox, network: self.account.network, peerId: peerId, offset: max(0, offset), chatLimit: 100)
+        }
+
         public func requestPeerPhotos(peerId: PeerId) -> Signal<[TelegramPeerPhoto], NoError> {
             return _internal_requestPeerPhotos(accountPeerId: self.account.peerId, postbox: self.account.postbox, network: self.account.network, peerId: peerId)
         }

@@ -2030,6 +2030,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                     
                     switch reaction {
                     case .default:
+                        if let personal = strongSelf.ayuPersonalReaction(message) {
+                            chosenReaction = .builtin(personal)
+                        } else {
                         switch item.associatedData.defaultReaction {
                         case .none:
                             chosenReaction = nil
@@ -2039,6 +2042,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                             chosenReaction = .custom(fileId)
                         case .stars:
                             chosenReaction = .stars
+                        }
                         }
                     case let .reaction(value):
                         switch value {
@@ -2064,13 +2068,13 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                         if strongSelf.selectPollOptionFeedback == nil {
                             strongSelf.selectPollOptionFeedback = HapticFeedback()
                         }
-                        strongSelf.selectPollOptionFeedback?.tap()
+                        if strongSelf.ayuReactionOption("haptic") { strongSelf.selectPollOptionFeedback?.tap() }
                         
                         itemNode.awaitingAppliedReaction = (chosenReaction, { [weak itemNode] in
                             guard let strongSelf = self else {
                                 return
                             }
-                            if let itemNode = itemNode, let item = itemNode.item, let availableReactions = item.associatedData.availableReactions, let targetView = itemNode.targetReactionView(value: chosenReaction) {
+                            if strongSelf.ayuReactionOption("effects"), let itemNode = itemNode, let item = itemNode.item, let availableReactions = item.associatedData.availableReactions, let targetView = itemNode.targetReactionView(value: chosenReaction) {
                                 var reactionItem: ReactionItem?
                                 
                                 switch chosenReaction {
@@ -2262,13 +2266,13 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                             if strongSelf.selectPollOptionFeedback == nil {
                                 strongSelf.selectPollOptionFeedback = HapticFeedback()
                             }
-                            strongSelf.selectPollOptionFeedback?.tap()
+                            if strongSelf.ayuReactionOption("haptic") { strongSelf.selectPollOptionFeedback?.tap() }
                             
                             itemNode.awaitingAppliedReaction = (chosenReaction, { [weak itemNode] in
                                 guard let strongSelf = self else {
                                     return
                                 }
-                                if let itemNode = itemNode, let item = itemNode.item, let availableReactions = item.associatedData.availableReactions, let targetView = itemNode.targetReactionView(value: chosenReaction) {
+                                if strongSelf.ayuReactionOption("effects"), let itemNode = itemNode, let item = itemNode.item, let availableReactions = item.associatedData.availableReactions, let targetView = itemNode.targetReactionView(value: chosenReaction) {
                                     var reactionItem: ReactionItem?
                                     
                                     switch chosenReaction {
@@ -6569,7 +6573,22 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 // Android's chat header menu: plugin rows registered for CHAT_ACTION_MENU.
                 let ayuPluginMenu = AyuPluginContextMenuHandle()
                 let pickerEnabled = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.color_picker_plugin")
-                let chatTools = strongSelf.ayuChatToolItems()
+                var chatTools = strongSelf.ayuChatToolItems()
+                let quickKey = "ayu.plugin.runtime.quick_settings_menu"
+                if UserDefaults.standard.bool(forKey: quickKey), UserDefaults.standard.integer(forKey: quickKey + ".menu_location") != 1 {
+                    chatTools.append(.action(ContextMenuActionItem(text: "Быстрые настройки плагинов", icon: { _ in UIImage(systemName: "slider.horizontal.3") }, action: { [weak strongSelf] _, finish in
+                        finish(.dismissWithoutContent)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            if let chat = strongSelf { AyuPluginService.shared.presentQuickSettings(from: chat, inChat: true) }
+                        }
+                    })))
+                    if UserDefaults.standard.bool(forKey: quickKey + ".show_chat_plugins_shortcut") {
+                        chatTools.append(.action(ContextMenuActionItem(text: "Плагины", icon: { _ in UIImage(systemName: "puzzlepiece.extension") }, action: { _, finish in
+                            finish(.dismissWithoutContent)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { AyuPluginService.shared.openManager() }
+                        })))
+                    }
+                }
                 var ayuItems = strongSelf.exteraAdminHeaderMenuItems(addingTo: items, peerId: peer.id) |> map { ContextController.Items(content: .list($0 + chatTools)) }
                 if pickerEnabled {
                     ayuItems = ayuItems |> map { [weak strongSelf] value in
@@ -10525,6 +10544,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     
     @available(iOSApplicationExtension 11.0, iOS 11.0, *)
     public func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        if self.ayuCanDrop(session) { return true }
         return session.hasItemsConforming(toTypeIdentifiers: [UTType.image.identifier])
     }
     
@@ -10544,6 +10564,11 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     
     @available(iOSApplicationExtension 11.0, iOS 11.0, *)
     public func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+        if self.ayuCanDrop(session) {
+            self.chatDisplayNode.updateDropInteraction(isActive: false)
+            self.ayuPerformDrop(session)
+            return
+        }
         session.loadObjects(ofClass: UIImage.self) { [weak self] imageItems in
             guard let strongSelf = self, !imageItems.isEmpty else {
                 return

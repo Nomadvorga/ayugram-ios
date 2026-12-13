@@ -631,12 +631,16 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
         
         self.applyItemNodeAsCurrent(id: .all, itemNode: itemNode)
         
-        let panRecognizer = InteractiveTransitionGestureRecognizer(target: self, action: #selector(self.panGesture(_:)), allowedDirections: { [weak self] _ in // MARK: AyuGram
+        let panRecognizer = InteractiveTransitionGestureRecognizer(target: self, action: #selector(self.panGesture(_:)), allowedDirections: { [weak self] point in // MARK: AyuGram
             guard let self, self.availableFilters.count > 1 || (self.controller?.isStoryPostingAvailable == true && !(self.context.sharedContext.callManager?.hasActiveCall ?? false) && !SGSimpleSettings.shared.disableSwipeToRecordStory) else { // MARK: AyuGram
                 return []
             }
             guard case .chatList(.root) = self.location else {
                 return []
+            }
+            if AyuProfileTools.enabled("folder_swipe") {
+                let width = CGFloat(2 + min(3, max(0, AyuProfileTools.integer("folder_swipe", "edge_width", 1)))) / 10
+                if point.x >= self.bounds.width * (1 - width) { return [] }
             }
             switch self.currentItemNode.visibleContentOffset() {
             case let .known(value):
@@ -2149,6 +2153,10 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         }
         
         var offset = resultingOffset
+        if AyuProfileTools.enabled("search_bar_control"), self.inlineStackContainerNode == nil {
+            if AyuProfileTools.integer("search_bar_control", "pin_mode") == 0 { offset = min(0, offset) }
+            if AyuProfileTools.flag("search_bar_control", "collapse_stories", false) { offset = max(0, offset) }
+        }
         if self.isSearchDisplayControllerActive != nil {
             offset = 0.0
         }

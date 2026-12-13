@@ -1323,6 +1323,7 @@ public final class ChatListNode: ListViewImpl {
     }
     
     private var currentLocation: ChatListNodeLocation?
+    private var ayuDialogLoadTarget: Int?
     public private(set) var chatListFilter: ChatListFilter? {
         didSet {
             self.chatListFilterValue.set(.single(self.chatListFilter))
@@ -1978,12 +1979,11 @@ public final class ChatListNode: ListViewImpl {
             shouldLoadCanMessagePeer = false
         }
         
-        let chatListViewUpdate = self.chatListLocation.get()
-        |> distinctUntilChanged
-        |> mapToSignal { listLocation -> Signal<(ChatListNodeViewUpdate, ChatListFilter?), NoError> in
+        let chatListViewUpdate = combineLatest(self.chatListLocation.get() |> distinctUntilChanged, AyuProfileTools.changes)
+        |> mapToSignal { listLocation, generation -> Signal<(ChatListNodeViewUpdate, ChatListFilter?, Int), NoError> in
             return chatListViewForLocation(chatListLocation: location, location: listLocation, account: context.account, shouldLoadCanMessagePeer: shouldLoadCanMessagePeer)
             |> map { update in
-                return (update, listLocation.filter)
+                return (update, listLocation.filter, generation)
             }
         }
         
@@ -2246,6 +2246,7 @@ public final class ChatListNode: ListViewImpl {
         
         let previousAccountIsPremium = Atomic<Bool?>(value: nil)
         let previousSwipeAction = Atomic<ExteraChatAppearanceSettings.SwipeAction?>(value: nil)
+        let previousRuntime = Atomic<Int>(value: 0)
         
         let isSideList = self.isSideList
         // The chat side list's "All Messages" row stands for the parent: Saved Messages or a channel's direct messages.
@@ -2279,7 +2280,7 @@ public final class ChatListNode: ListViewImpl {
             accountIsPremium
         )
         |> mapToQueue { (hideArchivedFolderByDefault, displayArchiveIntro, storageInfo, savedMessagesPeer, updateAndFilter, state, contacts, chatListFilters, accountIsPremiumAndPeer: ChatListNodeAccountPeerState) -> Signal<ChatListNodeListViewTransition, NoError> in
-            let (update, filter) = updateAndFilter
+            let (update, filter, generation) = updateAndFilter
             let accountIsPremium = accountIsPremiumAndPeer.isPremium
             
             let previousHideArchivedFolderByDefaultValue = previousHideArchivedFolderByDefault.swap(hideArchivedFolderByDefault)
@@ -2290,6 +2291,9 @@ public final class ChatListNode: ListViewImpl {
             if isSideList, case .savedMessagesChats = location, let parentPeer = accountIsPremiumAndPeer.parentPeer, let allThreadsEntry = chatListSideListAllThreadsEntry(entries: rawEntries, parentPeer: parentPeer) {
                 rawEntries.append(allThreadsEntry)
                 rawEntries.sort()
+            }
+            if case .chatList = mode, case .chatList = location {
+                ayuArrangeDialogs(&rawEntries, account: accountPeerId)
             }
             var isEmpty = true
             var entries = rawEntries.filter { entry in
@@ -2746,7 +2750,7 @@ public final class ChatListNode: ListViewImpl {
                 }
             }
             
-            var forceAllUpdated = false
+            var forceAllUpdated = previousRuntime.swap(generation) != generation
             let swipeAction = ExteraChatAppearanceSettings.shared.swipeAction
             if previousSwipeAction.swap(swipeAction) != swipeAction {
                 forceAllUpdated = true
@@ -2777,9 +2781,11 @@ public final class ChatListNode: ListViewImpl {
                 let originalList = chatListView.originalList
                 if let range = range.loadedRange {
                     var location: ChatListNodeLocation?
+                    let hiding = AyuProfileTools.enabled("hidethechat") && AyuProfileTools.flag("hidethechat", "hidden_mode")
+                    let visibleCount = hiding ? chatListView.filteredEntries.count : originalList.items.count
                     if range.firstIndex < 5, let lastItem = originalList.items.last, originalList.hasLater {
                         location = .navigation(index: lastItem.index, filter: strongSelf.chatListFilter)
-                    } else if range.firstIndex >= 5, range.lastIndex >= originalList.items.count - 5, originalList.hasEarlier, let firstItem = originalList.items.first {
+                    } else if range.firstIndex >= 5 || (hiding && !originalList.hasLater), range.lastIndex >= visibleCount - 5, originalList.hasEarlier, let firstItem = originalList.items.first {
                         location = .navigation(index: firstItem.index, filter: strongSelf.chatListFilter)
                     }
                     
@@ -3466,6 +3472,9 @@ public final class ChatListNode: ListViewImpl {
             let completion: (ListViewDisplayedItemRange) -> Void = { [weak self] visibleRange in
                 if let strongSelf = self {
                     strongSelf.chatListView = transition.chatListView
+                    if strongSelf.ayuDialogLoadTarget != nil {
+                        strongSelf.ayuContinueLoadingDialogs(transition.chatListView.originalList)
+                    }
                     
                     if strongSelf.fillPreloadItems {
                         let filteredEntries = transition.chatListView.filteredEntries
@@ -3847,8 +3856,35 @@ public final class ChatListNode: ListViewImpl {
     }
     
     private func setChatListLocation(_ location: ChatListNodeLocation) {
+        self.ayuDialogLoadTarget = nil
         self.currentLocation = location
         self.chatListLocation.set(location)
+    }
+
+    func ayuLoadDialogs() {
+        let limit = min(5000, max(100, AyuProfileTools.integer("all_chats_loader", "limit", 1000)))
+        let current: Int
+        if case let .initial(count, _)? = self.currentLocation { current = count } else { current = 0 }
+        guard current < limit else { return }
+        self.ayuRequestDialogs(count: min(current + 100, limit), limit: limit)
+    }
+
+    private func ayuRequestDialogs(count: Int, limit: Int) {
+        self.setChatListLocation(.initial(count: count, filter: self.chatListFilter))
+        self.ayuDialogLoadTarget = count < limit ? limit : nil
+    }
+
+    private func ayuContinueLoadingDialogs(_ list: EngineChatList) {
+        guard let limit = self.ayuDialogLoadTarget, case let .initial(count, filter)? = self.currentLocation,
+              !list.isLoading, !list.hasLater else { return }
+        guard list.hasEarlier, AyuProfileTools.enabled("all_chats_loader") else {
+            self.ayuDialogLoadTarget = nil
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.ayuDialogLoadTarget == limit, self.currentLocation == .initial(count: count, filter: filter), self.view.window != nil else { return }
+            self.ayuRequestDialogs(count: min(count + 100, limit), limit: limit)
+        }
     }
     
     private func relativeUnreadChatListIndex(position: EngineChatList.RelativePosition) -> Signal<EngineChatList.Item.Index?, NoError> {

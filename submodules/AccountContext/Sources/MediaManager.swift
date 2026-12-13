@@ -259,6 +259,41 @@ public struct AudioRecorderResumeData {
     }
 }
 
+// Both navigation player implementations share the artwork of the active music session.
+public final class AyuMiniPlayerGradient: NSObject {
+    public static var colors: [UIColor] = [] {
+        didSet { NotificationCenter.default.post(name: Notification.Name("AyuMiniPlayerArtwork"), object: nil) }
+    }
+    public let layer = CAGradientLayer()
+    private var music = false
+
+    public override init() {
+        super.init()
+        self.layer.isHidden = true
+        self.layer.startPoint = CGPoint(x: 0, y: 0.5)
+        self.layer.endPoint = CGPoint(x: 1, y: 0.5)
+        for name in ["AyuMiniPlayerArtwork", "AyuPluginRuntimeChanged"] {
+            NotificationCenter.default.addObserver(self, selector: #selector(self.refresh(_:)), name: Notification.Name(name), object: nil)
+        }
+    }
+
+    @objc private func refresh(_ notification: Notification) {
+        self.update(size: self.layer.bounds.size, music: self.music)
+    }
+
+    public func update(size: CGSize, music: Bool) {
+        self.music = music
+        let defaults = UserDefaults.standard
+        self.layer.isHidden = !music || !defaults.bool(forKey: "ayu.plugin.runtime.gradient_mini_player") || !(defaults.object(forKey: "ayu.plugin.runtime.gradient_mini_player.gradient_bg") as? Bool ?? true)
+        self.layer.frame = CGRect(origin: .zero, size: size)
+        if !self.layer.isHidden {
+            let alpha = CGFloat(max(0, min(60, defaults.object(forKey: "ayu.plugin.runtime.gradient_mini_player.opacity") as? Int ?? 28))) / 100
+            let palette: [UIColor] = Self.colors.isEmpty ? [.systemBlue, .systemPurple] : Self.colors
+            self.layer.colors = palette.map { $0.withAlphaComponent(alpha).cgColor }
+        }
+    }
+}
+
 public protocol MediaManager: AnyObject {
     var audioSession: ManagedAudioSession { get }
     var galleryHiddenMediaManager: GalleryHiddenMediaManager { get }

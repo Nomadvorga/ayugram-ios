@@ -1,0 +1,182 @@
+import Foundation
+import UIKit
+import Display
+import Postbox
+import SwiftSignalKit
+import TelegramCore
+import TelegramPresentationData
+import AccountContext
+import ChatPresentationInterfaceState
+import ChatInterfaceState
+import ContextUI
+import TextFormat
+
+enum AyuChatOption {
+    static func key(_ name: String) -> String { "ayu.plugin.runtime." + name }
+    static func enabled(_ name: String) -> Bool { UserDefaults.standard.bool(forKey: key(name)) }
+    static func flag(_ name: String, _ fallback: Bool) -> Bool {
+        UserDefaults.standard.object(forKey: key(name)) == nil ? fallback : enabled(name)
+    }
+    static func int(_ name: String, _ fallback: Int, _ range: ClosedRange<Int>) -> Int {
+        let value = Int(UserDefaults.standard.string(forKey: key(name)) ?? "") ?? fallback
+        return min(range.upperBound, max(range.lowerBound, value))
+    }
+    static func text(_ name: String, _ fallback: String = "") -> String {
+        UserDefaults.standard.string(forKey: key(name)) ?? fallback
+    }
+    static func lines(_ name: String, _ fallback: String = "") -> [String] {
+        text(name, fallback).split(whereSeparator: { $0 == "|" || $0.isNewline }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+}
+
+final class AyuChatExtras {
+    var secretShelf: [String: [ChatTextInputState]] = [:]
+    let shelfLoad = MetaDisposable()
+    let historyLoad = MetaDisposable()
+    var historyRequest = UUID()
+    var bar: UIScrollView?
+    var barSignature = ""
+    var stickers: [TelegramMediaFile] = []
+    var recent: [TelegramMediaFile] = []
+    var bindings: [String: TelegramMediaFile] = [:]
+    let stickerLoad = MetaDisposable()
+    let export = MetaDisposable()
+    var filterSignature = ""
+    var layoutSignature = ""
+    var generation = UUID()
+
+    func stop() {
+        self.generation = UUID()
+        self.bar?.removeFromSuperview()
+        self.bar = nil
+        self.barSignature = ""
+        self.shelfLoad.set(nil)
+        self.historyRequest = UUID()
+        self.historyLoad.set(nil)
+        self.stickerLoad.set(nil)
+        self.export.set(nil)
+    }
+}
+
+func ayuFilteredMessageIds(_ messages: @autoclosure () -> [Message]) -> Set<MessageId> {
+    let filter = AyuChatOption.enabled("KWFilter")
+    let collapse = AyuChatOption.enabled("spam_collapse")
+    guard filter || collapse else { return [] }
+    let terms = filter ? Array(AyuChatOption.lines("KWFilter.keywords_list").prefix(100)) : []
+    let options: String.CompareOptions = AyuChatOption.flag("KWFilter.case_insensitive", true) ? [.caseInsensitive] : []
+    let own = AyuChatOption.enabled("KWFilter.filter_own_messages")
+    let minimum = AyuChatOption.int("spam_collapse.min_count", 3, 2...20)
+    var hidden = Set<MessageId>()
+    var run: [MessageId] = []
+    var previous = ""
+    for message in messages() {
+        let incoming = message.flags.contains(.Incoming)
+        let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !terms.isEmpty, incoming || own, terms.contains(where: { text.range(of: $0, options: options) != nil }) {
+            hidden.insert(message.id)
+        }
+        guard collapse, incoming, !text.isEmpty, message.media.isEmpty else {
+            run.removeAll(keepingCapacity: true)
+            continue
+        }
+        if previous != text { run.removeAll(keepingCapacity: true) }
+        previous = text
+        run.append(message.id)
+        if run.count == minimum { hidden.formUnion(run.dropFirst()) }
+        if run.count > minimum { hidden.insert(message.id) }
+    }
+    return hidden
+}
+
+func ayuAnimateIncoming(_ view: UIView) {
+    let effect = AyuChatOption.int("animated_new_messages.effect", 0, 0...2)
+    let animation = CABasicAnimation(keyPath: ["transform.scale", "transform.translation.x", "opacity"][effect])
+    animation.fromValue = [0.82, -30.0, 0.0][effect]
+    animation.toValue = effect == 1 ? 0.0 : 1.0
+    animation.duration = Double(AyuChatOption.int("animated_new_messages.duration_ms", 280, 80...900)) / 1000.0
+    animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    view.layer.add(animation, forKey: "ayu.incoming")
+}
+
+extension ChatControllerImpl {
+    var ayuScope: String {
+        "\(self.context.account.id.int64).\(self.chatLocation.peerId?.toInt64() ?? 0).\(self.chatLocation.threadId ?? 0)"
+    }
+
+    func refreshAyuExtras(_ id: String?) {
+        let extras = self.ayuChatTools.extras
+        let layout = ["topic_reopen_menu", "centered_header", "tbg"].map { AyuChatOption.enabled($0) ? "1" : "0" }.joined()
+        if layout != extras.layoutSignature {
+            let changed = !extras.layoutSignature.isEmpty || layout != "000"
+            extras.layoutSignature = layout
+            if changed {
+                self.updateChatPresentationInterfaceState(transition: .immediate, interactive: false, force: true, { $0 })
+                if let layout = self.validLayout { self.containerLayoutUpdated(layout, transition: .immediate) }
+            }
+        }
+        let filters = ["KWFilter", "spam_collapse", "KWFilter.case_insensitive", "KWFilter.filter_own_messages"].map { AyuChatOption.enabled($0) ? "1" : "0" }.joined() + AyuChatOption.text("KWFilter.keywords_list") + AyuChatOption.text("spam_collapse.min_count")
+        if extras.filterSignature != filters {
+            if !extras.filterSignature.isEmpty || AyuChatOption.enabled("KWFilter") || AyuChatOption.enabled("spam_collapse") {
+                self.chatDisplayNode.historyNode.refreshAyuFilteredHistory()
+            }
+            extras.filterSignature = filters
+        }
+        if !AyuChatOption.enabled("draft_shelf") {
+            extras.shelfLoad.set(nil)
+            extras.secretShelf.removeAll()
+        }
+        if !AyuChatOption.enabled("sticker_hints_ecubz") { extras.bindings.removeAll() }
+        if id == "emoji_downloader" || id == "save_emoji" { extras.export.set(nil) }
+        if id == "reaction_finder" || id == "msg_stats" {
+            extras.historyRequest = UUID()
+            extras.historyLoad.set(nil)
+        }
+        extras.barSignature = ""
+        self.loadAyuStickers()
+        self.updateAyuInputAccessories(frame: self.chatDisplayNode.currentInputPanelFrame())
+    }
+
+    func ayuMenuItem(_ id: String, _ label: String, _ image: String, action: @escaping (ChatControllerImpl) -> Void) -> ContextMenuItem {
+        let scope = self.ayuScope
+        return .action(ContextMenuActionItem(id: "ayu.chat." + id, text: label, icon: { theme in
+            UIImage(systemName: image)?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal)
+        }, action: { [weak self] controller, dismiss in
+            let perform = { [weak self] in
+                guard let self, self.viewIfLoaded?.window != nil, self.ayuScope == scope, AyuChatOption.enabled(id) else { return }
+                action(self)
+            }
+            if let controller { controller.dismiss(completion: perform) } else { dismiss(.default); perform() }
+        }))
+    }
+
+    func ayuChoices(_ title: String, message: String? = nil, rows: [(String, () -> Void)] = []) {
+        guard let root = self.viewIfLoaded?.window?.rootViewController else { return }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: rows.count > 2 ? .actionSheet : .alert)
+        for (name, perform) in rows { alert.addAction(UIAlertAction(title: name, style: .default) { _ in perform() }) }
+        let strings = self.presentationData.strings
+        alert.addAction(UIAlertAction(title: rows.isEmpty ? strings.Common_OK : strings.Common_Cancel, style: .cancel))
+        alert.popoverPresentationController?.sourceView = self.view
+        alert.popoverPresentationController?.sourceRect = CGRect(x: self.view.bounds.midX, y: self.view.bounds.midY, width: 1, height: 1)
+        root.present(alert, animated: true)
+    }
+
+    func ayuAsk(_ title: String, initial: String = "", apply: @escaping (String) -> Void) {
+        let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
+        alert.addTextField { $0.text = initial }
+        alert.addAction(UIAlertAction(title: self.presentationData.strings.Common_OK, style: .default) { [weak alert] _ in
+            apply(String((alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(128)))
+        })
+        alert.addAction(UIAlertAction(title: self.presentationData.strings.Common_Cancel, style: .cancel))
+        self.view.window?.rootViewController?.present(alert, animated: true)
+    }
+
+    func ayuExtraHeaderItems() -> [ContextMenuItem] {
+        var result: [ContextMenuItem] = []
+        for (id, title, icon, action) in self.ayuHistoryActions() + self.ayuComposerActions() where AyuChatOption.enabled(id) {
+            result.append(self.ayuMenuItem(id, title, icon, action: action))
+        }
+        return result
+    }
+}
+
+typealias AyuChatAction = (String, String, String, (ChatControllerImpl) -> Void)

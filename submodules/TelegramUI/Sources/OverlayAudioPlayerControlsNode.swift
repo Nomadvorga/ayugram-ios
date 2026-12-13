@@ -22,6 +22,7 @@ import UniversalMediaPlayer
 import TelegramUIPreferences
 import AccountContext
 import PhotoResources
+import PeerMessagesMediaPlaylist
 import AppBundle
 import ManagedAnimationNode
 import RangeSet
@@ -202,8 +203,61 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     private var qualityRate: Double?
     private var qualityPath: String?
     private var qualityAsset: AVURLAsset?
+    private let ayuAppearance = AyuPlayerAppearance()
+    private var ayuTools: AyuTrackTools?
+    private var ayuTrackClock: (Double, Double)?
+    private var ayuResourceId: String?
+    private let ayuCoverNode = TransformImageNode()
+    private var ayuLoadingCover = false
+    var ayuArtworkChanged: ((UIImage?) -> Void)?
+    var ayuClipChanged: ((URL?) -> Void)?
+    private var ayuClock: (Double, Double, Double) = (0, 0, 0)
+    var ayuClockChanged: ((Double, Double, Double) -> Void)? {
+        didSet { self.ayuClockChanged?(self.ayuClock.0, self.ayuClock.1, self.ayuClock.2) }
+    }
+    var ayuReopen: (() -> Bool)?
+    var ayuFullCover: UIImage? { return self.ayuHasMusic ? self.ayuCoverNode.image ?? self.albumArtNode.image : nil }
+    var ayuHasMusic: Bool { return self.currentTrackKey != nil }
+
+    private func updateAyuPlayer() {
+        guard self.isNodeLoaded else { return }
+        self.ayuAppearance.update(image: self.albumArtNode.image, active: self.ayuHasMusic, dark: self.presentationData.theme.overallDarkAppearance)
+        let standard = self.presentationData.theme.list.controlSecondaryColor.withAlphaComponent(0.35)
+        self.playPauseButton.circleColor = self.ayuAppearance.accent ?? standard
+        self.backwardButton.circleColor = self.ayuAppearance.accent?.withAlphaComponent(0.24) ?? standard
+        self.forwardButton.circleColor = self.ayuAppearance.accent?.withAlphaComponent(0.24) ?? standard
+        self.scrubberNode.updateColors(backgroundColor: self.presentationData.theme.list.controlSecondaryColor.withMultipliedAlpha(0.5), foregroundColor: self.ayuAppearance.accent ?? self.presentationData.theme.list.itemPrimaryTextColor)
+        if let order = self.currentOrder { self.updateOrderButton(order) }
+        if let looping = self.currentLooping { self.updateLoopButton(looping) }
+        let full = self.ayuHasMusic && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.fullscreen_music_player")
+        if full && !self.ayuLoadingCover, let file = self.currentFileReference {
+            self.ayuLoadingCover = true
+            let size = CGSize(width: 360, height: 360)
+            let apply = self.ayuCoverNode.asyncLayout()(TransformImageArguments(corners: ImageCorners(radius: 0), imageSize: size, boundingSize: size, intrinsicInsets: .zero))
+            apply()
+            self.ayuCoverNode.setSignal(playerAlbumArt(engine: self.engine, fileReference: file, albumArt: self.currentAlbumArt, thumbnail: false))
+        } else if !full && self.ayuLoadingCover {
+            self.ayuLoadingCover = false
+            self.ayuCoverNode.reset()
+        }
+        self.ayuArtworkChanged?(self.ayuFullCover)
+        let url = self.ayuHasMusic ? self.ayuTools?.currentClip : nil
+        self.ayuClipChanged?(url)
+    }
+
+    @objc private func ayuTrackActions(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let parent = self.getParentController(), self.ayuHasMusic else { return }
+        var position = self.currentPosition
+        if let (time, rate) = self.ayuTrackClock { position += (CACurrentMediaTime() - time) * rate }
+        guard case let .music(title, artist, _, _, _) = self.displayData else { return }
+        self.ayuTools?.present(from: parent, source: self.albumArtNode.view, path: self.qualityPath, file: self.qualityFile, duration: self.currentDuration, position: min(self.currentDuration, position), title: title, artist: artist)
+    }
 
     @objc private func qualityChanged(_ event: Notification) {
+        if let id = event.object as? String, ["player_skins", "fullscreen_music_player", "gradient_mini_player", "player_clip", "audiovizualizer_plugin"].contains(id) {
+            self.updateAyuPlayer()
+            self.requestLayout?(.immediate)
+        }
         guard event.object as? String == "audio_quality_chip" else { return }
         self.updateQuality()
     }
@@ -501,8 +555,8 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                     rateButtonIsHidden = true
                 }
                 
-                let duration = value.status.duration
-                if duration != strongSelf.currentDuration && !duration.isZero {
+                let duration = value.status.duration.isFinite ? max(0, value.status.duration) : 0
+                if duration != strongSelf.currentDuration && (itemUpdated || !duration.isZero) {
                     strongSelf.currentDuration = duration
                     strongSelf.requestLayout(transition: .immediate)
                 }
@@ -510,6 +564,11 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                 strongSelf.rateButton.isHidden = rateButtonIsHidden
 
                 strongSelf.currentPosition = value.status.timestamp
+                let rate: Double
+                if case .playing = value.status.status { rate = value.status.baseRate } else { rate = 0 }
+                strongSelf.ayuTrackClock = rate > 0 && value.status.generationTimestamp > 0 ? (value.status.generationTimestamp, rate) : nil
+                strongSelf.ayuClock = (value.status.timestamp, value.status.generationTimestamp, rate)
+                strongSelf.ayuClockChanged?(value.status.timestamp, value.status.generationTimestamp, rate)
 
                 if let displayData = displayData, case let .music(title, performer, _, _, _) = displayData {
                     let durationKey = value.status.duration.isFinite && value.status.duration > 0.0 && value.status.duration < Double(Int32.max) ? Int(value.status.duration.rounded()) : 0
@@ -522,6 +581,13 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                     let trackKey = (try? JSONEncoder().encode(keyParts)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
                     if itemUpdated || trackKey != strongSelf.currentTrackKey {
                         strongSelf.currentTrackKey = trackKey
+                        if itemUpdated || strongSelf.ayuResourceId != resourceId {
+                            strongSelf.ayuResourceId = resourceId
+                            let tools = AyuTrackTools(key: "\(strongSelf.account.id).\(resourceId)", russian: strongSelf.presentationData.strings.baseLanguageCode.hasPrefix("ru"))
+                            tools.changed = { [weak self] in self?.updateAyuPlayer() }
+                            strongSelf.ayuTools = tools
+                            strongSelf.currentAlbumArtInitialized = false
+                        }
                         strongSelf.qualityAsset?.cancelLoading()
                         strongSelf.qualityAsset = nil
                         strongSelf.qualityRate = nil
@@ -564,7 +630,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                 displayData = nil
             }
             
-            if strongSelf.displayData != displayData {
+            if strongSelf.displayData != displayData || itemUpdated || !strongSelf.currentAlbumArtInitialized {
                 strongSelf.displayData = displayData
                           
                 if let (_, valueOrLoading, _) = value, case let .state(value) = valueOrLoading, let source = value.item.playbackData?.source {
@@ -581,6 +647,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                             }
                     }
                 } else {
+                    strongSelf.currentFileReference = nil
                     strongSelf.scrubberNode.bufferingStatus = nil
                 }
                 strongSelf.updateLabels(transition: .immediate)
@@ -588,11 +655,18 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
             
             if let (_, valueOrLoading, _) = value, case let .state(value) = valueOrLoading, let source = value.item.playbackData?.source {
                 switch source {
-                case let .telegramFile(_, isCopyProtected, _):
+                case let .telegramFile(_, isCopyProtected, isViewOnce):
+                    let message = (value.item as? MessageMediaPlaylistItem)?.message
+                    strongSelf.ayuTools?.canExport = !isCopyProtected && !forceCopyProtected && !isViewOnce && message?.paidContent == nil && message?.minAutoremoveOrClearTimeout == nil && message?.id.peerId.namespace != Namespaces.Peer.SecretChat
                     strongSelf.shareNode.isHidden = isCopyProtected || forceCopyProtected
                 }
             }
             
+            if strongSelf.currentTrackKey == nil, strongSelf.ayuTools != nil {
+                strongSelf.ayuTools = nil
+                strongSelf.ayuResourceId = nil
+                strongSelf.updateAyuPlayer()
+            }
             if strongSelf.currentTrackKey == nil, strongSelf.qualityFile != nil {
                 strongSelf.qualityFile = nil
                 strongSelf.updateQuality()
@@ -696,6 +770,14 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     override func didLoad() {
         super.didLoad()
         self.view.addSubview(self.qualityLabel)
+        self.layer.insertSublayer(self.ayuAppearance.gradient, above: self.backgroundNode.layer)
+        self.layer.addSublayer(self.ayuAppearance.meter)
+        self.albumArtNode.imageUpdated = { [weak self] _ in self?.updateAyuPlayer() }
+        self.ayuCoverNode.imageUpdated = { [weak self] image in self?.ayuArtworkChanged?(image ?? self?.ayuFullCover) }
+        let actions = UILongPressGestureRecognizer(target: self, action: #selector(self.ayuTrackActions(_:)))
+        actions.cancelsTouchesInView = false
+        self.albumArtNode.view.addGestureRecognizer(actions)
+        self.updateAyuPlayer()
         
         self.albumArtNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.albumArtTap(_:))))
         
@@ -796,12 +878,13 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         self.playPauseButton.circleColor = presentationData.theme.list.controlSecondaryColor.withAlphaComponent(0.35)
         self.backwardButton.circleColor = presentationData.theme.list.controlSecondaryColor.withAlphaComponent(0.35)
         self.forwardButton.circleColor = presentationData.theme.list.controlSecondaryColor.withAlphaComponent(0.35)
+        self.updateAyuPlayer()
         
         self.backgroundNode.image = self.hasPlainBackground ? generatePlainBackground(theme: presentationData.theme) : generateBackground(theme: presentationData.theme)
         self.shareNode.setImage(generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/Share"), color: presentationData.theme.list.itemPrimaryTextColor), for: [])
         self.lyricsButton.icon = generateTintedImage(image: UIImage(bundleImageName: "Chat List/Search/Music"), color: self.lyricsVisible ? presentationData.theme.list.itemAccentColor : presentationData.theme.list.itemPrimaryTextColor)
         self.lyricsNode.updateTheme(presentationData)
-        self.scrubberNode.updateColors(backgroundColor: presentationData.theme.list.controlSecondaryColor.withMultipliedAlpha(0.5), foregroundColor: presentationData.theme.list.itemPrimaryTextColor)
+        self.scrubberNode.updateColors(backgroundColor: presentationData.theme.list.controlSecondaryColor.withMultipliedAlpha(0.5), foregroundColor: self.ayuAppearance.accent ?? presentationData.theme.list.itemPrimaryTextColor)
         self.leftDurationLabel.textColor = presentationData.theme.list.itemSecondaryTextColor
         self.qualityLabel.textColor = presentationData.theme.list.itemSecondaryTextColor
         self.rightDurationLabel.textColor = presentationData.theme.list.itemSecondaryTextColor
@@ -842,7 +925,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
             self.previousCaption = caption
             let chapters = caption.flatMap { parseMediaPlayerChapters($0) } ?? []
             self.chaptersPromise.set(chapters)
-            self.scrubberNode.updateContent(.standard(lineHeight: 7.0, lineCap: .round, scrubberHandle: .none, backgroundColor: self.presentationData.theme.list.controlSecondaryColor.withMultipliedAlpha(0.5), foregroundColor: self.presentationData.theme.list.itemPrimaryTextColor, bufferingColor: self.presentationData.theme.list.itemPrimaryTextColor.withAlphaComponent(0.4), chapters: chapters))
+            self.scrubberNode.updateContent(.standard(lineHeight: 7.0, lineCap: .round, scrubberHandle: .none, backgroundColor: self.presentationData.theme.list.controlSecondaryColor.withMultipliedAlpha(0.5), foregroundColor: self.ayuAppearance.accent ?? self.presentationData.theme.list.itemPrimaryTextColor, bufferingColor: self.presentationData.theme.list.itemPrimaryTextColor.withAlphaComponent(0.4), chapters: chapters))
         }
         
         self.artistButton.isUserInteractionEnabled = hasArtist
@@ -889,7 +972,11 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         if self.currentAlbumArt != albumArt || !self.currentAlbumArtInitialized {
             self.currentAlbumArtInitialized = true
             self.currentAlbumArt = albumArt
+            self.ayuLoadingCover = false
+            self.ayuCoverNode.reset()
+            self.albumArtNode.reset()
             self.albumArtNode.setSignal(playerAlbumArt(engine: self.engine, fileReference: self.currentFileReference, albumArt: albumArt, thumbnail: true))
+            self.updateAyuPlayer()
             self.requestAlbumArtDisplay?(nil)
         }
     }
@@ -904,25 +991,27 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     }
     
     private func updateOrderButton(_ order: MusicPlaybackSettingsOrder) {
+        let accent = self.ayuAppearance.accent ?? self.presentationData.theme.list.itemAccentColor
         switch order {
             case .regular:
                 self.orderButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/OrderReverse"), color: self.presentationData.theme.list.itemSecondaryTextColor)
             case .reversed:
-                self.orderButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/OrderReverse"), color: self.presentationData.theme.list.itemAccentColor)
+                self.orderButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/OrderReverse"), color: accent)
             case .random:
-                self.orderButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/OrderRandom"), color: self.presentationData.theme.list.itemAccentColor)
+                self.orderButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/OrderRandom"), color: accent)
         }
     }
     
     private func updateLoopButton(_ looping: MusicPlaybackSettingsLooping) {
+        let accent = self.ayuAppearance.accent ?? self.presentationData.theme.list.itemAccentColor
         let baseColor = self.presentationData.theme.list.itemSecondaryTextColor
         switch looping {
             case .none:
                 self.loopingButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/Repeat"), color: baseColor)
             case .item:
-                self.loopingButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/RepeatOne"), color: self.presentationData.theme.list.itemAccentColor)
+                self.loopingButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/RepeatOne"), color: accent)
             case .all:
-                self.loopingButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/Repeat"), color: self.presentationData.theme.list.itemAccentColor)
+                self.loopingButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/Repeat"), color: accent)
         }
     }
     
@@ -1030,6 +1119,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         transition.updateFrame(node: self.lyricsButton, frame: CGRect(origin: CGPoint(x: width - sideInset - rightInset - rateRightOffset - 38.0 - 32.0, y: scrubberVerticalOrigin + 10.0 + rightLabelVerticalOffset - 6.0 + UIScreenPixel), size: CGSize(width: 24.0, height: 44.0)))
         
         transition.updateFrame(node: self.backgroundNode, frame: CGRect(origin: CGPoint(x: 0.0, y: -8.0), size: CGSize(width: width, height: finalPanelHeight + 8.0)))
+        self.ayuAppearance.layout(width: width, height: finalPanelHeight, left: leftInset + sideInset, right: rightInset + sideInset)
         
         let buttonSize = CGSize(width: 64.0, height: 64.0)
         let buttonsWidth = min(width - leftInset - rightInset - sideButtonsInset * 2.0, 320.0)
@@ -1366,6 +1456,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     
     @objc func albumArtTap(_ recognizer: UITapGestureRecognizer) {
         if case .ended = recognizer.state {
+            if self.ayuReopen?() == true { return }
             if let supernode = self.supernode {
                 let bounds = supernode.bounds
                 if bounds.width > bounds.height {

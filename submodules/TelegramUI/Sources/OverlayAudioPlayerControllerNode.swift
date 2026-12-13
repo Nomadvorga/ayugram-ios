@@ -44,6 +44,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     private let containerContainingNode: ASDisplayNode
     private let contentNode: ASDisplayNode
     private let controlsNode: OverlayAudioPlayerControlsNode
+    private let ayuStage = AyuPlayerStage()
     private let historyBackgroundNode: ASDisplayNode
     private let historyBackgroundContentNode: ASDisplayNode
     private let historyFrameNode: SparseNode
@@ -488,6 +489,22 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.contentNode.addSubnode(self.historyNode)
         self.contentNode.addSubnode(self.historyFrameNode)
         self.contentNode.addSubnode(self.controlsNode)
+        self.controlsNode.ayuArtworkChanged = { [weak self] image in
+            guard let self else { return }
+            self.ayuStage.artwork.image = image
+            self.ayuStage.refresh()
+        }
+        self.controlsNode.ayuClipChanged = { [weak self] url in
+            self?.ayuStage.updateClip(url)
+        }
+        self.controlsNode.ayuClockChanged = { [weak self] position, time, rate in
+            self?.ayuStage.updateClock(position: position, time: time, rate: rate)
+        }
+        self.controlsNode.ayuReopen = { [weak self] in
+            guard let self, self.ayuStage.isHidden else { return false }
+            self.ayuStage.reopen()
+            return !self.ayuStage.isHidden
+        }
         
         self.historyFrameNode.addSubnode(self.historyFrameLeftOverlayNode)
         self.historyFrameNode.addSubnode(self.historyFrameRightOverlayNode)
@@ -604,6 +621,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         self.setupReordering()
         
         self.albumArtBackground.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.albumArtTapped(_:))))
+        self.albumArtBackground.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.exportAyuArtwork(_:))))
     }
     
     deinit {
@@ -615,6 +633,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     
     override func didLoad() {
         super.didLoad()
+        self.contentNode.view.addSubview(self.ayuStage)
         
         self.dimNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.dimTapGesture(_:))))
         
@@ -978,6 +997,9 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
 
         let listTopInset = layoutTopInset + headerHeight
         let listNodeSize = CGSize(width: layout.size.width, height: layout.size.height - listTopInset - controlsHeight)
+        self.ayuStage.frame = CGRect(x: listSideMargins.left, y: listTopInset, width: max(0, layout.size.width - listSideMargins.left - listSideMargins.right), height: max(0, listNodeSize.height))
+        self.ayuStage.artwork.image = self.controlsNode.ayuFullCover
+        self.ayuStage.refresh()
         
         insets.top = max(0.0, listNodeSize.height - floor(62.0 * 3.5))
         
@@ -1160,6 +1182,7 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
     
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let result = super.hitTest(point, with: event)
+        if result === self.ayuStage { return result }
         if !self.bounds.contains(point) {
             return nil
         }
@@ -1175,6 +1198,16 @@ final class OverlayAudioPlayerControllerNode: ViewControllerTracingNode, ASGestu
         }
     }
     
+    @objc private func exportAyuArtwork(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.acd"),
+              self.currentAlbumArt != nil, let image = self.albumArtNode.image, let parent = self.getParentController(),
+              self.albumArtNode.frame.contains(gesture.location(in: self.albumArtBackground.contentView)) else { return }
+        let share = UIActivityViewController(activityItems: [image], applicationActivities: nil)
+        share.popoverPresentationController?.sourceView = self.albumArtNode.view
+        share.popoverPresentationController?.sourceRect = self.albumArtNode.bounds
+        parent.present(share, animated: true)
+    }
+
     @objc func albumArtTapped(_ recognizer: UITapGestureRecognizer) {
         if case .ended = recognizer.state, let layout = self.validLayout {
             self.currentAlbumArt = nil

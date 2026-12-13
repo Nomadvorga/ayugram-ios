@@ -1185,13 +1185,15 @@ public class VideoMessageCameraScreen: ViewController {
             for gesture in self.flipGestures { self.view.removeGestureRecognizer(gesture) }
             self.flipGestures.removeAll()
             let defaults = UserDefaults.standard
-            guard defaults.bool(forKey: "ayu.plugin.runtime.camera_flip") else { return }
+            let flip = defaults.bool(forKey: "ayu.plugin.runtime.camera_flip")
+            let doubleTap = defaults.bool(forKey: "ayu.plugin.runtime.camera_enhancer") && (defaults.object(forKey: "ayu.plugin.runtime.camera_enhancer.enable_double_tap_switch") as? Bool ?? true)
             let trigger = defaults.integer(forKey: "ayu.plugin.runtime.camera_flip.trigger")
-            if trigger == 3 {
+            if doubleTap || (flip && trigger == 3) {
                 let tap = UITapGestureRecognizer(target: self, action: #selector(self.handleFlipGesture(_:)))
                 tap.numberOfTapsRequired = 2
                 self.flipGestures.append(tap)
-            } else {
+            }
+            if flip && trigger != 3 {
                 for direction in [UISwipeGestureRecognizer.Direction.up, .down] {
                     if trigger == 1 && direction == .down || trigger == 2 && direction == .up { continue }
                     let swipe = UISwipeGestureRecognizer(target: self, action: #selector(self.handleFlipGesture(_:)))
@@ -1212,11 +1214,20 @@ public class VideoMessageCameraScreen: ViewController {
             self.flipFromGesture?(UserDefaults.standard.object(forKey: "ayu.plugin.runtime.camera_flip.haptic") as? Bool ?? true)
         }
 
+        private func updateRecordingBackdrop() {
+            let defaults = UserDefaults.standard
+            let plain = defaults.bool(forKey: "ayu.plugin.runtime.rounds_manager") && (defaults.object(forKey: "ayu.plugin.runtime.rounds_manager.Blur") as? Bool ?? true)
+            self.backgroundView.effect = plain ? nil : UIBlurEffect(style: self.presentationData.theme.overallDarkAppearance ? .dark : .light)
+            self.backgroundView.backgroundColor = plain ? UIColor.black.withAlphaComponent(0.35) : nil
+        }
+
         override func didLoad() {
             super.didLoad()
+            self.updateRecordingBackdrop()
             self.configureFlipGestures()
             self.recordingSettingsObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
                 self?.configureFlipGestures()
+                self?.updateRecordingBackdrop()
                 self?.requestUpdateLayout(transition: .immediate)
             }
             
@@ -1478,6 +1489,7 @@ public class VideoMessageCameraScreen: ViewController {
             self.pauseCameraCapture()
             
             self.results.append(result)
+            controller.waitingForNextResult = false
             self.resultsPipe.putNext(result)
             
             self.transitioningToPreview = false
@@ -2139,6 +2151,13 @@ public class VideoMessageCameraScreen: ViewController {
                 if skipAction {
                     return
                 }
+                if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.rounds_manager"),
+                   UserDefaults.standard.object(forKey: "ayu.plugin.runtime.rounds_manager.Editor") as? Bool ?? true,
+                   silentPosting != true, scheduleTime == nil, repeatPeriod == nil, messageEffect == nil {
+                    guard !self.waitingForNextResult else { return }
+                    _ = self.stopVideoRecording()
+                    return
+                }
                 self.isSendingImmediately = true
                 self.waitingForNextResult = true
                 self.node.stopRecording.invoke(Void())
@@ -2324,7 +2343,8 @@ public class VideoMessageCameraScreen: ViewController {
                     context.engine.resources.storeCachedRepresentation(resource: EngineMediaResource(resource), representation: CachedVideoFirstFrameRepresentation(), data: data)
                 }
 
-                let media = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: nil, resource: resource, previewRepresentations: previewRepresentations, videoThumbnails: [], immediateThumbnailData: nil, mimeType: "video/mp4", size: nil, attributes: [.FileName(fileName: "video.mp4"), .Video(duration: finalDuration, size: outputDimensions, flags: [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: [])
+                let asVideo = !self.cameraState.isViewOnceEnabled && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.rounds_manager") && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.rounds_manager.rndVideo")
+                let media = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: nil, resource: resource, previewRepresentations: previewRepresentations, videoThumbnails: [], immediateThumbnailData: nil, mimeType: "video/mp4", size: nil, attributes: [.FileName(fileName: "video.mp4"), .Video(duration: finalDuration, size: outputDimensions, flags: asVideo ? [] : [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: [])
                 
                 var attributes: [EngineMessage.Attribute] = []
                 if self.cameraState.isViewOnceEnabled {

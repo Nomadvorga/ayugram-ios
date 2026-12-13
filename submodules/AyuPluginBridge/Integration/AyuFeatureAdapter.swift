@@ -15,6 +15,7 @@ import Foundation
         switch self.pluginID {
         case "jpeg_quality": binding = ("AyuJPEGQualitySelected", "quality", 1...100)
         case "auto_scroll": binding = ("AyuAutoScrollSpeedSelected", "last_speed", 1...30)
+        case "tabCustom": binding = ("AyuTabSizeSelected", "icon_size", 1...88)
         default: binding = nil
         }
         if let (name, key, range) = binding, self.settingObserver == nil, let row = rows.first(where: { $0.key == key }) {
@@ -71,7 +72,238 @@ import Foundation
 
     private var fields: [(String, Option)] {
         switch self.pluginID {
+        case "topic_reopen_menu", "draft_shelf", "send_file_text", "emoji_downloader", "save_emoji", "extended_message_details", "todo_list", "floating_attach_button", "direct_drop_send", "centered_header", "tbg": return []
+        case "animated_new_messages": return [
+            ("effect", .choice("Появление сообщений", ["Масштаб", "Сдвиг", "Проявление"])),
+            ("duration_ms", .numeric("Длительность, мс", 280, 80...900))
+        ]
+        case "ios_like_selection": return [("animations_speed", .numeric("Скорость выделения", 3, 1...5))]
+        case "quiet_reactions": return [
+            ("enable_big_groups", .toggle("Большие реакции в группах", false)),
+            ("enable_big_pms", .toggle("Большие реакции в личных чатах", false)),
+            ("enable_effects_groups", .toggle("Эффекты в группах", true)),
+            ("enable_effects_pms", .toggle("Эффекты в личных чатах", true)),
+            ("enable_haptic_groups", .toggle("Вибрация в группах", false)),
+            ("enable_haptic_pms", .toggle("Вибрация в личных чатах", true))
+        ]
+        case "personal_quick_reactions": return [("groups", .toggle("По автору сообщения в группах", true))]
+        case "custom_recent_reactions": return [
+            ("reactions", .text("Реакции через пробел", "❤ 👍 🔥 😁 🎉", 256)),
+            ("show_standard", .toggle("Добавлять стандартные реакции", true))
+        ]
+        case "reaction_finder": return [
+            ("msg_limit", .numeric("Сколько сообщений проверить", 500, 1...5000)),
+            ("quick_emojis", .text("Быстрые реакции через запятую", "👍, ❤️, 🔥, 😂, ⭐, 💎, 🎉, 😁, 😱, 😢, 👎, 💩, 🤡, 🤬, 🥰, 🤯, 🤔, 👏, 💯, 🐳", 512))
+        ]
+        case "formatted_copy": return [
+            ("copy_timestamp_enabled", .toggle("Добавлять дату и время", true)),
+            ("reply_quote_limit", .numeric("Длина цитаты ответа", 180, 0...1000))
+        ]
+        case "formatsend": return [("mode", .choice("Формат по умолчанию", ["Без формата", "Спойлер", "Жирный", "Курсив", "Жирный курсив", "Моно", "Зачёркнутый", "Подчёркнутый", "Цитата"]))]
+        case "LatRussLang": return [("latin_rus_on", .toggle("Транслитерация при отправке", true))]
+        case "TextReplacement": return [
+            ("message_format", .choice("Оформление", ["Без формата", "Жирный", "Курсив", "Моно", "Цитата", "Спойлер", "Жирный курсив"])),
+            ("russian_style", .choice("Кириллица", ["Обычная", "Капитель", "Штриховое подчёркивание"])),
+            ("english_style", .choice("Латиница", ["Обычная", "Машинопись", "Жирный курсив", "Курсив", "Жирный", "Антиква"]))
+        ]
+        case "fast_answers": return [
+            ("entries", .text("Ответы через |", "Привет!|Спасибо!|Хорошо|Напишу позже", 2048)),
+            ("min_len", .numeric("Порог подсказок", 2, 1...20)),
+            ("text_search", .toggle("Искать внутри ответа", false))
+        ]
+        case "quick_stickers": return [("limit", .numeric("Недавние стикеры в меню", 8, 2...20))]
+        case "sticker_bar": return [("panel_enabled", .toggle("Показывать избранные стикеры", true))]
+        case "sticker_hints_ecubz": return [("case_sensitive", .toggle("Учитывать регистр фразы", false))]
+        case "msg_stats": return [("default_range", .choice("Период", ["Сутки", "Неделя", "Месяц", "Последние 5000 сообщений"], 1))]
+        case "smart_bookmark": return [("default_category", .text("Категория по умолчанию", "Личное", 64))]
+        case "KWFilter": return [
+            ("keywords_list", .text("Слова или фразы через |", "", 2048)),
+            ("case_insensitive", .toggle("Без учёта регистра", true)),
+            ("filter_own_messages", .toggle("Скрывать и свои сообщения", false))
+        ]
+        case "spam_collapse": return [("min_count", .numeric("Повторов подряд для сворачивания", 3, 2...20))]
+        case "direct_drop_send_fork": return [
+            ("open_preview_before_send", .toggle("Подтвердить отправку файла", true)),
+            ("enable_text_drag", .toggle("Переносить текст в поле ввода", true))
+        ]
+        case "ProfileForge": return [
+            ("font", .choice("Шрифт имени", ["Системный", "Жирный", "Курсив", "Georgia", "Menlo"], 1)),
+            ("title_color", .text("Цвет имени HEX", "FFFFFF", 7)),
+            ("top", .text("Начало градиента HEX", "304477", 7)),
+            ("bottom", .text("Конец градиента HEX", "106D78", 7)),
+            ("opacity", .numeric("Непрозрачность баннера в процентах", 85, 0...100))
+        ]
+        case "all_chats_loader": return [("limit", .numeric("Размер загружаемого списка", 1000, 100...5000))]
+        case "auto_sort_chats_ecubz": return [("type_order", .text("Порядок категорий через пробел", "unread owner admin private bot group channel secret other", 180))]
+        case "channelstats": return [("limit", .numeric("Сообщений в выборке", 200, 20...1000))]
+        case "contact_self_name": return [("contact_self_name_local_mode_v1", .toggle("Использовать полученное имя локально", false))]
+        case "custom_fab": return [
+            ("action", .choice("Кнопка создания сообщения", ["Новое сообщение", "Скрыть", "Поиск", "Открыть чат", "Инструменты списка"], 4)),
+            ("chat_id", .text("Чат по ID или @username", "", 80))
+        ]
+        case "custom_profile": return [
+            ("avatar_size", .numeric("Диаметр аватара", 100, 64...128)),
+            ("title_size", .numeric("Размер имени", 28, 18...34)),
+            ("hide_phone", .toggle("Скрывать номер", false)),
+            ("hide_username", .toggle("Скрывать строку username", false))
+        ]
+        case "folder_control": return [("hidden_folder_ids", .text("Дополнительно скрыть папки по ID через запятую", "", 256))]
+        case "folder_swipe": return [("edge_width", .choice("Правая зона действий над чатом", ["20%", "30%", "40%", "50%"], 1))]
+        case "gift_stats": return [
+            ("top_limit", .numeric("Дарителей в рейтинге", 100, 1...500)),
+            ("export_limit", .numeric("Строк в экспорте", 10, 1...500))
+        ]
+        case "hidethechat": return [
+            ("hidden_mode", .toggle("Скрывать выбранные чаты", true)),
+            ("hidden_ids", .text("Дополнительные ID, @username или ссылки t.me через запятую", "", 512))
+        ]
+        case "one_line_chats": return [("hide_time", .toggle("Скрывать время", true)), ("hide_checks", .toggle("Скрывать галочки", true))]
+        case "pacman_archive_chance": return [("chance_percent", .numeric("Вероятность анимации в процентах", 67, 0...100))]
+        case "participants_channels": return [
+            ("limit", .numeric("Максимум профилей за просмотр", 50, 1...200)),
+            ("load_from_history", .toggle("Учитывать авторов недавних сообщений", false)),
+            ("history_limit", .numeric("Максимум сообщений для поиска авторов", 100, 1...5000))
+        ]
+        case "search_bar_control": return [("pin_mode", .choice("Строка поиска", ["Закрепить", "Системное поведение"])), ("collapse_stories", .toggle("Сворачивать истории", false))]
+        case "search_plus": return [("multi_separator", .text("Разделитель поисковых запросов", "|", 8))]
+        case "similar_nft": return [("stars_only", .toggle("Только предложения за звёзды", false))]
+        case "status_adder": return [("templates", .text("Статусы через |", "Занят|На связи|Сплю", 512)), ("name_format", .text("Шаблон публичного имени", "{status} {name}", 64))]
+        case "advanced_search", "channel_inspector", "contact_time", "custom_support", "gift_search", "hide_empty_stories", "local_contact_override", "profile_info", "profile_photo_remover", "save_selected_files", "user_info_saver", "x_pins": return []
+        case "camera_enhancer": return [
+            ("enable_double_tap_switch", .toggle("Смена камеры двойным касанием", true)),
+            ("lock_fps_30", .toggle("Ограничить съёмку до 30 кадров/с", false)),
+            ("enable_round_config", .toggle("Ручные параметры кружков", true)),
+            ("resolution", .choice("Размер, пикс.", ["384", "480", "512", "640"], 3)),
+            ("bitrate_video", .choice("Видео, кбит/с", ["1000", "1400", "1600", "1800", "2000", "2300"], 3)),
+            ("bitrate_audio", .choice("AAC, кбит/с", ["64", "96", "128", "160", "192", "256", "320"], 4)),
+            ("enable_hevc", .toggle("Использовать HEVC", true))
+        ]
+        case "reworked_camera_enhancer": return [
+            ("enable_wide_angle", .toggle("Сверхширокоугольная задняя камера в одиночном режиме", false)),
+            ("custom_mode", .toggle("Ручные значения вместо пресета", false)),
+            ("resolution_custom", .numeric("Размер, чётные пиксели", 720, 160...1080)),
+            ("bitrate_video_custom", .numeric("Видео, кбит/с", 1500, 5...10000)),
+            ("bitrate_audio_custom", .numeric("AAC, кбит/с", 128, 32...320)),
+            ("enable_round_config", .toggle("Применять пресет кружков", true)),
+            ("quality_preset", .choice("Размер и битрейт, кбит/с", ["160 · 5", "320 · 75", "400 · 1111", "Без изменений", "540 · 1000", "720 · 1500", "1080 · 2000"], 4)),
+            ("enable_hevc", .toggle("Использовать HEVC", false))
+        ]
+        case "rounds_manager": return [
+            ("rndVideo", .toggle("Отправлять кружок обычным видео, кроме однократных", false)),
+            ("Editor", .toggle("Открывать предпросмотр перед отправкой", true)),
+            ("Blur", .toggle("Убрать размытие фона записи", true))
+        ]
+        case "attach_gallery_grid": return [
+            ("columns", .numeric("Колонки при открытии (1, 3 или 5, округление вверх)", 5, 1...5)),
+            ("separate_landscape", .toggle("Отдельная сетка при открытии горизонтально", false)),
+            ("columns_landscape", .numeric("Горизонтально (1, 3 или 5)", 5, 1...5)),
+            ("enable_pinch_zoom", .toggle("Разрешить масштабирование", true))
+        ]
+        case "photo_picker_plus": return [
+            ("show_date_pill", .toggle("Показывать дату фото", true)),
+            ("show_chips", .toggle("Метки снимков экрана, Live и 4K", true))
+        ]
+        case "image_fx_fork": return [
+            ("crop_width", .numeric("Ширина по центру, пикс. (0 — вся)", 0, 0...8192)),
+            ("crop_height", .numeric("Высота по центру, пикс. (0 — вся)", 0, 0...8192)),
+            ("intensity", .numeric("Сила фильтра, %", 80, 0...100))
+        ]
+        case "audio_router": return [
+            ("input", .choice("Микрофон", ["Автоматически", "Встроенный", "Гарнитура", "Bluetooth HFP", "USB"])),
+            ("output", .choice("Вывод звука", ["Автоматически", "Динамик", "Системный маршрут"]))
+        ]
+        case "lyu_mic_switch": return [
+            ("voice", .toggle("Переключать в голосовых", true)),
+            ("round", .toggle("Переключать в кружках", true)),
+            ("mode", .choice("Реакция на падение уровня", ["Осторожно", "Обычно", "Быстро"], 1)),
+            ("level", .numeric("Порог падения громкости, % от пика", 6, 1...30))
+        ]
+        case "voice_changer": return [("voice_type", .choice("Тембр", ["Оригинал", "Низкий", "Динозавр"], 1))]
+        case "voice_changer_rt": return [
+            ("enable_voice", .toggle("Обрабатывать голосовые", true)),
+            ("enable_round", .toggle("Обрабатывать кружки", true)),
+            ("effect", .choice("Обработка голоса", ["Нет", "Робот", "Радио", "8 бит"], 1)),
+            ("gate", .numeric("Порог подавления шума", 0, 0...100))
+        ]
+        case "voice_changer_rust": return [
+            ("custom_pitch", .numeric("Высота тона, 5 — исходная", 5, 0...10)),
+            ("custom_delay", .numeric("Задержка эха, шаг 30 мс", 3, 0...10)),
+            ("custom_feedback", .numeric("Обратная связь, шаг 10 %", 3, 0...8))
+        ]
+        case "equalizer": return [
+            ("bass", .numeric("Низкие частоты, дБ", 3, -12...12)),
+            ("mid", .numeric("Средние частоты, дБ", 0, -12...12)),
+            ("treble", .numeric("Высокие частоты, дБ", 2, -12...12))
+        ]
+        case "zwyVolumeNormalizer": return [("target", .numeric("Целевой RMS, %", 15, 5...30))]
+        case "floating_rounds": return [("bubble_size_percent", .numeric("Размер кружка, %", 100, 100...200))]
+        case "gradient_mini_player": return [
+            ("gradient_bg", .toggle("Градиент мини-плеера", true)),
+            ("full_player", .toggle("Градиент в плеере", true)),
+            ("opacity", .numeric("Непрозрачность, %", 28, 0...60))
+        ]
+        case "player_skins": return [("theme", .choice("Оформление", ["Зелёный", "Жёлтый", "Оранжевый"]))]
+        case "music_player_actions_cactus": return [("step", .numeric("Шаг перемотки, с", 15, 1...90))]
+        case "player_clip": return [("dimming", .choice("Затемнение клипа", ["Слабое", "Среднее", "Сильное"], 1))]
+        case "voice_chapters": return [("auto_play_on_seek", .toggle("Воспроизводить с метки", true))]
+        case "audiovizualizer_plugin": return [
+            ("shape_mode", .choice("Форма", ["Столбики", "Закруглённые столбики", "Лазеры", "Заполненная волна", "Волна", "Радиальный", "Парящие круги"])),
+            ("radial_mirror", .toggle("Зеркальный круг", false)),
+            ("render_direction", .choice("Направление", ["Снизу", "Сверху", "От центра"])),
+            ("color_mode", .choice("Цвета", ["Неон", "Лава", "Закат", "Изумруд", "Белый", "Акцент", "Свой градиент", "Обложка"])),
+            ("custom_hex", .text("Цвета HEX через запятую", "#00E5FF,#9900FF,#FF007F", 128)),
+            ("gradient_orientation", .choice("Градиент", ["Горизонтальный", "Вертикальный", "По громкости"])),
+            ("num_bars", .numeric("Число отсчётов", 40, 8...128)),
+            ("max_height_dp", .numeric("Высота", 32, 8...48)),
+            ("sensitivity", .text("Чувствительность (0,1–5)", "1.1", 6)),
+            ("bloom_effect", .toggle("Свечение", true)),
+            ("peak_hold", .toggle("Удерживать пики", false))
+        ]
+        case "fast_crop", "fullscreen_music_player", "femboyaudioscope", "music_editor", "player_resume", "my_wave", "voice_collector", "shareui_dkta", "shareui_dkta_fixed", "send_as_round_video": return []
         case "jpeg_quality": return [("quality", .numeric("Качество JPEG (1–100)", 85, 1...100))]
+        case "tabCustom": return [("icon_size", .numeric("Размер иконок (1–88)", 44, 1...88))]
+        case "in_chat_sound": return [
+            ("enabled", .toggle("Звук в открытом чате", true)),
+            ("sound_type", .choice("Сигнал", ["Telegram", "iOS", "Мягкий сигнал", "Щелчок", "Хлопок"])),
+            ("volume", .choice("Громкость", (1...10).map { String($0) }, 7))
+        ]
+        case "plugins_menu": return [("mode", .choice("Действие заголовка", ["Плагины", "Избранное", "Настройки", "Мой профиль"]))]
+        case "local_time_shift": return [
+            ("enabled", .toggle("Сдвиг времени", true)),
+            ("hour_index", .choice("Сдвиг в часах", (-24...24).map { String($0) }, 24))
+        ]
+        case "animation_speed": return [
+            ("enabled", .toggle("Изменять скорость", true)),
+            ("speed_i", .choice("Скорость", ["Мгновенно", "2×", "1,75×", "1,5×", "1,25×", "1×", "0,75×", "0,5×"], 5)),
+            ("nav", .toggle("Переходы", true)), ("springs", .toggle("Анимации слоёв", true)), ("scroll", .toggle("Прокрутка списков", true))
+        ]
+        case "custom_snow": return [
+            ("always_enable", .toggle("В любое время года", true)),
+            ("particle_mode", .choice("Частицы", ["Снежинки", "Сакура", "Матрица", "Дождь", "Листопад"], 1)),
+            ("particle_count", .numeric("Количество частиц", 100, 20...300)),
+            ("particle_alpha", .numeric("Непрозрачность, %", 100, 10...100)),
+            ("particle_speed", .text("Скорость падения (0.2–3)", "1.0", 6)),
+            ("rotation_speed", .text("Скорость вращения (0.2–3)", "1.0", 6))
+        ]
+        case "ram_info_pill": return [
+            ("enable_pill", .toggle("Показывать память", true)), ("enable_battery", .toggle("Показывать заряд", false)),
+            ("show_type", .choice("Память", ["Занято / всего", "Занято", "Доступно"])),
+            ("battery_format", .choice("Заряд", ["Состояние зарядки", "Значок батареи", "Проценты"])),
+            ("color_mode", .choice("Цвет", ["Авто", "Белый", "Зелёный", "Красный", "Синий", "Свой"])),
+            ("custom_hex_color", .text("Цвет #RRGGBB", "#FFFFFF", 7)), ("update_interval", .numeric("Обновление, сек.", 3, 1...60))
+        ]
+        case "plugins_command_scanner": return [
+            ("trigger_command", .text("Префикс команд", ".", 16)), ("disabled_commands", .text("Скрытые команды через запятую", "", 2048)),
+            ("theme_style", .text("Тема (dark, light, system)", "dark", 12))
+        ]
+        case "quick_settings_menu": return [
+            ("menu_location", .choice("Где показывать", ["Чат", "Менеджер", "Везде"], 2)),
+            ("show_chat_plugins_shortcut", .toggle("Ярлык менеджера в чате", true)),
+            ("chat_menu_action", .choice("При выборе плагина", ["Настройки", "Переключатель в менеджере", "Меню"], 2)),
+            ("show_plugins_without_settings", .toggle("Показывать без настроек", false)),
+            ("show_disabled_plugins", .toggle("Показывать выключенные", false))
+        ]
+        case "debug": return [("device_info", "Устройство"), ("app_info", "Приложение"), ("plugins", "Плагины"), ("connection", "Подключение"), ("storage", "Хранилище"), ("memory", "Память"), ("account", "ID аккаунта"), ("battery", "Заряд"), ("display", "Экран"), ("system", "Система")].map { ("show_" + $0.0, .toggle($0.1, true)) }
         case "selall": return [("remove_limit", .toggle("Выбирать больше 100 сообщений по частям", false))]
         case "profile_wallpaper": return [
             ("blur", .choice("Размытие", (0...5).map { String($0) })),
@@ -200,7 +432,7 @@ import Foundation
         }
     }
 
-    private var schema: [String: Option] { Dictionary(uniqueKeysWithValues: self.fields) }
+    private lazy var schema: [String: Option] = Dictionary(uniqueKeysWithValues: self.fields)
 
     private func normalize(_ value: AyuBridgeValue, option: Option) throws -> AyuBridgeValue {
         switch (option, value) {
@@ -230,7 +462,7 @@ import Foundation
             case let .text(title, initial, limit):
                 (type, label, fallback) = ("Input", title, .string(initial))
                 descriptor["max_length"] = .integer(Int64(limit))
-                if key == "account_titles" { descriptor["multiline"] = .bool(true) }
+                if ["account_titles", "entries", "keywords_list", "disabled_commands"].contains(key) { descriptor["multiline"] = .bool(true) }
             case let .numeric(title, initial, _):
                 (type, label, fallback) = ("Input", title, .string(String(initial)))
                 descriptor["max_length"] = .integer(8)

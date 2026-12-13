@@ -146,8 +146,8 @@ import UniformTypeIdentifiers
         self.searchBar.autocorrectionType = .no
         self.searchBar.delegate = self
         self.searchBar.sizeToFit()
-        self.reloadList()
         self.navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(self.importPressed))
+        self.reloadList()
         NotificationCenter.default.addObserver(self, selector: #selector(self.serviceChanged(_:)), name: AyuPluginService.didChange, object: self.service)
         self.pluginMenu.attach(to: self.tableView)
         AyuNativePluginRuntime.shared.feedbackPresenter = { [weak self] in
@@ -178,7 +178,13 @@ import UniformTypeIdentifiers
         let showsSearch = self.engine && (self.searching || !self.service.plugins.isEmpty)
         if showsSearch != (self.tableView.tableHeaderView != nil) { self.tableView.tableHeaderView = showsSearch ? self.searchBar : nil }
     }
+    @objc private func showQuickSettings() { self.service.presentQuickSettings(from: self, inChat: false) }
+
     private func reloadList() {
+        let key = "ayu.plugin.runtime.quick_settings_menu"
+        if let add = self.navigationItem.rightBarButtonItems?.first {
+            self.navigationItem.rightBarButtonItems = UserDefaults.standard.bool(forKey: key) && UserDefaults.standard.integer(forKey: key + ".menu_location") != 0 && !self.batchRunning && !self.batchSelecting ? [add, UIBarButtonItem(image: UIImage(systemName: "slider.horizontal.3"), style: .plain, target: self, action: #selector(self.showQuickSettings))] : [add]
+        }
         self.arranged = nil
         self.updateSearchBar()
         self.tableView.reloadData()
@@ -571,6 +577,11 @@ import UniformTypeIdentifiers
         else { self.present(controller, animated: true) }
     }
     private func show(_ error: Error) { self.presentManaged(AyuPluginAlerts.error(error)) }
+
+    func toggleFromQuickSettings(_ id: String) {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.quick_settings_menu") else { return }
+        self.perform(.toggle, pluginID: id, from: nil)
+    }
 
     private func perform(_ action: AyuPluginCell.Action, pluginID: String, from cell: UIView?) {
         guard !self.batchRunning, !self.batchSelecting, let plugin = self.service.plugins.first(where: { $0.id == pluginID }) else { return }

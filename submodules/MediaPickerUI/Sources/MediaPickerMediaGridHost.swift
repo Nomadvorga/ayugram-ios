@@ -417,6 +417,8 @@ private final class MediaPickerGridCellProxyView: UIView {
 private struct MediaPickerGridItemInfo {
     var asset: MediaPickerGridAssetInfo
     var edit: MediaPickerGridEditInfo?
+    var dateLabel: String? = nil
+    var mediaLabel: String? = nil
 }
 
 enum MediaPickerMediaGridItemContent {
@@ -509,6 +511,8 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
     private let interaction: MediaPickerInteraction
     private let getTheme: () -> PresentationTheme
     private let mode: MediaPickerGridModeConfiguration
+    private let showsPhotoDate: Bool
+    private let showsPhotoChips: Bool
     private let draftLabel: String
     private let enableAnimations: Bool
     private let selectionPanBegan: () -> Void
@@ -557,6 +561,10 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
     private(set) var isContentUnderBar = false
 
     init(interaction: MediaPickerInteraction, mode: MediaPickerGridModeConfiguration, isSelectable: Bool, draftLabel: String, enableAnimations: Bool, getTheme: @escaping () -> PresentationTheme, selectionPanBegan: @escaping () -> Void) {
+        let defaults = UserDefaults.standard
+        let enabled = mode.isZoomEnabled && defaults.bool(forKey: "ayu.plugin.runtime.photo_picker_plus")
+        self.showsPhotoDate = enabled && (defaults.object(forKey: "ayu.plugin.runtime.photo_picker_plus.show_date_pill") as? Bool ?? true)
+        self.showsPhotoChips = enabled && (defaults.object(forKey: "ayu.plugin.runtime.photo_picker_plus.show_chips") as? Bool ?? true)
         self.interaction = interaction
         self.mode = mode
         self.isSelectable = isSelectable
@@ -742,7 +750,14 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
         gridView.geometryInsets = UIEdgeInsets(top: max(0.0, insets.top - headerHeight), left: insets.left, bottom: insets.bottom, right: insets.right)
         if self.levelInitializedGrid !== gridView {
             self.levelInitializedGrid = gridView
-            let columns = mediaPickerGridInitialLevelColumns(carriedColumns: self.level?.columns, isLandscape: layoutState.isLandscape)
+            var columns = mediaPickerGridInitialLevelColumns(carriedColumns: self.level?.columns, isLandscape: layoutState.isLandscape)
+            if self.level == nil, self.mode.isZoomEnabled, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.attach_gallery_grid") {
+                let defaults = UserDefaults.standard
+                let key = layoutState.isLandscape && defaults.bool(forKey: "ayu.plugin.runtime.attach_gallery_grid.separate_landscape") ? "columns_landscape" : "columns"
+                let requested = defaults.object(forKey: "ayu.plugin.runtime.attach_gallery_grid." + key) as? Int ?? 5
+                // Only these levels allow selection. Compact levels require a tap to zoom first.
+                columns = requested <= 1 ? 1 : (requested <= 3 ? 3 : 5)
+            }
             let level = MediaGridLevel(rawValue: columns) ?? MediaGridLevel.defaultLevel(isLandscape: layoutState.isLandscape)
             self.level = level
             gridView.setLevel(level, animated: false)
@@ -823,7 +838,7 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
             return cell
         })
         gridView.backgroundColor = .clear
-        gridView.isZoomEnabled = self.mode.isZoomEnabled
+        gridView.isZoomEnabled = self.mode.isZoomEnabled && (!UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.attach_gallery_grid") || (UserDefaults.standard.object(forKey: "ayu.plugin.runtime.attach_gallery_grid.enable_pinch_zoom") as? Bool ?? true))
         gridView.cellAspect = self.mode.cellAspect
         gridView.cameraLevels = Set(self.mode.cameraColumns.compactMap { MediaGridLevel(rawValue: $0) })
         gridView.isSelectionPanEnabled = self.isSelectable
@@ -1118,7 +1133,7 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
         }
         let number = self.selectionNumbers[identifier]
         let selection = MediaPickerGridSelectionInfo(isSelected: number != nil, number: number, count: self.selectionNumbers.count)
-        let decorations = mediaPickerGridCellDecorations(
+        var decorations = mediaPickerGridCellDecorations(
             isCompact: isCompact,
             isSelectable: self.isSelectable && self.interaction.selectionState != nil,
             selection: selection,
@@ -1127,6 +1142,13 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
             displaysLivePhotoIcon: self.interaction.displayLivePhotoIcon,
             isForceLivePhotoEnabled: self.interaction.editingState.isForceLivePhotoEnabled()
         )
+        if !isCompact, let info, !decorations.showsSpoilerBlur, !decorations.showsSpoilerOverlay, !decorations.showsPrice {
+            if decorations.durationText == nil, let date = info.dateLabel {
+                decorations.durationText = date
+                decorations.showsRightShadow = true
+            }
+            if decorations.draftLabel == nil { decorations.draftLabel = info.mediaLabel }
+        }
         if decorations.showsSpoilerBlur || decorations.showsSpoilerOverlay {
             self.spoilerIdentifiers.insert(identifier)
         }
@@ -1215,7 +1237,19 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
                 isLivePhoto: subtypes.contains(.photoLive)
             )
         }
-        let info = MediaPickerGridItemInfo(asset: assetInfo, edit: TGMediaAsset(phAsset: asset).flatMap { self.editInfo(for: $0, identifier: identifier) } ?? MediaPickerGridEditInfo())
+        var info = self.itemInfos[identifier] ?? MediaPickerGridItemInfo(asset: assetInfo, edit: nil)
+        info.edit = TGMediaAsset(phAsset: asset).flatMap { self.editInfo(for: $0, identifier: identifier) } ?? MediaPickerGridEditInfo()
+        if self.itemInfos[identifier] == nil {
+            if self.showsPhotoDate, asset.mediaType == .image, let date = asset.creationDate {
+                let parts = Calendar.current.dateComponents([.month, .day], from: date)
+                info.dateLabel = String(format: "%02d.%02d", parts.day ?? 1, parts.month ?? 1)
+            }
+            if self.showsPhotoChips {
+                if asset.mediaSubtypes.contains(.photoScreenshot) { info.mediaLabel = "SCR" }
+                else if asset.mediaSubtypes.contains(.photoLive) { info.mediaLabel = "LIVE" }
+                else if max(asset.pixelWidth, asset.pixelHeight) >= 3840 { info.mediaLabel = "4K" }
+            }
+        }
         if self.itemInfos.count >= MediaPickerMediaGridHost.itemInfoLimit {
             self.itemInfos.removeAll(keepingCapacity: true)
         }
@@ -1315,8 +1349,8 @@ final class MediaPickerMediaGridHost: MediaPickerGridHost, MediaPickerGridCellSt
     }
 
     private func editsChanged() {
-        for (identifier, info) in self.itemInfos {
-            self.itemInfos[identifier] = MediaPickerGridItemInfo(asset: info.asset, edit: nil)
+        for identifier in self.itemInfos.keys {
+            self.itemInfos[identifier]?.edit = nil
         }
         if let gridView = self.gridView, let dataSource = self.dataSource {
             let isCompact = self.isCompact

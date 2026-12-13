@@ -6,6 +6,7 @@ import CoreVideo
 import VideoToolbox
 import Camera
 import DeviceModel
+import TelegramAudio
 
 // Mutated only on the media queue. Each recording owns its statistics even when
 // the frame processor is reused or its last GPU command finishes after stopping.
@@ -224,6 +225,7 @@ final class VideoRecorder {
     private var videoInput: AVAssetWriterInput?
     private var videoAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
+    private let recordingDSP = AyuRecordingDSP(round: true)
     private var audioFormatDescription: CMFormatDescription?
 
     private var pendingFirstVideoFrame: PendingVideoFrame?
@@ -625,13 +627,19 @@ final class VideoRecorder {
             AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
             AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC
         ]
-        let videoSettings: [String: Any] = [
+        var videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: self.processor.encoding.side,
             AVVideoHeightKey: self.processor.encoding.side,
             AVVideoCompressionPropertiesKey: compressionProperties,
             AVVideoColorPropertiesKey: RoundVideoFrameProcessor.videoColorProperties(from: firstVideoFrame.source)
         ]
+        if #available(iOS 11.0, *), self.processor.encoding.hevc {
+            var hevc = videoSettings
+            hevc[AVVideoCodecKey] = AVVideoCodecType.hevc
+            hevc[AVVideoCompressionPropertiesKey] = [AVVideoAverageBitRateKey: self.processor.encoding.bitrate]
+            if assetWriter.canApply(outputSettings: hevc, forMediaType: .video) { videoSettings = hevc }
+        }
         guard assetWriter.canApply(outputSettings: videoSettings, forMediaType: .video) else {
             self.fail()
             return
@@ -672,7 +680,7 @@ final class VideoRecorder {
 
         var audioSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVEncoderBitRateKey: 64_000
+            AVEncoderBitRateKey: self.processor.encoding.audioBitrate
         ]
         if let streamDescription = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription) {
             audioSettings[AVSampleRateKey] = streamDescription.pointee.mSampleRate
@@ -684,6 +692,9 @@ final class VideoRecorder {
             audioSettings[AVChannelLayoutKey] = Data(bytes: channelLayout, count: channelLayoutSize)
         }
 
+        if !assetWriter.canApply(outputSettings: audioSettings, forMediaType: .audio) {
+            audioSettings[AVEncoderBitRateKey] = 64_000
+        }
         guard assetWriter.canApply(outputSettings: audioSettings, forMediaType: .audio) else {
             self.fail(.audioInitializationError)
             return
@@ -852,6 +863,34 @@ final class VideoRecorder {
         return (previousFrame, frame.source, Float(progress), progress >= 1.0)
     }
 
+    // Capture and retiming can share backing storage. Only modify a private PCM copy.
+    private func processedAudio(_ sample: CMSampleBuffer) -> CMSampleBuffer {
+        guard recordingDSP.processesAudio || recordingDSP.monitorsInput,
+              let format = CMSampleBufferGetFormatDescription(sample),
+              let stream = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              stream.mFormatID == kAudioFormatLinearPCM, stream.mChannelsPerFrame == 1,
+              stream.mBitsPerChannel == 16, stream.mBytesPerFrame == 2,
+              stream.mFormatFlags & (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsBigEndian) == kAudioFormatFlagIsSignedInteger,
+              (8000...192000).contains(stream.mSampleRate), let block = CMSampleBufferGetDataBuffer(sample) else { return sample }
+        let count = CMSampleBufferGetNumSamples(sample)
+        guard count > 0, CMBlockBufferGetDataLength(block) == count * 2 else { return sample }
+        var storage: CMBlockBuffer?
+        if recordingDSP.processesAudio {
+            guard CMBlockBufferCreateContiguous(allocator: nil, sourceBuffer: block, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: count * 2, flags: kCMBlockBufferAlwaysCopyDataFlag, blockBufferOut: &storage) == noErr else { return sample }
+        }
+        var bytes: UnsafeMutablePointer<Int8>?
+        var available = 0
+        guard CMBlockBufferGetDataPointer(storage ?? block, atOffset: 0, lengthAtOffsetOut: &available, totalLengthOut: nil, dataPointerOut: &bytes) == noErr,
+              let bytes, available >= count * 2, Int(bitPattern: bytes) & 1 == 0 else { return sample }
+        let pcm = UnsafeMutableBufferPointer(start: UnsafeMutableRawPointer(bytes).assumingMemoryBound(to: Int16.self), count: count)
+        recordingDSP.monitorMicrophone(pcm, sampleRate: Int(stream.mSampleRate))
+        guard let storage else { return sample }
+        recordingDSP.apply(pcm, sampleRate: Float(stream.mSampleRate))
+        var result: CMSampleBuffer?
+        guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: storage, formatDescription: format, sampleCount: count, presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(sample), packetDescriptions: nil, sampleBufferOut: &result) == noErr else { return sample }
+        return result ?? sample
+    }
+
     private func drainPendingAudioBuffers() {
         guard self.state == .writing || self.state == .stopping,
               let audioInput = self.audioInput,
@@ -870,7 +909,7 @@ final class VideoRecorder {
                 self.pendingAudioBuffers.removeFirst()
                 continue
             }
-            guard audioInput.append(sample.sampleBuffer) else {
+            guard audioInput.append(self.processedAudio(sample.sampleBuffer)) else {
                 self.fail(.audioInitializationError)
                 return
             }
@@ -1012,6 +1051,7 @@ final class VideoRecorder {
     }
 
     private func complete(_ result: Result, status: String? = nil) {
+        self.recordingDSP.restoreMicrophone()
         let duration: Double
         if let recordingStartTime = self.recordingStartTime, let lastVideoTime = self.lastVideoTime {
             duration = max(0.0, (lastVideoTime - recordingStartTime).seconds)

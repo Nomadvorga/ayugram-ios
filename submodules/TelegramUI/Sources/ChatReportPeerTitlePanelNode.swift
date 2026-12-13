@@ -118,7 +118,7 @@ private func peerButtons(_ state: ChatPresentationInterfaceState) -> [ChatReport
                         canManage = true
                     }
                     
-                    if canManage {
+                    if canManage && !(state.chatLocation.threadId != nil && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.topic_reopen_menu") && (state.chatLocation.threadId != 1 || channel.hasPermission(.manageTopics) || channel.flags.contains(.isCreator))) {
                         return [.restartTopic]
                     }
                 }

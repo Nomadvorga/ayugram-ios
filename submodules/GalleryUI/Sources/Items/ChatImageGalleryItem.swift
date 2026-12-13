@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import CoreImage
 import Display
 import AsyncDisplayKit
 import SwiftSignalKit
@@ -218,6 +219,85 @@ class ChatImageGalleryItem: GalleryItem {
 }
 
 final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
+    private static let ayuFilterContext = CIContext(options: [.cacheIntermediates: false])
+    private var cropButton: UIButton?
+    private var cropButtonTop: CGFloat = 0
+
+    override func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        super.scrollViewDidZoom(scrollView)
+        guard scrollView.zoomScale > scrollView.minimumZoomScale + 0.001,
+              !self.imageNode.captureProtected, let message = self.message, message.minAutoremoveOrClearTimeout == nil,
+              UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.fast_crop") else {
+            self.cropButton?.isHidden = true
+            return
+        }
+        if self.cropButton == nil {
+            let button = UIButton(type: .custom)
+            button.setTitle(self.presentationData.strings.baseLanguageCode.hasPrefix("ru") ? "Копировать фрагмент" : "Copy crop", for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+            button.backgroundColor = UIColor.black.withAlphaComponent(0.68)
+            button.layer.cornerRadius = 18
+            button.addTarget(self, action: #selector(self.copyVisibleCrop), for: .touchUpInside)
+            self.view.addSubview(button)
+            self.cropButton = button
+        }
+        self.cropButton?.isHidden = false
+        self.layoutCropButton()
+    }
+
+    private func layoutCropButton() {
+        guard let button = self.cropButton else { return }
+        let width = ceil(button.intrinsicContentSize.width) + 28
+        button.frame = CGRect(x: floor((self.bounds.width - width) / 2), y: self.cropButtonTop + 8, width: width, height: 36)
+    }
+
+    @objc private func copyVisibleCrop() {
+        self.ayuCopyPhoto(filter: nil)
+    }
+
+    private func ayuCopyPhoto(filter: String?) {
+        guard let message = self.message, !self.imageNode.captureProtected, !self.peerIsCopyProtected, !self.isSecret,
+              !message.isCopyProtected(), message.paidContent == nil, message.minAutoremoveOrClearTimeout == nil,
+              let image = self.imageNode.image, let oriented = CIImage(image: image, options: [.applyOrientationProperty: true]) else { return }
+        let scroll = self.scrollNode.view
+        let bounds = self.imageNode.view.bounds
+        guard !bounds.isEmpty else { return }
+        var source = oriented
+        if (filter != nil || UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.fast_crop")), scroll.zoomScale > scroll.minimumZoomScale {
+            let visible = self.imageNode.view.convert(scroll.bounds, from: scroll).intersection(bounds)
+            guard !visible.isEmpty else { return }
+            let scale = max(bounds.width / source.extent.width, bounds.height / source.extent.height)
+            let rect = CGRect(x: source.extent.midX + (visible.minX - bounds.midX) / scale, y: source.extent.midY + (bounds.midY - visible.maxY) / scale, width: visible.width / scale, height: visible.height / scale)
+            let crop = rect.integral.intersection(source.extent)
+            guard !crop.isEmpty else { return }
+            source = source.cropped(to: crop)
+        } else if filter == nil { return }
+        if filter != nil {
+            let defaults = UserDefaults.standard
+            let width = defaults.integer(forKey: "ayu.plugin.runtime.image_fx_fork.crop_width")
+            let height = defaults.integer(forKey: "ayu.plugin.runtime.image_fx_fork.crop_height")
+            let size = source.extent.size
+            let w = width > 0 ? min(CGFloat(width), size.width) : size.width
+            let h = height > 0 ? min(CGFloat(height), size.height) : size.height
+            source = source.cropped(to: CGRect(x: floor(source.extent.midX - w / 2), y: floor(source.extent.midY - h / 2), width: w, height: h))
+        }
+        let intensity = max(0, min(100, UserDefaults.standard.object(forKey: "ayu.plugin.runtime.image_fx_fork.intensity") as? Int ?? 80))
+        let input = source
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var result = input
+            if let filter {
+                let effect = input.applyingFilter(filter)
+                result = input.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: effect, kCIInputTimeKey: Double(intensity) / 100])
+            }
+            guard let output = ChatImageGalleryItemNode.ayuFilterContext.createCGImage(result, from: input.extent) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.message?.id == message.id, self.imageNode.image === image,
+                      self.message?.minAutoremoveOrClearTimeout == nil, !self.imageNode.captureProtected, let controller = self.galleryController() else { return }
+                UIPasteboard.general.image = UIImage(cgImage: output)
+                controller.present(UndoOverlayController(presentationData: self.presentationData, content: .mediaSaved(text: self.presentationData.strings.Conversation_ImageCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in false }), in: .window(.root))
+            }
+        }
+    }
     private let context: AccountContext
     private var message: Message?
     private var mediaSubject: GalleryMediaSubject?
@@ -356,6 +436,8 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
     
     override func containerLayoutUpdated(_ layout: ContainerViewLayout, navigationBarHeight: CGFloat, transition: ContainedViewLayoutTransition) {
         super.containerLayoutUpdated(layout, navigationBarHeight: navigationBarHeight, transition: transition)
+        self.cropButtonTop = max(navigationBarHeight, layout.safeInsets.top)
+        self.layoutCropButton()
         
         let statusSize = CGSize(width: 50.0, height: 50.0)
         transition.updateFrame(node: self.statusNodeContainer, frame: CGRect(origin: CGPoint(x: floor((layout.size.width - statusSize.width) / 2.0), y: floor((layout.size.height - statusSize.height) / 2.0)), size: statusSize))
@@ -465,6 +547,7 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
         self.peerIsCopyProtected = peerIsCopyProtected
         self.isSecret = isSecret
         self.imageNode.captureProtected = message.id.peerId.namespace == Namespaces.Peer.SecretChat || message.isCopyProtected() || peerIsCopyProtected || isSecret || message.paidContent != nil
+        self.cropButton?.isHidden = true
         self.updateFooter(animated: false)
         
         var title: String?
@@ -782,6 +865,23 @@ final class ChatImageGalleryItemNode: ZoomableContentGalleryItemNode {
                         })
                     })))
                     // MARK: AyuGram
+                    if !self.imageNode.captureProtected, message.minAutoremoveOrClearTimeout == nil {
+                        let ru = self.presentationData.strings.baseLanguageCode.hasPrefix("ru")
+                        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.fast_crop"), self.scrollNode.view.zoomScale > self.scrollNode.view.minimumZoomScale {
+                            items.append(.action(ContextMenuActionItem(text: ru ? "Скопировать видимую область" : "Copy visible crop", icon: { _ in nil }, action: { [weak self] _, finish in
+                                finish(.default)
+                                self?.ayuCopyPhoto(filter: nil)
+                            })))
+                        }
+                        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.image_fx_fork") {
+                            for (title, filter) in [("Mono", "CIPhotoEffectMono"), ("Noir", "CIPhotoEffectNoir"), ("Chrome", "CIPhotoEffectChrome"), ("Instant", "CIPhotoEffectInstant")] {
+                                items.append(.action(ContextMenuActionItem(text: (ru ? "Скопировать с фильтром " : "Copy with ") + title, icon: { _ in nil }, action: { [weak self] _, finish in
+                                    finish(.default)
+                                    self?.ayuCopyPhoto(filter: filter)
+                                })))
+                            }
+                        }
+                    }
                     items.append(.action(ContextMenuActionItem(text: self.presentationData.strings.Conversation_ContextMenuCopy, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.actionSheet.primaryTextColor) }, action: { [weak self] action in
                         action.dismissWithResult(.default)
                         
