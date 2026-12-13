@@ -1045,7 +1045,10 @@ public final class PeerInfoGiftsPaneNode: ASDisplayNode, PeerInfoPaneNode, UIScr
                 generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/User"), color: theme.contextMenu.primaryColor)
             }, action: { [weak self] _, finish in
                 finish(.default)
-                guard let self, let controller = self.context.sharedContext.makePeerInfoController(context: self.context, updatedPresentationData: nil, peer: sender, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) else { return }
+                guard let self, AyuProfileTools.enabled("gifter_avatar"),
+                      let current = profileGifts.currentState?.gifts.first(where: { $0 == gift }),
+                      !current.nameHidden, current.fromPeer?.id == sender.id,
+                      let controller = self.context.sharedContext.makePeerInfoController(context: self.context, updatedPresentationData: nil, peer: sender, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) else { return }
                 self.parentController?.push(controller)
             })))
         }
@@ -1054,7 +1057,7 @@ public final class PeerInfoGiftsPaneNode: ASDisplayNode, PeerInfoPaneNode, UIScr
                 generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Hide"), color: theme.contextMenu.primaryColor)
             }, action: { [weak self] _, finish in
                 finish(.default)
-                guard let self else { return }
+                guard let self, AyuHiddenGifts.enabled, self.peerId == self.context.account.peerId else { return }
                 AyuHiddenGifts.update(account: self.peerId, hiding: reference)
             })))
         }

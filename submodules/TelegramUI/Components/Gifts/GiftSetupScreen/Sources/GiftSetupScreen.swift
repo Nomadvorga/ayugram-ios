@@ -41,6 +41,14 @@ import MessageInputPanelComponent
 import GiftRemainingCountComponent
 import GlassBackgroundComponent
 
+private final class AyuGiftReminderPicker: UIDatePicker {
+    weak var field: UITextField?
+
+    @objc func updateField() {
+        self.field?.text = DateFormatter.localizedString(from: self.date, dateStyle: .medium, timeStyle: .short)
+    }
+}
+
 private final class GiftSetupScreenComponent: Component {
     typealias EnvironmentType = ViewControllerComponentContainer.Environment
     
@@ -385,15 +393,41 @@ private final class GiftSetupScreenComponent: Component {
                 let menu = UIAlertController(title: peer.compactDisplayTitle, message: "\(gift.price) ⭐", preferredStyle: .alert)
                 menu.addAction(UIAlertAction(title: "Сейчас", style: .default) { [weak self] _ in self?.proceedWithStarGift() })
                 menu.addAction(UIAlertAction(title: "Запланировать без подписи", style: .default) { [weak self, weak host] _ in
-                    guard let self, let host else { return }
+                    guard let self, let host, AyuProfileTools.enabled("gift_scheduler") else { return }
                     let key = AyuProfileTools.key("gift_scheduler", component.context.account.peerId, component.context.account.peerId)
-                    let title = "Через сколько минут отправить \(peer.compactDisplayTitle) подарок за \(gift.price) ⭐? Подтвердите оплату в списке чатов. Заменит предыдущую задачу."
-                    AyuProfileTools.input(host, title: title, hint: "1…525600", initial: "60") { [weak host] value in
-                        guard let minutes = Int(value), (1...525600).contains(minutes) else { return }
-                        let job: [String: Any] = ["due": Int(Date().timeIntervalSince1970) + minutes * 60, "peer": peer.id.toInt64(), "gift": gift.id, "price": gift.price, "name": peer.compactDisplayTitle, "hide": self.hideName, "token": UUID().uuidString]
-                        UserDefaults.standard.set(job, forKey: key)
-                        host?.dismiss()
+                    let existingToken = UserDefaults.standard.dictionary(forKey: key)?["token"] as? String
+                    let picker = AyuGiftReminderPicker()
+                    picker.datePickerMode = .dateAndTime
+                    if #available(iOS 13.4, *) { picker.preferredDatePickerStyle = .wheels }
+                    let now = Date().timeIntervalSince1970
+                    picker.minimumDate = Date(timeIntervalSince1970: (floor(now / 60) + 1) * 60)
+                    picker.maximumDate = Date(timeIntervalSince1970: now + 365 * 86400)
+                    picker.date = Date(timeIntervalSince1970: (floor(now / 60) + 60) * 60)
+                    let message = "Для отправки подтвердите оплату в списке чатов." + (existingToken == nil ? "" : " Предыдущая задача будет заменена.")
+                    let alert = UIAlertController(title: "\(peer.compactDisplayTitle) · \(gift.price) ⭐", message: message, preferredStyle: .alert)
+                    alert.addTextField { field in
+                        picker.field = field
+                        field.inputView = picker
+                        field.tintColor = .clear
+                        picker.addTarget(picker, action: #selector(AyuGiftReminderPicker.updateField), for: .valueChanged)
+                        picker.updateField()
                     }
+                    alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+                    alert.addAction(UIAlertAction(title: "Запланировать", style: .default) { [weak self, weak host] _ in
+                        guard let self, let host, host.viewIfLoaded?.window != nil, AyuProfileTools.enabled("gift_scheduler"),
+                              !component.context.isFrozen, !self.inProgress, !self.includeUpgrade,
+                              let current = self.component, current.context.account.peerId == component.context.account.peerId,
+                              current.peerId == peer.id, case let .starGift(selected, _) = current.subject,
+                              selected.id == gift.id, selected.price == gift.price, !selected.flags.contains(.isAuction) else { return }
+                        guard picker.date > Date(), (UserDefaults.standard.dictionary(forKey: key)?["token"] as? String) == existingToken else {
+                            AyuProfileTools.message(host, "Задача не сохранена", "Время прошло или задача изменилась. Выберите время заново.", copy: false)
+                            return
+                        }
+                        let job: [String: Any] = ["due": Int(picker.date.timeIntervalSince1970), "peer": peer.id.toInt64(), "gift": gift.id, "price": gift.price, "name": peer.compactDisplayTitle, "hide": self.hideName, "token": UUID().uuidString]
+                        UserDefaults.standard.set(job, forKey: key)
+                        host.dismiss()
+                    })
+                    host.present(alert, animated: true)
                 })
                 menu.addAction(UIAlertAction(title: "Отмена", style: .cancel))
                 host.present(menu, animated: true)

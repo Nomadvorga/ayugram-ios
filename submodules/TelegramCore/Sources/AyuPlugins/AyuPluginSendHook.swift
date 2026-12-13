@@ -3,6 +3,18 @@ import Postbox
 import SwiftSignalKit
 internal import TelegramApi
 
+#if targetEnvironment(simulator)
+public func ayuPluginProbeText(_ text: String) -> (PeerId, EnqueueMessage, AyuPluginHookedOutgoingMessage) {
+    let peer = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(123))
+    let original = EnqueueMessage.message(text: text, attributes: [], inlineStickers: [:], mediaReference: nil,
+        threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: 42, bubbleUpEmojiOrStickersets: [])
+    let described = AyuPluginHookedOutgoingMessage(dialogId: 123, text: text, isMedia: false, entities: [], replyTo: nil,
+        replyToTop: nil, replyToMessageId: nil, path: nil, document: nil, photo: nil, silent: false, scheduleTime: 0,
+        scheduleRepeatPeriod: 0, disablesLinkPreview: false, invertsMedia: false, effectId: 0, hasSpoiler: false, isComplete: true)
+    return (peer, original, described)
+}
+#endif
+
 /// An outgoing message as the plugin send hook sees it, before it is queued. Built from an
 /// `EnqueueMessage` by `ayuPluginDescribeOutgoingMessages` and written back by
 /// `ayuPluginApplySendHook`.

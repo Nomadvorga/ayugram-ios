@@ -19,6 +19,7 @@ import LocalMediaResources
 import OpusBinding
 import Display
 import MediaEditorScreen
+import VideoMessageCameraScreen
 import Vision
 
 final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
@@ -131,6 +132,12 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         let selection = self.selected
         self.selected = nil
         selection?(url)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        guard self.picker === controller else { return }
+        self.picker = nil
+        self.stop()
     }
 
     func photo() {

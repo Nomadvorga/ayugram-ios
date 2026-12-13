@@ -639,6 +639,23 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
     }
 }
 
+#if targetEnvironment(simulator)
+extension AyuPluginTelegramAdapter {
+    public func probeSendHooks(_ text: String, completion: @escaping @Sendable (String?, Bool) -> Void) {
+        guard let bridge = self.read({ $0.bridge }) else { return completion(nil, false) }
+        let (peer, original, described) = ayuPluginProbeText(text)
+        let run = AyuPluginSendHookRun(bridge: bridge, accountIndex: 0, peerId: peer, messages: [original], described: [described]) { output in
+            guard let output else { return completion(nil, true) }
+            guard output.count == 1, case let .message(value, _, _, _, _, _, _, _, correlation, _) = output[0], correlation == 42 else {
+                return completion(nil, false)
+            }
+            completion(value, false)
+        }
+        run.step(0)
+    }
+}
+#endif
+
 /// Carries a main-thread completion through the bridge's queue.
 private final class AyuPluginURLOpenCompletion: @unchecked Sendable {
     let body: (String?) -> Void

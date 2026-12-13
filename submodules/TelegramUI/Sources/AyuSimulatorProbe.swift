@@ -1,6 +1,7 @@
 #if targetEnvironment(simulator)
 import Foundation
 import AyuPluginBridge
+import AyuPluginTelegramAdapter
 
 @MainActor enum AyuSimulatorProbe {
     private static let fixture = """
@@ -30,13 +31,8 @@ import AyuPluginBridge
         }
         func send(_ text: String) async -> (String?, Bool) {
             await withCheckedContinuation { continuation in
-                var message = AyuPluginTelegramHookedMessage(peer: 123)
-                message.message = text
-                bridge.interceptSendMessage(account: 0, message: message) { decision in
-                    switch decision {
-                    case let .send(result, _): continuation.resume(returning: (result.message, false))
-                    case .cancel: continuation.resume(returning: (nil, true))
-                    }
+                AyuPluginTelegramAdapter.shared.probeSendHooks(text) { result, cancelled in
+                    continuation.resume(returning: (result, cancelled))
                 }
             }
         }

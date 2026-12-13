@@ -1,6 +1,7 @@
 import UIKit
 import Display
 import AccountContext
+import PeerInfoPaneNode
 import TelegramCore
 import SwiftSignalKit
 import TelegramPresentationData
@@ -222,10 +223,30 @@ extension PeerInfoScreenNode {
         list.show(host)
         let limit = max(1, min(500, AyuProfileTools.integer("gift_stats", "top_limit", 100)))
         let exportLimit = max(1, min(500, AyuProfileTools.integer("gift_stats", "export_limit", 10)))
+        let account = self.context.account.peerId
+        let ownProfile = source.peerId == account
+        let visibility = AyuProfileTools.changes |> map { _ -> Set<String>? in
+            guard AyuProfileTools.enabled("gift_stats") else { return nil }
+            return ownProfile && AyuHiddenGifts.enabled ? AyuHiddenGifts.ids(account: account) : []
+        } |> distinctUntilChanged
+        var previousHidden = Set<String>()
         var offsets = Set<String>()
-        list.request.set((gifts.state |> deliverOnMainQueue).start(next: { [weak self, weak list, weak gifts] state in
-            guard let list, AyuProfileTools.enabled("gift_stats") else { return }
-            list.title = "Подарки · \(state.gifts.count)/\(state.count ?? 0)"
+        list.request.set((combineLatest(gifts.state, visibility) |> deliverOnMainQueue).start(next: { [weak self, weak list, weak gifts] state, hidden in
+            guard let list else { return }
+            guard let hidden, AyuProfileTools.enabled("gift_stats") else {
+                list.request.dispose()
+                list.navigationController?.dismiss(animated: true)
+                return
+            }
+            if previousHidden != hidden {
+                previousHidden = hidden
+                list.rows = []
+                list.navigationItem.rightBarButtonItem = nil
+                if list.navigationController?.topViewController !== list {
+                    list.navigationController?.popToViewController(list, animated: false)
+                }
+            }
+            list.title = hidden.isEmpty ? "Подарки · \(state.gifts.count)/\(state.count ?? 0)" : "Подарки"
             guard case let .ready(more, offset) = state.dataState else { return }
             list.nextPage = nil
             if more, let offset, offsets.insert(offset).inserted {
@@ -242,7 +263,10 @@ extension PeerInfoScreenNode {
             var totals: [EnginePeer.Id: AyuGiftTotals] = [:]
             var anonymous = AyuGiftTotals()
             var collectibles = AyuGiftTotals()
+            var visibleCount = 0
             for item in state.gifts {
+                if !hidden.isEmpty, let reference = item.reference, hidden.contains(AyuHiddenGifts.id(reference)) { continue }
+                visibleCount += 1
                 switch item.gift {
                 case let .unique(gift):
                     collectibles.record(id: gift.giftId, title: gift.title, usdCents: gift.valueUsdAmount ?? 0)
@@ -256,6 +280,7 @@ extension PeerInfoScreenNode {
                     }
                 }
             }
+            if !hidden.isEmpty { list.title = "Подарки · \(visibleCount)" }
             var rows: [AyuProfileList.Row] = []
             func append(_ name: String, _ total: AyuGiftTotals, sender: EnginePeer? = nil, collectible: Bool = false) {
                 guard total.count > 0 else { return }

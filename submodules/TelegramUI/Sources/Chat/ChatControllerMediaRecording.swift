@@ -316,16 +316,21 @@ extension ChatControllerImpl {
             updatedAction = .preview
             ayuConfirmViewOnceValue = viewOnce
         }
-        var requestedPreviewConfirmation = false
+        let requestedPreviewConfirmation = Atomic<Bool>(value: false)
+        let ayuConfirmViewOnce = ayuConfirmViewOnceValue
         if case .send = updatedAction, let recorder = self.videoRecorderValue,
            recorder.requiresSplit || (AyuChatOption.enabled("rounds_manager") && AyuChatOption.flag("rounds_manager.Editor", true)) {
             updatedAction = .preview
         }
+        if case .send(false) = updatedAction, self.presentationInterfaceState.subject != .scheduledMessages,
+           AyuChatOption.enabled(self.videoRecorderValue == nil ? "voice_soundpad" : "ayu_soundpad"),
+           self.ayuMediaAllowed(video: self.videoRecorderValue != nil) {
+            updatedAction = .preview
+        }
         let ayuAskToSendPreview: () -> Void = { [weak self] in
-            guard let self, let viewOnce = ayuConfirmViewOnceValue, !requestedPreviewConfirmation else {
+            guard let self, let viewOnce = ayuConfirmViewOnce, !requestedPreviewConfirmation.swap(true) else {
                 return
             }
-            requestedPreviewConfirmation = true
             let _ = self.ayuConfirmSending(ayuConfirmationKind, send: { [weak self] in
                 self?.interfaceInteraction?.sendRecordedMedia(false, viewOnce)
             })

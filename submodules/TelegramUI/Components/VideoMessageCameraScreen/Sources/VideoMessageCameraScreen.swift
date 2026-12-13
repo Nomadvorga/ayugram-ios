@@ -349,7 +349,7 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
         }
         
         func toggleViewOnce() {
-            guard let controller = self.getController(), controller.cameraState.duration < 60 else {
+            guard let controller = self.getController(), !controller.requiresSplit else {
                 return
             }
             controller.updateCameraState({ $0.updatedIsViewOnceEnabled(!$0.isViewOnceEnabled) }, transition: .easeInOut(duration: 0.2))
@@ -634,7 +634,7 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
             } else if showViewOnce {
                 state.didDisplayViewOnce = true
             }
-            if component.cameraState.duration >= 60 || component.totalDuration >= 60 {
+            if component.getController()?.requiresSplit == true {
                 showViewOnce = false
             }
             
@@ -2005,11 +2005,11 @@ public class VideoMessageCameraScreen: ViewController {
         return self.allowsLongRounds && !self.cameraState.isViewOnceEnabled ? 600 : 60
     }
 
-    // Only expose a stopped, non-ephemeral draft, with the user's trim already applied.
     public var canMixDraft: Bool {
         return !self.cameraState.isViewOnceEnabled && !self.didSend && self.node.previewState != nil
     }
 
+    /// Returns a stopped, non-ephemeral draft with the user's trim applied.
     public func recordingDraft() -> AVComposition? {
         guard self.canMixDraft, let preview = self.node.previewState else { return nil }
         guard let trim = preview.trimRange else { return preview.composition }
