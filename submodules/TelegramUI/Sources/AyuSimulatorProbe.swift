@@ -1,5 +1,6 @@
 #if targetEnvironment(simulator)
 import Foundation
+import UIKit
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
 
@@ -73,6 +74,32 @@ import AyuPluginTelegramAdapter
             report["blocked"] = service.plugins.filter { !$0.blockers.isEmpty }.map(\.id).sorted()
             report["native"] = service.plugins.filter { $0.nativeAdapter != nil }.map(\.id).sorted()
             report["active"] = service.plugins.filter { $0.isEnabled }.count
+            if CommandLine.arguments.contains("--ayu-manager-preview") {
+                let window: UIWindow
+                if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                    window = UIWindow(windowScene: scene)
+                } else {
+                    window = UIWindow(frame: UIScreen.main.bounds)
+                }
+                let controller = AyuPluginManagerViewController(service: service)
+                window.rootViewController = UINavigationController(rootViewController: controller)
+                window.windowLevel = .alert + 1
+                window.overrideUserInterfaceStyle = .light
+                window.makeKeyAndVisible()
+                defer { window.isHidden = true }
+                try save("manager")
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                let table = controller.tableView!
+                let start = table.contentOffset
+                table.setContentOffset(CGPoint(x: start.x, y: start.y + 400), animated: true)
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                report["scrolled"] = table.contentOffset.y > start.y + 350
+                window.overrideUserInterfaceStyle = .dark
+                try await Task.sleep(nanoseconds: 800_000_000)
+                table.setContentOffset(start, animated: true)
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                report["returned"] = abs(table.contentOffset.y - start.y) < 2
+            }
             try save("done")
         } catch {
             report["error"] = (error as? AyuPluginService.Failure)?.localizedDescription ?? "probe failed"

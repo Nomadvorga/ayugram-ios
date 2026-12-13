@@ -315,11 +315,25 @@ class Smoke:
 
         try:
             first = launch("import")
-            second = launch("restore", "--ayu-restore")
+            self.recording = self.start_process(
+                "manager.log", "xcrun", "simctl", "io", self.device, "recordVideo",
+                "--codec=h264", "--force", str(self.output / "manager.mp4"))
+            deadline = time.monotonic() + 30
+            while "Recording started" not in (self.output / "manager.log").read_text():
+                if self.recording.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("Manager recording failed to start")
+                time.sleep(0.2)
+            second = launch("restore", "--ayu-restore", "--ayu-manager-preview")
+            code = self.stop_process(self.recording, interrupt=True)
+            self.recording = None
+            if code or not (self.output / "manager.mp4").stat().st_size:
+                raise RuntimeError("Manager recording failed")
         finally:
             for log in (data / "Library/Application Support/AyuPlugins/BatchLogs").glob("batch-*.jsonl"):
                 shutil.copyfile(log, self.output / log.name)
         verify_plugin_reports(first, second)
+        if not second.get('scrolled') or not second.get('returned'):
+            raise RuntimeError('Manager scroll did not reach both endpoints')
 
     def finish(self):
         errors = []
