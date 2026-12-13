@@ -67,3 +67,32 @@ image-service operation set; see `Python/_ayu_images.py` and
 The Pillow and Android facades expose only the subsets backed by these operations. Unsupported
 Pillow methods and Android drawing APIs raise an explicit unsupported-API error; a clean
 static preflight does not establish runtime compatibility for every image operation.
+
+## Android Porter-Duff effects
+
+The native `android.graphics.PorterDuff$Mode` exposes `CLEAR`, `SRC_OVER`, `SRC_IN`,
+`DST_OUT`, `SRC_ATOP`, `DARKEN` and `MULTIPLY`. Their Java ordinals are 0, 3, 5, 8, 9,
+12 and 14. Use `PorterDuff.Mode` or `jclass("android.graphics.PorterDuff$Mode")`.
+
+`Paint.setColorFilter(PorterDuffColorFilter(color, mode))` blends the constant ARGB
+color as source against the paint, sampled bitmap or linear gradient. Then
+`Paint.setXfermode(PorterDuffXfermode(mode))` blends that result against the canvas
+(default `SRC_OVER`). Both setters return their argument, both getters return the
+current effect or null, and passing null clears the corresponding effect. Paint copies
+retain the effects and `reset()` clears both. The transport accepts owned Paint
+references. A caller cannot pass a dictionary with the state of a Paint.
+
+`image.draw` applies the effects on RGB and RGBA targets in premultiplied color,
+including alpha multiplication for `MULTIPLY`. Geometric coverage interpolates the
+result with the original destination. A transparent bitmap pixel under `SRC_IN`
+therefore clears only the covered area. On RGB targets the premultiplied channels
+remain and output alpha is discarded. Grayscale and PDF targets reject these Paint
+effects. The separate `Canvas.drawColor` overload still handles only `SRC_OVER`,
+`CLEAR` and, when the enum value is available, `SRC`.
+
+`ImageView.setColorFilter(color)` selects `SRC_ATOP`. The two-argument overload and
+the filter-object overload preserve their mode through `getColorFilter()`. Replacing
+the source reapplies the current filter. `clearColorFilter()` or a null filter restores
+the latest original. `SRC_IN` and opaque `SRC_ATOP` use UIKit template rendering.
+Other filters require a raster copy, charged at four additional bytes per pixel for
+bitmap and base64 images, and are refused on `AnimatedImageDrawable` in either order.

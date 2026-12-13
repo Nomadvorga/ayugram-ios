@@ -2669,6 +2669,7 @@ extension ChatControllerImpl {
             guard let strongSelf = self else {
                 return
             }
+            guard !strongSelf.pluginBlocksRecording(isVideo: isVideo) else { return }
             
             strongSelf.dismissAllTooltips()
             

@@ -181,7 +181,7 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
             "GERMANY", "GERMAN", "ITALY", "ITALIAN", "JAPAN", "JAPANESE", "KOREA", "KOREAN",
             "ROOT", "SIMPLIFIED_CHINESE", "TAIWAN", "TRADITIONAL_CHINESE", "UK", "US",
         ])
-        XCTAssertEqual(Set(adapter.staticMethods.keys), ["getDefault"])
+        XCTAssertEqual(Set(adapter.staticMethods.keys), ["getDefault", "forLanguageTag"])
 
         let defaultLocale = try XCTUnwrap(adapter.staticMethods["getDefault"])
         guard case let .instance(className, defaultState) = try defaultLocale([], context()) else {
@@ -198,6 +198,18 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
         XCTAssertEqual(try adapter.methods["getLanguage"]?(&french, [], context()), .value(.string("fr")))
         XCTAssertEqual(try adapter.methods["getCountry"]?(&french, [], context()), .value(.string("CA")))
         XCTAssertEqual(try adapter.methods["getLanguageTag"]?(&french, [], context()), .value(.string("fr-CA")))
+        XCTAssertEqual(try adapter.methods["toLanguageTag"]?(&french, [], context()), .value(.string("fr-CA")))
+        XCTAssertEqual(try adapter.methods["getScript"]?(&french, [], context()), .value(.string("")))
+        let english = AyuBridgeValue.object(["$java_class": .string("java.util.Locale"), "identifier": .string("en")])
+        XCTAssertEqual(try adapter.methods["getDisplayLanguage"]?(&french, [english], context()), .value(.string("French")))
+        XCTAssertThrowsError(try adapter.methods["getDisplayLanguage"]?(&french, [.string("en")], context()))
+        var taiwanese = try constructor([.string("zh-Hant-TW")], context())
+        XCTAssertEqual(try adapter.methods["getScript"]?(&taiwanese, [], context()), .value(.string("Hant")))
+        XCTAssertEqual(try adapter.methods["toLanguageTag"]?(&taiwanese, [], context()), .value(.string("zh-Hant-TW")))
+        guard case .instance(_, var root) = try XCTUnwrap(adapter.staticFields["ROOT"])(context()) else { return XCTFail() }
+        XCTAssertEqual(try adapter.methods["getLanguage"]?(&root, [], context()), .value(.string("")))
+        XCTAssertEqual(try adapter.methods["toLanguageTag"]?(&root, [], context()), .value(.string("und")))
+        XCTAssertEqual(try adapter.methods["getDisplayLanguage"]?(&root, [], context()), .value(.string("")))
         XCTAssertEqual(try adapter.methods["toString"]?(&french, [], context()), .value(.string("fr_CA")))
         guard case let .instance(presetClass, canadian) = try XCTUnwrap(adapter.staticFields["CANADA"])(context()) else {
             return XCTFail("Locale.CANADA must be an owned Locale instance")
@@ -214,6 +226,26 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
         XCTAssertEqual(preservedEmptyCountry["identifier"], .string("en__POSIX"))
         XCTAssertEqual(preservedEmptyCountry["variant"], .string("POSIX"))
         XCTAssertThrowsError(try adapter.validateState(["identifier": .string("x")]))
+    }
+
+    func testLocaleLanguageTagFactoryKeepsJavaComponentsAndValidPrefix() throws {
+        let adapter = self.runtimeAdapter("java.util.Locale")
+        let factory = try XCTUnwrap(adapter.staticMethods["forLanguageTag"])
+        for (input, normalized, description) in [
+            ("ZH-hanT-tw", "zh-Hant-TW", "zh_TW_#Hant"), ("sr-Latn", "sr-Latn", "sr__#Latn"),
+            ("de-CH-1901", "de-CH-1901", "de_CH_1901"), ("zh-yue-HK", "yue-HK", "yue_HK"),
+            ("en-001", "en-001", "en_001"), ("und-GB", "und-GB", "_GB"), ("", "und", ""),
+            ("ru-RU-xx", "ru-RU", "ru_RU"), ("en_US", "und", ""), ("x-sample", "x-sample", ""),
+            ("en-us-u-ca-buddhist", "en-US-u-ca-buddhist", "en_US_#u-ca-buddhist"),
+        ] {
+            guard case .instance("java.util.Locale", var state) = try factory([.string(input)], context()) else { return XCTFail(input) }
+            try adapter.validateState(state)
+            XCTAssertEqual(try adapter.methods["toLanguageTag"]?(&state, [], context()), .value(.string(normalized)), input)
+            XCTAssertEqual(try adapter.methods["toString"]?(&state, [], context()), .value(.string(description)), input)
+        }
+        XCTAssertThrowsError(try factory([.null], context()))
+        XCTAssertThrowsError(try factory([], context()))
+        XCTAssertThrowsError(try factory([.string(String(repeating: "a", count: 129))], context()))
     }
 
     func testImageScaleTypeAdapterExposesOnlyMappedModes() throws {
@@ -429,6 +461,7 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
         XCTAssertThrowsError(try constructor([.integer(-1)], context()))
 
         let styleReference: AyuBridgeValue = .object(["$handle": .string("paint-style")])
+        let alignReference: AyuBridgeValue = .object(["$handle": .string("paint-align")])
         let capReference: AyuBridgeValue = .object(["$handle": .string("paint-cap")])
         let joinReference: AyuBridgeValue = .object(["$handle": .string("paint-join")])
         let copiedPaint: AyuBridgeValue = .object(["$handle": .string("paint-copy")])
@@ -443,6 +476,7 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
             guard let handle = reference.object?["$handle"]?.string else { throw AyuBridgeFailure("invalid_handle", "Unknown test reference") }
             switch handle {
             case "paint-style": return AyuBridgeAdapterSnapshot(className: "android.graphics.Paint$Style", state: ["value": .string("STROKE")])
+            case "paint-align": return AyuBridgeAdapterSnapshot(className: "android.graphics.Paint$Align", state: ["value": .string("CENTER")])
             case "paint-cap": return AyuBridgeAdapterSnapshot(className: "android.graphics.Paint$Cap", state: ["value": .string("ROUND")])
             case "paint-join": return AyuBridgeAdapterSnapshot(className: "android.graphics.Paint$Join", state: ["value": .string("BEVEL")])
             case "paint-copy": return AyuBridgeAdapterSnapshot(className: paint.name, state: copiedState)
@@ -475,6 +509,23 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
         XCTAssertEqual(styleClass, "android.graphics.Paint$Style")
         XCTAssertEqual(styleState, ["value": .string("STROKE")])
 
+        let getAlign = try XCTUnwrap(paint.methods["getTextAlign"])
+        let setAlign = try XCTUnwrap(paint.methods["setTextAlign"])
+        func alignment() throws -> AyuBridgeValue {
+            guard case let .instance(name, fields) = try getAlign(&state, [], adapterContext) else {
+                XCTFail("Expected a Paint.Align reference")
+                return .null
+            }
+            XCTAssertEqual(name, "android.graphics.Paint$Align")
+            return fields["value"] ?? .null
+        }
+        XCTAssertEqual(try alignment(), .string("LEFT"))
+        _ = try setAlign(&state, [alignReference], adapterContext)
+        try paint.validateState(state)
+        XCTAssertThrowsError(try setAlign(&state, [styleReference], adapterContext))
+        XCTAssertEqual(try alignment(), .string("CENTER"))
+        XCTAssertThrowsError(try paint.validateState(state.merging(["text_align": .string("START")]) { _, value in value }))
+
         _ = try paint.methods["setStrokeWidth"]?(&state, [.number(2.5)], adapterContext)
         _ = try paint.methods["setTextSize"]?(&state, [.integer(18)], adapterContext)
         XCTAssertEqual(try paint.methods["getStrokeWidth"]?(&state, [], adapterContext), .value(.number(2.5)))
@@ -491,11 +542,17 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
         XCTAssertEqual(state, copiedState)
         _ = try paint.methods["reset"]?(&state, [], adapterContext)
         XCTAssertEqual(state, try constructor([], context()))
+        XCTAssertEqual(try alignment(), .string("LEFT"))
         // A LinearGradient shader is drawn by image.draw (the gradient cases of AyuPluginEndToEndImageTests); null clears it.
         XCTAssertNotNil(paint.methods["setShader"])
         _ = try paint.methods["setShader"]?(&state, [.null], adapterContext)
         XCTAssertNil(state["shader"])
-        XCTAssertNil(paint.methods["setColorFilter"], "Color filter methods must remain explicitly unsupported")
+        XCTAssertThrowsError(try paint.methods["setColorFilter"]?(&state, [styleReference], adapterContext))
+        XCTAssertThrowsError(try paint.methods["setXfermode"]?(&state, [styleReference], adapterContext))
+        XCTAssertThrowsError(try paint.validateState(state.merging(["xfermode": .object(["mode": .string("SCREEN")])]) { _, value in value }))
+        XCTAssertThrowsError(try paint.validateState(state.merging(["color_filter": .object(["mode": .string("SRC_IN")])]) { _, value in value }))
+        let modes = try XCTUnwrap(self.registry.adapters["android.graphics.PorterDuff$Mode"])
+        XCTAssertEqual(Set(modes.staticFields.keys), Set(AyuBridgePorterDuff.allCases.map(\.rawValue)))
 
         let style = try XCTUnwrap(self.registry.adapters["android.graphics.Paint$Style"])
         XCTAssertEqual(Set(style.staticFields.keys), Set(["FILL", "STROKE", "FILL_AND_STROKE"]))
@@ -543,7 +600,31 @@ final class AyuBridgeJavaRuntimeTests: XCTestCase {
         XCTAssertEqual(state, copiedState)
         XCTAssertThrowsError(try path.methods["lineTo"]?(&state, [.number(.infinity), .number(0)], adapterContext))
         XCTAssertThrowsError(try path.methods["moveTo"]?(&state, [.number(0)], adapterContext))
-        XCTAssertNil(path.methods["quadTo"], "Unimplemented Path overloads must stay unavailable")
+        XCTAssertNil(path.methods["conicTo"], "Unimplemented Path overloads must stay unavailable")
+    }
+
+    func testPathCurvesValidateControlPointsBeforeOpeningAContour() throws {
+        let path = try XCTUnwrap(self.registry.adapters["android.graphics.Path"])
+        let context = self.context()
+        var state = try XCTUnwrap(path.constructor)([], context)
+        let quad = try XCTUnwrap(path.methods["quadTo"])
+        let cubic = try XCTUnwrap(path.methods["cubicTo"])
+        let empty = state
+        XCTAssertThrowsError(try quad(&state, [.integer(0), .number(.nan), .integer(2), .integer(4)], context))
+        XCTAssertThrowsError(try cubic(&state, [.integer(0)], context))
+        XCTAssertEqual(state, empty)
+        _ = try quad(&state, [1, 2, 3, 4].map(AyuBridgeValue.integer), context)
+        XCTAssertEqual(state["commands"]?.array?.first, .object(["op": .string("move"), "x": .number(0), "y": .number(0)]))
+        XCTAssertEqual(state["current"], .array([.number(3), .number(4)]))
+        _ = try path.methods["moveTo"]?(&state, [.integer(5), .integer(7)], context)
+        _ = try path.methods["close"]?(&state, [], context)
+        _ = try cubic(&state, [1, 2, 3, 4, 5, 6].map(AyuBridgeValue.integer), context)
+        try path.validateState(state)
+        XCTAssertEqual(Array(state["commands"]?.array?.suffix(2) ?? []), [
+            .object(["op": .string("move"), "x": .number(5), "y": .number(7)]),
+            .object(["op": .string("cubic"), "x1": .number(1), "y1": .number(2), "x2": .number(3), "y2": .number(4), "x": .number(5), "y": .number(6)])
+        ])
+        XCTAssertEqual(state["current"], .array([.number(5), .number(6)]))
     }
 
     func testMatrixImplementsBoundedAffinePreAndPostTransforms() throws {

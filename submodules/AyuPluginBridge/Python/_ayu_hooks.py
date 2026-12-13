@@ -2,9 +2,9 @@
 
 ``BasePlugin`` uses these when the host declares the corresponding operation of
 ``protocol-telegram.md`` and keeps its ``hooks.register``/``menus.register`` forms otherwise.
-Hook dispatch follows exteraGram's ``PythonPluginsEngine.executeHook``: a plugin exception or a
-value of the wrong class leaves the object unchanged, ``CANCEL`` drops it, and ``MODIFY_FINAL``
-stops the chain on the host.
+Hook dispatch follows exteraGram's ``PythonPluginsEngine.executeHook``. ``CANCEL`` drops the
+object and ``MODIFY_FINAL`` stops the chain on the host. A send hook can also edit the object
+it was handed, even if it never returns a replacement.
 """
 from __future__ import annotations
 
@@ -37,7 +37,8 @@ class _State:
     def __init__(self):
         self.events = {}        # (name, match_substring) -> priority
         self.references = None  # callback references of the four TL hook kinds
-        self.send = None        # typed send-message hook registration
+        self.send = None        # the exact send_message_hook record
+        self.send_match = None  # (maximum substring priority, registration)
         self.menus = {}         # item id -> Registration
 
 
@@ -94,7 +95,7 @@ def _invoke(plugin, method, account, arguments):
     except BridgeError:
         raise
     except Exception as error:
-        # Android logs the failure and continues with the unmodified object.
+        # Android logs the failure and continues with the object passed to the hook.
         _log(f"Failed to execute {method}: {type(error).__name__}")
         return None
 
@@ -175,10 +176,23 @@ def _sync(plugin, state):
               for kind, items in targets.items()}
     config.update(state.references)
     runtime.call(HOOKS, config)
+    _sync_send_matches(plugin, state)
 
 
-def _matches_send(name, match_substring):
-    return name in SEND_MESSAGE_HOOK if match_substring else name == SEND_MESSAGE_HOOK
+def _sync_send_matches(plugin, state):
+    """Removing a substring must also remove its interest in send_message_hook.
+
+    The typed host picks one callback of the highest priority per plugin. Keep the exact registration
+    independently cancellable, and collapse all substring records to one more at most.
+    """
+    priority = max((p for (name, substring), p in state.events.items() if substring and name in SEND_MESSAGE_HOOK),
+                   default=None)
+    old = state.send_match
+    if priority == (old[0] if old else None):
+        return
+    state.send_match = None if priority is None else (priority, _register_send(plugin, priority))
+    if old:
+        old[1].cancel()
 
 
 class EventHook:
@@ -210,8 +224,6 @@ def add_hook(plugin, name, match_substring, priority):
         except BaseException:
             state.events.pop(key, None)
             raise
-    if _matches_send(name, match_substring):
-        plugin.add_on_send_message_hook(priority)
     return EventHook(plugin, key)
 
 
@@ -234,47 +246,155 @@ def typed_send_hook():
 
 def add_send_hook(plugin, priority):
     state = _state(plugin)
-    if state.send is not None:
-        return state.send
-    params_class = runtime.jclass("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
+    if state.send is None or state.send.closed:
+        state.send = _register_send(plugin, priority)
+    return state.send
 
-    current = []
 
-    def cancelled(replaced, reason):
-        # Never the original in place of what the plugin put there (a file it cleaned, cropped, re-encoded).
-        _log(f"on_send_message_hook replaced SendMessageParams.{replaced[0]} and the change cannot be sent ({reason}); "
-             "the message is cancelled, the original is not sent in its place")
-        return {"strategy": 1, "params": None}
+def _register_send(plugin, priority):
+    if typed_send_hook():
+        return _register_typed_send(plugin, priority)
+    return _register_legacy_send(plugin, priority)
+
+
+def _send_outcome(plugin, account, value, accepted):
+    result = _invoke(plugin, "on_send_message_hook", account, (account, value))
+    try:
+        if accepted is dict and isinstance(result, dict):
+            # The three-field route also accepts a result that is already a mapping.
+            from types import SimpleNamespace
+            result = SimpleNamespace(strategy=result.get("strategy"), params=result.get("params"))
+        return _outcome(result, {"params": accepted})
+    except BridgeError:
+        raise
+    except Exception as error:
+        # executeHook also catches failures while reading a plugin's result properties.
+        _log(f"Failed to read on_send_message_hook result: {type(error).__name__}")
+        return {"strategy": 0, "params": None}
+
+
+def _register_legacy_send(plugin, priority):
+    from base_plugin import _SendMessageParams
 
     def callback(account, params):
+        plugin._scope()
+        if not isinstance(params, dict):
+            raise ProtocolError("Host sent invalid send-message parameters")
+        value = _SendMessageParams(params)
+        wire = _send_outcome(plugin, account, value, dict)
+        if wire["strategy"] != 1 and wire["params"] is None:
+            changes = {name: item for name, item in value.items() if item != params.get(name)}
+            if changes:
+                wire["strategy"], wire["params"] = wire["strategy"] or 2, changes
+        return wire
+
+    return runtime.register("hook", {"kind": "send_message", "priority": priority, "callback": callback})
+
+
+def _send_baseline(value):
+    """Reply ids and entity fields can change behind the same Python references."""
+    before = vars(value).copy()
+    for name in ("replyToMsg", "replyToTopMsg"):
+        if before[name] is not None:
+            before[name] = before[name].getId()
+    entities = [(type(item), vars(item).copy()) for item in value.entities] if value.entities else ()
+    return before, entities
+
+
+def _same_entity(item, snapshot):
+    """A shallow comparison is conclusive only for flat entities. Re-encode nested TL objects."""
+    cls, fields = snapshot
+    if type(item) is not cls or vars(item) != fields:
+        return False
+    for field in fields.values():
+        if field is not None and type(field) not in (int, bool, str, float):
+            return False
+    return True
+
+
+def _send_fields(value, snapshot, incoming):
+    fields = value._ayu_to_wire()
+    # The host replaces the whole vector. Reuse its TL bytes for each unchanged element, even if
+    # another changed. _ayu_to_wire gave us a new list, separate from the plugin's ArrayList.
+    entities = fields["entities"]
+    for index, item in enumerate(entities or ()):
+        if index < len(snapshot) and _same_entity(item, snapshot[index]):
+            entities[index] = incoming["entities"][index]
+        elif isinstance(item, _tl().TLObject):
+            entities[index] = item.to_bridge()
+    # Once an earlier hook changes a reply id, the host no longer has a TL message to show us for it.
+    for name in ("replyToMsg", "replyToTopMsg"):
+        if name not in incoming and fields[name] is None:
+            del fields[name]
+    return fields
+
+
+def _send_changes(value, before, snapshot, incoming):
+    """Only the edits to apply to the current chain state, including explicit clears."""
+    if (not snapshot and not value.entities and value.webPage is None and value.mediaWebPage is None
+            and value.replyQuote is None and vars(value) == before):
+        return {}
+    fields = _send_fields(value, snapshot, incoming)
+    before["entities"] = incoming.get("entities") or None
+    # The facade already compares the file, preview and quote with their delivered values.
+    return {name: item for name, item in fields.items()
+            if name in ("path", "mediaWebPage", "replyQuote") or item != before[name]}
+
+
+def _send_replacement(value, replacement):
+    """Validate a separate SendMessageParams against this delivery without altering the plugin's object."""
+    candidate = type(value)()
+    original = value.__dict__
+    # A fresh object (e.g. SendMessageParams.of) also holds Java defaults for fields omitted by the host.
+    delivered = {**candidate.__dict__, **original["_ayu_delivered"]}
+    candidate.__dict__.update(vars(replacement))
+    candidate.__dict__.update(_ayu_delivered=delivered, _ayu_preview=original["_ayu_preview"],
+                              _ayu_quote=original["_ayu_quote"])
+    return candidate
+
+
+def _register_typed_send(plugin, priority):
+    params_class = runtime.jclass("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
+
+    replaced = ()
+
+    def callback(account, params):
+        nonlocal replaced
+        replaced = ()
         value = params_class._ayu_from_wire(params, account)
-        current[:] = [value]
-        result = _invoke(plugin, "on_send_message_hook", account, (account, value))
-        wire = _outcome(result, {"params": params_class})
+        before, entities = _send_baseline(value)
+        try:
+            wire = _send_outcome(plugin, account, value, params_class)
+        finally:
+            # A failure during the call or later, while encoding the answer, must still protect a replaced file.
+            # Keep only the names, never the previous message or its attachments, between deliveries.
+            replaced = value._ayu_media_replaced()
         if wire["strategy"] == 1:
             return wire
-        replaced = value._ayu_media_replaced()
-        if replaced and wire["params"] is None:
-            # Android hands the hook the very object it then sends: a file the hook replaced stays replaced
-            # whatever the hook returns, or when it fails after the write.
-            wire["strategy"], wire["params"] = wire["strategy"] or 2, value
-        if wire["params"] is not None:
-            try:
-                wire["params"] = wire["params"]._ayu_to_wire()
-            except Exception as error:
-                if not replaced:
-                    raise
-                return cancelled(replaced, f"{type(error).__name__}: {error}")
+        selected = wire["params"]
+        if selected is None:
+            # Android keeps the very object passed in, including writes before an ordinary plugin exception.
+            changes = _send_changes(value, before, entities, params)
+            if changes:
+                wire["strategy"], wire["params"] = wire["strategy"] or 2, changes
+        else:
+            if selected is not value:
+                selected = _send_replacement(value, selected)
+                replaced = selected._ayu_media_replaced() or replaced
+            wire["params"] = _send_fields(selected, entities, params)
         return wire
 
     def fallback(error):
         """The answer when the callback failed (``EXECUTION_TIMEOUT`` included): cancel after a media replacement."""
-        replaced = current[0]._ayu_media_replaced() if current else ()
-        return cancelled(replaced, getattr(error, "code", type(error).__name__)) if replaced else None
+        if not replaced:
+            return None
+        reason = getattr(error, "code", type(error).__name__)
+        _log(f"on_send_message_hook replaced SendMessageParams.{replaced[0]} and the change cannot be sent ({reason}). "
+             "The message is cancelled to keep the original from being sent in its place.")
+        return {"strategy": 1, "params": None}
 
     callback.__ayu_fallback__ = fallback
-    state.send = _register(SEND_HOOK, {"priority": priority, "callback": callback}, "hook")
-    return state.send
+    return _register(SEND_HOOK, {"priority": priority, "callback": callback}, "hook")
 
 
 def typed_menus():

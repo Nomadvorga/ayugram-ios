@@ -493,6 +493,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
     static let fixedAdMessageStableId: UInt32 = UInt32.max - 5000
 
     private let listView: ChatHistoryListViewBackend
+    public private(set) var pluginHistoryIdentity = UUID()
     public let rotated: Bool
     // Which backend `makeListView` actually chose. Read by the chat layer for the few behaviors that
     // are deliberately CoreList-only; re-deriving the policy at those sites would silently drift from
@@ -1383,6 +1384,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         if self.tag == tag {
             return
         }
+        self.pluginHistoryIdentity = UUID()
         self.tag = tag
         
         self.beginChatHistoryTransitions(resetScrolling: true, switchedToAnotherSource: false)
@@ -1392,6 +1394,7 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         if self.chatLocation == chatLocation {
             return
         }
+        self.pluginHistoryIdentity = UUID()
         self.chatLocation = chatLocation
         
         self.interactiveReadActionDisposable?.dispose()
@@ -5567,6 +5570,75 @@ public final class ChatHistoryListNodeImpl: ASDisplayNode, ChatHistoryNode, Chat
         }
     }
     
+    // List space runs towards index zero for .up. On the rotated history that is
+    // the bottom of the screen, where Android scrolls for a positive dy.
+    private func pluginDirection(_ dy: Int32) -> ListViewScrollDirection {
+        return (dy > 0) == self.rotated ? .up : .down
+    }
+
+    @MainActor public func pluginCanScroll(_ direction: Int32) -> Bool {
+        guard direction != 0, self.listView.scrollEnabled, !self.isInteractivelyScrollingValue,
+              self.selectionPanState == nil, !self.listView.isHoldingScrollTarget else { return false }
+        let offsets = self.listView.settledContentOffsets()
+        switch self.pluginDirection(direction) == .up ? offsets.top : offsets.bottom {
+        case let .known(distance): return distance > 0
+        case .unknown: return true // Loaded rows do not reach this edge.
+        case .none: return false
+        }
+    }
+
+    private var pluginAnimator: ConstantDisplayLinkAnimator?
+    private var pluginRemaining: CGFloat = 0
+    private var pluginGeneration: UUID?
+    private var pluginLastFrame: CFTimeInterval = 0
+
+    @MainActor public func pluginScroll(_ dy: Int32, generation: UUID, isCurrent: @escaping @MainActor () -> Bool) {
+        guard dy != 0 else { return }
+        // A stream of short steps shares one clock. Discard the tail when the
+        // direction, owner or visible history changes, even between two frames.
+        if self.pluginAnimator != nil, self.pluginGeneration == generation,
+           (self.pluginRemaining > 0) == (dy > 0), self.pluginScrollCurrent?() == true {
+            self.pluginRemaining = min(8192, max(-8192, self.pluginRemaining + CGFloat(dy)))
+            return
+        }
+        self.stopPluginScroll()
+        guard self.pluginCanScroll(dy) else { return }
+        self.pluginGeneration = generation
+        self.pluginScrollCurrent = isCurrent
+        self.pluginRemaining = CGFloat(dy)
+        self.pluginLastFrame = CACurrentMediaTime()
+        self.pluginAnimator = ConstantDisplayLinkAnimator(update: { [weak self] in
+            MainActor.assumeIsolated { self?.advancePluginScroll(dy) }
+        })
+        self.pluginAnimator?.isPaused = false
+    }
+
+    private var pluginScrollCurrent: (@MainActor () -> Bool)?
+
+    @MainActor private func advancePluginScroll(_ dy: Int32) {
+        guard self.pluginScrollCurrent?() == true, self.pluginCanScroll(dy) else {
+            self.stopPluginScroll()
+            return
+        }
+        let now = CACurrentMediaTime()
+        let elapsed = CGFloat(min(1.0 / 30.0, max(0, now - self.pluginLastFrame)))
+        self.pluginLastFrame = now
+        let remaining = abs(self.pluginRemaining)
+        let distance = min(remaining, max(1, (remaining * (1 - exp(-elapsed * 18))).rounded()))
+        self.pluginRemaining += dy > 0 ? -distance : distance
+        if !self.listView.scrollWithDirection(self.pluginDirection(dy), distance: distance) || self.pluginRemaining == 0 {
+            self.stopPluginScroll()
+        }
+    }
+
+    private func stopPluginScroll() {
+        self.pluginAnimator?.invalidate()
+        self.pluginAnimator = nil
+        self.pluginScrollCurrent = nil
+        self.pluginRemaining = 0
+        self.pluginGeneration = nil
+    }
+
     private var selectionScrollSkipUpdate = false
     private func setupSelectionScrolling() {
         self.selectionScrollDisplayLink = ConstantDisplayLinkAnimator(update: { [weak self] in

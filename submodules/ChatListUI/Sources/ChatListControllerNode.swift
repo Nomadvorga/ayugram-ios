@@ -652,7 +652,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
             if self.currentItemNode.isDragging || self.currentItemNode.isDeceleratingAfterTracking {
                 if self.availableFilters.count <= 1 {
                     return []
-                } else if self.availableFilters.first?.id == self.selectedId {
+                } else if self.availableFilters.first?.id == self.selectedId && !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.endlessFoldersScroll") {
                     return [.leftCenter]
                 }
             }
@@ -695,11 +695,15 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
         if SGSimpleSettings.shared.allChatsHidden {
             _availableFilters.removeAll { $0 == .all }
         }
-        let filtersLimit = self.filtersLimit.flatMap({ $0 + 1 }) ?? Int32(_availableFilters.count)
+        let endless = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.endlessFoldersScroll")
+        let allCount: Int32 = endless && !_availableFilters.contains(.all) ? 0 : 1
+        let filtersLimit = self.filtersLimit.map { $0 + allCount } ?? Int32(_availableFilters.count)
         let maxFilterIndex = min(Int(filtersLimit), _availableFilters.count) - 1
+        let wraps = endless && maxFilterIndex > 0
         //
 
         let canOpenStoryCamera = self.validLayout?.0.metrics.widthClass == .compact
+            && !wraps
             && self.availableFilters.first?.id == self.selectedId
             && !recognizer.currentAllowedDirections.intersection(.right).isEmpty
             && self.controller?.isStoryPostingAvailable == true
@@ -793,7 +797,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     let overscroll = -translation.x
                     transitionFraction = -rubberBandingOffset(offset: overscroll, bandingStart: 0.0) / layout.size.width
                     
-                    if let filtersLimit = self.filtersLimit, selectedIndex >= filtersLimit - 1 {
+                    if !wraps, let filtersLimit = self.filtersLimit, selectedIndex >= filtersLimit - 1 {
                         transitionFraction = 0.0
                         self.transitionFractionOffset = 0.0
                         recognizer.isEnabled = false
@@ -844,7 +848,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     }
                 } else {
                     if abs(translation.x) > layout.size.width / 2.0 {
-                        directionIsToRight = translation.x > layout.size.width / 2.0
+                        directionIsToRight = wraps ? translation.x < 0 : translation.x > layout.size.width / 2.0
                     }
                 }
                 
@@ -865,6 +869,20 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                     return
                 }
                 var applyNodeAsCurrent: ChatListFilterTabEntryId?
+                if wraps && recognizer.state == .cancelled {
+                    directionIsToRight = nil
+                }
+                if wraps, recognizer.state == .ended, let forward = directionIsToRight,
+                   (forward && selectedIndex == maxFilterIndex) || (!forward && selectedIndex == 0) {
+                    let target = _availableFilters[forward ? 0 : maxFilterIndex].id
+                    self.transitionFraction = 0
+                    self.transitionFractionOffset = 0
+                    self.isSwitchingCurrentItemFilterByDragging = false
+                    self.currentItemFilterUpdated?(self.currentItemFilter, 0, .immediate, false)
+                    self.update(layout: layout, navigationBarHeight: navigationBarHeight, visualNavigationHeight: visualNavigationHeight, originalNavigationHeight: originalNavigationHeight, cleanNavigationBarHeight: cleanNavigationBarHeight, insets: insets, isReorderingFilters: isReorderingFilters, isEditing: isEditing, inlineNavigationLocation: inlineNavigationLocation, inlineNavigationTransitionFraction: inlineNavigationTransitionFraction, storiesInset: storiesInset, transition: .immediate)
+                    self.switchToFilter(id: target, animated: false)
+                    return
+                }
                 
                 if let directionIsToRight = directionIsToRight {
                     var updatedIndex = selectedIndex
@@ -987,7 +1005,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
     }
     
     public func updateAvailableFilters(_ availableFilters: [ChatListContainerNodeFilter], limit: Int32?) {
-        if self.availableFilters != availableFilters {
+        if self.availableFilters != availableFilters || self.filtersLimit != limit {
             let apply: () -> Void = { [weak self] in
                 guard let strongSelf = self else {
                     return
@@ -1060,7 +1078,7 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
                 
                 self.selectedId = id
                 self.applyItemNodeAsCurrent(id: id, itemNode: itemNode)
-                let transition: ContainedViewLayoutTransition = .animated(duration: 0.35, curve: .spring)
+                let transition: ContainedViewLayoutTransition = animated ? .animated(duration: 0.35, curve: .spring) : .immediate
                 self.update(layout: layout, navigationBarHeight: navigationBarHeight, visualNavigationHeight: visualNavigationHeight, originalNavigationHeight: originalNavigationHeight, cleanNavigationBarHeight: cleanNavigationBarHeight, insets: insets, isReorderingFilters: isReorderingFilters, isEditing: isEditing, inlineNavigationLocation: inlineNavigationLocation, inlineNavigationTransitionFraction: inlineNavigationTransitionFraction, storiesInset: storiesInset, transition: transition)
                 self.currentItemFilterUpdated?(self.currentItemFilter, self.transitionFraction, transition, false)
                 self.pinnedHeaderDisplayFractionUpdated?(transition)
@@ -1759,10 +1777,46 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 
                 let isEditing = self.isReorderingFilters || (self.mainContainerNode.currentItemNode.currentState.editing && !self.didBeginSelectingChatsWhileEditing)
                 
+                let defaults = UserDefaults.standard
+                let chipKey = "ayu.plugin.runtime.chip_folders"
+                let chips = defaults.bool(forKey: chipKey) && !isEditing
+                func chipValue(_ key: String, _ fallback: Int, max upper: Int) -> CGFloat {
+                    let path = chipKey + "." + key
+                    return CGFloat(min(upper, max(0, defaults.object(forKey: path) == nil ? fallback : defaults.integer(forKey: path))))
+                }
+                let shape = chips ? Int(chipValue("chip_shape", 5, max: 7)) : 0
+                let radii: (CGFloat, CGFloat)
+                switch shape {
+                case 1: radii = (12, 12)
+                case 2: radii = (8, 8)
+                case 3: radii = (0, 0)
+                case 4: radii = (20, 8)
+                case 5: radii = (chipValue("radius_custom_active", 11, max: 40), chipValue("radius_outer", 20, max: 40))
+                case 6: radii = (chipValue("radius_alt_active", 20, max: 40), chipValue("radius_alt_outer", 20, max: 40))
+                case 7: radii = (chipValue("radius_active", 20, max: 40), chipValue("radius_inactive", 20, max: 40))
+                default: radii = (40, 40)
+                }
+                let inner = shape == 5 || shape == 6 ? chipValue("radius_inner", 8, max: 40) : radii.1
+                let sizeMode = chips ? Int(chipValue("chip_size", 1, max: 3)) : 1
+                let height: CGFloat = sizeMode == 3 ? max(36, chipValue("custom_height", 48, max: 64)) : [40, 48, 56][sizeMode]
+                let spacingMode = chips ? Int(chipValue("chip_spacing", 1, max: 3)) : 1
+                let spacing: CGFloat = spacingMode == 3 ? chipValue("custom_spacing", 6, max: 12) : [2, 6, 10][spacingMode]
+                let manual = chips && !defaults.bool(forKey: chipKey + ".md3_colors")
+                func chipColor(_ key: String) -> UIColor? {
+                    guard manual, let text = defaults.string(forKey: chipKey + "." + key) else { return nil }
+                    let hex = text.hasPrefix("#") ? String(text.dropFirst()) : text
+                    guard hex.count == 6, let rgb = UInt32(hex, radix: 16) else { return nil }
+                    return UIColor(rgb: rgb)
+                }
+                let fills = (chipColor("color_chip_active"), chipColor("color_chip_inactive"))
+                let labels = (chipColor("color_text_active"), chipColor("color_text_inactive"))
+                let chipStyle = chips ? Int(chipValue("chip_style", 0, max: 2)) : 0
+                let chipAnimation = chips ? Int(chipValue("chip_anim", 0, max: 4)) : 0
+                let chipSpeed = chipAnimation == 0 ? 100 : max(50, Int(chipValue("anim_speed", 100, max: 200)))
                 tabs = AnyComponent(HorizontalTabsComponent(
                     context: self.context,
                     theme: self.presentationData.theme,
-                    tabs: tabContainerData.0.map { entry -> HorizontalTabsComponent.Tab in
+                    tabs: tabContainerData.0.enumerated().map { index, entry -> HorizontalTabsComponent.Tab in
                         let id: HorizontalTabsComponent.Tab.Id
                         let title: HorizontalTabsComponent.Tab.Title
                         var badge: HorizontalTabsComponent.Tab.Badge?
@@ -1799,11 +1853,31 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                             }
                         }
                         
+                        var chip: HorizontalTabsComponent.Tab.Chip?
+                        if chips {
+                            let active = selectedTab == id
+                            let accent = selectionTintColor ?? self.presentationData.theme.list.itemAccentColor
+                            let neutral = self.presentationData.theme.list.itemPrimaryTextColor
+                            let fill: UIColor
+                            var border: UIColor?
+                            switch chipStyle {
+                            case 1:
+                                fill = active ? accent.withAlphaComponent(0.08) : .clear
+                                border = active ? accent.withAlphaComponent(0.85) : neutral.withAlphaComponent(0.25)
+                            case 2:
+                                fill = active ? accent.withAlphaComponent(0.12) : .clear
+                            default:
+                                fill = active ? accent.withAlphaComponent(0.22) : neutral.withAlphaComponent(0.08)
+                            }
+                            let edge = index == 0 || index == tabContainerData.0.count - 1
+                            chip = HorizontalTabsComponent.Tab.Chip(active: active, fill: (active ? fills.0 : fills.1) ?? fill, border: border, radius: active ? radii.0 : (edge ? radii.1 : inner), spacing: spacing, animation: chipAnimation, speed: chipSpeed, label: active ? labels.0 : labels.1, height: height)
+                        }
                         return HorizontalTabsComponent.Tab(
                             id: id,
                             content: .title(title),
                             badge: badge,
-                            selectionTintColor: selectionTintColor,
+                            selectionTintColor: chips ? nil : selectionTintColor,
+                            chip: chip,
                             action: { [weak self] in
                                 guard let self, let tabContainerData = self.controller?.tabContainerData else {
                                     return

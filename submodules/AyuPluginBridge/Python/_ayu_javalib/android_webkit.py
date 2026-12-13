@@ -9,6 +9,7 @@ the objects involved are the plugin's own:
 - ``evaluateJavascript(script, callback)``: the result comes back as an event carrying a token.
 - ``setWebViewClient(client)``: the methods a subclass overrides are delivered as events; a
   navigation waits for the answer of ``shouldOverrideUrlLoading`` and is cancelled without one.
+- ``setWebChromeClient(client)``: main-frame console calls use the same event channel.
 - ``addJavascriptInterface(object, name)``: calls from the page arrive as events. A page gets
   ``undefined`` from every method, so a method that returns a value is refused when it does.
 
@@ -34,6 +35,12 @@ _UNDELIVERED = ("onLoadResource", "onPageCommitVisible", "shouldInterceptRequest
                 "onReceivedClientCertRequest", "onReceivedHttpAuthRequest", "shouldOverrideKeyEvent",
                 "onUnhandledKeyEvent", "onScaleChanged", "onReceivedLoginRequest", "onRenderProcessGone",
                 "onSafeBrowsingHit")
+_CHROME_UNDELIVERED = ("onProgressChanged", "onReceivedTitle", "onReceivedIcon", "onReceivedTouchIconUrl",
+                       "onShowCustomView", "onHideCustomView", "onCreateWindow", "onRequestFocus", "onCloseWindow",
+                       "onJsAlert", "onJsConfirm", "onJsPrompt", "onJsBeforeUnload", "onExceededDatabaseQuota",
+                       "onReachedMaxAppCacheSize", "onGeolocationPermissionsShowPrompt", "onGeolocationPermissionsHidePrompt",
+                       "onPermissionRequest", "onPermissionRequestCanceled", "onJsTimeout", "getDefaultVideoPoster",
+                       "getVideoLoadingProgressView", "getVisitedHistory", "onShowFileChooser")
 
 
 def _runtime():
@@ -65,6 +72,7 @@ class _ViewState:
     def __init__(self):
         self.settings = None
         self.client = None
+        self.chrome = None
         self.sourced = False
         self.pending = {}
         self.token = 0
@@ -173,6 +181,15 @@ def _event(view, kind, *payload):
             _log("WebView.evaluateJavascript: the result is too large for the bridge and was not delivered")
             return
         function(text)
+    elif kind == "console":
+        client = state.chrome
+        if client is None:
+            return
+        text, source, line, level = payload
+        if _positional(client.onConsoleMessage) == 3:
+            client.onConsoleMessage(text, line, source)
+        else:
+            client.onConsoleMessage(ConsoleMessage(text, source, line, _MessageLevel.valueOf(level)))
     elif kind == "page":
         method, url = payload
         client = state.client
@@ -222,6 +239,42 @@ class ValueCallback(_l.Object):
 
     def onReceiveValue(self, value):
         raise _l.missing_member(type(self), "onReceiveValue")
+
+
+class _MessageLevel(_l.Enum):
+    pass
+
+
+_l.enum_constants(_MessageLevel, "TIP", "LOG", "WARNING", "ERROR", "DEBUG")
+
+
+class ConsoleMessage(_l.Object):
+    MessageLevel = _MessageLevel
+
+    def __init__(self, message, sourceId, lineNumber, msgLevel):
+        if not isinstance(message, str) or not isinstance(sourceId, str) or not isinstance(msgLevel, _MessageLevel):
+            raise TypeError("Expected ConsoleMessage(String, String, int, MessageLevel)")
+        self._message, self._source, self._level = message, sourceId, msgLevel
+        self._line = _int(lineNumber, "ConsoleMessage.lineNumber")
+
+    def message(self):
+        return self._message
+
+    def sourceId(self):
+        return self._source
+
+    def lineNumber(self):
+        return self._line
+
+    def messageLevel(self):
+        return self._level
+
+
+class WebChromeClient(_l.Object):
+    """Only the console callback can be delivered. The page keeps its own console output."""
+
+    def onConsoleMessage(self, message, *legacy):
+        return False if not legacy else None
 
 
 class WebViewClient(_l.Object):
@@ -309,6 +362,8 @@ class WebSettings(_l.Object):
 
     setJavaScriptEnabled = _switch("setJavaScriptEnabled", "javaScriptEnabled")
     getJavaScriptEnabled = _reader("javaScriptEnabled")
+    setBlockNetworkLoads = _switch("setBlockNetworkLoads", "blockNetworkLoads")
+    getBlockNetworkLoads = _reader("blockNetworkLoads")
     # WebKit has no switch for DOM storage: the value is kept, storage stays available to the page.
     setDomStorageEnabled = _switch("setDomStorageEnabled", "domStorageEnabled")
     getDomStorageEnabled = _reader("domStorageEnabled")
@@ -423,6 +478,28 @@ def _get_web_view_client(view):
     """``getWebViewClient()``: the client set, else a default one, as on Android."""
     state = _state(view)
     return state.client if state.client is not None else WebViewClient()
+
+
+@with_receiver
+def _set_web_chrome_client(view, client):
+    if client is not None and not isinstance(client, WebChromeClient):
+        raise TypeError("WebView.setWebChromeClient takes a WebChromeClient")
+    state = _state(view)
+    if client is not None:
+        for name in _CHROME_UNDELIVERED:
+            if getattr(type(client), name, None) is not None:
+                raise _unsupported(f"WebChromeClient.{name} is not delivered by the host")
+    enabled = client is not None and type(client).onConsoleMessage is not WebChromeClient.onConsoleMessage
+    if enabled:
+        _ensure_source(view, state)
+    _invoke(view, "setWebConsole", enabled)
+    state.chrome = client
+
+
+@with_receiver
+@returns(WebChromeClient)
+def _get_web_chrome_client(view):
+    return _state(view).chrome
 
 
 def _interface_methods(target):
@@ -551,7 +628,7 @@ _REFUSED_MODES = {"setMixedContentMode": (0, "MIXED_CONTENT_ALWAYS_ALLOW"), "set
 _LOADED_SCHEMES = ("https:", "about:", "data:", "javascript:")
 
 
-def static_web_uses(tree):
+def static_web_uses(tree, calls=None):
     """Web view calls a source spells out that the host refuses when they run, as preflight labels.
 
     Found from the AST alone, by member name and literal argument: a file or content switch turned
@@ -561,7 +638,7 @@ def static_web_uses(tree):
     """
     import ast
     found = set()
-    for node in ast.walk(tree):
+    for node in ast.walk(tree) if calls is None else calls:
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or not node.args:
             continue
         name, first = node.func.attr, node.args[0]
@@ -583,6 +660,8 @@ HOST_MEMBERS = {_VIEW: {
     "evaluateJavascript": _evaluate_javascript,
     "setWebViewClient": _set_web_view_client,
     "getWebViewClient": _get_web_view_client,
+    "setWebChromeClient": _set_web_chrome_client,
+    "getWebChromeClient": _get_web_chrome_client,
     "addJavascriptInterface": _add_javascript_interface,
     "removeJavascriptInterface": _remove_javascript_interface,
     "destroy": _destroy,
@@ -592,6 +671,9 @@ HOST_MEMBERS = {_VIEW: {
 CLASSES = {
     "android.webkit.WebSettings": WebSettings,
     "android.webkit.WebViewClient": WebViewClient,
+    "android.webkit.WebChromeClient": WebChromeClient,
+    "android.webkit.ConsoleMessage": ConsoleMessage,
+    "android.webkit.ConsoleMessage$MessageLevel": _MessageLevel,
     "android.webkit.ValueCallback": ValueCallback,
     "android.webkit.CookieManager": CookieManager,
     "android.webkit.WebStorage": WebStorage,

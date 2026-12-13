@@ -5,13 +5,18 @@ import AyuPluginBridge
 import AyuPluginTelegramAdapter
 import Display
 import Foundation
+import GalleryUI
+import InstantPageUI
 import OpusBinding
+import PeerAvatarGalleryUI
 import PeerMessagesMediaPlaylist
 import StickerPackPreviewUI
 import SwiftSignalKit
 import TabBarUI
 import TelegramCore
 import UIKit
+
+extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
 
 /// Real main-app account and screen wiring. No TelegramApi dependency, runtime
 /// reflection, global window lookup or synchronous calls into Python.
@@ -56,12 +61,19 @@ import UIKit
             self?.closePluginScreen(screen, animated: animated)
         }, localeIdentifier: { [weak sharedContext] in
             sharedContext?.currentPresentationData.with { $0 }.strings.baseLanguageCode ?? Locale.current.identifier
+        }, photoViewerVisible: { [weak self] in
+            self?.photoViewerVisible()
+        }, chatHistory: { [weak self] in
+            self?.visibleChatHistory()
         })
         // Read on the plugin host's worker: the presentation data is an atomic snapshot.
         bridge.presentation.bind(palette: { [weak sharedContext] in
             sharedContext.map { AyuPluginThemePalette(presentationData: $0.currentPresentationData.with { $0 }) }
         }, language: { [weak sharedContext] in
             sharedContext.map { AyuPluginLanguage(strings: $0.currentPresentationData.with { $0 }.strings) }
+        }, strings: { [weak sharedContext] name in
+            guard let strings = sharedContext?.currentPresentationData.with({ $0 }).strings else { return nil }
+            return AyuPluginLanguage.string(named: name, strings: strings)
         })
         AyuNativePluginRuntime.shared.presenter = { [weak self] in
             self?.visibleController()?.1
@@ -517,6 +529,43 @@ import UIKit
               controller.presentedViewController == nil || AyuPluginApplicationBridge.isBridgeDialog(controller.presentedViewController) else { return nil }
         if let chat = controller as? ChatControllerImpl, chat.context.account.id != id { return nil }
         return (slot, controller)
+    }
+
+    /// Android's PhotoViewer covers the activity. Telegram can present a gallery on either the
+    /// controller or its window, so looking only at the navigation stack misses a chat's media.
+    private func photoViewerVisible() -> Bool? {
+        guard let (_, current) = self.visibleController(), let controller = current as? ViewController,
+              let window = controller.window else { return nil }
+        func isGallery(_ item: ContainableController) -> Bool {
+            guard item is GalleryController || item is AvatarGalleryController || item is InstantPageGalleryController,
+                  item.isViewLoaded, let view = item.view, view.window === current.viewIfLoaded?.window else { return false }
+            return !view.isHidden && view.alpha > 0
+        }
+        var found = isGallery(controller)
+        controller.forEachController { item in
+            found = found || isGallery(item)
+            return !found
+        }
+        if !found { window.forEachController { item in found = found || isGallery(item) } }
+        return found
+    }
+
+    private func visibleChatHistory() -> ChatHistoryListNodeImpl? {
+        guard let (_, controller) = self.visibleController(), let chat = controller as? ChatControllerImpl,
+              chat.isNodeLoaded, !chat.isBeingDismissed, !chat.isMovingFromParent,
+              chat.presentedViewController == nil, let window = chat.viewIfLoaded?.window,
+              self.accountContexts[chat.context.account.id]?.account === chat.context.account else { return nil }
+        let history = chat.chatDisplayNode.historyNode
+        guard history.context.account === chat.context.account, history.chatLocation == chat.chatLocation,
+              history.isNodeLoaded, history.view.window === window,
+              history.view.convert(history.view.bounds, to: window).intersects(window.bounds) else { return nil }
+        var ancestor: UIView? = history.view
+        while let view = ancestor {
+            guard !view.isHidden, view.alpha > 0.01 else { return nil }
+            if view === window { return self.photoViewerVisible() == false ? history : nil }
+            ancestor = view.superview
+        }
+        return nil
     }
 
     private func screen() -> AyuPluginScreenSnapshot? {

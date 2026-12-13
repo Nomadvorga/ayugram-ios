@@ -548,6 +548,34 @@ public class AvatarGalleryController: ViewController, StandalonePresentableContr
     public var openAvatarSetup: ((@escaping () -> Void) -> Void)?
     
     public var removedEntry: ((AvatarGalleryEntry) -> Void)?
+    public var openAvatarMessage: ((EngineMessage.Id) -> Void)?
+    private var currentBarItems: [UIBarButtonItem]?
+    private var runtimeObserver: NSObjectProtocol?
+
+    private var avatarMessageId: EngineMessage.Id? {
+        guard self.openAvatarMessage != nil, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.GoToAvatarMessage"),
+              [Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(self.peer.id.namespace),
+              self.isViewLoaded, let index = self.galleryNode.pager.centralItemNode()?.index, self.entries.indices.contains(index),
+              case let .image(_, _, _, _, _, _, _, messageId, _, _, _, _) = self.entries[index],
+              let messageId, messageId.peerId == self.peer.id else { return nil }
+        return messageId
+    }
+
+    private func updateAvatarActions() {
+        var items = self.currentBarItems
+        if self.avatarMessageId != nil {
+            let button = UIBarButtonItem(image: UIImage(bundleImageName: "Chat/Context Menu/GoToMessage"), style: .plain, target: self, action: #selector(self.avatarMessagePressed))
+            button.accessibilityLabel = self.presentationData.strings.SharedMedia_ViewInChat
+            items = (items ?? []) + [button]
+        }
+        self.navigationItem.rightBarButtonItems = items
+    }
+
+    @objc private func avatarMessagePressed() {
+        guard let messageId = self.avatarMessageId, let openAvatarMessage = self.openAvatarMessage else { return }
+        self.dismissImmediately()
+        openAvatarMessage(messageId)
+    }
     
     private let _hiddenMedia = Promise<AvatarGalleryEntry?>(nil)
     public var hiddenMedia: Signal<AvatarGalleryEntry?, NoError> {
@@ -686,8 +714,12 @@ public class AvatarGalleryController: ViewController, StandalonePresentableContr
         }))
         
         self.centralItemAttributesDisposable.add(self.centralItemRightBarButtonItems.get().start(next: { [weak self] rightBarButtonItems in
-            self?.navigationItem.rightBarButtonItems = rightBarButtonItems
+            self?.currentBarItems = rightBarButtonItems
+            self?.updateAvatarActions()
         }))
+        self.runtimeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+            self?.updateAvatarActions()
+        }
         
         self.centralItemAttributesDisposable.add(self.centralItemFooterContentNode.get().start(next: { [weak self] footerContentNode, _ in
             self?.galleryNode.updatePresentationState({
@@ -703,6 +735,9 @@ public class AvatarGalleryController: ViewController, StandalonePresentableContr
     deinit {
         self.disposable.dispose()
         self.centralItemAttributesDisposable.dispose()
+        if let runtimeObserver {
+            NotificationCenter.default.removeObserver(runtimeObserver)
+        }
         self.editDisposable.dispose()
         self.rebuiltEntriesDisposable.dispose()
     }

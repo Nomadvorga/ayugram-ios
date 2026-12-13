@@ -294,6 +294,48 @@ import UIKit
         try await XCTAssertEqualAsync(try await host.invoke(panel, "getMeasuredHeight").integer, try await host.invoke(panel, "getHeight").integer)
     }
 
+    func testScrollListenerCoalescesWhileItsPreviousCallbackIsInFlight() async throws {
+        let pending = AyuTestBox<[AyuPluginNativeHost.Delivery]>([])
+        let host = try await AyuMemberTestHost(delivery: { delivery in pending.update { $0.append(delivery) } })
+        let scroll = try await host.construct("android.widget.HorizontalScrollView")
+        let content = try await host.construct("android.view.View")
+        let size = try await host.construct("android.widget.FrameLayout$LayoutParams", [.integer(1000), .integer(-1)])
+        _ = try await host.invoke(scroll, "addView", [content, size])
+        let native = try await host.mount(scroll)
+        let scrolling = try XCTUnwrap(native.scrollingView)
+        let listener = try await host.proxy("android.view.View$OnScrollChangeListener", ["onScrollChange": "position"])
+        scrolling.contentOffset.x = 10
+        _ = try await host.invoke(scroll, "setOnScrollChangeListener", [listener])
+        try await host.flush(scroll)
+        func next(_ index: Int) async throws -> AyuPluginNativeHost.Delivery {
+            let deadline = Date().addingTimeInterval(2)
+            while pending.value.count <= index, Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+            return try XCTUnwrap(pending.value.dropFirst(index).first)
+        }
+        scrolling.contentOffset.x = 20
+        let first = try await next(0)
+        XCTAssertEqual(first.callbackID, "position")
+        XCTAssertEqual(first.arguments, [scroll, .integer(20), .integer(0), .integer(10), .integer(0)])
+        first.started()
+        for offset in [30, 40, 50] { scrolling.contentOffset = CGPoint(x: offset, y: 0) }
+        try await host.flush(scroll)
+        XCTAssertEqual(pending.value.count, 1)
+        first.completion()
+        let second = try await next(1)
+        XCTAssertEqual(second.arguments, [scroll, .integer(50), .integer(0), .integer(20), .integer(0)])
+        second.started()
+        scrolling.contentOffset.x = 80
+        _ = try await host.invoke(scroll, "setOnScrollChangeListener", [.null])
+        try await host.flush(scroll)
+        second.completion()
+        scrolling.contentOffset.x = 100
+        try await host.flush(scroll)
+        XCTAssertEqual(pending.value.count, 2)
+        let wrongAxis = await host.failure { try await host.invoke(scroll, "smoothScrollBy", [.integer(0), .integer(30)]) }
+        XCTAssertEqual(wrongAxis, "UNSUPPORTED_API")
+        _ = try await host.invoke(scroll, "smoothScrollBy", [.integer(-20), .integer(0)])
+    }
+
     func testScrollWatchersHearTheirTreeOncePerTurn() async throws {
         let host = try await AyuMemberTestHost()
         let root = try await host.construct("android.widget.FrameLayout")

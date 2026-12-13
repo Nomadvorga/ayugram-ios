@@ -145,6 +145,41 @@ class Color(Object):
         return Color.argb(alpha & 0xFF, red, green, blue)
 
 
+class ColorUtils(Object):
+    """AndroidX operations on packed ARGB ints. All channels are unpremultiplied."""
+
+    def __init__(self):
+        raise _l.unsupported("androidx.core.graphics.ColorUtils cannot be constructed")
+
+    @staticmethod
+    def setAlphaComponent(color, alpha):
+        if not 0 <= alpha <= 255:
+            raise IllegalArgumentException("alpha must be between 0 and 255.")
+        return _color((color & 0xFFFFFF) | (alpha << 24))
+
+    @staticmethod
+    def blendARGB(color1, color2, ratio):
+        # Each Java float operation rounds before the result is truncated to an int.
+        ratio = _f(ratio)
+        inverse = _f(1 - ratio)
+
+        def blend(channel):
+            return _l.truncate(_f(_f(channel(color1) * inverse) + _f(channel(color2) * ratio)))
+
+        return Color.argb(blend(Color.alpha), blend(Color.red), blend(Color.green), blend(Color.blue))
+
+    @staticmethod
+    def compositeColors(foreground, background):
+        front, back = Color.alpha(foreground), Color.alpha(background)
+        alpha = 255 - (255 - back) * (255 - front) // 255
+        if not alpha:
+            return Color.TRANSPARENT
+
+        def composite(channel):
+            return (channel(foreground) * 255 * front + channel(background) * back * (255 - front)) // (255 * alpha)
+
+        return Color.argb(alpha, composite(Color.red), composite(Color.green), composite(Color.blue))
+
 
 class Point(Object):
     def __init__(self, *args):
@@ -947,6 +982,7 @@ HOST_MEMBERS = {
 }
 
 CLASSES = _l.register({
+    "androidx.core.graphics.ColorUtils": ColorUtils,
     "android.graphics.Color": Color,
     "android.graphics.Point": Point,
     "android.graphics.PointF": PointF,

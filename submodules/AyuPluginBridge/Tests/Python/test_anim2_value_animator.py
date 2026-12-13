@@ -105,8 +105,8 @@ class ValueAnimatorTests(model.ThreadCase):
                 getattr(keyed, missing)
 
     def test_the_member_needs_the_scheduler(self):
-        self.assertEqual(jc.HOST_MEMBERS, {"android.animation.ValueAnimator": {
-            "ofFloat": jc._animator_of_float, "ofInt": jc._animator_of_int}})
+        self.assertEqual(jc.HOST_MEMBERS["android.animation.ValueAnimator"], {
+            "ofFloat": jc._animator_of_float, "ofInt": jc._animator_of_int})
         self.assertEqual(jc._animator_of_float.__ayu_requires__, jc.SCHEDULER)
         self.assertEqual(jc._animator_of_int.__ayu_requires__, jc.SCHEDULER)
         self.assertIs(jc.CLASSES["android.animation.ObjectAnimator"], jc.ObjectAnimator)

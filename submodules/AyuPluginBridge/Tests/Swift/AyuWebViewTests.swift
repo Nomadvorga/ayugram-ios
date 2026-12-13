@@ -236,6 +236,45 @@ import WebKit
         ayuExpect(try await page.call("getUrl"), .string("about:blank"))
     }
 
+    func testOfflineRulesPrecedeTheLocalPageAndPreserveItsOrigin() async throws {
+        let host = try await AyuMemberTestHost()
+        let page = try await self.page(host)
+        ayuExpect(try await page.call("readWebSetting", [.string("blockNetworkLoads")]), .bool(false))
+        try await page.set("blockNetworkLoads", .bool(true))
+        let denied = await host.failure { try await page.call("loadUrl", [.string("https://remote.invalid/")]) }
+        XCTAssertEqual(denied, "UNSUPPORTED_API")
+        XCTAssertEqual(AyuBridgeWebView.liveCount(owner: "alpha"), 0)
+        try await page.load("<title>Offline</title><script>window.answer=42</script>")
+        let finished = await page.events.page("onPageFinished")
+        XCTAssertEqual(finished, "about:blank")
+        let result = try await page.evaluate("location.hostname + ':' + answer")
+        XCTAssertEqual(result, .string("\"example.invalid:42\""))
+        try await page.set("blockNetworkLoads", .bool(true))
+        let late = await host.failure { try await page.call("applyWebSetting", [.string("blockNetworkLoads"), .bool(false)]) }
+        XCTAssertEqual(late, "UNSUPPORTED_API")
+        ayuExpect(try await page.call("readWebSetting", [.string("blockNetworkLoads")]), .bool(true))
+        let independent = try await self.page(host)
+        ayuExpect(try await independent.call("readWebSetting", [.string("blockNetworkLoads")]), .bool(false))
+    }
+
+    func testConsoleAtDocumentStartAndAfterDetaching() async throws {
+        let host = try await AyuMemberTestHost()
+        let page = try await self.page(host)
+        try await page.call("setWebConsole", [.bool(true)])
+        try await page.load("<script>console.warn('ready', 7)</script>")
+        let first = await page.events.next { $0.first == .string("console") }
+        XCTAssertEqual(first?.count, 5)
+        XCTAssertEqual(first?.dropFirst().first, .string("ready 7"))
+        XCTAssertEqual(first?.last, .string("WARNING"))
+        _ = await page.events.page("onPageFinished")
+        try await page.call("setWebConsole", [.bool(false)])
+        try await page.call("evaluateScript", [.string("console.log('ignored')"), .integer(0)])
+        try await page.call("setWebConsole", [.bool(true)])
+        try await page.call("evaluateScript", [.string("console.log('again')"), .integer(0)])
+        let second = await page.events.next { $0.first == .string("console") }
+        XCTAssertEqual(second?.dropFirst().first, .string("again"))
+    }
+
     func testSettingsFollowAndroidOrAreRefused() async throws {
         let host = try await AyuMemberTestHost()
         let view = try await host.construct(Self.web, [.null])

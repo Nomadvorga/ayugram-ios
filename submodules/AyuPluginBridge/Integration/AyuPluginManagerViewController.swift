@@ -297,7 +297,8 @@ import UniformTypeIdentifiers
     public override func numberOfSections(in tableView: UITableView) -> Int { self.arranged = nil; return 4 }
     private var listed: (native: [AyuInstalledPlugin], python: [AyuInstalledPlugin]) {
         if let arranged = self.arranged { return arranged }
-        let all = AyuPluginListOrder.arrange(self.service.plugins, pinned: self.pins.ids, query: self.searching ? self.query : nil)
+        let all = AyuPluginListOrder.arrange(self.service.plugins, pinned: self.pins.ids, query: self.searching ? self.query : nil,
+                                             searchIDs: self.searchIDs)
         let arranged = (native: all.filter { $0.nativeAdapter != nil }, python: all.filter { $0.nativeAdapter == nil })
         self.arranged = arranged
         return arranged
@@ -349,10 +350,12 @@ import UniformTypeIdentifiers
         default: return nil
         }
     }
+    private var searchIDs: Bool { self.searching && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.SearchID") }
+
     private func configure(_ cell: AyuPluginCell, with plugin: AyuInstalledPlugin) {
         cell.configure(plugin, pinned: self.pins.contains(plugin.id),
             selected: self.batchSelecting ? self.selectedPluginIDs.contains(plugin.id) : nil, locked: self.batchRunning, compact: self.compact,
-            icon: self.icon(for: plugin))
+            icon: self.icon(for: plugin), showID: self.searchIDs && AyuPluginListOrder.matchesID(plugin.id, query: self.query))
         let id = plugin.id
         cell.onAction = { [weak self, weak cell] action in self?.perform(action, pluginID: id, from: cell) }
     }

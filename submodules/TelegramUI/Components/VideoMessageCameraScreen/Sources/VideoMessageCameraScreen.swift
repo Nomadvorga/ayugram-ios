@@ -132,6 +132,39 @@ enum CameraScreenTransition {
 
 private let viewOnceButtonTag = GenericComponentViewTag()
 
+private struct RecordingControlsLayout {
+    let camera: CGPoint
+    let flash: CGPoint
+    let scale: CGFloat
+    let cameraAlpha: CGFloat
+    let flashAlpha: CGFloat
+
+    init(size: CGSize, inset: CGFloat, diameter: CGFloat) {
+        let defaults = UserDefaults.standard
+        let prefix = "ayu.plugin.runtime.VidMsgBtnOfst."
+        let enabled = defaults.bool(forKey: "ayu.plugin.runtime.VidMsgBtnOfst")
+        func value(_ key: String, _ fallback: CGFloat) -> CGFloat {
+            guard enabled, defaults.object(forKey: prefix + key) != nil else { return fallback }
+            let number = CGFloat(defaults.double(forKey: prefix + key))
+            return number.isFinite ? number : fallback
+        }
+        let factor = min(2, max(0.5, value("scale", 100) / 100))
+        let alpha = min(1, max(0, value("alpha", 100) / 100))
+        self.scale = factor
+        self.cameraAlpha = enabled && defaults.bool(forKey: prefix + "hide_camera") ? 0 : alpha
+        self.flashAlpha = enabled && defaults.bool(forKey: prefix + "hide_flash") ? 0 : alpha
+        let radius = diameter * factor / 2
+        let distance = (diameter + 11) * factor
+        // Keep the right column free for the view-once control.
+        let rightMargin = max(51, value("offset_x", 499))
+        let x = enabled ? max(inset + radius, size.width - inset - rightMargin - radius - distance) : inset + radius
+        let y = max(radius, size.height - radius - 8 - max(0, value("offset_y", 0)))
+        let cameraFirst = !enabled || defaults.bool(forKey: prefix + "invert")
+        self.camera = CGPoint(x: cameraFirst ? x : x + distance, y: y)
+        self.flash = CGPoint(x: cameraFirst ? x + distance : x, y: y)
+    }
+}
+
 private final class VideoMessageCameraScreenComponent: CombinedComponent {
     typealias EnvironmentType = ViewControllerComponentContainer.Environment
     
@@ -323,7 +356,7 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
         }
         
         private var lastFlipTimestamp: Double?
-        func togglePosition() {
+        func togglePosition(haptic: Bool = true) {
             guard let controller = self.getController(), let camera = controller.camera else {
                 return
             }
@@ -339,7 +372,7 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
                 AyuCameraSettings.shared.roundVideoUsesBackCamera = !isFrontCamera
             }
                                     
-            self.hapticFeedback.impact(.veryLight)
+            if haptic { self.hapticFeedback.impact(.veryLight) }
             
             self.updateScreenBrightness(isFrontCamera: isFrontCamera)
             
@@ -567,6 +600,9 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
             }
             
             state.cameraState = component.cameraState
+            component.getController()?.node.flipFromGesture = { [weak state] haptic in
+                state?.togglePosition(haptic: haptic)
+            }
             
             var viewOnceOffset: CGFloat = 102.0
             
@@ -659,13 +695,18 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
                     transition: context.transition
                 )
                 
+                let controls = RecordingControlsLayout(size: availableSize, inset: sideInset, diameter: flipButton.size.width)
                 context.add(flipButtonBackground
-                    .position(CGPoint(x: flipButton.size.width / 2.0 + sideInset, y: availableSize.height - flipButton.size.height / 2.0 - 8.0))
+                    .position(controls.camera)
+                    .scale(controls.scale)
+                    .opacity(controls.cameraAlpha)
                     .appear(.default(scale: true, alpha: true))
                     .disappear(.default(scale: true, alpha: true))
                 )
                 context.add(flipButton
-                    .position(CGPoint(x: flipButton.size.width / 2.0 + sideInset, y: availableSize.height - flipButton.size.height / 2.0 - 8.0))
+                    .position(controls.camera)
+                    .scale(controls.scale)
+                    .opacity(controls.cameraAlpha)
                     .appear(.default(scale: true, alpha: true))
                     .disappear(.default(scale: true, alpha: true))
                 )
@@ -739,13 +780,17 @@ private final class VideoMessageCameraScreenComponent: CombinedComponent {
                     )
                     
                     context.add(flashButtonBackground
-                        .position(CGPoint(x: flipButton.size.width + sideInset + flashButton.size.width / 2.0 + 11.0, y: availableSize.height - flashButton.size.height / 2.0 - 8.0))
+                        .position(controls.flash)
+                        .scale(controls.scale)
+                        .opacity(controls.flashAlpha)
                         .appear(.default(scale: true, alpha: true))
                         .disappear(.default(scale: true, alpha: true))
                     )
                     
                     context.add(flashButton
-                        .position(CGPoint(x: flipButton.size.width + sideInset + flashButton.size.width / 2.0 + 11.0, y: availableSize.height - flashButton.size.height / 2.0 - 8.0))
+                        .position(controls.flash)
+                        .scale(controls.scale)
+                        .opacity(controls.flashAlpha)
                         .appear(.default(scale: true, alpha: true))
                         .disappear(.default(scale: true, alpha: true))
                     )
@@ -916,6 +961,9 @@ public class VideoMessageCameraScreen: ViewController {
         fileprivate let backgroundView: UIVisualEffectView
         fileprivate let containerView: UIView
         fileprivate let componentHost: ComponentView<ViewControllerComponentContainer.Environment>
+        fileprivate var flipFromGesture: ((Bool) -> Void)?
+        private var flipGestures: [UIGestureRecognizer] = []
+        private var recordingSettingsObserver: NSObjectProtocol?
         fileprivate let previewContainerView: UIView
         fileprivate let previewContainerContentView: UIView
         private var previewSnapshotView: UIView?
@@ -1100,6 +1148,7 @@ public class VideoMessageCameraScreen: ViewController {
         }
         
         deinit {
+            if let recordingSettingsObserver { NotificationCenter.default.removeObserver(recordingSettingsObserver) }
             self.cameraStateDisposable?.dispose()
             self.idleTimerExtensionDisposable.dispose()
             self.backgroundView.removeFromSuperview()
@@ -1132,8 +1181,44 @@ public class VideoMessageCameraScreen: ViewController {
             self.liveUploadInterface = liveUploadInterface
         }
         
+        private func configureFlipGestures() {
+            for gesture in self.flipGestures { self.view.removeGestureRecognizer(gesture) }
+            self.flipGestures.removeAll()
+            let defaults = UserDefaults.standard
+            guard defaults.bool(forKey: "ayu.plugin.runtime.camera_flip") else { return }
+            let trigger = defaults.integer(forKey: "ayu.plugin.runtime.camera_flip.trigger")
+            if trigger == 3 {
+                let tap = UITapGestureRecognizer(target: self, action: #selector(self.handleFlipGesture(_:)))
+                tap.numberOfTapsRequired = 2
+                self.flipGestures.append(tap)
+            } else {
+                for direction in [UISwipeGestureRecognizer.Direction.up, .down] {
+                    if trigger == 1 && direction == .down || trigger == 2 && direction == .up { continue }
+                    let swipe = UISwipeGestureRecognizer(target: self, action: #selector(self.handleFlipGesture(_:)))
+                    swipe.direction = direction
+                    self.flipGestures.append(swipe)
+                }
+            }
+            for gesture in self.flipGestures {
+                gesture.cancelsTouchesInView = false
+                self.view.addGestureRecognizer(gesture)
+            }
+        }
+
+        @objc private func handleFlipGesture(_ gesture: UIGestureRecognizer) {
+            guard self.cameraIsActive, !self.isDismissingCamera, self.previewState == nil, !self.transitioningToPreview else { return }
+            let point = gesture.location(in: self.view)
+            guard !self.isComponentControl(self.view.hitTest(point, with: nil)) else { return }
+            self.flipFromGesture?(UserDefaults.standard.object(forKey: "ayu.plugin.runtime.camera_flip.haptic") as? Bool ?? true)
+        }
+
         override func didLoad() {
             super.didLoad()
+            self.configureFlipGestures()
+            self.recordingSettingsObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+                self?.configureFlipGestures()
+                self?.requestUpdateLayout(transition: .immediate)
+            }
             
             self.view.disablesInteractiveModalDismiss = true
             self.view.disablesInteractiveKeyboardGestureRecognizer = true

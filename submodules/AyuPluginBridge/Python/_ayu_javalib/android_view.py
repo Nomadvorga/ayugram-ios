@@ -244,7 +244,7 @@ class MotionEvent(Object):
                 f"eventTime={self._event_time}, downTime={self._down_time} }}")
 
 
-def static_window_services(tree):
+def static_window_services(tree, calls=None):
     """Where a source asks for a system service nothing provides (the window service among them), sorted.
 
     Found from the AST alone: ``getSystemService`` given a literal name or ``<anything>.<NAME>_SERVICE``
@@ -254,9 +254,9 @@ def static_window_services(tree):
     import ast
     from .android_compose import PROVIDED_SERVICES, SERVICE_NAMES
     found = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    if calls is None:
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    for node in calls:
         function = node.func
         name = function.attr if isinstance(function, ast.Attribute) else function.id if isinstance(function, ast.Name) else ""
         if name == "getWindowManager":
@@ -277,7 +277,7 @@ def static_window_services(tree):
     found.update(static_window_uses(tree))
     # Web view calls the host refuses when they run (a file switch turned on, a URL scheme never loaded).
     from .android_webkit import static_web_uses
-    found.update(static_web_uses(tree))
+    found.update(static_web_uses(tree, calls))
     return sorted(found)
 
 

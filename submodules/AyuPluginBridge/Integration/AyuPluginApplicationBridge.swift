@@ -37,6 +37,13 @@ public struct AyuPluginScreenSnapshot: Sendable {
     var state: [String: AyuBridgeValue] { ["screenIdentity": .string(self.identity.uuidString), "accountIndex": .integer(self.accountIndex)] }
 }
 
+/// The visible history is owned by TelegramUI. No view or controller leaves main.
+@MainActor public protocol AyuPluginChatHistory: AnyObject {
+    var pluginHistoryIdentity: UUID { get }
+    func pluginCanScroll(_ direction: Int32) -> Bool
+    func pluginScroll(_ dy: Int32, generation: UUID, isCurrent: @escaping @MainActor () -> Bool)
+}
+
 /// Compiled account/context/UI adapter. Native account snapshots are pushed by
 /// TelegramUI; UI closures are used only on main and never run Python there.
 /// The default service installs this provider, but absent bindings fail closed.
@@ -52,7 +59,10 @@ public protocol AyuPluginSendHookSource: AnyObject, Sendable {
 
 public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginSendHookSource, AyuPluginDialogHost, AyuPluginOverlayHost, @unchecked Sendable {
     public static let shared = AyuPluginApplicationBridge()
-    public let capabilities = ["client.call", "ui.present", "hooks.register", "hooks.unregister", "intents.launch"]
+    private let operations = ["client.call", "ui.present", "hooks.register", "hooks.unregister", "hooks.activity_context", "intents.launch"]
+    public var capabilities: [String] {
+        self.presentation.hasStrings ? self.operations + ["resources.strings"] : self.operations
+    }
     /// Pickers, the share sheet and links started by plugin intents (`intents.launch`).
     let intents = AyuPluginIntentBridge()
     private let lock = NSLock()
@@ -85,6 +95,10 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         let url: URL
     }
     private var urlReservations: [String: URLReservation] = [:]
+    private var scrollReservations: [UUID: Reservation] = [:]
+    private var historyBound = false
+    @MainActor private var historySource: (() -> AyuPluginChatHistory?)?
+    @MainActor private var historyEpoch = UUID()
     private let clipboardWriter: @MainActor @Sendable (String) -> Void
     /// The pasteboard's text; with `true` only whether there is text (any non-nil string).
     private let clipboardReader: @MainActor @Sendable (Bool) -> String?
@@ -94,6 +108,8 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     private struct Observation { let event: Int64; let sink: AyuBridgeNativeCallback }
     private var observations: [String: [String: Observation]] = [:]
     @MainActor private var screenSource: (() -> AyuPluginScreenSnapshot?)?
+    @MainActor private var viewerSource: (() -> Bool?)?
+    private var viewerBound = false
     @MainActor private var localeIdentifierSource: (() -> String)?
     @MainActor private var presenterSource: (() -> UIViewController?)?
     /// Stands for the application's window where none can exist (a test runner without a window scene).
@@ -170,13 +186,20 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     @MainActor public func bindScreen(screen: @escaping () -> AyuPluginScreenSnapshot?, presenter: @escaping () -> UIViewController?, presentAlert: ((UIAlertController) -> Void)? = nil,
                                       openURL: ((AyuPluginScreenSnapshot, URL) -> Void)? = nil,
                                       closeScreen: ((AyuPluginScreenSnapshot, Bool) -> Void)? = nil,
-                                      localeIdentifier: (() -> String)? = nil) {
+                                      localeIdentifier: (() -> String)? = nil, photoViewerVisible: (() -> Bool?)? = nil,
+                                      chatHistory: (() -> AyuPluginChatHistory?)? = nil) {
         self.invalidatePresentations()
         self.screenSource = screen; self.presenterSource = presenter; self.alertPresenter = presentAlert; self.urlOpenerSource = openURL
         self.screenCloserSource = closeScreen
         self.localeIdentifierSource = localeIdentifier
-        self.lock.lock(); self.urlRouteBound = openURL != nil; self.lock.unlock()
-        self.lock.lock(); self.closeRouteBound = closeScreen != nil; self.lock.unlock()
+        self.viewerSource = photoViewerVisible
+        self.historySource = chatHistory
+        self.lock.lock()
+        self.historyBound = chatHistory != nil
+        self.urlRouteBound = openURL != nil
+        self.closeRouteBound = closeScreen != nil
+        self.viewerBound = photoViewerVisible != nil
+        self.lock.unlock()
     }
 
     /// Lets plugins copy the window that shows the bound screen (`PixelCopy`, `getDecorView().draw`). `source` gets
@@ -192,7 +215,10 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     /// Lock/background/account transitions remove only bridge-owned UI. No
     /// dismissal callbacks are fabricated for revoked presentations.
     @MainActor public func invalidatePresentations() {
-        self.lock.lock(); let tokens = Array(self.reservations.keys); self.reservations.removeAll(); self.feedbackTokens.removeAll(); self.clipboardReservations.removeAll(); self.urlReservations.removeAll(); self.lock.unlock()
+        self.historyEpoch = UUID()
+        self.lock.lock(); let tokens = Array(self.reservations.keys); self.reservations.removeAll(); self.feedbackTokens.removeAll(); self.clipboardReservations.removeAll(); self.urlReservations.removeAll()
+        self.scrollReservations.removeAll()
+        self.lock.unlock()
         self.removePresentations(tokens)
         self.intents.invalidate()
     }
@@ -245,6 +271,17 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
 
     public func prepareCall(pluginID: String, operation: String, arguments: [String: AyuBridgeValue], context: AyuBridgeAdapterContext) throws -> AyuBridgeProviderResult {
         guard !Thread.isMainThread, context.pluginID == pluginID else { throw AyuBridgeFailure("wrong_thread", "Application adapter is worker-only") }
+        if operation == "hooks.activity_context" {
+            // PAUSE and STOP arrive after the screen has gone away. Window-dependent
+            // members resolve the visible screen when used, just as for applicationContext.
+            guard arguments.isEmpty else { throw Self.invalid() }
+            return AyuBridgeProviderResult(.instance(className: Self.context, state: try self.applicationState()))
+        }
+        if operation == "resources.strings" {
+            guard arguments.count == 1, let key = arguments["name"]?.string, (1...128).contains(key.utf8.count),
+                  key.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }) else { throw Self.invalid() }
+            return AyuBridgeProviderResult(.value(.string(try self.presentation.string(named: key))))
+        }
         if operation == "ui.present" { return try self.preparePresentation(arguments, context: context) }
         if operation == AyuPluginIntentBridge.operation { return try self.intents.prepareLaunch(arguments, context: context, environment: self.intentEnvironment()) }
         if operation == "hooks.register" { return try self.prepareSendHook(arguments, context: context) }
@@ -259,6 +296,16 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         guard operation == "client.call", Set(arguments.keys) == ["name", "args", "kwargs"],
               let name = arguments["name"]?.string, let args = arguments["args"]?.array,
               let kwargs = arguments["kwargs"]?.object else { throw AyuBridgeFailure("invalid_arguments", "Invalid client helper arguments") }
+        if name == "get_chat_list_view" {
+            guard args.count == 1, Set(kwargs.keys) == ["account", "dialog_id", "topic_id", "chat_mode"],
+                  kwargs.values.allSatisfy({ if case .integer = $0 { return true }; return false }) else { throw Self.invalid() }
+            let fragment = try context.snapshot(of: args[0])
+            guard fragment.className == Self.fragment else { throw Self.invalid() }
+            let state = fragment.state
+            guard state["accountIndex"] == kwargs["account"], state["chat"]?.object == kwargs else { throw Self.historyUnavailable() }
+            try DispatchQueue.main.sync { _ = try self.visibleHistory(state) }
+            return AyuBridgeProviderResult(.instance(className: Self.chatList, state: state))
+        }
         if name == "copy_to_clipboard" {
             guard kwargs.isEmpty, args.count == 1, let text = args[0].string, text.utf8.count <= 65_536 else { throw Self.invalid() }
             return try self.prepareClipboard(text, owner: pluginID)
@@ -289,9 +336,18 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             return AyuBridgeProviderResult(.instance(className: Self.accountInstance, state: try self.account(kwargs["account"]).state))
         case "get_last_fragment":
             guard kwargs.isEmpty else { throw Self.invalid() }
-            guard let screen = self.currentScreen() else { return AyuBridgeProviderResult(.value(.null)) }
-            _ = try self.account(.integer(screen.accountIndex))
-            return AyuBridgeProviderResult(.instance(className: Self.fragment, state: screen.state))
+            return try DispatchQueue.main.sync {
+                guard let screen = self.screenSource?() else { return AyuBridgeProviderResult(.value(.null)) }
+                let account = try self.account(.integer(screen.accountIndex))
+                var state = screen.state
+                if let chat = Self.chatDetails(screen), let history = self.historySource?() {
+                    state["chat"] = .object(chat)
+                    state["accountIdentity"] = .string(account.identity.uuidString)
+                    state["historyIdentity"] = .string(history.pluginHistoryIdentity.uuidString)
+                    state["historyEpoch"] = .string(self.historyEpoch.uuidString)
+                }
+                return AyuBridgeProviderResult(.instance(className: Self.fragment, state: state))
+            }
         case "get_notification_center":
             guard Set(kwargs.keys).isSubset(of: ["account"]) else { throw Self.invalid() }
             guard kwargs["account"] == nil || kwargs["account"] == .null else { throw AyuBridgeFailure.unsupported("account-scoped NotificationCenter") }
@@ -305,6 +361,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         self.ownerGenerations.removeValue(forKey: pluginID)
         self.clipboardReservations = self.clipboardReservations.filter { $0.value.owner != pluginID }
         self.urlReservations = self.urlReservations.filter { $0.value.owner != pluginID }
+        self.scrollReservations = self.scrollReservations.filter { $0.value.owner != pluginID }
         self.observations.removeValue(forKey: pluginID)
         self.intents.detach(pluginID: pluginID)
         let hookTokens = self.sendHooksByToken.filter { $0.value.owner == pluginID }.map(\.key)
@@ -317,6 +374,77 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         self.feedbackTokens = self.feedbackTokens.filter { !revoked.contains($0.value) }
         self.lock.unlock()
         DispatchQueue.main.async { self.removePresentations(tokens) }
+    }
+
+    private static let chatList = "org.telegram.ui.Components.RecyclerListView"
+    private static func historyUnavailable() -> AyuBridgeFailure {
+        AyuBridgeFailure("screen_unavailable", "The chat history is no longer visible")
+    }
+
+    private static func chatDetails(_ screen: AyuPluginScreenSnapshot) -> [String: AyuBridgeValue]? {
+        guard let detail = screen.telegram, detail.kind == .chat, let id = screen.dialogID,
+              id != 0, id != Int64.min, detail.dialogID == id else { return nil }
+        return ["account": .integer(screen.accountIndex), "dialog_id": .integer(id),
+                "topic_id": .integer(Int64(detail.topicID ?? 0)), "chat_mode": .integer(Int64(detail.chatMode ?? 0))]
+    }
+
+    private static func validateHistory(_ state: [String: AyuBridgeValue]) throws {
+        try Self.validateIdentityState(Self.feedbackScreenState(state), identity: "screenIdentity")
+        guard state.count == 6, let chat = state["chat"]?.object, chat.count == 4,
+              chat["account"] == state["accountIndex"], case let .integer(id)? = chat["dialog_id"], id != 0, id != Int64.min,
+              case let .integer(topic)? = chat["topic_id"], Int32(exactly: topic) != nil,
+              case let .integer(mode)? = chat["chat_mode"], Int32(exactly: mode) != nil,
+              ["accountIdentity", "historyIdentity", "historyEpoch"].allSatisfy({ UUID(uuidString: state[$0]?.string ?? "") != nil }) else { throw Self.invalid() }
+    }
+
+    @MainActor private func visibleHistory(_ state: [String: AyuBridgeValue]) throws -> AyuPluginChatHistory {
+        guard state["historyEpoch"]?.string == self.historyEpoch.uuidString,
+              let screen = self.screenSource?(), screen.state == Self.feedbackScreenState(state),
+              let details = Self.chatDetails(screen), details == state["chat"]?.object,
+              let account = try? self.account(nil), account.index == screen.accountIndex,
+              account.identity.uuidString == state["accountIdentity"]?.string,
+              let history = self.historySource?(), history.pluginHistoryIdentity.uuidString == state["historyIdentity"]?.string else {
+            throw Self.historyUnavailable()
+        }
+        return history
+    }
+
+    private func scrollIsCurrent(_ owner: String, _ generation: UUID) -> Bool {
+        self.lock.lock(); defer { self.lock.unlock() }
+        return self.ownerGenerations[owner] == generation
+    }
+
+    private func prepareScroll(_ state: [String: AyuBridgeValue], args: [AyuBridgeValue], owner: String) throws -> AyuBridgeAdapterResult {
+        guard !Thread.isMainThread, args.count == 2 || (args.count == 3 && args[2] == .null),
+              args[0] == .integer(0), case let .integer(dy) = args[1], (-8192...8192).contains(dy) else { throw Self.invalid() }
+        let account = try self.account(state: state)
+        let token = UUID()
+        self.lock.lock()
+        guard self.historyBound, self.selected == account.index, self.accounts[account.index]?.identity == account.identity else {
+            self.lock.unlock(); throw Self.historyUnavailable()
+        }
+        guard self.scrollReservations.count < 32, self.scrollReservations.values.filter({ $0.owner == owner }).count < 8 else {
+            self.lock.unlock(); throw AyuBridgeFailure("resource_limit", "Chat scroll queue is full")
+        }
+        let generation = self.ownerGenerations[owner] ?? UUID()
+        self.ownerGenerations[owner] = generation
+        self.scrollReservations[token] = Reservation(owner: owner, generation: generation)
+        self.lock.unlock()
+        return .prepared(AyuBridgeProviderResult(.value(.null), rollback: {
+            self.lock.lock(); self.scrollReservations.removeValue(forKey: token); self.lock.unlock()
+        }, commit: { _ in
+            DispatchQueue.main.async {
+                self.lock.lock()
+                let pending = self.scrollReservations.removeValue(forKey: token)
+                self.lock.unlock()
+                guard pending?.generation == generation, self.scrollIsCurrent(owner, generation),
+                      let history = try? self.visibleHistory(state), dy != 0 else { return }
+                history.pluginScroll(Int32(dy), generation: generation) { [weak self, weak history] in
+                    guard let self, let history, self.scrollIsCurrent(owner, generation) else { return false }
+                    return (try? self.visibleHistory(state)) === history
+                }
+            }
+        }))
     }
 
     private func prepareClipboard(_ text: String, owner: String) throws -> AyuBridgeProviderResult {
@@ -519,6 +647,11 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
         return account
     }
 
+    private var hasPhotoViewer: Bool {
+        self.lock.lock(); defer { self.lock.unlock() }
+        return self.viewerBound
+    }
+
     private func currentScreen() -> AyuPluginScreenSnapshot? {
         precondition(!Thread.isMainThread)
         return DispatchQueue.main.sync { self.screenSource?() }
@@ -575,6 +708,24 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             staticMethods: ["getInstance": { args, _ in
                 guard args.isEmpty else { throw Self.invalid() }
                 return .instance(className: Self.localeController, state: self.localeControllerState())
+            }, "getLocaleStringIso639": { args, _ in
+                guard args.isEmpty else { throw Self.invalid() }
+                // The active language pack wins, including unofficial packs. Without one,
+                // Android formats the locale as language-COUNTRY_variant.
+                if self.presentation.hasLanguage {
+                    let language = try self.presentation.language()
+                    return .value(.string(language.code.replacingOccurrences(of: "_", with: "-").lowercased()))
+                }
+                let state = self.localeControllerState()
+                let locale = Locale(identifier: state["identifier"]?.string ?? "") as NSLocale
+                let language = state["language"]?.string ?? ""
+                let country = locale.object(forKey: .countryCode) as? String ?? ""
+                let variant = locale.object(forKey: .variantCode) as? String ?? ""
+                if language.isEmpty && country.isEmpty { return .value(.string("en")) }
+                var code = language
+                if !country.isEmpty || !variant.isEmpty { code += "-" + country }
+                if !variant.isEmpty { code += "_" + variant }
+                return .value(.string(code))
             }], staticFields: [
                 // Android's static flag of the current interface language.
                 "isRTL": { _ in
@@ -592,13 +743,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                     guard args.isEmpty else { throw Self.invalid() }
                     try Self.validateLocaleControllerState(state)
                     let identifier = state["identifier"]?.string ?? ""
-                    let locale = Locale(identifier: identifier) as NSLocale
-                    return .instance(className: "java.util.Locale", state: [
-                        "identifier": .string(identifier),
-                        "language": .string(locale.object(forKey: .languageCode) as? String ?? ""),
-                        "country": .string(locale.object(forKey: .countryCode) as? String ?? ""),
-                        "variant": .string(locale.object(forKey: .variantCode) as? String ?? ""),
-                    ])
+                    return .instance(className: "java.util.Locale", state: AyuBridgeJavaRuntime.localeSnapshot(Locale(identifier: identifier), identifier: identifier))
                 },
                 "getCurrentLocaleInfo": { state, args, _ in
                     guard args.isEmpty else { throw Self.invalid() }
@@ -627,9 +772,16 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                     guard let base = state["baseLangCode"]?.string else { throw AyuBridgeFailure.unsupported("LocaleInfo.getBaseLangCode without a bound interface language") }
                     return .value(.string(base.replacingOccurrences(of: "_", with: "-")))
                 },
+                "hasBaseLang": { state, args, _ in
+                    guard args.isEmpty else { throw Self.invalid() }
+                    guard let base = state["baseLangCode"]?.string, let code = state["shortName"]?.string else {
+                        throw AyuBridgeFailure.unsupported("LocaleInfo.hasBaseLang without a bound interface language")
+                    }
+                    return .value(.bool(!base.isEmpty && base.lowercased() != code))
+                },
             ],
             readableFields: ["pluralLangCode", "shortName", "baseLangCode"],
-            hiddenMembers: { self.presentation.hasLanguage ? [] : ["shortName", "baseLangCode", "getLangCode", "getBaseLangCode"] },
+            hiddenMembers: { self.presentation.hasLanguage ? [] : ["shortName", "baseLangCode", "getLangCode", "getBaseLangCode", "hasBaseLang"] },
             validateState: { state in
                 guard Set(state.keys) == ["pluralLangCode"] || Set(state.keys) == ["pluralLangCode", "shortName", "baseLangCode"],
                       (state["shortName"] == nil || (state["shortName"]?.string?.utf8.count ?? 0) <= 64),
@@ -690,7 +842,22 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             "getParentActivity": { state, args, _ in guard args.isEmpty else { throw Self.invalid() }; return .instance(className: Self.context, state: try self.screen(state: state).state) },
             "finishFragment": { state, args, _ in .prepared(try self.prepareFinishFragment(state: state, arguments: args)) },
             "getContext": { state, args, _ in guard args.isEmpty else { throw Self.invalid() }; return .instance(className: Self.context, state: try self.screen(state: state).state) }
-        ], results: ["getAccountInstance": Self.accountInstance, "getUserConfig": Self.userConfig, "getMessagesController": Self.messagesController, "getParentActivity": Self.context, "getContext": Self.context], validateState: { state in try Self.validateIdentityState(state, identity: "screenIdentity") })
+        ], results: ["getAccountInstance": Self.accountInstance, "getUserConfig": Self.userConfig, "getMessagesController": Self.messagesController, "getParentActivity": Self.context, "getContext": Self.context], validateState: { state in
+            if state["chat"] != nil { try Self.validateHistory(state) }
+            else { try Self.validateIdentityState(state, identity: "screenIdentity") }
+        })
+        let chatListAdapter = AyuBridgeClassAdapter(name: Self.chatList, methods: [
+            "smoothScrollBy": { state, args, context in try self.prepareScroll(state, args: args, owner: context.pluginID) },
+            "canScrollVertically": { state, args, _ in
+                guard !Thread.isMainThread, args.count == 1, case let .integer(value) = args[0],
+                      let direction = Int32(exactly: value), direction != 0 else { throw Self.invalid() }
+                let snapshot = state
+                return .value(.bool(try DispatchQueue.main.sync { try self.visibleHistory(snapshot).pluginCanScroll(direction) }))
+            }
+        ], hiddenMembers: {
+            self.lock.lock(); defer { self.lock.unlock() }
+            return self.historyBound ? [] : ["smoothScrollBy", "canScrollVertically"]
+        }, validateState: { try Self.validateHistory($0) })
         let contextAdapter = AyuBridgeClassAdapter(name: Self.context, methods: [
             "getResources": { state, args, _ in
                 guard args.isEmpty else { throw Self.invalid() }
@@ -698,7 +865,13 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 return .instance(className: Self.resourceManager, state: state)
             }
         ], results: ["getResources": Self.resourceManager], validateState: { state in try Self.validateIdentityState(state, identity: "screenIdentity") })
-        let resourcesAdapter = AyuBridgeClassAdapter(name: Self.resourceManager, methods: [
+        let resourcesAdapter = AyuBridgeClassAdapter(name: Self.resourceManager, staticMethods: [
+            "getSystem": { args, _ in
+                guard args.isEmpty else { throw Self.invalid() }
+                // System resources outlive a particular screen. Resolve the current window when it is read.
+                return .instance(className: Self.resourceManager, state: try self.applicationState())
+            }
+        ], methods: [
             "getConfiguration": { state, args, _ in
                 guard args.isEmpty else { throw Self.invalid() }
                 let screen = try self.screen(state: state)
@@ -706,13 +879,39 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             }
             // `getDisplayMetrics()` is the SDK's: the Python-local `DisplayMetrics` filled from `window.metrics`,
             // as `Display.getMetrics` and `AndroidUtilities.displayMetrics` are, so they cannot disagree.
-        ], results: ["getConfiguration": Self.configuration], validateState: { state in try Self.validateIdentityState(state, identity: "screenIdentity") })
+        ], results: ["getSystem": Self.resourceManager, "getConfiguration": Self.configuration], validateState: { state in try Self.validateIdentityState(state, identity: "screenIdentity") })
+        let localeListAdapter = AyuBridgeClassAdapter(name: Self.localeList, methods: [
+            "size": { state, args, _ in
+                guard args.isEmpty, let items = state["tags"]?.array else { throw Self.invalid() }
+                return .value(.integer(Int64(items.count)))
+            },
+            "isEmpty": { state, args, _ in
+                guard args.isEmpty, let items = state["tags"]?.array else { throw Self.invalid() }
+                return .value(.bool(items.isEmpty))
+            },
+            "get": { state, args, _ in
+                guard args.count == 1, let index = args[0].integer, Int32(exactly: index) != nil,
+                      let items = state["tags"]?.array else { throw Self.invalid() }
+                guard items.indices.contains(Int(index)), let identifier = items[Int(index)].string else { return .value(.null) }
+                return .instance(className: "java.util.Locale", state: AyuBridgeJavaRuntime.localeSnapshot(Locale(identifier: identifier)))
+            },
+            "toLanguageTags": { state, args, _ in
+                guard args.isEmpty, let items = state["tags"]?.array else { throw Self.invalid() }
+                return .value(.string(items.compactMap(\.string).joined(separator: ",")))
+            }
+        ], results: ["get": "java.util.Locale"], validateState: { state in
+            guard state.count == 1, Self.validLocaleTags(state["tags"]) else { throw Self.invalid() }
+        })
         let configurationAdapter = AyuBridgeClassAdapter(name: Self.configuration,
             constants: ["ORIENTATION_UNDEFINED": .integer(0), "ORIENTATION_PORTRAIT": .integer(1), "ORIENTATION_LANDSCAPE": .integer(2)],
-            readableFields: ["orientation", "screenWidthDp", "screenHeightDp", "smallestScreenWidthDp", "densityDpi", "fontScale"], validateState: { state in
+            methods: ["getLocales": { state, args, _ in
+                guard args.isEmpty, let tags = state["tags"] else { throw Self.invalid() }
+                return .instance(className: Self.localeList, state: ["tags": tags])
+            }], readableFields: ["orientation", "screenWidthDp", "screenHeightDp", "smallestScreenWidthDp", "densityDpi", "fontScale"],
+            results: ["getLocales": Self.localeList], validateState: { state in
                 try Self.validateIdentityState(state.filter { !Self.configurationFields.contains($0.key) }, identity: "screenIdentity")
                 guard Set(state.keys) == Self.configurationFields.union(["accountIndex", "screenIdentity"]),
-                      let orientation = state["orientation"]?.integer, (0...2).contains(orientation),
+                      Self.validLocaleTags(state["tags"]), let orientation = state["orientation"]?.integer, (0...2).contains(orientation),
                       let fontScale = state["fontScale"]?.number, fontScale.isFinite, fontScale > 0,
                       ["screenWidthDp", "screenHeightDp", "smallestScreenWidthDp", "densityDpi"].allSatisfy({
                           (state[$0]?.integer).map { (0...1_000_000).contains($0) } ?? false
@@ -796,8 +995,25 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
                 return .value(.bool(self.isShowing(token, owner: context.pluginID)))
             }
         ], validateState: { try AyuPluginApplicationBridge.validateFeedbackState($0) })
-        let photoViewerAdapter = AyuBridgeClassAdapter(name: Self.photoViewer,
-            staticMethods: ["getInstance": { args, _ in guard args.isEmpty else { throw Self.invalid() }; throw AyuBridgeFailure.unsupported("PhotoViewer.getInstance") }])
+        let photoViewerAdapter = AyuBridgeClassAdapter(name: Self.photoViewer, staticMethods: [
+            "getInstance": { args, _ in
+                guard args.isEmpty else { throw Self.invalid() }
+                guard self.hasPhotoViewer else { throw AyuBridgeFailure.unsupported("PhotoViewer.getInstance") }
+                return .instance(className: Self.photoViewer, state: try self.account(nil).state)
+            }
+        ], methods: [
+            "isVisible": { state, args, _ in
+                guard args.isEmpty else { throw Self.invalid() }
+                let account = try self.account(state: state)
+                guard let visible = DispatchQueue.main.sync(execute: { () -> Bool? in
+                    guard (try? self.account(nil).identity) == account.identity else { return nil }
+                    return self.viewerSource?()
+                }) else { throw AyuBridgeFailure("screen_unavailable", "Gallery visibility is unavailable") }
+                return .value(.bool(visible))
+            }
+        ], results: ["getInstance": Self.photoViewer], hiddenMembers: {
+            self.hasPhotoViewer ? [] : ["getInstance", "isVisible"]
+        }, validateState: { try Self.validateIdentityState($0, identity: "accountIdentity") })
         let toastAdapter = AyuBridgeClassAdapter(name: Self.toast,
             constants: ["LENGTH_SHORT": .integer(0), "LENGTH_LONG": .integer(1)],
             staticMethods: ["makeText": { args, context in
@@ -833,7 +1049,6 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             },
             // Android: the density, for bitmaps drawn per dp. The model's density, not the screen scale.
             "dpRatio": { args, _ in guard args.isEmpty else { throw Self.invalid() }; return .value(.number(AyuBridgeDisplayUnits.density)) },
-            "getPx": { args, _ in throw AyuBridgeFailure.unsupported("AndroidUtilities.getPx") },
             "addToClipboard": { args, context in
                 guard args.count == 1, let text = args[0].string, text.utf8.count <= 65_536 else { throw Self.invalid() }
                 return .prepared(try self.prepareClipboard(text, owner: context.pluginID))
@@ -955,21 +1170,28 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             ], results: ["getGlobalInstance": Self.notificationCenter], validateState: { state in guard state == Self.notificationCenterState else { throw Self.invalid() } })
         let notificationDelegate = AyuBridgeClassAdapter(name: Self.notificationDelegate,
             validateState: { state in guard state.isEmpty else { throw Self.invalid() } })
-        return try .standard.adding([localeControllerAdapter, localeInfoAdapter, accountAdapter, accountInstanceAdapter, userAdapter, fragmentAdapter, contextAdapter, resourcesAdapter, configurationAdapter, messagesControllerAdapter, chatAdapter, bulletinFactoryAdapter, bulletinAdapter, photoViewerAdapter, toastAdapter, applicationLoaderAdapter, browserAdapter, androidUtilitiesAdapter, dialogAdapter, notificationCenter, notificationDelegate] + AyuPluginTheme.adapters(presentation: self.presentation))
+        return try .standard.adding([localeControllerAdapter, localeInfoAdapter, localeListAdapter, accountAdapter, accountInstanceAdapter, userAdapter, fragmentAdapter, chatListAdapter, contextAdapter, resourcesAdapter, configurationAdapter, messagesControllerAdapter, chatAdapter, bulletinFactoryAdapter, bulletinAdapter, photoViewerAdapter, toastAdapter, applicationLoaderAdapter, browserAdapter, androidUtilitiesAdapter, dialogAdapter, notificationCenter, notificationDelegate] + AyuPluginTheme.adapters(presentation: self.presentation))
     }
 
     private static let notificationCenter = "org.telegram.messenger.NotificationCenter"
     private static let notificationDelegate = "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate"
     private static let resourceManager = "android.content.res.Resources"
     private static let configuration = "android.content.res.Configuration"
+    private static let localeList = "android.os.LocaleList"
+    private static func validLocaleTags(_ value: AyuBridgeValue?) -> Bool {
+        guard let tags = value?.array, (1...64).contains(tags.count) else { return false }
+        return tags.allSatisfy { (1...128).contains($0.string?.utf8.count ?? 0) }
+    }
     /// `Configuration` fields: the orientation and the numbers of the unit model (`AyuBridgeDisplayUnits`).
     private static let configurationFields: Set<String> = ["orientation", "screenWidthDp", "screenHeightDp", "smallestScreenWidthDp",
-                                                           "densityDpi", "fontScale"]
+                                                           "densityDpi", "fontScale", "tags"]
     private static let messagesController = "org.telegram.messenger.MessagesController"
     private static let accountInstance = "org.telegram.messenger.AccountInstance"
     private static let chat = "org.telegram.tgnet.TLRPC$Chat"
     private func configurationState(_ screen: AyuPluginScreenSnapshot) throws -> [String: AyuBridgeValue] {
-        try DispatchQueue.main.sync {
+        let languages = Locale.preferredLanguages.prefix(64)
+        let tags = languages.isEmpty ? [Locale.current.identifier.replacingOccurrences(of: "_", with: "-")] : Array(languages)
+        return try DispatchQueue.main.sync {
             guard self.screenSource?()?.identity == screen.identity, let window = self.applicationWindow() else {
                 throw AyuBridgeFailure("screen_unavailable", "No visible configuration context")
             }
@@ -983,6 +1205,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
             // The same numbers as `window.metrics`, in dp: the display size every `DisplayMetrics` states.
             let metrics = AyuBridgeDisplayUnits.Window(of: window)
             var state = screen.state
+            state["tags"] = .array(tags.map(AyuBridgeValue.string))
             state["orientation"] = .integer(orientation)
             state["screenWidthDp"] = .integer(metrics.screenWidthDp)
             state["screenHeightDp"] = .integer(metrics.screenHeightDp)

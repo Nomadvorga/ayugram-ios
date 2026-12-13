@@ -68,6 +68,7 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let peerPhoto = "telegram.peer_photo"
         static let messages = "telegram.messages"
         static let dialogs = "telegram.dialogs"
+        static let dialogMuted = "telegram.dialog_muted"
         static let screen = "telegram.screen"
         static let navigationOpen = "telegram.navigation.open"
         static let filesPath = "telegram.files.path"
@@ -80,7 +81,7 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         static let hookPoints: Set<String> = Set(AyuPluginStaticOverride.allCases.map(\.rawValue)).union([hooksURLOpen, hooksReactionSend, hooksMessageCopy, hooksCallStart])
         static let served: Set<String> = hookPoints.union([request, requestCancel, connection, hooksSet, hooksSendMessage, sendMessage,
             editMessage, peer, peerPhoto, messages, dialogs, screen, navigationOpen, filesPath, filesLoad, player, mediaWaveform, ghostMode,
-            stickersFave])
+            stickersFave, dialogMuted])
     }
 
     /// A voice message's waveform: 100 samples of 5 bits.
@@ -309,6 +310,13 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
             let stored: [Data?] = try self.wait(operation) { backend.messages(account: account, dialogID: dialogID, ids: ids, completion: $0) }
             guard stored.count == ids.count else { throw AyuBridgeFailure("invalid_state", "Telegram backend returned a message list of the wrong length") }
             return AyuBridgeProviderResult(.value(.array(try stored.map { try self.outbound($0, what: operation) })))
+        case Operation.dialogMuted:
+            try Self.closed(arguments, required: ["account", "dialog_id", "topic_id"])
+            let account = try Self.account(arguments["account"], environment: environment)
+            let dialog = try Self.dialogID(arguments["dialog_id"], "dialog_id")
+            let topic = try Self.integer(arguments["topic_id"], 0...Int64.max, "topic_id")
+            let muted: Bool = try self.wait(operation) { backend.dialogMuted(account: account, dialogID: dialog, topicID: topic, completion: $0) }
+            return AyuBridgeProviderResult(.value(.bool(muted)))
         case Operation.dialogs:
             try Self.closed(arguments, required: ["account"])
             let account = try Self.account(arguments["account"], environment: environment)

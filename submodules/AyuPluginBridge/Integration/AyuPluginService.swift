@@ -72,6 +72,7 @@ public struct AyuPluginImportPreview: Sendable {
     private let runtime = APBPythonRuntime()
     private let relay: AyuPluginRuntimeRelay
     private let sendHookSource: AyuPluginSendHookSource?
+    private let chatLifecycle: AyuPluginChatLifecycle?
     private let defaults: UserDefaults
     private let root: URL
     private let batchLogRoot: URL
@@ -99,7 +100,10 @@ public struct AyuPluginImportPreview: Sendable {
         let registry = AyuPluginRegistryBridge()
         self.registry = registry
         self.sendHookSource = provider as? AyuPluginSendHookSource
-        self.host = AyuPluginNativeHost(defaults: defaults, provider: AyuPluginRegistryHostProvider(base: provider, registry: registry), classRegistry: classRegistry, limits: limits, trustedOwner: { nil }, callback: { owner, callback, arguments in relay.deliver(owner, callback, arguments) }, delivery: { relay.deliver($0) })
+        let lifecycle = (provider as? AyuPluginMenuHostProvider).map(AyuPluginChatLifecycle.init)
+        self.chatLifecycle = lifecycle
+        let registryProvider = AyuPluginRegistryHostProvider(base: lifecycle ?? provider, registry: registry)
+        self.host = AyuPluginNativeHost(defaults: defaults, provider: registryProvider, classRegistry: classRegistry, limits: limits, trustedOwner: { nil }, callback: { owner, callback, arguments in relay.deliver(owner, callback, arguments) }, delivery: { relay.deliver($0) })
         self.root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AyuPlugins", isDirectory: true)
         self.batchLogRoot = self.root.appendingPathComponent("BatchLogs", isDirectory: true)
         relay.attach(self.runtime) { [weak self] owner, generation, problem in Task { @MainActor in
@@ -728,6 +732,7 @@ public struct AyuPluginImportPreview: Sendable {
         }.value }
         catch { throw Failure.storage }
         self.defaults.removeObject(forKey: "AyuPluginBridge.v1." + id)
+        if id == "proxy_name_editor" { self.defaults.removeObject(forKey: "AyuPluginBridge.proxy_name_editor.proxy_names") }
         // What the plugin's web views stored (cookies, DOM storage, caches) goes with it.
         AyuBridgeWebView.removeWebsiteData(owner: id)
         self.plugins.removeAll { $0.id == id }; self.changed()
@@ -919,6 +924,39 @@ public struct AyuPluginImportPreview: Sendable {
         }
     }
     public func mount(_ view: UIView?, pluginID: String) { self.host.setMountContainer(view, pluginID: pluginID) }
+
+    public enum ChatVisibility { case appeared, leaving, disappeared }
+
+    /// Keep the screen read lazy. The sender retains the native generation and uses the
+    /// host's bounded callback path into the relay, with no response awaited by UIKit.
+    /// Even an exit-only subscription needs a verified appearance for this controller.
+    public func chatVisibility(_ phase: ChatVisibility, snapshot: () -> (UUID, Int64, AyuPluginTelegramScreen)?) -> Bool {
+        guard self.appIsActive, self.appInForeground, !self.pythonGenerations.isEmpty,
+              let observers = self.chatLifecycle?.snapshot(), !observers.isEmpty else { return false }
+        let methods: [AyuPluginChatLifecycle.Method]
+        switch phase {
+        case .appeared: methods = [.onResume, .onBecomeFullyVisible]
+        case .leaving: methods = [.onPause]
+        case .disappeared: methods = [.onBecomeFullyHidden]
+        }
+        let subscribed = methods.contains(where: { observers[$0] != nil })
+        guard phase == .appeared || subscribed, let (identity, slot, chat) = snapshot(),
+              chat.kind == .chat, let dialog = chat.dialogID, dialog != 0, dialog != Int64.min,
+              AyuPluginTelegramBridge.shared.currentEnvironment()?.account(slot) != nil else { return false }
+        guard subscribed else { return true }
+        let arguments: [AyuBridgeValue] = [.string(identity.uuidString), .object([
+            "account": .integer(slot), "dialog_id": .integer(dialog), "topic_id": .integer(Int64(chat.topicID ?? 0)),
+            "chat_mode": .integer(Int64(chat.chatMode ?? 0))
+        ])]
+        for method in methods {
+            guard let subscribers = observers[method] else { continue }
+            for (owner, callback) in subscribers {
+                guard let generation = self.pythonGenerations[owner], callback.id.hasPrefix(generation + ":") else { continue }
+                callback.send(arguments)
+            }
+        }
+        return true
+    }
 
     /// Fed by Telegram's application bindings. Never starts Python and never
     /// synchronously waits for it. Queued events carry the exact load generation.

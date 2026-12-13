@@ -259,6 +259,13 @@ final class SharedMediaPlayer {
                                             strongSelf.playbackItem?.seek(0.0)
                                             strongSelf.playbackItem?.play()
                                         default:
+                                            if strongSelf.shouldStopAutoplay() {
+                                                strongSelf.scheduledPlaybackAction = nil
+                                                strongSelf.playbackItem?.pause()
+                                                strongSelf.playbackItem?.seek(0.0)
+                                                strongSelf.playedToEnd?()
+                                                return
+                                            }
                                             strongSelf.scheduledPlaybackAction = .play
                                             strongSelf.control(.next)
                                     }
@@ -509,6 +516,30 @@ final class SharedMediaPlayer {
         }
     }
     
+    private func shouldStopAutoplay() -> Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "ayu.plugin.runtime.no_auto_play"), let state = self.stateValue, let item = state.item, let type = item.playbackData?.type else {
+            return false
+        }
+        let prefix = "ayu.plugin.runtime.no_auto_play."
+        if type == .music {
+            return defaults.object(forKey: prefix + "stop_track_autoplay") as? Bool ?? true
+        }
+        guard defaults.object(forKey: prefix + "stop_voice_autoplay") as? Bool ?? true else {
+            return false
+        }
+        guard defaults.bool(forKey: prefix + "stop_separated_voice_only") else { return true }
+        let next: SharedMediaPlaylistItem?
+        switch state.order {
+        case .regular: next = state.previousItem
+        case .reversed: next = state.nextItem
+        case .random: return true
+        }
+        guard let currentId = (item.id as? PeerMessagesMediaPlaylistItemId)?.messageId,
+              let nextId = (next?.id as? PeerMessagesMediaPlaylistItemId)?.messageId else { return true }
+        return currentId.peerId != nextId.peerId || currentId.namespace != nextId.namespace || abs(Int64(currentId.id) - Int64(nextId.id)) > 1
+    }
+
     private func updatePrefetchItems(item: SharedMediaPlaylistItem?, previousItem: SharedMediaPlaylistItem?, nextItem: SharedMediaPlaylistItem?, ordering: MusicPlaybackSettingsOrder) {
         var prefetchItems: (SharedMediaPlaybackDataSource, SharedMediaPlaybackDataSource)?
         if let playbackData = item?.playbackData {

@@ -354,11 +354,26 @@ final class AyuPluginNativeHostTests: XCTestCase {
         let wrong = try await self.invoke(host, self.classTarget("example.Factory"), "wrong")
         XCTAssertEqual(wrong["error"]["code"], .string("INVALID_ADAPTER"))
 
-        // A table that would take more than half of the response quota is left out as a whole.
+        // If the full response cannot fit, keep the class list and omit the entire table.
         var limits = AyuPluginBridgeLimits(); limits.responseBytes = 32_768
         let bounded = try await self.call(self.host(limits: limits), "runtime.capabilities", claimedOwner: "$runtime")
         XCTAssertNotNil(bounded["result"]["classes"].array)
         XCTAssertNil(bounded["result"].object?["members"])
+    }
+
+    func testCapabilitiesUseTheWholeBudgetAndReserveTheLongestRequestID() async throws {
+        let complete = try await self.call(self.host(), "runtime.capabilities", claimedOwner: "$runtime")
+        XCTAssertNotNil(complete["result"]["members"]["classes"].object)
+        var limits = AyuPluginBridgeLimits()
+        // The helper sends the two-byte id "17". Exactly enough for a 128-digit id.
+        limits.responseBytes = try AyuBridgeJSON.encode(complete).count + 126
+        let exact = try await self.call(self.host(limits: limits), "runtime.capabilities", claimedOwner: "$runtime")
+        XCTAssertEqual(exact, complete)
+        limits.responseBytes -= 1
+        let basic = try await self.call(self.host(limits: limits), "runtime.capabilities", claimedOwner: "$runtime")
+        var expected = try XCTUnwrap(complete["result"].object)
+        expected.removeValue(forKey: "members")
+        XCTAssertEqual(basic["result"], .object(expected))
     }
 
     func testSettingsIsolationAndPersistenceAcrossDetach() async throws {
@@ -1274,7 +1289,7 @@ final class AyuPluginNativeHostTests: XCTestCase {
         XCTAssertEqual(unsupportedOverload["error"]["code"], .string("INVALID_ARGUMENTS"))
     }
 
-    func testImageViewColorFilterSupportsOnlySRCINAndClear() async throws {
+    func testImageViewColorFilterOverloadsAndClear() async throws {
         let host = self.host()
         try await self.authorize(host)
         let image = try await self.construct(host, "android.widget.ImageView")
@@ -1287,6 +1302,8 @@ final class AyuPluginNativeHostTests: XCTestCase {
         XCTAssertEqual(filterColor["result"], .integer(-1))
         let filterMode = try await self.invoke(host, filter["result"], "getMode")
         XCTAssertEqual(filterMode["result"]["$class"], .string("android.graphics.PorterDuff$Mode"))
+        let defaultName = try await self.invoke(host, filterMode["result"], "name")
+        XCTAssertEqual(defaultName["result"], .string("SRC_ATOP"))
 
         let modes = self.classTarget("android.graphics.PorterDuff$Mode")
         let srcIn = try await self.call(host, "java.member", arguments: ["target": modes, "name": .string("SRC_IN")])
@@ -1304,6 +1321,7 @@ final class AyuPluginNativeHostTests: XCTestCase {
         let objectTint = try await self.invoke(host, image["result"], "setColorFilter", [constructed["result"]])
         XCTAssertEqual(objectTint["error"], .null)
         let objectFilter = try await self.invoke(host, image["result"], "getColorFilter")
+        XCTAssertEqual(objectFilter["result"], constructed["result"])
         let objectColor = try await self.invoke(host, objectFilter["result"], "getColor")
         XCTAssertEqual(objectColor["result"], .integer(0xFFFF_0000))
 
@@ -1322,6 +1340,107 @@ final class AyuPluginNativeHostTests: XCTestCase {
         XCTAssertEqual(unsupportedMode["error"]["code"], .string("UNSUPPORTED_API"))
         let wrongArity = try await self.invoke(host, image["result"], "setColorFilter", [.integer(-1), srcIn["result"]["value"], .integer(0)])
         XCTAssertEqual(wrongArity["error"]["code"], .string("INVALID_ARGUMENTS"))
+    }
+
+    func testPorterDuffPaintIdentityCopyResetAndOrdinals() async throws {
+        let session = try await AyuMemberTestHost()
+        let mode = "android.graphics.PorterDuff$Mode"
+        let multiply = try await session.field(mode, "MULTIPLY")
+        let dstOut = try await session.field(mode, "DST_OUT")
+        ayuExpect(try await session.invoke(multiply, "ordinal"), .integer(14))
+        ayuExpect(try await session.invoke(dstOut, "compareTo", [multiply]), .integer(-6))
+        let filter = try await session.construct("android.graphics.PorterDuffColorFilter", [.integer(0x8080_80FF), multiply])
+        let transfer = try await session.construct("android.graphics.PorterDuffXfermode", [dstOut])
+        let paint = try await session.construct("android.graphics.Paint")
+        ayuExpect(try await session.invoke(paint, "setXfermode", [transfer]), transfer)
+        ayuExpect(try await session.invoke(paint, "setColorFilter", [filter]), filter)
+        let wrong = await session.failure { try await session.invoke(paint, "setXfermode", [filter]) }
+        XCTAssertEqual(wrong, "UNSUPPORTED_API")
+        let copy = try await session.construct("android.graphics.Paint", [paint])
+        _ = try await session.invoke(paint, "reset")
+        for (suffix, value) in [("Xfermode", transfer), ("ColorFilter", filter)] {
+            ayuExpect(try await session.invoke(paint, "get" + suffix), .null)
+            ayuExpect(try await session.invoke(copy, "get" + suffix), value)
+            ayuExpect(try await session.invoke(copy, "set" + suffix, [.null]), .null)
+            ayuExpect(try await session.invoke(copy, "get" + suffix), .null)
+        }
+    }
+
+    func testImageViewFiltersUseOriginalPixelsAndTrackReplacement() async throws {
+        let session = try await AyuMemberTestHost()
+        let image = try await session.construct("android.widget.ImageView")
+        let native = try await session.mount(image)
+        func replace(_ bytes: [Int64]) async throws {
+            let value = try await session.call("image.create", ["mode": .string("RGBA"), "width": .integer(1), "height": .integer(1),
+                                                               "color": .array(bytes.map(AyuBridgeValue.integer))])
+            _ = try await session.invoke(image, "setImageBitmap", [.object(["image": value["image"]])])
+            try await session.flush(image)
+        }
+        func pixel() throws -> [UInt8] {
+            let cg = try XCTUnwrap(native.image?.image?.cgImage)
+            return try AyuBridgeImageCodec.pixels(cg, mode: .rgba).data
+        }
+        let multiply = try await session.field("android.graphics.PorterDuff$Mode", "MULTIPLY")
+        _ = try await session.invoke(image, "setColorFilter", [.integer(0x80FF_0000), multiply])
+        let filter = try await session.invoke(image, "getColorFilter")
+        ayuExpect(try await session.invoke(filter, "getMode"), multiply)
+        try await replace([255, 255, 255, 128])
+        XCTAssertEqual(try pixel(), [255, 0, 0, 64])
+        try await replace([0, 0, 255, 255])
+        XCTAssertEqual(try pixel(), [0, 0, 0, 128])
+        _ = try await session.invoke(image, "setColorFilter", [.integer(0x80FF_0000)])
+        try await session.flush(image)
+        XCTAssertEqual(try pixel(), [128, 0, 127, 255])
+        _ = try await session.invoke(image, "setColorFilter", [.null])
+        try await session.flush(image)
+        XCTAssertEqual(try pixel(), [0, 0, 255, 255])
+    }
+
+    func testAnimatedImagesRejectRasterFiltersInBothOrders() async throws {
+        let session = try await AyuMemberTestHost()
+        let image = try await session.construct("android.widget.ImageView")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".gif")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let frames = [AyuBridgePixelImage(mode: .rgba, width: 2, height: 2, color: [255, 0, 0, 255]),
+                      AyuBridgePixelImage(mode: .rgba, width: 2, height: 2, color: [0, 255, 0, 255])]
+        try AyuBridgeImageCodec.encodeAnimation(frames, durations: [100, 100], loop: 1).write(to: url)
+        let opened = try await session.call(AyuBridgeAnimatedImages.operation, ["open": .string(url.path)])
+        let animated: AyuBridgeValue = .object(["animation": opened["animation"]])
+        let mode = try await session.field("android.graphics.PorterDuff$Mode", "MULTIPLY")
+        _ = try await session.invoke(image, "setColorFilter", [.integer(-1), mode])
+        let refused = await session.failure { try await session.invoke(image, "setImageDrawable", [animated]) }
+        XCTAssertEqual(refused, "UNSUPPORTED_API")
+        _ = try await session.invoke(image, "setColorFilter", [.integer(-1)])
+        _ = try await session.invoke(image, "setImageDrawable", [animated])
+        let reverse = await session.failure { try await session.invoke(image, "setColorFilter", [.integer(-1), mode]) }
+        XCTAssertEqual(reverse, "UNSUPPORTED_API")
+        _ = try await session.invoke(image, "setImageDrawable", [.null])
+        _ = try await session.call(AyuBridgeAnimatedImages.operation, ["animation": opened["animation"], "release": .bool(true)])
+    }
+
+    func testRasterFilterQuotaCheckedInBothOrders() async throws {
+        var limits = AyuPluginBridgeLimits()
+        limits.decodedImageBytesPerPlugin = 4
+        let host = self.host(limits: limits)
+        try await self.authorize(host)
+        let view = try await self.construct(host, "android.widget.ImageView")["result"]
+        let created = try await self.call(host, "image.create", arguments: ["mode": .string("RGBA"), "width": .integer(1), "height": .integer(1)])
+        let bitmap: AyuBridgeValue = .object(["image": created["result"]["image"]])
+        let ink: AyuBridgeValue = .integer(0x8012_3456)
+        let installed = try await self.invoke(host, view, "setImageBitmap", [bitmap])
+        XCTAssertEqual(installed["error"], .null)
+        let refused = try await self.invoke(host, view, "setColorFilter", [ink])
+        XCTAssertEqual(refused["error"]["code"], .string("RESOURCE_LIMIT"))
+        let after = try await self.invoke(host, view, "getColorFilter")
+        XCTAssertEqual(after["result"], .null)
+        _ = try await self.invoke(host, view, "setImageBitmap", [.null])
+        let before = try await self.invoke(host, view, "setColorFilter", [ink])
+        XCTAssertEqual(before["error"], .null)
+        let tooLarge = try await self.invoke(host, view, "setImageBitmap", [bitmap])
+        XCTAssertEqual(tooLarge["error"]["code"], .string("RESOURCE_LIMIT"))
+        _ = try await self.invoke(host, view, "clearColorFilter")
+        let restored = try await self.invoke(host, view, "setImageBitmap", [bitmap])
+        XCTAssertEqual(restored["error"], .null)
     }
 
     func testImageButtonUsesBoundedImageViewSubsetAndRetainsType() async throws {

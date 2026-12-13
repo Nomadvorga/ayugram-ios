@@ -1358,6 +1358,72 @@ class ChatStickersTests(FileImageTests):
             self.assertEqual(controller.getStickerSetById(77).set.title, "Animals of the night")
             self.assertIsNone(module.MediaDataController.getInstance(1).getStickerSetById(77))
 
+    def sticker_cell(self):
+        self.operations("telegram.request", "image.decode")
+        tags = {}
+        self.declare(BACKUP, {"setTag": lambda target, args: tags.update({target["$handle"]: args[0]}),
+                              "getTag": lambda target, args: tags.get(target["$handle"]),
+                              "setColorFilter": lambda target, args: self.seen.append(("setColorFilter", args))})
+        self.declare(BACKUP, table=entry(constructor=True, methods=list(self.script[BACKUP])))
+        return self.load(imports=STICKER_IMPORTS)
+
+    def test_indexed_stickers_use_the_controllers_account_and_drop_late_previews(self):
+        scope = self.sticker_cell()
+        module = scope.module
+        with bridge.runtime.context(scope):
+            view = self.reference(BACKUP, "sticker")
+            controller = module.MediaDataController.getInstance(2)
+            pack = module.TLRPC.TL_messages_stickerSet()
+            pack.set = module.TLRPC.TL_stickerSet()
+            pack.set.short_name, pack.set.id = "Orbits", 5
+            still, animated = module.TLRPC.TL_document(), module.TLRPC.TL_document()
+            for i, doc in enumerate((still, animated)):
+                doc.id, doc.dc_id, doc.file_reference = 1 + i, 4, b""
+                pack.documents.add(doc)
+            still.mime_type, animated.mime_type = "image/webp", "application/x-tgsticker"
+            thumb = module.TLRPC.TL_photoSize()
+            thumb.type, thumb.w, thumb.h, thumb.size = "m", 320, 320, 4000
+            animated.thumbs = [thumb]
+            controller.putStickerSet(pack)
+            controller.setPlaceholderImageByIndex(view, "Orbits", 1, "120_120", None)
+            self.assertEqual((view.getTag(), self.asked[0]["thumb"], self.asked[0]["account"]), ("sticker_Orbits_1", "m", 2))
+            self.assertEqual(self.seen[:2], [("setImageDrawable", [None]), ("setColorFilter", [None])])
+            view.setTag("another cell")
+        self.arrive(scope, 0, self.file)
+        self.assertEqual(self.images(), [("setImageDrawable", None)])
+        with bridge.runtime.context(scope):
+            controller.setPlaceholderImageByIndex(view, "Orbits", 0, "100_100")
+            self.assertEqual(self.loads[0]["account"], 2)
+            controller.setPlaceholderImageByIndex(view, "Orbits", -1, None)
+            with open(self.file, "wb") as handle:
+                handle.write(b"RIFF")
+        self.tick(scope)
+        self.assertNotIn("setImageBitmap", dict(self.images()))
+        with bridge.runtime.context(scope):
+            controller.setPlaceholderImageByIndex(view, "Orbits", 0, "100_100")
+            self.assertEqual(self.images()[-1], ("setImageBitmap", {"image": self.file}))
+            with self.assertRaises(bridge.UnsupportedAPI):
+                controller.setPlaceholderImageByIndex(view, "Orbits", 0, None, object())
+            with self.assertRaises(TypeError):
+                controller.setPlaceholderImageByIndex(None, "Orbits", 0, None)
+
+    def test_a_set_answer_for_a_recycled_cell_cannot_start_a_file_load(self):
+        scope = self.sticker_cell()
+        module = scope.module
+        with bridge.runtime.context(scope):
+            controller = module.MediaDataController.getInstance(3)
+            view = self.reference(BACKUP, "recycled")
+            waiting = []
+            with patch.object(module.MediaDataController, "getStickerSet", side_effect=lambda *args: waiting.append(args)):
+                controller.setPlaceholderImageByIndex(view, "Past", 0, "70_70")
+                controller.setPlaceholderImageByIndex(view, "Current", 1, "70_70")
+            self.assertEqual([(a.short_name, h, cache) for a, h, cache, _ in waiting], [("Past", 0, False), ("Current", 0, False)])
+            self.seen.clear()
+            waiting[0][-1](None)
+            self.assertEqual(self.seen, [])
+            waiting[1][-1](None)
+            self.assertEqual(self.images(), [("setImageDrawable", None)])
+
     def test_an_animated_sticker_shows_its_still_thumbnail_which_the_host_reads(self):
         scope = self.load(imports=STICKER_IMPORTS)
         module = scope.module

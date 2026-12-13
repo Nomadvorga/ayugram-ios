@@ -169,9 +169,11 @@ class ClientCompatTests(unittest.TestCase):
         with bridge.runtime.context(self.scope):
             self.assertEqual(client.get_notification_center()._host, {"global": True})
             before = len(self.host.client_requests)
-            for function in (lambda: client.get_notification_center(3), client.get_client(3).get_notification_center):
-                with self.assertRaises(bridge.UnsupportedAPI):
-                    function()
+            center = client.get_notification_center(3)
+            self.assertIs(center, client.get_client(3).get_notification_center())
+            self.assertIsNot(center, client.get_notification_center(0))
+            with self.assertRaises(IndexError):
+                client.get_notification_center(16)
             self.assertEqual(len(self.host.client_requests), before)
 
     def test_send_preserves_all_fields_and_int64_ids(self):

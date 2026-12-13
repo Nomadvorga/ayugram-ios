@@ -1,4 +1,5 @@
 import SGSimpleSettings
+import ChatMessageItemCommon
 import Foundation
 import UIKit
 import AsyncDisplayKit
@@ -308,11 +309,12 @@ public class ChatMessageDateAndStatusNode: ASDisplayNode {
             self.availableReactions = availableReactions
             self.savedMessageTags = savedMessageTags
             self.constrainedSize = constrainedSize
-            self.reactions = reactions
-            self.reactionPeers = reactionPeers
+            let hidePaid = ayuHidePaidMessageReactions
+            self.reactions = hidePaid ? reactions.filter { $0.value != .stars } : reactions
+            self.reactionPeers = hidePaid ? reactionPeers.filter { $0.0 != .stars } : reactionPeers
             self.displayAllReactionPeers = displayAllReactionPeers
             self.areReactionsTags = areReactionsTags
-            self.areStarReactionsEnabled = areStarReactionsEnabled
+            self.areStarReactionsEnabled = areStarReactionsEnabled && !hidePaid
             self.messageEffect = messageEffect
             self.replyCount = replyCount
             self.starsCount = starsCount

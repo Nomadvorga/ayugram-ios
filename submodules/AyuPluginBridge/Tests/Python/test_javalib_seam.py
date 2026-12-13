@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+import weakref
 from unittest.mock import patch
 
 import test_bridge as fixtures
@@ -198,6 +199,37 @@ class SeamTests(unittest.TestCase):
         self.assertIs(module.tile, android_graphics.CLASSES["android.graphics.Shader$TileMode"])
         self.assertIs(android_graphics.PorterDuff.Mode, android_graphics.CLASSES["android.graphics.PorterDuff$Mode"])
 
+    def test_porter_duff_effects_cross_as_host_references(self):
+        mode = "android.graphics.PorterDuff$Mode"
+        self.host.capabilities["classes"] += [mode, "android.graphics.PorterDuffXfermode", "android.graphics.PorterDuffColorFilter",
+                                              "android.graphics.Paint"]
+        perform = self.host.perform
+
+        def graphics(request):
+            args = request["arguments"]
+            if request["operation"] == "java.member":
+                if args["name"] in ("DST_OUT", "MULTIPLY"):
+                    return {"kind": "field", "value": {"$handle": args["name"], "$class": mode}}
+                if args["name"] in ("setXfermode", "setColorFilter"):
+                    return {"kind": "method"}
+            if request["operation"] == "java.invoke" and args["name"] in ("setXfermode", "setColorFilter"):
+                return args["args"][0]
+            return perform(request)
+
+        self.host.perform = graphics
+        scope = self.load(imports="from android.graphics import Paint, PorterDuff, PorterDuffXfermode, PorterDuffColorFilter\n")
+        with bridge.runtime.context(scope):
+            g = scope.module
+            paint = g.Paint()
+            transfer = g.PorterDuffXfermode(g.PorterDuff.Mode.DST_OUT)
+            tint = g.PorterDuffColorFilter(-1, g.PorterDuff.Mode.MULTIPLY)
+            self.assertIs(paint.setXfermode(transfer), transfer)
+            self.assertIs(paint.setColorFilter(tint), tint)
+            self.assertIsNone(paint.setXfermode(None))
+        constructors = {r["arguments"]["class_name"]: r["arguments"]["args"] for r in self.host.requests if r["operation"] == "java.construct"}
+        self.assertEqual(constructors["android.graphics.PorterDuffXfermode"], [{"$handle": "DST_OUT", "$class": mode}])
+        self.assertEqual(constructors["android.graphics.PorterDuffColorFilter"], [-1, {"$handle": "MULTIPLY", "$class": mode}])
+
     def test_log_is_written_through_the_host_log_operation(self):
         scope = self.load()
         with bridge.runtime.context(scope):
@@ -289,6 +321,27 @@ class SeamTests(unittest.TestCase):
             with self.assertRaises(java_net.SocketTimeoutException):
                 java_net.URL("https://example.invalid/").openStream()
 
+    def test_iso_languages_are_fresh_on_both_locale_facades(self):
+        self.host.capabilities["classes"].append("java.util.Locale")
+        self.host.capabilities["members"] = {"version": 1, "classes": {"java.util.Locale": {
+            "constructor": True, "static_methods": ["forLanguageTag"], "methods": ["getLanguage"], "results": {
+                "forLanguageTag": "java.util.Locale"}, "static_fields": [], "fields": [], "writable_fields": []}}}
+        scope = self.load(imports="from java.util import Locale\n", body=(
+            "    def on_plugin_load(self):\n"
+            "        self.codes = Locale.getISOLanguages()\n"))
+        codes = scope.instance.codes
+        self.assertEqual(len(codes), 188)
+        self.assertEqual(sorted(set(codes)), codes)
+        self.assertTrue({"zh", "iw", "he", "uk", "ru", "en"}.issubset(codes))
+        codes.clear()
+        with bridge.runtime.context(scope):
+            self.assertIsInstance(scope.module.Locale, bridge.JavaClass)
+            self.assertEqual(len(scope.module.Locale.getISOLanguages()), 188)
+            self.assertEqual(scope.module.Locale.getISOLanguages(), java_util.Locale.getISOLanguages())
+        self.assertFalse(any(item["operation"].startswith("java.") for item in self.host.requests))
+        self.assertIn(("MEMBER", "java.util.Locale.missing"), self.blockers(fixtures.source("tagcheck",
+            "    def on_plugin_load(self):\n        Locale.forLanguageTag('fr-CA').missing()\n", "from java.util import Locale\n")))
+
     def test_formats_without_a_locale_follow_the_host_default_locale(self):
         from _ayu_javalib import java_text
         self.host.capabilities["classes"].append("java.util.Locale")
@@ -338,11 +391,18 @@ class SeamTests(unittest.TestCase):
         with bridge.runtime.context(second):
             self.assertIsNone(java_lang.System.getProperty("synthetic.scoped"))
             self.assertNotEqual(java_util.Locale.getDefault(), java_util.Locale("fr", "FR"))
-        generation = first.generation
+        with bridge.runtime.context(first):
+            class Observer:
+                pass
+
+            retained = weakref.ref(java_lang.scoped_store("listeners").setdefault("observed", Observer()))
+        self.assertIsNotNone(retained())
         bridge.unload_plugin("first")
+        self.assertIsNone(retained())
         with bridge.runtime.context(second):
-            java_lang.System.setProperty("synthetic.other", "two")
-        self.assertFalse([key for key in java_lang._stores if key[0] == generation])
+            self.assertIsNone(java_lang.System.getProperty("synthetic.scoped"))
+        with bridge.runtime.context(first), self.assertRaises(bridge.BridgeError):
+            java_lang.scoped_store("properties")
 
 
 if __name__ == "__main__":

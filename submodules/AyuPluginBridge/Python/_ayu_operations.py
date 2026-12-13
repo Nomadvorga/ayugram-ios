@@ -20,6 +20,7 @@ XPOSED = (("hooks.java_method",),)
 PARTIAL = (("hooks.partial",),)
 PEER = (("telegram.peer",),)
 FILES = (("telegram.files.path", "telegram.files.load"),)
+STICKER_IMAGE = ("telegram.request", "telegram.peer_photo", "image.decode", "scheduler.schedule", *FILES[0])
 CONNECTION = (("telegram.request", "telegram.request.cancel", "telegram.connection"),)
 UNPROVIDED = (("sdk.unprovided_member",),)
 DIALOGS = (("telegram.dialogs",),)
@@ -54,13 +55,13 @@ SYMBOLS = {
     "client_utils.send_document": SEND,
     "client_utils.send_video": SEND,
     "client_utils.send_audio": SEND,
+    "client_utils._prepare_document": (("client.call", "telegram.connection"),),
     "client_utils.edit_message": (("telegram.edit_message",),),
     "client_utils.get_connections_manager": CONNECTION,
     "client_utils.get_send_messages_helper": SEND,
     "client_utils.get_file_loader": FILES,
     "client_utils.get_media_controller": (("telegram.player",),),
     "client_utils.get_messages_storage": (("telegram.messages",),),
-    "client_utils.get_media_data_controller": (("telegram.stickers",),),
     "client_utils.get_contacts_controller": (("telegram.contacts",),),
     "client_utils.get_location_controller": (("telegram.location",),),
     "client_utils.get_notifications_controller": (("telegram.notifications",),),
@@ -115,6 +116,7 @@ SYMBOLS = {
 # ``BasePlugin``/``AccountClient`` methods, matched on any receiver unless the source defines
 # a function of that name itself.
 METHODS = {
+    "getChatListView": (("client.call", "telegram.screen", "java.invoke"),),
     "add_hook": (("telegram.hooks.set",),),
     "add_on_send_message_hook": (("telegram.hooks.send_message",), ("hooks.register",)),
     "add_menu_item": MENU_ANY,
@@ -137,11 +139,17 @@ METHODS = {
     # ``AccountClient`` getters (``get_client().get_file_loader()``), as their ``client_utils`` namesakes.
     "get_connections_manager": CONNECTION,
     "get_send_messages_helper": SEND,
+    "getSendMessagesHelper": SEND,
+    "prepareSendingPhoto": SEND,
+    "prepareSendingDocument": SEND,
+    "prepareSendingDocuments": SEND,
+    "prepareSendingDocumentInternal": SEND,
+    "prepareSendingVideo": SEND,
+    "prepareSendingMedia": SEND,
     "generatePhotoSizes": (("image.decode", "image.resize", "image.encode", "image.transpose", "image.convert",
                             "image.create", "image.alpha_composite", "telegram.connection"),),
     "get_file_loader": FILES,
     "get_messages_storage": (("telegram.messages",),),
-    "get_media_data_controller": (("telegram.stickers",),),
     "get_contacts_controller": (("telegram.contacts",),),
     "get_location_controller": (("telegram.location",),),
     "get_notifications_controller": (("telegram.notifications",),),
@@ -167,8 +175,14 @@ METHODS = {
     "addDialogToFolder": (("telegram.action.add_dialogs_to_folder",),),
     # ``MessagesController.sendTyping``: ``messages.setTyping`` as a raw request, the server time for its online rule.
     "sendTyping": (("telegram.request", "telegram.connection"),),
-    # ``MediaDataController.loadStickers`` and ``MediaController.setPlaylist``.
+    # MediaDataController and its account-local cache exist without a sticker service.
+    # Gate each operation independently, including calls on AccountClient getters.
     "loadStickers": (("telegram.action.load_stickers",),),
+    "getStickerSet": REQUEST,
+    "setPlaceholderImageByIndex": (STICKER_IMAGE,),
+    "loadStickersByEmojiOrName": REQUEST,
+    "loadRecents": REQUEST,
+    "addRecentSticker": (("telegram.stickers.fave",),),
     "setPlaylist": (("telegram.action.set_playlist",),),
     # ``MediaScannerConnection.scanFile``: the photo library or the export sheet.
     "scanFile": (("intents.launch",),),
@@ -182,6 +196,7 @@ METHODS = {
     # ``PIL.ImageFont.FreeTypeFont``: a named instance of a variable font.
     "set_variation_by_name": (("image.font.vary",),),
     "getDialog": DIALOGS,
+    "isDialogMuted": (("telegram.dialog_muted",),),
 }
 # Fields whose read reaches the host, by name on any receiver like ``METHODS``: a field is read,
 # not called, so static inspection reports it apart (``field_reads``).
@@ -194,12 +209,15 @@ FIELDS = {
 # proof that every other member exists. Remove a name when something implements it.
 UNPROVIDED_MEMBERS = (
     "applyNewText",                                                        # MessageObject (needs its text layout)
-    "prepareSendingPhoto", "prepareSendingDocument",                       # SendMessagesHelper
+    # MediaDataController methods on receivers whose type the inspector cannot resolve.
+    "getStickerSets", "processLoadedRecentDocuments",
+    "getEnabledReactionsList", "getReactionsList", "getReactionsMap", "getDoubleTapReaction", "checkReactions",
+    "addRecentGif", "searchMessagesInChat",
     "findMessageCell",                                                      # ChatActivity
     "getCurrentFocus", "findFocus",                                         # the app's own focused view (Activity, View)
     "getEditField",                                                         # ChatActivityEnterView: the chat's own input field
     "restartInput",                                                         # InputMethodManager
-    "smoothScrollBy",                                                       # views
+    "smoothScrollBy",                                                       # unknown views, including unresolved list references
     "addOnGlobalLayoutListener", "addOnPreDrawListener", "addOnDrawListener",  # ViewTreeObserver (scroll listeners alone are served)
     "getDeclaredField", "queryFinalized",                                   # reflection, SQLiteDatabase
     "getexif", "getmask", "set_variation_by_axes",  # Pillow outside the PIL subset
@@ -207,7 +225,7 @@ UNPROVIDED_MEMBERS = (
 # Of those, the members something does provide for the classes it models. The entry stays as the net
 # for receivers static inspection cannot name, where plugins reach Android internals nothing models:
 # ``Class.getDeclaredField`` finds the fields of ``java_reflect``'s models and no private field.
-MODELLED_MEMBERS = frozenset({"getDeclaredField"})
+MODELLED_MEMBERS = frozenset({"getDeclaredField", "smoothScrollBy"})
 METHODS.update(dict.fromkeys(UNPROVIDED_MEMBERS, UNPROVIDED))
 METHOD_NAMES = frozenset(METHODS)
 

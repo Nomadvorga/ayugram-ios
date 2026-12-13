@@ -57,19 +57,33 @@ public struct AyuPluginLanguage: Sendable, Equatable {
 public final class AyuPluginPresentation: @unchecked Sendable {
     public typealias PaletteProvider = @Sendable () -> AyuPluginThemePalette?
     public typealias LanguageProvider = @Sendable () -> AyuPluginLanguage?
+    public typealias StringProvider = @Sendable (String) -> String?
     private let lock = NSLock()
     private var paletteProvider: PaletteProvider?
     private var languageProvider: LanguageProvider?
+    private var stringProvider: StringProvider?
 
     public init() {}
 
-    /// Both closures must be safe to call from any thread. Passing nil unbinds.
-    public func bind(palette: PaletteProvider?, language: LanguageProvider?) {
-        self.lock.lock(); self.paletteProvider = palette; self.languageProvider = language; self.lock.unlock()
+    /// The providers must be safe to call from any thread. Passing nil unbinds.
+    public func bind(palette: PaletteProvider?, language: LanguageProvider?, strings: StringProvider? = nil) {
+        self.lock.lock()
+        self.paletteProvider = palette
+        self.languageProvider = language
+        self.stringProvider = strings
+        self.lock.unlock()
     }
 
     var hasPalette: Bool { self.lock.lock(); defer { self.lock.unlock() }; return self.paletteProvider != nil }
     var hasLanguage: Bool { self.lock.lock(); defer { self.lock.unlock() }; return self.languageProvider != nil }
+    var hasStrings: Bool { self.lock.lock(); defer { self.lock.unlock() }; return self.stringProvider != nil }
+
+    func string(named name: String) throws -> String {
+        self.lock.lock(); let provider = self.stringProvider; self.lock.unlock()
+        guard let text = provider?(name) else { throw AyuBridgeFailure.unsupported("Unmapped Telegram string resource") }
+        guard text.utf8.count <= 16_384 else { throw AyuBridgeFailure("resource_limit", "String resource is too large") }
+        return text
+    }
 
     func palette() throws -> AyuPluginThemePalette {
         self.lock.lock(); let provider = self.paletteProvider; self.lock.unlock()

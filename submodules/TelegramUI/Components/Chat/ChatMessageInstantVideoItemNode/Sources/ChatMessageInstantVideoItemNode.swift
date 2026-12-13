@@ -331,6 +331,9 @@ public class ChatMessageInstantVideoItemNode: ChatMessageItemView, ASGestureReco
             
             // Without bubbles a person's messages in a chat with them carry their avatar (see `ChatMessageItemImpl`): the row
             // keeps the avatar column clear.
+            if ayuShowsDirectAvatar(item.message, accountId: item.context.account.peerId, incoming: incoming, preview: item.presentationData.isPreview) {
+                hasAvatar = true
+            }
             if item.bubbleStyle.isBubbleless, chatMessageBubblelessPrivateChatHasAvatar(style: item.bubbleStyle, isPreview: item.presentationData.isPreview, chatPeer: item.message.peers[item.message.id.peerId].flatMap({ EnginePeer($0) })) {
                 hasAvatar = true
             }
@@ -589,7 +592,7 @@ public class ChatMessageInstantVideoItemNode: ChatMessageItemView, ASGestureReco
                 forwardSource = resolvedForwardInfo.source
                 forwardAuthorSignature = resolvedForwardInfo.authorSignature
                 let availableWidth = max(60.0, availableContentWidth - normalDisplaySize.width + 6.0)
-                forwardInfoSizeApply = makeForwardInfoLayout(item.context, item.presentationData, item.presentationData.strings, .standalone, forwardSource, forwardAuthorSignature, forwardPsaType == nil ? inlineBotNameString : nil, forwardPsaType, nil, CGSize(width: availableWidth, height: CGFloat.greatestFiniteMagnitude))
+                forwardInfoSizeApply = makeForwardInfoLayout(item.context, item.presentationData, item.presentationData.strings, .standalone, forwardSource, forwardAuthorSignature, forwardPsaType == nil ? inlineBotNameString : nil, forwardPsaType, nil, item.message.forwardInfo?.date, CGSize(width: availableWidth, height: CGFloat.greatestFiniteMagnitude))
             }
             
             if replyInfoApply != nil || viaBotApply != nil || forwardInfoSizeApply != nil {
@@ -619,7 +622,7 @@ public class ChatMessageInstantVideoItemNode: ChatMessageItemView, ASGestureReco
             if shouldDisplayInlineDateReactions(message: EngineMessage(item.message), isPremium: item.associatedData.isPremium, forceInline: item.associatedData.forceInlineReactions) {
                 reactions = ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
             } else {
-                reactions = mergedMessageReactions(attributes: item.message.attributes, isTags: item.message.areReactionsTags(accountPeerId: item.context.account.peerId)) ?? ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
+                reactions = ayuVisibleMessageReactions(message: item.message, accountPeerId: item.context.account.peerId) ?? ReactionsMessageAttribute(canViewList: false, isTags: false, reactions: [], recentPeers: [], topPeers: [])
             }
             
             var reactionButtonsFinalize: ((CGFloat) -> (CGSize, (_ animation: ListViewItemUpdateAnimation) -> ChatMessageReactionButtonsNode))?
@@ -1041,6 +1044,9 @@ public class ChatMessageInstantVideoItemNode: ChatMessageItemView, ASGestureReco
             }
             return nil
         case .longTap, .doubleTap, .secondaryTap:
+            if case .longTap = gesture, let header = self.forwardInfoNode, header.frame.contains(location), let action = self.ayuHiddenForwardAction() {
+                return action
+            }
             if let item = self.item, self.interactiveVideoNode.frame.contains(location) {
                 return .openContextMenu(InternalBubbleTapAction.OpenContextMenu(tapMessage: item.message, selectAll: false, subFrame: self.interactiveVideoNode.frame))
             }

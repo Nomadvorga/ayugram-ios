@@ -414,7 +414,45 @@ def _decode(path, hint):
     return android_bitmap.BitmapFactory.decodeFile(path, options)
 
 
-def _file(view, location, filter_text, parent, state):
+def sticker_by_index(controller, view, name, index, filter_text):
+    """Clear the old image now and apply the reply only while this view still wants it."""
+    from . import telegram_images, telegram_ui
+    state = _state()
+    tag = f"sticker_{name}_{index}"
+    target = TLRPC.TL_inputStickerSetShortName()
+    target.short_name = name
+    view.setTag(tag)
+    _placeholder(view, None)
+    view.setColorFilter(None)
+    serial = _shows(view, state)
+
+    def loaded(result):
+        if state["views"].get(view._handle) != serial or view.getTag() != tag:
+            return
+        documents = result.documents if result is not None else None
+        if not documents or not 0 <= index < len(documents) or documents[index] is None:
+            _placeholder(view, None)
+            return
+        document = documents[index]
+        mime = document.mime_type or ""
+        if mime == "application/x-tgsticker" or mime.startswith("video/"):
+            hint = _hint(filter_text) or (130, 130)
+            thumb = _m.FileLoader.getClosestPhotoSizeWithSize(document.thumbs, max(hint), ignoreStripped=True)
+            if thumb is None or not thumb.type:
+                raise _l.unsupported("Animated sticker without a still thumbnail")
+            location = telegram_images.ImageLocation.getForDocument(thumb, document)
+        else:
+            location = telegram_images.ImageLocation.getForDocument(document)
+        if location is None:
+            raise _l.unsupported("Sticker has no usable image location")
+        if any(isinstance(attr, TLRPC.TL_documentAttributeCustomEmoji) and attr.text_color for attr in document.attributes):
+            view.setColorFilter(telegram_ui._theme_color("key_windowBackgroundWhiteBlackText"))
+        _file(view, location, filter_text, document, state, account=controller.currentAccount, tag=tag)
+
+    controller.getStickerSet(target, 0, False, loaded)
+
+
+def _file(view, location, filter_text, parent, state, *, account=None, tag=None):
     """A photo size or a document through the file loader: shown when the file is whole and the image service reads it."""
     target = location._ayu_file_target()
     mime = (getattr(location.document, "mime_type", None) or "") if location.photoSize is None else ""
@@ -422,10 +460,11 @@ def _file(view, location, filter_text, parent, state):
         raise _l.unsupported("BackupImageView.setImage of an animated or video sticker (" + mime + "): only still images are shown")
     serial = _shows(view, state)
     runtime = _m._runtime()
-    account = state["accounts"].get(view._handle)
+    if account is None:
+        account = state["accounts"].get(view._handle)
     if account is None:
         account = runtime.jclass("org.telegram.messenger.UserConfig").selectedAccount
-    job = {"view": view, "serial": serial, "target": target, "parent": parent, "left": _POLLS,
+    job = {"view": view, "serial": serial, "target": target, "parent": parent, "left": _POLLS, "tag": tag,
            "loader": _m.FileLoader.getInstance(account), "hint": _hint(filter_text)}
     if isinstance(target, TLRPC.PhotoSize) and location.documentId and target.type and isinstance(parent, TLRPC.Document) \
             and parent.id == location.documentId and OPERATION in runtime.capabilities["operations"]:
@@ -452,6 +491,13 @@ def _ready(job):
 def _show(job, path, state):
     if state["views"].get(job["view"]._handle) != job["serial"]:
         return
+    if job["tag"] is not None:
+        from ayu_bridge import BridgeError
+        try:
+            if job["view"].getTag() != job["tag"]:
+                return
+        except BridgeError:
+            return  # the view is gone
     bitmap = _decode(path, job["hint"])
     if bitmap is not None:
         _apply(job["view"], bitmap, state)

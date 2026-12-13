@@ -141,7 +141,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 id = value.id
                 guard value.version == 1 else { throw AyuBridgeFailure("protocol_version", "Only protocol version 1 is supported") }
                 guard let requestID = value.id.string, !requestID.isEmpty, requestID.utf8.count <= 128, requestID.utf8.allSatisfy({ (48...57).contains($0) }) else { throw AyuBridgeFailure("invalid_request", "Request id must be a decimal string") }
-                let bootstrap = value.operation == "runtime.capabilities" && value.pluginID == "$runtime"
+                let isCapabilities = value.operation == "runtime.capabilities"
+                let bootstrap = isCapabilities && value.pluginID == "$runtime"
                 // Preflight runs under the runtime's inspection owner: not a plugin, it may only read capabilities.
                 guard (bootstrap && owner == "$inspection") || (self.validID(owner) && (bootstrap || value.pluginID == owner)) else { throw AyuBridgeFailure("owner_mismatch", "Request owner does not match runtime context") }
                 // Only the operations that carry TL values get the larger envelope.
@@ -154,10 +155,17 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 self.commands &+= 1
                 let result = try self.perform(owner: owner, operation: value.operation, arguments: value.arguments)
                 let response = AyuBridgeResponse(id: id, result: result, error: nil)
-                if let data = try? AyuBridgeJSON.encode(response.value), data.count <= self.responseLimit ?? self.limits.responseBytes, let text = String(data: data, encoding: .utf8) {
-                    // The SDK holds every object this answer names until it says otherwise (`objects.sync`).
-                    self.markHeld(result, owner: owner)
+                // Use the actual encoded envelope. A growing decimal id must never make the
+                // SDK see different capabilities in the middle of a plugin generation.
+                let reserve = isCapabilities ? 128 - requestID.utf8.count : 0
+                if let data = try? AyuBridgeJSON.encode(response.value), data.count + reserve <= (self.responseLimit ?? self.limits.responseBytes), let text = String(data: data, encoding: .utf8) {
+                    // Capabilities contain no handles. Other results are held until objects.sync.
+                    if !isCapabilities { self.markHeld(result, owner: owner) }
                     return text
+                }
+                if isCapabilities, var basic = result.object {
+                    basic.removeValue(forKey: "members")
+                    return self.encode(id: id, result: .object(basic))
                 }
                 return self.encode(id: id, result: result)
             } catch let error as AyuBridgeFailure {
@@ -615,10 +623,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         case _ where operation.hasPrefix("image."):
             // Pixel work runs here, on the host worker. A draw command may name a Paint or Path the plugin owns.
             return try self.images.perform(owner: owner, operation: operation, arguments: arguments) { reference in
+                try self.validateReferences(reference, owner: owner, registerCallbacks: false)
                 let remote = try self.remote(try self.handle(reference), owner: owner)
+                guard remote.kind == "adapter" else { throw AyuBridgeFailure("invalid_arguments", "Expected a drawing adapter") }
                 return (remote.className, remote.fields)
             }
-        case "client.call", "hooks.register", "hooks.unregister", "menus.register", "menus.unregister", "menus.add", "resources.resolve", "ui.present",
+        case "client.call", "hooks.register", "hooks.unregister", "hooks.activity_context", "menus.register", "menus.unregister", "menus.add", "resources.resolve", "resources.strings", "ui.present",
              "plugins.list", "plugins.settings", "intents.launch", "hooks.url_open", "hooks.reaction_send", "hooks.message_copy", "hooks.call_start", "hooks.override.admin_rank_tap", "hooks.override.boost_counter_tap", "hooks.override.bot_button_color", "hooks.override.unviewed_downloads",
              "speech.speak", "speech.stop", "speech.language", "speech.speaking",
              "media.player.prepare", "media.player.start", "media.player.pause", "media.player.seek", "media.player.configure", "media.player.position", "media.player.release",
@@ -1182,6 +1192,21 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                     throw error
                 }
                 self.objects[handle]?.fields = fields
+                // The two immutable Paint effects are returned by identity while their handles are live.
+                if remote.className == "android.graphics.Paint", case let .instance(type, value) = result,
+                   type == "android.graphics.PorterDuffColorFilter" || type == "android.graphics.PorterDuffXfermode",
+                   self.classRegistry.adapters[remote.className]?.results[method] == type {
+                    let key = type == "android.graphics.PorterDuffColorFilter" ? "color_filter_handle" : "xfermode_handle"
+                    if let id = fields[key]?.string, let effect = self.objects[id], effect.owner == owner,
+                       effect.kind == "adapter", effect.className == type, effect.fields == value {
+                        let reference = self.reference(id, className: type)
+                        try self.validateAdapterResponse(reference)
+                        return reference
+                    }
+                    let reference = try self.adapterResult(result, owner: owner, expected: type)
+                    self.objects[handle]?.fields[key] = reference["$handle"]
+                    return reference
+                }
                 if case let .instance(className, returnedFields) = result,
                    className == remote.className,
                    self.classRegistry.adapters[remote.className]?.receiverMethods.contains(method) == true {
@@ -1366,6 +1391,9 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             // The web view is the state: the call runs on main and answers (or fails) like the Android member.
             let call = try AyuBridgeWebMembers.prepare(method: method, args: arguments["args"]?.array ?? [],
                                                        callback: { try self.callbackID($0, owner: owner, method: "") })
+            if call.method == "applyWebSetting", call.arguments == [.string("blockNetworkLoads"), .bool(true)] {
+                try AyuBridgeWebView.prepareOfflineRules()
+            }
             return try DispatchQueue.main.sync { try AyuBridgeWebMembers.perform(call, on: try self.ui.currentView(owner: owner, handle: handle)) }
         }
         if method == "requestFocus" {
@@ -1471,15 +1499,13 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             guard Self.isImageViewClass(remote.className) else {
                 throw AyuBridgeFailure.unsupported(remote.className + ".getColorFilter")
             }
-            guard let filter = remote.fields["color_filter"]?.object,
-                  let color = filter["color"], filter["mode"]?.string == "SRC_IN" else { return .null }
+            guard let filter = remote.fields["color_filter"]?.object else { return .null }
             if let cachedHandle = remote.fields["color_filter_handle"]?.string,
                let cached = try? self.remote(cachedHandle, owner: owner),
-               cached.className == "android.graphics.PorterDuffColorFilter", cached.kind == "adapter" {
+               cached.className == "android.graphics.PorterDuffColorFilter", cached.kind == "adapter", cached.fields == filter {
                 return self.reference(cachedHandle, className: cached.className)
             }
-            let reference = try self.store(owner: owner, className: "android.graphics.PorterDuffColorFilter", kind: "adapter",
-                fields: ["color": color, "mode": .string("SRC_IN")])
+            let reference = try self.adapterResult(.instance(className: "android.graphics.PorterDuffColorFilter", state: filter), owner: owner)
             self.objects[handle]?.fields["color_filter_handle"] = reference["$handle"]
             return reference
         }
@@ -1667,11 +1693,14 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 ? .string("BACKGROUND") : .null
         }
         if command.method == "setColorFilter" {
-            self.objects[command.handle]?.fields.removeValue(forKey: "color_filter_handle")
-            if let color = command.arguments.first?.integer {
-                self.objects[command.handle]?.fields["color_filter"] = .object(["color": .integer(color), "mode": .string("SRC_IN")])
-            } else {
-                self.objects[command.handle]?.fields.removeValue(forKey: "color_filter")
+            self.objects[command.handle]?.fields["color_filter_handle"] = command.arguments.dropFirst().first
+            self.objects[command.handle]?.fields["color_filter"] = command.arguments.first?.object.map(AyuBridgeValue.object)
+        }
+        if ["setImageAnimation", "setImageBase64", "setImageBitmap", "setImageIcon", "clearImage"].contains(command.method) {
+            self.objects[command.handle]?.fields["animated_image"] = command.method == "setImageAnimation" ? .bool(true) : nil
+            if command.method != "setImageBitmap" && command.method != "setImageBase64" {
+                self.objects[command.handle]?.fields.removeValue(forKey: "image_rgba_bytes")
+                self.objects[command.handle]?.fields.removeValue(forKey: "filter_cost")
             }
         }
         if command.method == "clearImage" {
@@ -2059,33 +2088,40 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 }
                 let mode = try self.remote(self.handle(args[1]), owner: owner)
                 guard mode.kind == "adapter", mode.className == "android.graphics.PorterDuff$Mode",
-                      mode.fields["value"]?.string == "SRC_IN" else {
+                      let name = mode.fields["value"]?.string, let value = AyuBridgePorterDuff(rawValue: name) else {
                     throw AyuBridgeFailure.unsupported("ImageView.setColorFilter PorterDuff.Mode")
                 }
-                args = [.integer(color)]
+                args = [.object(AyuBridgePorterDuff.Filter(color: color, mode: value).state)]
             } else if args[0] == .null {
                 nativeMethod = "setColorFilter"
             } else if let color = args[0].integer {
                 guard (Int64(Int32.min)...Int64(UInt32.max)).contains(color) else {
                     throw AyuBridgeFailure("invalid_arguments", "Invalid ImageView color filter")
                 }
-                args[0] = .integer(color)
+                args = [.object(AyuBridgePorterDuff.Filter(color: color, mode: .sourceAtop).state)]
             } else {
-                let filter = try self.remote(self.handle(args[0]), owner: owner)
-                guard filter.kind == "adapter", filter.className == "android.graphics.PorterDuffColorFilter",
-                      let color = filter.fields["color"]?.integer,
-                      (Int64(Int32.min)...Int64(UInt32.max)).contains(color),
-                      filter.fields["mode"]?.string == "SRC_IN" else {
+                let id = try self.handle(args[0])
+                let filter = try self.remote(id, owner: owner)
+                guard filter.kind == "adapter", filter.className == "android.graphics.PorterDuffColorFilter" else {
                     throw AyuBridgeFailure.unsupported("ImageView.setColorFilter ColorFilter")
                 }
-                args[0] = .integer(color)
+                args = [.object(filter.fields), .string(id)]
             }
+            let filter = try args[0].object.map { try AyuBridgePorterDuff.Filter(state: $0) }
+            if let filter, !filter.usesTemplate, remote.fields["animated_image"]?.bool == true {
+                throw AyuBridgeFailure.unsupported("Raster color filter on AnimatedImageDrawable")
+            }
+            let rgba = Int(remote.fields["image_rgba_bytes"]?.integer ?? 0)
+            let base = Int(remote.fields["image_cost"]?.integer ?? 0) - Int(remote.fields["filter_cost"]?.integer ?? 0)
+            try self.reserveImage(owner: owner, handle: handle, bytes: base, rgba: rgba, filter: filter)
         } else if method == "clearColorFilter" {
             guard Self.isImageViewClass(remote.className) else {
                 throw AyuBridgeFailure.unsupported(remote.className + ".clearColorFilter")
             }
             nativeMethod = "setColorFilter"
             args = [.null]
+            let base = Int(remote.fields["image_cost"]?.integer ?? 0) - Int(remote.fields["filter_cost"]?.integer ?? 0)
+            try self.reserveImage(owner: owner, handle: handle, bytes: base, rgba: Int(remote.fields["image_rgba_bytes"]?.integer ?? 0), filter: nil)
         } else if method == "setTypeface" {
             let typeface = try AyuBridgeTypefaceValue.textViewTypeface(args) { try self.typefaceReference($0, owner: owner) }
             self.objects[handle]?.fields["typeface"] = typeface.value.map { .object($0.state) }
@@ -2202,12 +2238,14 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             args[0] = .integer(gravity.rawValue)
         } else if method == "setImageBase64" {
             guard let text = args[0].string, text.utf8.count <= 131_072, let data = Data(base64Encoded: text), let cost = self.imageCost(data) else { throw AyuBridgeFailure("invalid_arguments", "Expected a small bounded PNG or JPEG") }
-            let otherCost = self.objects.filter { $0.key != handle && $0.value.owner == owner }.values.reduce(0) { $0 + Int($1.fields["image_cost"]?.number ?? 0) }
-            guard cost <= self.limits.decodedImageBytesPerPlugin - otherCost else { throw AyuBridgeFailure("resource_limit", "Plugin image memory quota exceeded") }
-            self.objects[handle]?.fields["image_cost"] = .integer(Int64(cost))
+            let filter = try remote.fields["color_filter"]?.object.map { try AyuBridgePorterDuff.Filter(state: $0) }
+            try self.reserveImage(owner: owner, handle: handle, bytes: cost, rgba: cost, filter: filter)
         } else if method == "setImageDrawable", let animation = args[0].object, Set(animation.keys) == ["animation"], let id = animation["animation"]?.string {
             // An AnimatedImageDrawable crosses as `{"animation": id}`; its frames have their own quota (`image.animation`).
             guard AyuBridgeAnimatedImages.shared.owns(owner: owner, animation: id) else { throw AyuBridgeFailure("invalid_handle", "Unknown animation for this plugin") }
+            if let fields = remote.fields["color_filter"]?.object, try !AyuBridgePorterDuff.Filter(state: fields).usesTemplate {
+                throw AyuBridgeFailure.unsupported("Raster color filter on AnimatedImageDrawable")
+            }
             self.objects[handle]?.fields.removeValue(forKey: "image_cost")
             nativeMethod = "setImageAnimation"
             args = [.string(id)]
@@ -2216,9 +2254,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             guard let image = args[0].object, Set(image.keys) == ["image"], let id = image["image"]?.string else {
                 throw AyuBridgeFailure.unsupported("ImageView." + method + " with anything but a bitmap")
             }
-            let otherCost = self.objects.filter { $0.key != handle && $0.value.owner == owner }.values.reduce(0) { $0 + Int($1.fields["image_cost"]?.number ?? 0) }
-            let snapshot = try self.images.snapshot(owner: owner, image: id, view: handle, budget: self.limits.decodedImageBytesPerPlugin - otherCost)
-            self.objects[handle]?.fields["image_cost"] = .integer(Int64(snapshot.bytes))
+            let filter = try remote.fields["color_filter"]?.object.map { try AyuBridgePorterDuff.Filter(state: $0) }
+            let size = try self.images.size(owner: owner, image: id)
+            let rgba = size.width * size.height * 4
+            let budget = self.imageBudget(owner: owner, handle: handle) - (filter?.usesTemplate == false ? rgba : 0)
+            let snapshot = try self.images.snapshot(owner: owner, image: id, view: handle, budget: budget)
+            try self.reserveImage(owner: owner, handle: handle, bytes: snapshot.bytes, rgba: rgba, filter: filter)
             nativeMethod = "setImageBitmap"
             args = [.string(snapshot.token)]
         } else if method == "setImageBitmap" || method == "setImageDrawable" {
@@ -2285,7 +2326,11 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 throw AyuBridgeFailure.unsupported("ScrollView.setOverScrollMode; only OVER_SCROLL_NEVER is supported")
             }
             nativeMethod = "setOverScrollNever"
-        } else if method == "scrollTo" || method == "scrollBy" || method == "smoothScrollTo" {
+        } else if method == "setOnScrollChangeListener" {
+            if args[0] != .null {
+                args[0] = .object(["$callback": .string(try self.callbackID(args[0], owner: owner, method: "onScrollChange"))])
+            }
+        } else if method == "scrollTo" || method == "scrollBy" || method == "smoothScrollTo" || method == "smoothScrollBy" {
             guard Self.isScrollViewClass(remote.className),
                   let horizontal = args[0].integer, let vertical = args[1].integer,
                   Int32(exactly: horizontal) != nil, Int32(exactly: vertical) != nil else {
@@ -3270,7 +3315,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     /// neither construct nor change (an enum) has one object per state in a generation, so a
     /// constant read twice, or returned by a getter, is the same reference.
     private func constant(owner: String, className: String, fields: [String: AyuBridgeValue]) -> AyuBridgeValue? {
-        guard let adapter = self.classRegistry.adapters[className], adapter.constructor == nil, adapter.methods.isEmpty,
+        guard let adapter = self.classRegistry.adapters[className], adapter.constructor == nil,
+              adapter.methods.isEmpty || Self.enumClassNames.contains(className),
               adapter.writableFields.isEmpty, !adapter.staticFields.isEmpty else { return nil }
         guard let handle = self.objects.first(where: {
             $0.value.owner == owner && $0.value.kind == "adapter" && $0.value.className == className && $0.value.fields == fields
@@ -3327,6 +3373,22 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         let fallback = AyuBridgeResponse(id: id, result: nil, error: AyuBridgeFailure("resource_limit", "Response cannot be encoded within quota"))
         return String(data: (try? JSONEncoder().encode(fallback)) ?? Data(), encoding: .utf8) ?? "{}"
     }
+    private func imageBudget(owner: String, handle: String) -> Int {
+        self.limits.decodedImageBytesPerPlugin - self.objects.filter { $0.key != handle && $0.value.owner == owner }.values.reduce(0) {
+            $0 + Int($1.fields["image_cost"]?.integer ?? 0)
+        }
+    }
+
+    private func reserveImage(owner: String, handle: String, bytes: Int, rgba: Int, filter: AyuBridgePorterDuff.Filter?) throws {
+        let extra = filter?.usesTemplate == false ? rgba : 0
+        guard bytes + extra <= self.imageBudget(owner: owner, handle: handle) else {
+            throw AyuBridgeFailure("resource_limit", "Plugin image memory quota exceeded")
+        }
+        self.objects[handle]?.fields["image_cost"] = .integer(Int64(bytes + extra))
+        self.objects[handle]?.fields["image_rgba_bytes"] = .integer(Int64(rgba))
+        self.objects[handle]?.fields["filter_cost"] = .integer(Int64(extra))
+    }
+
     // Decode only bounded image headers here. UIKit decoding still occurs on main.
     private func imageCost(_ data: Data) -> Int? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) == 1,
@@ -3352,7 +3414,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "bs4", "cachetools", "certifi", "humanize", "mpmath", "mutagen", "packaging", "soupsieve", "tinydb",
         "typing_extensions", "urllib3", "yaml",
     ]
-    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], "android.view.View$OnClickListener": ["onClick"], "android.view.View$OnTouchListener": ["onTouch"], "android.view.View$OnKeyListener": ["onKey"], "android.view.View$OnLongClickListener": ["onLongClick"], "android.view.View$OnFocusChangeListener": ["onFocusChange"], "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"], "android.widget.CompoundButton$OnCheckedChangeListener": ["onCheckedChanged"], "android.widget.SeekBar$OnSeekBarChangeListener": ["onProgressChanged", "onStartTrackingTouch", "onStopTrackingTouch"], "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate": ["didReceivedNotification"], "android.widget.NumberPicker$OnValueChangeListener": ["onValueChange"], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": ["onValueChange"]]
+    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], "android.view.View$OnClickListener": ["onClick"], "android.view.View$OnTouchListener": ["onTouch"], "android.view.View$OnKeyListener": ["onKey"], "android.view.View$OnLongClickListener": ["onLongClick"], "android.view.View$OnFocusChangeListener": ["onFocusChange"], "android.view.View$OnScrollChangeListener": ["onScrollChange"], "android.text.TextWatcher": ["beforeTextChanged", "onTextChanged", "afterTextChanged"], "android.widget.CompoundButton$OnCheckedChangeListener": ["onCheckedChanged"], "android.widget.SeekBar$OnSeekBarChangeListener": ["onProgressChanged", "onStartTrackingTouch", "onStopTrackingTouch"], "org.telegram.messenger.NotificationCenter$NotificationCenterDelegate": ["didReceivedNotification"], "android.widget.NumberPicker$OnValueChangeListener": ["onValueChange"], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": ["onValueChange"]]
     private static let arrayClasses = ["byte": "[B", "short": "[S", "char": "[C", "int": "[I", "long": "[J", "float": "[F", "double": "[D", "boolean": "[Z"]
     private static let arrayComponentNames = ["[B": "byte", "[S": "short", "[C": "char", "[I": "int",
         "[J": "long", "[F": "float", "[D": "double", "[Z": "boolean"]
@@ -3365,7 +3427,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "java.lang.CharSequence", "android.text.Spanned", "android.view.ViewParent", "android.text.style.UpdateAppearance", "android.text.style.UpdateLayout",
     ])
     private static let enumClassNames: Set<String> = [
-        "android.graphics.Paint$Cap", "android.graphics.Paint$Join", "android.graphics.Paint$Style", "android.graphics.Shader$TileMode",
+        "android.graphics.Paint$Align", "android.graphics.Paint$Cap", "android.graphics.Paint$Join", "android.graphics.Paint$Style", "android.graphics.Shader$TileMode",
         "android.graphics.PorterDuff$Mode", "android.text.TextUtils$TruncateAt", "android.widget.ImageView$ScaleType",
         "android.view.ViewOutlineProvider",
     ]
@@ -3376,23 +3438,20 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     private static let classFactoryMethods: Set<String> = ["forName"]
     private static let arrayMethods: Set<String> = ["newInstance", "getLength", "get", "set", "getBoolean", "getByte", "getChar", "getShort", "getInt", "getLong", "getFloat", "getDouble", "setBoolean", "setByte", "setChar", "setShort", "setInt", "setLong", "setFloat", "setDouble"]
     private func capabilities() -> AyuBridgeValue {
-        var result: [String: AyuBridgeValue] = [
+        return .object([
             "operations": .array(Array(Set(self.operations + AyuBridgeImageService.operations + self.windowOperations + self.audioOperations + self.provider.capabilities)).sorted().map(AyuBridgeValue.string)),
             "classes": .array((Array(Self.classes.keys) + Array(self.classRegistry.adapters.keys)).sorted().map(AyuBridgeValue.string)),
             "modules": .array(Self.modules.map(AyuBridgeValue.string)),
+            "members": self.classMembers(),
             // An interface is offered only with its class: the SDK rejects a proxy whose class is undeclared.
             "proxy_interfaces": .object(Self.proxyInterfaces.filter { self.knownClass($0.key) }.mapValues { .array($0.map(AyuBridgeValue.string)) })
-        ]
-        if let members = self.classMembers() { result["members"] = members }
-        return .object(result)
+        ])
     }
 
     /// Members of every declared class exactly as `java.member`, `java.construct` and
-    /// `java.set_field` answer them. The table is left out as a whole when it would take more
-    /// than half of the response quota; the SDK then checks class names only.
-    private func classMembers() -> AyuBridgeValue? {
+    /// `java.set_field` answer them. Dispatch omits the whole table if the response exceeds quota.
+    private func classMembers() -> AyuBridgeValue {
         var classes: [String: AyuBridgeValue] = [:]
-        var bytes = 0
         for name in Array(Self.classes.keys) + Array(self.classRegistry.adapters.keys) {
             let adapter = self.classRegistry.adapters[name]
             let isLayout = adapter == nil && name.hasSuffix("$LayoutParams")
@@ -3414,19 +3473,15 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             let results = (adapter?.results ?? [:]).filter { self.knownClass($0.value) && !hidden.contains($0.key) }
             fields.subtract(hidden); writableFields.subtract(hidden); staticFields.subtract(hidden)
             var entry: [String: AyuBridgeValue] = ["constructor": .bool(constructible), "results": .object(results.mapValues(AyuBridgeValue.string))]
-            bytes += results.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count + 6 }
             let lists: [(String, Set<String>)] = [
                 ("methods", self.methods(for: name).subtracting(hidden)), ("fields", fields), ("writable_fields", writableFields),
                 ("static_methods", Self.reflectionMethods.union(self.staticMethods(for: name)).subtracting(hidden)), ("static_fields", staticFields),
             ]
-            bytes += name.utf8.count + 128
             for (key, names) in lists {
-                bytes += names.reduce(0) { $0 + $1.utf8.count + 3 }
                 entry[key] = .array(names.sorted().map(AyuBridgeValue.string))
             }
             classes[name] = .object(entry)
         }
-        guard bytes <= self.limits.responseBytes / 2 else { return nil }
         return .object(["version": .integer(1), "classes": .object(classes)])
     }
 
@@ -3503,12 +3558,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "org.telegram.ui.Components.NumberPicker": [:], "org.telegram.ui.Components.NumberPicker$OnValueChangeListener": [:],
         "android.webkit.WebView": ["VISIBLE": .integer(0), "INVISIBLE": .integer(4), "GONE": .integer(8)],
         "java.lang.Class": [:], "java.lang.reflect.Method": [:], "java.lang.reflect.Array": [:], "[B": [:], "[S": [:], "[C": [:], "[I": [:], "[J": [:], "[F": [:], "[D": [:], "[Z": [:],
-        "java.lang.Runnable": [:], "android.view.View$OnClickListener": [:], "android.view.View$OnTouchListener": [:], "android.view.View$OnKeyListener": [:], "android.view.View$OnLongClickListener": [:], "android.view.View$OnFocusChangeListener": [:]
+        "java.lang.Runnable": [:], "android.view.View$OnClickListener": [:], "android.view.View$OnTouchListener": [:], "android.view.View$OnKeyListener": [:], "android.view.View$OnLongClickListener": [:], "android.view.View$OnFocusChangeListener": [:], "android.view.View$OnScrollChangeListener": [:]
     ]
     private static let scrollReadMethods: Set<String> = ["getScrollX", "getScrollY", "isFillViewport"]
     private static let progressReadMethods: Set<String> = ["getMax", "getProgress"]
     private static let scrollWriteMethods: [String: Int] = ["setFillViewport": 1, "setVerticalScrollBarEnabled": 1, "setHorizontalScrollBarEnabled": 1,
-        "setClipToPadding": 1, "setOverScrollMode": 1, "scrollTo": 2, "scrollBy": 2, "smoothScrollTo": 2]
+        "setClipToPadding": 1, "setOverScrollMode": 1, "scrollTo": 2, "scrollBy": 2, "smoothScrollTo": 2, "smoothScrollBy": 2, "setOnScrollChangeListener": 1]
     private static let otherWriteMethods: [String: Int] = ["setImageBitmap": 1, "setBackgroundDrawable": 1, "setMax": 1, "setProgress": 1, "setProgressTintList": 1, "setChecked": 1, "setButtonTintList": 1, "setOnCheckedChangeListener": 1,
         "setIncludeFontPadding": 1, "setLineSpacing": 2, "setLetterSpacing": 1, "setMinHeight": 1, "setMinWidth": 1, "setTextIsSelectable": 1, "setShadowLayer": 4,
         "setSelectAllOnFocus": 1, "setCursorVisible": 1, "setImeOptions": 1, "setBackgroundTintList": 1, "setCursorColor": 1, "setCursorSize": 1, "setCursorWidth": 1, "setLineColors": 3, "setOnFocusChangeListener": 1, "setOnLongClickListener": 1, "setLongClickable": 1,
@@ -3524,7 +3579,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         "setElevation", "setClipChildren", "setClipToOutline", "setOutlineProvider", "requestLayout", "invalidate",
         "clearFocus", "setBackgroundColor", "setBackground", "setBackgroundDrawable", "setFillViewport",
         "setVerticalScrollBarEnabled", "setHorizontalScrollBarEnabled", "setClipToPadding", "setOverScrollMode",
-        "scrollTo", "scrollBy", "smoothScrollTo", "setMax", "setProgress", "setProgressTintList", "setChecked",
+        "scrollTo", "scrollBy", "smoothScrollTo", "smoothScrollBy", "setOnScrollChangeListener", "setMax", "setProgress", "setProgressTintList", "setChecked",
         "setButtonTintList", "setOnCheckedChangeListener", "setText", "setContentDescription", "setTextColor",
         "setTextSize", "setTypeface", "setInputType", "setScaleType", "setHint", "setHintTextColor",
         "setSingleLine", "setMinLines", "setMaxLines", "setEllipsize", "setTextAlignment", "setGravity",
@@ -3584,7 +3639,7 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
         let webMethods: Set<String> = ["loadUrl", "loadData", "loadDataWithBaseURL", "getUrl", "getTitle", "getProgress", "stopLoading", "reload",
                                        "canGoBack", "goBack", "canGoForward", "goForward", "clearCache", "clearHistory", "clearFormData", "onPause", "onResume", "destroyWebView",
                                        "setBackgroundColor", "setVerticalScrollBarEnabled", "setHorizontalScrollBarEnabled", "setLayerType", "setFocusableInTouchMode",
-                                       "requestFocus", "removeAllViews", "evaluateScript", "setWebSource", "applyWebSetting", "readWebSetting", "setWebClient",
+                                       "requestFocus", "removeAllViews", "evaluateScript", "setWebSource", "applyWebSetting", "readWebSetting", "setWebClient", "setWebConsole",
                                        "answerNavigation", "addWebInterface", "removeWebInterface"]
         if name == AyuBridgeWebMembers.className { result.formUnion(webMethods.filter { AyuBridgeWebMembers.members[$0] != nil }) }
         if Self.isScrollViewClass(name) {

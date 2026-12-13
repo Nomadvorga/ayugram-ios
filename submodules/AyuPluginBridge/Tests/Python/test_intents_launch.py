@@ -449,15 +449,15 @@ class ActivityResultTests(IntentCase):
                              (1, listed, found[0]))
             self.assertEqual(type(plugin.hook_method(found[0], after=plugin.note("after"))).__name__, "Unhook")
             with self.assertRaises(javalib.local_class("java.lang.NoSuchMethodException")):
-                mirror.getDeclaredMethod("onResume")
+                mirror.getDeclaredMethod("onDestroy")
             # The class handle keeps the host's own answer for a name no point serves.
             with self.assertRaises(bridge.BridgeError):
-                handle.getDeclaredMethod("onResume")
+                handle.getDeclaredMethod("onDestroy")
             with self.assertRaises(bridge.MissingMember):
                 self.context().getDeclaredMethod("onActivityResult")
             # Any other target goes the way it always went: to the host's ``hooks.register``, which has no such kind.
             with self.assertRaises(bridge.UnsupportedAPI):
-                plugin.hook_all_methods(activity, "onResume", after=plugin.note("after"))
+                plugin.hook_all_methods(activity, "onDestroy", after=plugin.note("after"))
             before = len(self.host.requests)
             plugin.hook_all_methods(module.find_class("example.Native"), "onActivityResult", after=plugin.note("after"))
             self.assertEqual([item["arguments"]["kind"] for item in self.host.requests[before:] if item["operation"] == "hooks.register"],
@@ -480,6 +480,90 @@ class ActivityResultTests(IntentCase):
             with self.subTest(wire=wire), self.assertRaises(bridge.BridgeError) as raised:
                 self.answer(scope, wire, launch=index)
             self.assertEqual(raised.exception.code, "PROTOCOL_ERROR")
+
+
+class ActivityLifecycleTests(IntentCase):
+    BODY = '''    def on_plugin_load(self):
+        self.seen = []
+        activity = find_class("org.telegram.ui.LaunchActivity")
+        self.resume = self.hook_method(activity.getClass().getDeclaredMethod("onResume"),
+                                       before=self.begin, after=self.end, priority=80)
+        self.low = self.hook_all_methods(activity, "onResume", before=self.inner, after=self.outer)[0]
+        self.hook_all_methods(activity, "onPause", after=self.end)
+        self.hook_all_methods(activity, "onStop", after=self.end)
+    def begin(self, param):
+        self.seen.append((param.method.getName(), param.thisObject.isFinishing(), len(param.args)))
+    def inner(self, param):
+        self.seen.append("inner")
+    def outer(self, param):
+        self.seen.append("outer")
+    def end(self, param):
+        self.seen.append((param.method.getName(), param.getResult()))
+    def on_app_event(self, event):
+        self.seen.append(event.value)
+'''
+
+    def setUp(self):
+        super().setUp()
+        self.operations("hooks.activity_context")
+        self.available = True
+        self.reads = []
+        perform = self.host.perform
+
+        def dispatch(request):
+            if request["operation"] == "hooks.activity_context":
+                self.reads.append((request["plugin_id"], request["arguments"]))
+                if not self.available:
+                    raise bridge.BridgeError("ACCOUNT_UNAVAILABLE", "No active account")
+                return {"$class": CONTEXT, "$handle": "app"}
+            return perform(request)
+
+        self.host.perform = dispatch
+
+    def emit(self, scope, name):
+        bridge.emit_event_json(json.dumps({"version": 1, "plugin_id": scope.plugin_id, "generation": scope.generation,
+                                           "name": "app", "arguments": [name]}))
+
+    def test_lifecycle_observers_wrap_events_in_priority_order_and_expire(self):
+        scope = self.load(imports=IMPORTS, body=self.BODY)
+        instance = scope.instance
+        for event in ("START", "RESUME", "PAUSE", "STOP"):
+            self.emit(scope, event)
+        self.assertEqual(instance.seen, ["START", ("onResume", False, 0), "inner", "RESUME", "outer", ("onResume", None),
+                                         "PAUSE", ("onPause", None), "STOP", ("onStop", None)])
+        with bridge.runtime.context(scope):
+            reflected = self.context().getClass().getDeclaredMethod("onResume")
+            self.assertEqual(reflected.getParameterTypes(), [])
+            self.assertEqual(reflected.getReturnType().getName(), "void")
+            instance.resume.unhook()
+            instance.low.unhook()
+        self.emit(scope, "RESUME")
+        self.assertEqual(instance.seen[-2:], [("onStop", None), "RESUME"])
+        self.assertEqual(self.reads, [("sample", {})] * 3)
+        bridge.unload_plugin("sample")
+        new = self.load(imports=IMPORTS, body=self.BODY)
+        with self.assertRaises(bridge.DeliveryExpired):
+            self.emit(scope, "RESUME")
+        self.assertEqual(new.instance.seen, [])
+        self.assertEqual(len(self.reads), 3)
+
+    def test_missing_account_still_delivers_the_normal_event(self):
+        scope = self.load(imports=IMPORTS, body=self.BODY)
+        self.available = False
+        self.emit(scope, "PAUSE")
+        self.assertEqual(scope.instance.seen, ["PAUSE"])
+
+    def test_unrelated_receivers_and_mutations_are_not_supported(self):
+        self.assertEqual(self.blockers(IMPORTS, self.BODY), [])
+        for body in (self.BODY.replace('self.seen.append("inner")', 'param.setResult(None)'),
+                     self.BODY.replace('self.seen.append("inner")', 'param.args[0] = 5'),
+                     self.BODY.replace('"onStop"', '"onCreate"'),
+                     self.BODY.replace(ACTIVITY, 'org.telegram.ui.ChatActivity')):
+            with self.subTest(body=body):
+                self.assertTrue(any(item.startswith("hooks.java_method") for item in self.blockers(IMPORTS, body, "OPERATION")))
+        self.operations(remove=["hooks.activity_context"])
+        self.assertEqual(len([item for item in self.blockers(IMPORTS, self.BODY, "OPERATION")
+                              if item.startswith("hooks.activity_context ")]), 4)
 
 
 class PackageManagerTests(IntentCase):
@@ -530,12 +614,12 @@ class PreflightTests(IntentCase):
 
     def test_every_other_target_stays_java_method(self):
         cases = {
-            "        self.hook_all_methods(find_class('org.telegram.ui.LaunchActivity'), 'onResume', after=self.done)\n": "hook_all_methods()",
+            "        self.hook_all_methods(find_class('org.telegram.ui.LaunchActivity'), 'onDestroy', after=self.done)\n": "hook_all_methods()",
             "        self.hook_all_methods(find_class('org.telegram.ui.ChatActivity'), 'onActivityResult', after=self.done)\n": "hook_all_methods()",
             "        self.hook_all_methods(find_class('org.telegram.ui.LaunchActivity'), self.name, after=self.done)\n": "hook_all_methods()",
             "        self.hook_method(self.find(), after=self.done)\n": "hook_method()",
             "        for item in find_class('org.telegram.ui.LaunchActivity').getClass().getDeclaredMethods():\n"
-            "            if item.getName() == 'onActivityResult' or item.getName() == 'onResume':\n"
+            "            if item.getName() == 'onActivityResult' or item.getName() == 'onDestroy':\n"
             "                self.hook_method(item, after=self.done)\n": "hook_method()",
             "        self.hook_all_constructors(find_class('org.telegram.ui.LaunchActivity'), after=self.done)\n": "hook_all_constructors()",
         }

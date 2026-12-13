@@ -459,6 +459,27 @@ private func updatedContextQueryResultStateForQuery(context: AccountContext, pee
     }
 }
 
+private func ayuSenderSuggestions(context: AccountContext, query: String) -> Signal<[EnginePeer], NoError> {
+    guard !query.isEmpty else { return .single([]) }
+    let local = context.engine.contacts.searchLocalPeers(query: query.lowercased())
+    |> map { peers in peers.compactMap { $0.peers[$0.peerId] } }
+    // Delay subscription so a superseded query never starts its network request.
+    let remote = Signal<Void, NoError>.single(())
+    |> delay(0.25, queue: Queue.mainQueue())
+    |> mapToSignal { _ -> Signal<[EnginePeer], NoError> in
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.advanced_chat_search") else { return .single([]) }
+        return context.engine.contacts.searchRemotePeers(query: query)
+        |> map { mine, global in (mine + global).map { $0.peer } }
+    }
+    return combineLatest(local, Signal<[EnginePeer], NoError>.single([]) |> then(remote))
+    |> map { local, remote in
+        return (local + remote).filter { peer in
+            guard case .user = peer else { return false }
+            return !peer.isDeleted
+        }
+    }
+}
+
 func searchQuerySuggestionResultStateForChatInterfacePresentationState(_ chatPresentationInterfaceState: ChatPresentationInterfaceState, context: AccountContext, currentQuery: ChatPresentationInputQuery?) -> (ChatPresentationInputQuery?, Signal<(ChatPresentationInputQueryResult?) -> ChatPresentationInputQueryResult?, NoError>)? {
     var inputQuery: ChatPresentationInputQuery?
     if let search = chatPresentationInterfaceState.search {
@@ -487,11 +508,15 @@ func searchQuerySuggestionResultStateForChatInterfacePresentationState(_ chatPre
                             }
                         }
                     
+                        let extended = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.advanced_chat_search")
+                        let senderQuery = extended ? (query.hasPrefix("@") ? String(query.dropFirst()) : query).trimmingCharacters(in: .whitespacesAndNewlines) : query
+                        let suggestions: Signal<[EnginePeer], NoError> = extended ? ayuSenderSuggestions(context: context, query: senderQuery) : .single([])
                         let participants = combineLatest(
                             context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)),
-                            searchPeerMembers(context: context, peerId: peer.id, chatLocation: chatPresentationInterfaceState.chatLocation, query: query, scope: .memberSuggestion)
+                            searchPeerMembers(context: context, peerId: peer.id, chatLocation: chatPresentationInterfaceState.chatLocation, query: senderQuery, scope: .memberSuggestion),
+                            suggestions
                         )
-                        |> map { accountPeer, peers -> (ChatPresentationInputQueryResult?) -> ChatPresentationInputQueryResult? in
+                        |> map { accountPeer, peers, suggestions -> (ChatPresentationInputQueryResult?) -> ChatPresentationInputQueryResult? in
                             let filteredPeers = peers
                             var sortedPeers: [EnginePeer] = []
                             sortedPeers.append(contentsOf: filteredPeers.sorted(by: { lhs, rhs in
@@ -508,6 +533,12 @@ func searchQuerySuggestionResultStateForChatInterfacePresentationState(_ chatPre
                                 }
                                 if !hasOwnPeer {
                                     sortedPeers.append(accountPeer)
+                                }
+                            }
+                            if !suggestions.isEmpty {
+                                var seen = Set(sortedPeers.map { $0.id })
+                                for suggestion in suggestions where seen.insert(suggestion.id).inserted {
+                                    sortedPeers.append(suggestion)
                                 }
                             }
                             return { _ in return .mentions(sortedPeers) }
@@ -553,6 +584,33 @@ func detectUrls(_ inputText: NSAttributedString?) -> [String] {
 
 struct UrlPreviewState {
     var detectedUrls: [String]
+    var improved = false
+}
+
+enum AyuPreviewLinks {
+    static func rewrite(_ original: String) -> String {
+        let input = original.contains("://") ? original : "https://" + original
+        guard var parts = URLComponents(string: input), let scheme = parts.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", parts.user == nil, parts.password == nil, parts.port == nil,
+              let host = parts.host?.lowercased() else { return original }
+        switch host {
+        case "twitter.com", "x.com": parts.host = "fixupx.com"
+        case "reddit.com", "www.reddit.com": parts.host = "vxreddit.com"
+        case "instagram.com", "www.instagram.com": parts.host = "kkinstagram.com"
+        case "pixiv.net", "www.pixiv.net": parts.host = "phixiv.net"
+        case "tiktok.com": parts.host = "kktiktok.com"
+        default:
+            guard host.hasSuffix(".tiktok.com") else { return original }
+            parts.host = String(host.dropLast("tiktok.com".count)) + "kktiktok.com"
+        }
+        return parts.string ?? original
+    }
+
+    static func largeMedia(_ page: TelegramMediaWebpage, fallback: Bool?) -> Bool? {
+        if case let .Loaded(content) = page.content, content.type == "video" || content.file?.isVideo == true,
+           UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.better_previews") { return true }
+        return fallback
+    }
 }
 
 func urlPreviewStateForInputText(_ inputText: NSAttributedString?, context: AccountContext, currentQuery: UrlPreviewState?, forPeerId: EnginePeer.Id?) -> (UrlPreviewState?, Signal<(TelegramMediaWebpage?) -> (TelegramMediaWebpage, String)?, NoError>)? {
@@ -565,15 +623,18 @@ func urlPreviewStateForInputText(_ inputText: NSAttributedString?, context: Acco
     }
     if let _ = dataDetector {
         let detectedUrls = detectUrls(inputText)
-        if detectedUrls != (currentQuery?.detectedUrls ?? []) {
+        let improved = !detectedUrls.isEmpty && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.better_previews")
+        if detectedUrls != (currentQuery?.detectedUrls ?? []) || improved != (currentQuery?.improved ?? false) {
             if !detectedUrls.isEmpty {
-                return (UrlPreviewState(detectedUrls: detectedUrls), webpagePreview(account: context.account, urls: detectedUrls, forPeerId: forPeerId)
+                let urls = improved ? detectedUrls.map(AyuPreviewLinks.rewrite) : detectedUrls
+                return (UrlPreviewState(detectedUrls: detectedUrls, improved: improved), webpagePreview(account: context.account, urls: urls, forPeerId: forPeerId)
                 |> mapToSignal { result -> Signal<(TelegramMediaWebpage, String)?, NoError> in
                     guard case let .result(webpageResult) = result else {
                         return .complete()
                     }
                     if let webpageResult {
-                        return .single((webpageResult.webpage, webpageResult.sourceUrl))
+                        let source = urls.firstIndex(of: webpageResult.sourceUrl).map { detectedUrls[$0] } ?? webpageResult.sourceUrl
+                        return .single((webpageResult.webpage, source))
                     } else {
                         return .single(nil)
                     }

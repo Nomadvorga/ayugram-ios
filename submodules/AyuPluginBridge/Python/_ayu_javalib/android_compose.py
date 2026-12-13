@@ -754,6 +754,9 @@ def _get_identifier(*args):
     simple = lambda text: bool(text) and text.isascii() and text.replace("_", "a").isalnum() and len(text) <= 128
     if package != PACKAGE_NAME or not simple(kind) or not simple(name):
         return 0
+    if kind == "string" and "resources.strings" in runtime.capabilities["operations"]:
+        from .telegram_messenger import _STRING_NAMES
+        return ResourceId(kind, name) if name in _STRING_NAMES else 0
     found = runtime.call("resources.resolve", {"resource": kind, "name": name})
     if type(found) is not bool:
         from ayu_bridge import ProtocolError

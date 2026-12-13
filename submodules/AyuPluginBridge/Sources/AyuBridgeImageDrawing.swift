@@ -2,6 +2,27 @@ import CoreGraphics
 import CoreText
 import Foundation
 
+extension AyuBridgePorterDuff {
+    init(xfermode state: [String: AyuBridgeValue]) throws {
+        guard state.count == 1, let mode = state["mode"]?.string, let value = Self(rawValue: mode) else {
+            throw AyuBridgeFailure.unsupported("PorterDuffXfermode mode")
+        }
+        self = value
+    }
+}
+
+extension AyuBridgePorterDuff.Filter {
+    init(state: [String: AyuBridgeValue]) throws {
+        guard state.count == 2, let color = state["color"]?.integer, (Int64(Int32.min)...Int64(UInt32.max)).contains(color),
+              let name = state["mode"]?.string, let mode = AyuBridgePorterDuff(rawValue: name) else {
+            throw AyuBridgeFailure.unsupported("PorterDuffColorFilter value")
+        }
+        self.init(color: color, mode: mode)
+    }
+
+    var state: [String: AyuBridgeValue] { ["color": .integer(self.color), "mode": .string(self.mode.rawValue)] }
+}
+
 /// A font of the image service: a file loaded through CoreText (never registered with the
 /// system) or the system font. Text is laid out on one line and drawn as glyph outlines.
 struct AyuBridgeImageFont {
@@ -141,6 +162,7 @@ struct AyuBridgeImageFont {
 /// passes through premultiplied storage. `replace` moves every band towards the ink (Pillow's
 /// ImageDraw); `over` is source-over with the ink's alpha (Android's Canvas).
 struct AyuBridgeImageRenderer {
+    typealias Mode = AyuBridgePorterDuff
     let limits: AyuBridgeImageLimits
     let font: (String) throws -> AyuBridgeImageFont
     let image: (String) throws -> AyuBridgePixelImage
@@ -155,6 +177,35 @@ struct AyuBridgeImageRenderer {
         let destination: CGRect
         let alpha: CGFloat
         let filter: Bool
+    }
+
+    /// For a nontrivial blend the bitmap's rectangle supplies coverage, independently of its alpha.
+    /// Map pixel centers back into the cropped source and clamp the taps at the crop boundary.
+    struct SampledBitmap {
+        let source: AyuBridgePixelImage
+        let inverse: CGAffineTransform
+        let alpha: Double
+        let filter: Bool
+
+        private func pixel(_ x: Int, _ y: Int) -> Mode.Pixel {
+            let column = max(0, min(self.source.width - 1, x)), row = max(0, min(self.source.height - 1, y))
+            let offset = (row * self.source.width + column) * self.source.mode.bands
+            let bytes = self.source.data
+            return Mode.pixel(red: bytes[offset], green: bytes[offset + 1], blue: bytes[offset + 2],
+                              alpha: self.source.mode.hasAlpha ? bytes[offset + 3] : 255)
+        }
+
+        func sample(_ x: Int, _ y: Int) -> Mode.Pixel {
+            let point = CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(y) + 0.5).applying(self.inverse)
+            let u = min(Double(self.source.width), max(0, Double(point.x)))
+            let v = min(Double(self.source.height), max(0, Double(point.y)))
+            if !self.filter { return self.pixel(Int(u), Int(v)) * self.alpha }
+            let left = Int(floor(u - 0.5)), top = Int(floor(v - 0.5))
+            let fx = u - 0.5 - Double(left), fy = v - 0.5 - Double(top)
+            let first = self.pixel(left, top) * (1 - fx) + self.pixel(left + 1, top) * fx
+            let second = self.pixel(left, top + 1) * (1 - fx) + self.pixel(left + 1, top + 1) * fx
+            return (first * (1 - fy) + second * fy) * self.alpha
+        }
     }
 
     /// A clamped linear gradient in the coordinates of `matrix`; `alpha` is the paint's.
@@ -179,11 +230,13 @@ struct AyuBridgeImageRenderer {
         var join: CGLineJoin = .miter
         var antialias = false
         var over = false
+        var effects: Mode.Effects?
         var matrix: CGAffineTransform = .identity
         /// The paint's shader: it colors every covered pixel instead of the ink.
         var gradient: Gradient?
         var clips: [(matrix: CGAffineTransform, rect: CGRect)] = []
         var bitmap: Bitmap?
+        var sampledBitmap: SampledBitmap?
         /// The line of a plain text command (no outline stroke): a vector target draws it as text, not as outlines.
         var text: (text: String, font: CTFont, origin: CGPoint)?
     }
@@ -246,6 +299,12 @@ struct AyuBridgeImageRenderer {
             command.join = try Self.join(join.lowercased())
             command.antialias = paint["anti_alias"]?.bool ?? false
             command.over = true
+            if paint["color_filter"] != nil || paint["xfermode"] != nil {
+                guard target.mode == .rgba || target.mode == .rgb else { throw AyuBridgeFailure.unsupported("PorterDuff on grayscale") }
+                let tint = try paint["color_filter"].map { try Mode.Filter(state: $0.object ?? [:]) }
+                let transfer = try paint["xfermode"].map { try Mode(xfermode: $0.object ?? [:]) }
+                command.effects = Mode.Effects(filter: tint, transfer: transfer)
+            }
             textSize = size
             filter = paint["filter_bitmap"]?.bool ?? false
             alpha = Int(bits >> 24)
@@ -340,8 +399,15 @@ struct AyuBridgeImageRenderer {
                 guard command.stroke == nil else { throw AyuBridgeFailure.unsupported("image.draw text with a stroking paint") }
                 command.fill = paintInk
             }
-            let origin = try args.doubles("origin", count: 2)
-            path.addPath(font.outline(text).path, transform: CGAffineTransform(translationX: CGFloat(origin[0]), y: CGFloat(origin[1])))
+            var origin = try args.doubles("origin", count: 2)
+            let outline = font.outline(text)
+            // Paint.Align anchors the advance, including trailing space, on the supplied baseline.
+            switch fields["paint"]?["text_align"].string {
+            case "CENTER": origin[0] -= outline.advance / 2
+            case "RIGHT": origin[0] -= outline.advance
+            default: break
+            }
+            path.addPath(outline.path, transform: CGAffineTransform(translationX: CGFloat(origin[0]), y: CGFloat(origin[1])))
             // Glyph edges are always smoothed, as FreeType and Skia do.
             command.antialias = true
             command.stroke = nil
@@ -366,10 +432,21 @@ struct AyuBridgeImageRenderer {
             guard (0...255).contains(alpha) else { throw AyuBridgeFailure("invalid_arguments", "alpha must be 0...255") }
             // Gray sources are widened first: CoreGraphics would color-match gray to RGB.
             let wide = AyuBridgeImageOps.convert(source, to: source.mode.hasAlpha ? .rgba : .rgb)
-            command.bitmap = Bitmap(image: try AyuBridgeImageCodec.cgImage(wide), destination: try Self.rect(try args.doubles("dst", count: 4)),
-                                    alpha: CGFloat(alpha) / 255, filter: filter)
-            command.fill = nil
+            let destination = try Self.rect(try args.doubles("dst", count: 4))
             command.stroke = nil
+            command.strokeFills = false
+            if command.effects != nil {
+                command.gradient = nil
+                guard !destination.isEmpty else { return command }
+                let transform = command.matrix.translatedBy(x: destination.minX, y: destination.minY)
+                    .scaledBy(x: destination.width / CGFloat(wide.width), y: destination.height / CGFloat(wide.height))
+                command.sampledBitmap = SampledBitmap(source: wide, inverse: transform.inverted(), alpha: Double(alpha) / 255, filter: filter)
+                path.addRect(destination)
+                command.fill = paintInk
+            } else {
+                command.bitmap = Bitmap(image: try AyuBridgeImageCodec.cgImage(wide), destination: destination, alpha: CGFloat(alpha) / 255, filter: filter)
+                command.fill = nil
+            }
         default:
             throw AyuBridgeFailure.unsupported("image.draw op")
         }
@@ -480,6 +557,18 @@ struct AyuBridgeImageRenderer {
                 self.shade(memory.assumingMemoryBound(to: UInt8.self), rowBytes: context.bytesPerRow, area: area, gradient: gradient, command: command, into: &image)
                 continue
             }
+            if let effects = command.effects {
+                let mask = memory.assumingMemoryBound(to: UInt8.self)
+                if let bitmap = command.sampledBitmap {
+                    Self.apply(effects, mask: mask, rowBytes: context.bytesPerRow, area: area, antialias: command.antialias, into: &image) { x, y in
+                        effects.filtered(bitmap.sample(area.x + x, area.y + y))
+                    }
+                } else {
+                    let color = effects.filtered(Mode.pixel(red: ink.bands[0], green: ink.bands[1], blue: ink.bands[2], alpha: UInt8(ink.alpha)))
+                    Self.apply(effects, mask: mask, rowBytes: context.bytesPerRow, area: area, antialias: command.antialias, into: &image) { _, _ in color }
+                }
+                continue
+            }
             Self.composite(memory.assumingMemoryBound(to: UInt8.self), rowBytes: context.bytesPerRow, area: area, ink: ink, over: command.over,
                            threshold: !command.antialias, into: &image)
         }
@@ -515,9 +604,19 @@ struct AyuBridgeImageRenderer {
         // The shader follows the canvas matrix even where the shape does not (drawPaint).
         var placed = command
         placed.matrix = gradient.matrix
+        // The coverage mask already contains the clip. Applying it to the shader would attenuate edges twice.
+        if command.effects != nil { placed.clips = [] }
         self.enter(context, placed, area)
         context.drawLinearGradient(gradient.gradient, start: gradient.start, end: gradient.end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
         let colors = memory.assumingMemoryBound(to: UInt8.self), colorRow = context.bytesPerRow
+        if let effects = command.effects {
+            let scale = Double(gradient.alpha) / (255 * 255)
+            Self.apply(effects, mask: mask, rowBytes: rowBytes, area: area, antialias: command.antialias, into: &image) { x, y in
+                let pixel = colors + y * colorRow + x * 4
+                return effects.filtered(Mode.Pixel(Double(pixel[0]), Double(pixel[1]), Double(pixel[2]), Double(pixel[3])) * scale)
+            }
+            return
+        }
         for row in 0..<area.height {
             for column in 0..<area.width where mask[row * rowBytes + column] != 0 {
                 let pixel = colors + row * colorRow + column * 4
@@ -527,6 +626,23 @@ struct AyuBridgeImageRenderer {
                 argb.append(UInt8(AyuBridgeImageOps.mulDiv255(alpha, gradient.alpha)))
                 Self.composite(mask + row * rowBytes + column, rowBytes: rowBytes, area: (x: area.x + column, y: area.y + row, width: 1, height: 1),
                                ink: Self.ink(argb: argb, target: image), over: command.over, threshold: !command.antialias, into: &image)
+            }
+        }
+    }
+
+    private static func apply(_ effects: Mode.Effects, mask: UnsafePointer<UInt8>, rowBytes: Int,
+                              area: (x: Int, y: Int, width: Int, height: Int), antialias: Bool, into image: inout AyuBridgePixelImage,
+                              source: (Int, Int) -> Mode.Pixel) {
+        let width = image.width, bands = image.mode.bands, hasAlpha = image.mode.hasAlpha
+        image.data.withUnsafeMutableBufferPointer { dst in
+            for y in 0..<area.height {
+                for x in 0..<area.width {
+                    let value = mask[y * rowBytes + x]
+                    let coverage: UInt8 = antialias ? value : (value >= 128 ? 255 : 0)
+                    if coverage == 0 { continue }
+                    let offset = ((area.y + y) * width + area.x + x) * bands
+                    effects.draw(source(x, y), coverage: coverage, into: dst, at: offset, hasAlpha: hasAlpha)
+                }
             }
         }
     }

@@ -124,6 +124,26 @@ public final class ChatMessageDateHeader: ListViewItemHeader {
     }
 }
 
+private func ayuWeekdayHeader(_ text: String, localTimestamp: Int32, language: String) -> String {
+    guard localTimestamp > 0, localTimestamp < Int32.max - 1000, localTimestamp != scheduleWhenOnlineTimestamp,
+          UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.etg_weekday") else { return text }
+    let mode = UserDefaults.standard.object(forKey: "ayu.plugin.runtime.etg_weekday.mode") as? Int ?? 0
+    // The header stores the local calendar day as midnight UTC, already offset by dateHeaderTimestampId.
+    let day = Date(timeIntervalSince1970: TimeInterval(localTimestamp))
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    calendar.locale = Locale(identifier: language)
+    let index = calendar.component(.weekday, from: day) - 1
+    let weekday: String
+    switch mode {
+    case 1: weekday = calendar.shortWeekdaySymbols[index]
+    case 2: weekday = String((index + 6) % 7 + 1)
+    default: weekday = calendar.weekdaySymbols[index]
+    }
+    let suffix = ", " + weekday
+    return text.hasSuffix(suffix) ? text : text + suffix
+}
+
 private func monthAtIndex(_ index: Int, strings: PresentationStrings) -> String {
     switch index {
         case 0:
@@ -252,6 +272,8 @@ private final class ChatMessageDateContentNode: ASDisplayNode {
     
     private var backgroundContent: WallpaperBubbleBackgroundNode?
     private var text: String
+    private let baseDateText: String
+    private let localTimestamp: Int32
     
     private var stickDistanceFactor: CGFloat = 0.0
     private var lastBackgroundFrame: CGRect?
@@ -313,6 +335,9 @@ private final class ChatMessageDateContentNode: ASDisplayNode {
                 text = presentationData.strings.ScheduledMessages_ScheduledDate(text).string
             }
         }
+        self.baseDateText = text
+        self.localTimestamp = localTimestamp
+        text = ayuWeekdayHeader(text, localTimestamp: localTimestamp, language: presentationData.strings.baseLanguageCode)
         self.text = text
         
         super.init()
@@ -344,9 +369,17 @@ private final class ChatMessageDateContentNode: ASDisplayNode {
         self.updateBubblelessIsland(transition: .immediate)
     }
     
+    func refreshWeekday(context: AccountContext) -> Bool {
+        guard self.text != ayuWeekdayHeader(self.baseDateText, localTimestamp: self.localTimestamp, language: self.presentationData.strings.baseLanguageCode) else { return false }
+        self.updatePresentationData(self.presentationData, context: context)
+        return true
+    }
+
     func updatePresentationData(_ presentationData: ChatPresentationData, context: AccountContext) {
         let previousPresentationData = self.presentationData
         self.presentationData = presentationData
+        let previousText = self.text
+        self.text = ayuWeekdayHeader(self.baseDateText, localTimestamp: self.localTimestamp, language: presentationData.strings.baseLanguageCode)
         
         let graphics = PresentationResourcesChat.principalGraphics(theme: presentationData.theme.theme, wallpaper: presentationData.theme.wallpaper, bubbleCorners: presentationData.chatBubbleCorners)
         
@@ -363,7 +396,7 @@ private final class ChatMessageDateContentNode: ASDisplayNode {
         let (size, apply) = labelLayout(TextNodeLayoutArguments(attributedString: attributedString, backgroundColor: nil, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: CGSize(width: 320.0, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
         let _ = apply()
         
-        if presentationData.fontSize != previousPresentationData.fontSize {
+        if previousText != self.text || presentationData.fontSize != previousPresentationData.fontSize {
             self.labelNode.bounds = CGRect(origin: CGPoint(), size: size.size)
         }
         
@@ -754,6 +787,7 @@ public final class ChatMessageDateHeaderNodeImpl: ListViewItemHeaderNode, ChatMe
     private var action: ((Int32, Bool) -> Void)? = nil
     
     private var params: (size: CGSize, leftInset: CGFloat, rightInset: CGFloat)?
+    private var ayuRuntimeObserver: NSObjectProtocol?
     private var absolutePosition: (CGRect, CGSize)?
     
     public init(localTimestamp: Int32, scheduled: Bool, displayHeader: ChatMessageDateHeader.HeaderData?, presentationData: ChatPresentationData, controllerInteraction: ChatControllerInteraction?, context: AccountContext, action: ((Int32, Bool) -> Void)? = nil) {
@@ -789,8 +823,18 @@ public final class ChatMessageDateHeaderNodeImpl: ListViewItemHeaderNode, ChatMe
                 let dateContentNode = ChatMessageDateContentNode(presentationData: self.presentationData, controllerInteraction: self.controllerInteraction, localTimestamp: self.localTimestamp, scheduled: self.scheduled)
                 self.dateContentNode = dateContentNode
                 self.addSubnode(dateContentNode)
+                self.ayuRuntimeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+                    guard let self, let node = self.dateContentNode else { return }
+                    if node.refreshWeekday(context: self.context), let params = self.params {
+                        self.updateLayout(size: params.size, leftInset: params.leftInset, rightInset: params.rightInset, transition: .immediate)
+                    }
+                }
             }
         }
+    }
+
+    deinit {
+        if let observer = self.ayuRuntimeObserver { NotificationCenter.default.removeObserver(observer) }
     }
 
     override public func didLoad() {

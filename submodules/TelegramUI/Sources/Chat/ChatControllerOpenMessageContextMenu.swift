@@ -19,6 +19,72 @@ import TelegramNotices
 import PresentationDataUtils
 import ChatPresentationInterfaceState
 
+private func ayuRoundReport(filename: String?, path: String?, technical: Bool, ru: Bool) -> String {
+    let name = filename?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    var reasons: [String] = []
+    var details = [(ru ? "Имя файла: " : "Filename: ") + (name.isEmpty ? "—" : String((filename ?? name).prefix(160)))]
+    var platform: String?
+    if name == "video.mp4" {
+        platform = "iOS"
+        reasons.append(ru ? "Типичное имя файла iOS — video.mp4." : "video.mp4 is a typical iOS filename.")
+    } else if name.hasPrefix("round") || name.contains("desktop") {
+        platform = "Telegram Desktop"
+        reasons.append(ru ? "Имя файла характерно для Telegram Desktop." : "The filename matches Telegram Desktop conventions.")
+    }
+
+    var header = Data()
+    if let path, let handle = FileHandle(forReadingAtPath: path) {
+        defer { handle.closeFile() }
+        if #available(iOS 13.4, *) {
+            header = (try? handle.read(upToCount: 4096)) ?? Data()
+        } else {
+            header = handle.readData(ofLength: 4096)
+        }
+    }
+    if header.count >= 12, header[4 ..< 8] == Data("ftyp".utf8) {
+        let brand = String(decoding: header[8 ..< 12], as: UTF8.self)
+        details.append("MP4 ftyp: '\(brand)'")
+        func contains(_ markers: [String]) -> Bool {
+            return markers.contains { header.range(of: Data($0.utf8)) != nil }
+        }
+        if brand == "qt  " || brand == "CAEP" || contains(["Core Media", "Apple", "com.apple"]) {
+            platform = "iOS"
+            reasons.append("Apple CoreMedia / QuickTime")
+        } else if contains(["libstagefright", "c2.android", "OMX.google", "Android"]) {
+            platform = platform ?? "Android"
+            reasons.append("Android MediaCodec / Stagefright")
+        } else if contains(["Lavf", "Lavc"]) {
+            platform = platform ?? "Telegram Desktop"
+            reasons.append("FFmpeg (Lavf / Lavc)")
+        }
+    } else if header.isEmpty {
+        details.append(ru ? "Локальный файл недоступен." : "Local file unavailable.")
+    } else {
+        details.append(ru ? "Метка MP4 ftyp не найдена." : "MP4 ftyp not found.")
+    }
+    if platform == nil {
+        if name.isEmpty {
+            platform = "Android"
+            reasons.append(ru ? "В метаданных нет имени файла." : "No filename in the metadata.")
+        } else {
+            reasons.append(ru ? "Нестандартное имя файла." : "Unrecognized filename pattern.")
+        }
+    }
+    let description: String
+    switch platform {
+    case "iOS": description = "iPhone / iPad"
+    case "Android": description = ru ? "Телефон или планшет Android" : "Android phone or tablet"
+    case "Telegram Desktop": description = "Windows / Linux / macOS"
+    default: description = ru ? "Сторонний клиент или бот" : "Third-party client or bot"
+    }
+    let title = (ru ? "Вероятный клиент — " : "Likely client — ") + (platform ?? "custom")
+    var sections = [title + "\n" + description, (ru ? "Признаки\n" : "Indicators\n") + reasons.joined(separator: "\n")]
+    if technical {
+        sections.append((ru ? "Метаданные\n" : "Metadata\n") + details.joined(separator: "\n"))
+    }
+    return sections.joined(separator: "\n\n")
+}
+
 extension ChatControllerImpl {
     func openMessageContextMenu(message: EngineMessage, selectAll: Bool, node: ASDisplayNode, frame: CGRect, anyRecognizer: UIGestureRecognizer?, location: CGPoint?) -> Void {
         if self.presentationInterfaceState.interfaceState.selectionState != nil {
@@ -223,6 +289,33 @@ extension ChatControllerImpl {
                 let presentationContext = self.controllerInteraction?.presentationContext
                 
                 var disableTransitionAnimations = false
+                if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.round_client_detector"),
+                   let video = message.media.first(where: { ($0 as? TelegramMediaFile)?.isInstantVideo == true }) as? TelegramMediaFile {
+                    let ru = presentationData.strings.baseLanguageCode.hasPrefix("ru")
+                    let action = ContextMenuItem.action(ContextMenuActionItem(id: "ayu.round_client_detector", text: ru ? "Устройство записи" : "Recording device", icon: { theme in
+                        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Info"), color: theme.contextMenu.primaryColor)
+                    }, action: { [weak self] _, dismiss in
+                        dismiss(.default)
+                        guard let self, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.round_client_detector") else { return }
+                        let resources = self.context.engine.resources
+                        let technical = UserDefaults.standard.object(forKey: "ayu.plugin.runtime.round_client_detector.show_technical_details") as? Bool ?? true
+                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                            let path = resources.completedResourcePath(id: EngineMediaResource.Id(video.resource.id)) ?? (video.resource as? LocalFileReferenceMediaResource)?.localFilePath
+                            let report = ayuRoundReport(filename: video.fileName, path: path, technical: technical, ru: ru)
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.viewIfLoaded?.window != nil else { return }
+                                let alert = UIAlertController(title: ru ? "Информация об устройстве" : "Device information", message: report, preferredStyle: .alert)
+                                alert.addAction(UIAlertAction(title: ru ? "Понятно" : "OK", style: .default))
+                                self.present(alert, animated: true)
+                            }
+                        }
+                    }))
+                    switch actions.content {
+                    case let .list(rows): actions.content = .list(rows + [action])
+                    case let .twoLists(rows, extra): actions.content = .twoLists(rows + [action], extra)
+                    case .custom: break
+                    }
+                }
                 var actionsSignal: Signal<ContextController.Items, NoError> = .single(actions)
                 var ayuMenuInvocation: AyuPluginMessageMenuInvocation?
                 if let peerID = self.chatLocation.peerId,

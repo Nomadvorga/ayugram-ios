@@ -1,8 +1,9 @@
 """Account-scoped ``org.telegram.messenger.NotificationCenter`` served in Python.
 
 The host adapts the global centre only. ``NotificationCenter.getInstance(account)`` returns a
-per-account centre that delivers plugin posts to plugin observers, synchronously on the posting
-thread like Android.
+per-account centre for the current plugin generation. It delivers plugin posts to its observers
+synchronously on the posting thread, like Android. A completed list refresh or favourite edit
+raises ``recentDocumentsDidLoad(gif, type)`` after the in-memory list has changed.
 
 Only ids in ``_SERVED`` exist. On Android the app's screens observe ``dialogsNeedReload``,
 ``dialogsUnreadCounterChanged`` and ``updateInterfaces`` to re-read data that is already stored; the
@@ -29,14 +30,12 @@ _CENTER = "org.telegram.messenger.NotificationCenter"
 _MAX_ACCOUNTS = 16
 # Android's values (``NotificationCenter.java`` counts from 1 in declaration order).
 _FILE_PROGRESS, _FILE_LOADED, _FILE_FAILED = 141, 142, 143
+_RECENTS = 87
 _SERVED = {"updateInterfaces": 3, "dialogsNeedReload": 4, "dialogsUnreadCounterChanged": 147, "fileLoadProgressChanged": _FILE_PROGRESS,
-           "fileLoaded": _FILE_LOADED, "fileLoadFailed": _FILE_FAILED}
+           "fileLoaded": _FILE_LOADED, "fileLoadFailed": _FILE_FAILED, "recentDocumentsDidLoad": _RECENTS}
 _IDS = frozenset(_SERVED.values())
 _POLL_MS = 250
 _lock = threading.Lock()
-_centers = {}
-_loads = {}
-_polling = []
 
 
 def _event(value):
@@ -52,9 +51,16 @@ def _event(value):
 class AccountNotificationCenter(Object):
     def __init__(self, account):
         self._account = account
+        self._generation = _runtime().require().generation
         self._observers = {}
 
+    def _check_owner(self):
+        if _runtime().require().generation != self._generation:
+            from ayu_bridge import BridgeError
+            raise BridgeError("OWNERSHIP", "NotificationCenter belongs to another plugin generation")
+
     def addObserver(self, observer, id):
+        self._check_owner()
         event = _event(id)
         if not callable(getattr(observer, "didReceivedNotification", None)):
             raise TypeError("addObserver needs a NotificationCenterDelegate")
@@ -64,16 +70,19 @@ class AccountNotificationCenter(Object):
                 observers.append(observer)
 
     def removeObserver(self, observer, id):
+        self._check_owner()
         event = _event(id)
         with _lock:
             self._observers[event] = [item for item in self._observers.get(event, ()) if item is not observer]
 
     def hasObservers(self, id):
+        self._check_owner()
         event = _event(id)
         with _lock:
             return bool(self._observers.get(event))
 
     def postNotificationName(self, id, *args):
+        self._check_owner()
         event = _event(id)
         with _lock:
             observers = list(self._observers.get(event, ()))
@@ -119,18 +128,19 @@ def _get_instance(*args):
         raise TypeError("NotificationCenter.getInstance account must be an int") from None
     if isinstance(args[0], bool) or not 0 <= account < _MAX_ACCOUNTS:
         raise _l.ArrayIndexOutOfBoundsException(f"account {account}")
+    centers = _runtime().require().java_stores.setdefault("notification_centers", {})
     with _lock:
-        center = _centers.get(account)
+        center = centers.get(account)
         if center is None:
-            center = _centers[account] = AccountNotificationCenter(account)
+            center = centers[account] = AccountNotificationCenter(account)
         return center
 
 
 class _Load:
-    __slots__ = ("account", "name", "target", "scope", "total", "reported", "status")
+    __slots__ = ("account", "name", "target", "total", "reported", "status")
 
-    def __init__(self, account, name, target, scope, total):
-        self.account, self.name, self.target, self.scope, self.total = account, name, target, scope, total
+    def __init__(self, account, name, target, total):
+        self.account, self.name, self.target, self.total = account, name, target, total
         self.reported, self.status = 0, True
 
 
@@ -140,17 +150,21 @@ def _runtime():
 
 
 def _post(account, event, *args):
-    _get_instance(account).postNotificationName(event, *args)
+    center = _runtime().require().java_stores.get("notification_centers", {}).get(account)
+    if center is not None:
+        center.postNotificationName(event, *args)
 
 
-def _arm(scope, delay):
+def recent_documents_loaded(account, gif, kind):
+    _post(account, _RECENTS, gif, kind)
+
+
+def _arm(stores, delay):
     try:
-        _runtime().schedule(lambda: _poll(scope), queue="main", delay=delay)
+        _runtime().schedule(_poll, queue="main", delay=delay)
     except Exception:
         with _lock:
-            _polling[:] = [item for item in _polling if item is not scope]
-            for key in [key for key, load in _loads.items() if load.scope is scope]:
-                del _loads[key]
+            stores.pop("file_loads", None)
         raise
 
 
@@ -173,10 +187,12 @@ def _status(runtime, load):
     return None
 
 
-def _poll(scope):
+def _poll():
     runtime = _runtime()
+    stores = runtime.require().java_stores
     with _lock:
-        mine = [load for load in _loads.values() if load.scope is scope]
+        loads = stores["file_loads"]
+        mine = list(loads.values())
     try:
         for load in mine:
             try:
@@ -186,15 +202,17 @@ def _poll(scope):
             except Exception:
                 path = size = None
             state = _status(runtime, load) if path is not None and size is None else None
-            if path is not None and size is None and state != "failed":
+            pending = path is not None and size is None and state != "failed"
+            with _lock:
+                if loads.get((load.account, load.name)) is not load:
+                    continue
+                if not pending:
+                    del loads[(load.account, load.name)]
+            if pending:
                 if state is not None and state > load.reported:
                     load.reported = state
                     _post(load.account, _FILE_PROGRESS, load.name, state, load.total)
                 continue
-            with _lock:
-                if _loads.get((load.account, load.name)) is not load:
-                    continue
-                del _loads[(load.account, load.name)]
             if size is None:
                 # Android's reason 0: the download failed, or it can no longer be observed.
                 _post(load.account, _FILE_FAILED, load.name, 0)
@@ -204,42 +222,40 @@ def _poll(scope):
                 _post(load.account, _FILE_LOADED, load.name, runtime.jclass("java.io.File")(path))
     finally:
         with _lock:
-            pending = any(load.scope is scope for load in _loads.values())
+            pending = bool(loads)
             if not pending:
-                _polling[:] = [item for item in _polling if item is not scope]
+                stores.pop("file_loads", None)
         if pending:
-            _arm(scope, _POLL_MS)
+            _arm(stores, _POLL_MS)
 
 
 def file_load_started(account, name, target, total=0):
     """``FileLoader.loadFile`` was accepted by the host for the file Android names ``name``."""
     if not name:
         return
-    scope = _runtime().require()
+    stores = _runtime().require().java_stores
     with _lock:
-        _loads[(account, name)] = _Load(account, name, target, scope, total if type(total) is int and total > 0 else 0)
-        armed = any(item is scope for item in _polling)
-        if not armed:
-            _polling.append(scope)
+        # Presence, even while temporarily empty during a callback, means a poll is scheduled or running.
+        armed = "file_loads" in stores
+        loads = stores.setdefault("file_loads", {})
+        loads[(account, name)] = _Load(account, name, target, total if type(total) is int and total > 0 else 0)
     if not armed:
-        _arm(scope, 0)
+        _arm(stores, 0)
 
 
 def file_load_cancelled(account, name):
+    stores = _runtime().require().java_stores
     with _lock:
-        load = _loads.pop((account, name), None)
+        load = stores.get("file_loads", {}).pop((account, name), None)
     if load is not None:
         # Android posts the failure from the UI queue, after ``cancelLoadFile`` has returned.
         _runtime().schedule(lambda: _post(account, _FILE_FAILED, name, 1), queue="main", delay=0)
 
 
 def is_loading_file(account, name):
+    stores = _runtime().require().java_stores
     with _lock:
-        load = _loads.get((account, name))
-        if load is not None and load.scope.state not in ("loading", "active"):
-            del _loads[(account, name)]
-            load = None
-    return load is not None
+        return (account, name) in stores.get("file_loads", {})
 
 
 HOST_MEMBERS = {_CENTER: {"getInstance": _get_instance, **_SERVED}}

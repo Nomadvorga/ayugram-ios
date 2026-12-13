@@ -17,8 +17,8 @@ DROPPED = {
     "hook_all_constructors": "        self.hook_all_constructors(find_class('org.telegram.ui.ChatActivity'), xposed_hook=1)\n",
 }
 REAL = {
-    "hook_method": "        self.hook_method(find_class('org.telegram.ui.ChatActivity').getClass().getDeclaredMethod('onResume'), Resume())\n",
-    "hook_all_methods": "        self.hook_all_methods(find_class('org.telegram.ui.ChatActivity'), 'onResume', Resume())\n",
+    "hook_method": "        self.hook_method(find_class('org.telegram.ui.ChatActivity').getClass().getDeclaredMethod('onFragmentCreate'), Resume())\n",
+    "hook_all_methods": "        self.hook_all_methods(find_class('org.telegram.ui.ChatActivity'), 'onFragmentCreate', Resume())\n",
     "hook_all_constructors": "        self.hook_all_constructors(find_class('org.telegram.ui.ChatActivity'), Resume())\n",
 }
 
@@ -46,7 +46,7 @@ class PreflightTests(HostCase):
             "        self.hook_method('org.telegram.ui.ChatActivity', '', after=self.done)\n": "hook_method",
             "        self.hook_method('org.telegram.ui.ChatActivity', None, 'onResume')\n": "hook_method",
             "        self.hook_method('org.telegram.ui.ChatActivity', *self.rest)\n": "hook_method",
-            "        self.hook_all_methods(find_class('org.telegram.ui.ChatActivity'), 'onResume', 0, before=self.done)\n": "hook_all_methods",
+            "        self.hook_all_methods(find_class('org.telegram.ui.ChatActivity'), 'onFragmentCreate', 0, before=self.done)\n": "hook_all_methods",
             "        self.hook_all_methods('org.telegram.ui.ChatActivity', 'onResume')\n": "hook_all_methods",
         }
         for line, api in cases.items():

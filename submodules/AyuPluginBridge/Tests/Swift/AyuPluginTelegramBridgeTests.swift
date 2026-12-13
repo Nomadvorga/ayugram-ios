@@ -82,6 +82,10 @@ private final class FakeTelegramBackend: AyuPluginTelegramBackend, @unchecked Se
                   completion: @escaping @Sendable (Result<[Data?], AyuPluginTelegramBackendError>) -> Void) {
         self.answer(self.state.value.messages, completion)
     }
+    func dialogMuted(account: AyuPluginTelegramAccount, dialogID: Int64, topicID: Int64,
+                     completion: @escaping @Sendable (Result<Bool, AyuPluginTelegramBackendError>) -> Void) {
+        self.answer(dialogID == -99 && topicID == 9007199254740993, completion)
+    }
     func dialogs(account: AyuPluginTelegramAccount,
                  completion: @escaping @Sendable (Result<[AyuPluginTelegramDialogEntry], AyuPluginTelegramBackendError>) -> Void) {
         self.answer(self.state.value.dialogs, completion)
@@ -1047,6 +1051,22 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         for extra in invalid { XCTAssertEqual(self.code(try edit(extra)), "INVALID_ARGUMENTS", "\(extra.keys.sorted())") }
         backend.state.update { $0.failure = .invalidArguments("The message is not editable") }
         XCTAssertEqual(self.code(try edit(["text": .string("x")])), "INVALID_ARGUMENTS")
+    }
+
+    func testTopicMuteChecksAccountAndPreservesIdentifiers() throws {
+        let backend = FakeTelegramBackend()
+        let bridge = self.makeBridge(backend)
+        func muted(_ overrides: [String: AyuBridgeValue]) throws -> AyuBridgeValue {
+            let args: [String: AyuBridgeValue] = ["account": .integer(0), "dialog_id": .integer(-99), "topic_id": .integer(9007199254740993)]
+            return try self.call(bridge, "telegram.dialog_muted", args.merging(overrides) { $1 })
+        }
+        XCTAssertEqual(try muted([:]), .bool(true))
+        XCTAssertEqual(try muted(["topic_id": .integer(0)]), .bool(false))
+        XCTAssertEqual(self.code(try muted(["topic_id": .integer(-1)])), "INVALID_ARGUMENTS")
+        XCTAssertEqual(self.code(try muted(["dialog_id": .integer(0)])), "INVALID_ARGUMENTS")
+        XCTAssertEqual(self.code(try muted(["account": .integer(1)])), "ACCOUNT_UNAVAILABLE")
+        backend.state.update { $0.failure = .invalidArguments("Unknown dialog") }
+        XCTAssertEqual(self.code(try muted([:])), "INVALID_ARGUMENTS")
     }
 
     func testDialogsAreListedWithTheirLocalFields() throws {

@@ -3,6 +3,17 @@ import UIKit
 import Display
 import TelegramCore
 
+public extension TelegramChannel {
+    // A presentation override only. Forum administration still reads the server flags.
+    var ayuForcesForumTabs: Bool {
+        return self.isForum && !self.flags.contains(.isMonoforum) && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.always-tabs-forums")
+    }
+
+    var ayuUsesForumTabs: Bool {
+        return self.flags.contains(.displayForumAsTabs) || self.ayuForcesForumTabs
+    }
+}
+
 public enum ChatListControllerLocation: Equatable {
     case chatList(groupId: EngineChatList.Group)
     case forum(peerId: EnginePeer.Id)

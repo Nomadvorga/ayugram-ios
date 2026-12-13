@@ -22,7 +22,7 @@ import warnings
 
 from .corpus import MAX_CORPUS_BYTES, MAX_DIRECTORY_ENTRIES, MAX_FILES, CorpusError, bounded_read, is_link
 from .inspector import MAX_SOURCE_BYTES
-from .swift_members import scrape_members
+from .swift_members import scrape_registry
 
 DEFAULT_BRIDGE = Path(__file__).resolve().parents[2] / "submodules/AyuPluginBridge"
 MAX_SWIFT_BYTES = 4 * 1024 * 1024
@@ -32,9 +32,6 @@ MAX_TOP = 200
 METADATA_KEYS = ("__min_version__", "__app_version__", "__sdk_version__", "__requirements__")
 PACKAGE_SUFFIXES = (".elyx", ".eaf")
 _STRING = r'"((?:[^"\\\n]|\\.)*)"'
-_JAVA_CLASS = re.compile(
-    r'"((?:android|androidx|org|java|javax|com|dalvik|kotlin|de)\.(?:[A-Za-z_][A-Za-z0-9_]*\.)*'
-    r'[A-Z][A-Za-z0-9_]*(?:\$[A-Za-z_][A-Za-z0-9_]*)*)"')
 _OPERATION_LISTS = re.compile(r"\blet\s+(?:operations|capabilities)\s*=\s*\[([^\]]*)\]")
 _MODULE_LIST = re.compile(r"\bstatic\s+let\s+modules\s*=\s*\[([^\]]*)\]")
 _PROXY_TABLE = re.compile(r"\bstatic\s+let\s+proxyInterfaces\s*:\s*\[String:\s*\[String\]\]\s*=\s*\[(.*)\]\s*$", re.M)
@@ -62,18 +59,15 @@ def scrape_capabilities(bridge: Path) -> dict[str, Any]:
     """Host capabilities read from Swift literals, without compiling Swift.
 
     Operations, modules and proxy interfaces come from their declaration
-    literals. Classes are every Java-class-shaped string literal in the host
-    sources, less the adapters a file's ``enabled`` filter leaves unregistered:
-    an upper bound of the registered adapters. ``members`` lists the classes
-    whose adapter literals ``swift_members`` resolves; the others have unknown
-    members.
+    literals. The built-in registry and adapter declarations provide class
+    names. Only registered classes with a resolvable inventory get a table.
     """
     return scrape_host(bridge)[0]
 
 
 def scrape_host(bridge: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     """``scrape_capabilities`` and how the member table was obtained."""
-    operations, modules, classes, proxies = set(), set(), set(), {}
+    operations, modules, proxies = set(), set(), {}
     sources = {}
     paths = []
     for folder in ("Sources", "Integration"):
@@ -97,18 +91,17 @@ def scrape_host(bridge: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         for body in _PROXY_TABLE.findall(text):
             for name, methods in _PROXY_ENTRY.findall(body):
                 proxies[name] = _strings(methods)
-        classes.update(_JAVA_CLASS.findall(text))
-    classes.update(proxies)
+    classes, members = scrape_registry(sources)
+    # AyuPluginChatLifecycle conditionally adds its subscription only to a screen-capable backend.
+    if "telegram.screen" not in operations:
+        operations.discard("telegram.hooks.chat_lifecycle")
     if not operations or not classes:
         raise PreflightError("Bridge host sources declare no capabilities.")
-    members = scrape_members(sources)
-    classes.difference_update(members["disabled"])
-    classes.update(proxies)
     capabilities = {"operations": sorted(operations), "classes": sorted(classes), "modules": sorted(modules),
-                    "proxy_interfaces": {name: proxies[name] for name in sorted(proxies)}}
-    table = {name: entry for name, entry in members["table"]["classes"].items() if name in classes}
+                    "proxy_interfaces": {name: proxies[name] for name in sorted(proxies) if name in classes}}
+    table = members["table"]["classes"]
     if table:
-        capabilities["members"] = {"version": members["table"]["version"], "classes": table}
+        capabilities["members"] = members["table"]
     return capabilities, {"classes_with_members": len(table),
                           "upper_bound_classes": len(set(members["upper_bound"]).intersection(table)),
                           "classes_without_members": len(classes) - len(table)}

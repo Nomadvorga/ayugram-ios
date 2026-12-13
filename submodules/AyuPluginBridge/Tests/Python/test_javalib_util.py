@@ -366,6 +366,21 @@ class UtilityTests(unittest.TestCase):
                          ("ru_RU", "en-US", "", "BR", True))
         self.assertFalse(hasattr(util.Locale.US, "getDisplayLanguage"))
 
+    def test_language_tag_preserves_script_numeric_region_and_variant(self):
+        for tag, normalized, description in (("ZH-hanT-tw", "zh-Hant-TW", "zh_TW_#Hant"),
+                                             ("sr-Latn", "sr-Latn", "sr__#Latn"), ("de-CH-1901", "de-CH-1901", "de_CH_1901"),
+                                             ("en-001", "en-001", "en_001"), ("iw-IL", "he-IL", "he_IL"),
+                                             ("zh-yue-HK", "yue-HK", "yue_HK"), ("und-GB", "und-GB", "_GB"),
+                                             ("ru-RU-xx", "ru-RU", "ru_RU"), ("fr_CA", "und", "")):
+            with self.subTest(tag=tag):
+                value = util.Locale.forLanguageTag(tag)
+                self.assertEqual((value.toLanguageTag(), value.toString()), (normalized, description))
+        self.assertNotEqual(util.Locale.forLanguageTag("zh-Hant"), util.Locale.forLanguageTag("zh-Hans"))
+        with self.assertRaises(lang.NullPointerException):
+            util.Locale.forLanguageTag(None)
+        with self.assertRaises(lang.IllegalArgumentException):
+            util.Locale.forLanguageTag("a" * 129)
+
 
 class RegexTests(unittest.TestCase):
     def test_matcher(self):

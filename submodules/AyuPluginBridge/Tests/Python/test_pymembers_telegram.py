@@ -182,6 +182,7 @@ class GatedOverrideTests(HostCase):
 
     def test_member_of_the_gated_local_class_is_an_operation_blocker(self):
         self.assertEqual(self.blockers(self.IMPORTS, self.BODY), [
+            ("OPERATION", "telegram.send_message (getSendMessagesHelper())"),
             ("OPERATION", "telegram.peer (org.telegram.messenger.AccountInstance.getSendMessagesHelper)"),
             ("OPERATION", "telegram.peer (org.telegram.messenger.MessagesController.getInputPeer)"),
             ("OPERATION", "telegram.peer (org.telegram.messenger.MessagesController.openByUserName)"),
@@ -193,10 +194,11 @@ class GatedOverrideTests(HostCase):
 
     def test_declared_operations_leave_only_what_nothing_provides(self):
         self.operations("telegram.peer")
-        found = self.blockers(self.IMPORTS, self.BODY)
-        self.assertEqual([item for item in found if item[0] == "MEMBER"],
-                         [("MEMBER", "org.telegram.messenger.MessagesController.rebuildAllCaches")])
-        self.assertFalse([item for item in found if "telegram.peer" in item[1]])
+        missing = ("MEMBER", "org.telegram.messenger.MessagesController.rebuildAllCaches")
+        self.assertEqual(self.blockers(self.IMPORTS, self.BODY), [
+            ("OPERATION", "telegram.send_message (getSendMessagesHelper())"), missing])
+        self.operations("telegram.send_message")
+        self.assertEqual(self.blockers(self.IMPORTS, self.BODY), [missing])
 
     def test_constants_are_served_on_the_host_adapter(self):
         scope = self.load(imports=self.IMPORTS)
@@ -250,6 +252,50 @@ class ThemeTests(HostCase):
 
 
 class FacadeClassTests(HostCase):
+    def test_utility_callbacks_reflect_the_declared_method_and_dispatch_the_callable(self):
+        import java
+        imports = "from org.telegram.messenger import Utilities\n"
+        scope = self.load(imports=imports)
+        with bridge.runtime.context(scope):
+            utilities = scope.module.Utilities
+            seen = []
+            callback = utilities.Callback(lambda value: seen.append(value) or 42)
+            mirror = utilities.Callback.getClass()
+            self.assertEqual(mirror.getName(), "org.telegram.messenger.Utilities$Callback")
+            self.assertIs(callback.getClass(), mirror)
+            method = mirror.getDeclaredMethod("run", java_lang.Object.getClass())
+            self.assertEqual(method.getReturnType().getName(), "void")
+            self.assertIsNone(method.invoke(callback, "first"))
+            self.assertIsNone(callback("second"))
+            self.assertEqual(seen, ["first", "second"])
+            with self.assertRaises(java_lang.NoSuchMethodException):
+                mirror.getDeclaredMethod("run")
+            with self.assertRaises(TypeError):
+                callback.run(1, 2)
+            with self.assertRaises(TypeError):
+                utilities.Callback()
+            indexed = utilities.IndexedConsumer(lambda item, n: seen.append((item, n)))
+            indexed.accept("item", java_lang.Integer(5))
+            self.assertEqual(seen[-1], ("item", 5))
+            with self.assertRaises(TypeError):
+                indexed("item", True)
+            self.assertEqual(utilities.Callback0Return(lambda: 7).run(), 7)
+            self.assertEqual(utilities.Callback2Return(lambda a, b: a + b)(5, 6), 11)
+
+            class Listener(java.dynamic_proxy(utilities.Callback2)):
+                def run(self, a, b):
+                    seen.append(a + b)
+
+            listener = Listener()
+            self.assertTrue(utilities.Callback2.getClass().isInstance(listener))
+            listener(12, 15)
+            self.assertEqual(seen[-1], 27)
+            self.assertEqual(self.host_requests(), [])
+        self.assertEqual(self.blockers(imports, "    def on_plugin_load(self):\n"
+                                       "        Utilities.Callback.getClass().getDeclaredMethod('run', None)\n"
+                                       "        Utilities.IndexedConsumer.getClass().getDeclaredMethod('run', None)\n"),
+                         [("MEMBER", "org.telegram.messenger.Utilities$IndexedConsumer.run")])
+
     def test_local_facades_answer_get_class_with_their_java_name(self):
         self.operations("telegram.peer", "plugins.list", "plugins.settings")
         scope = self.load(imports="from org.telegram.messenger import MessagesController, BuildVars\n"

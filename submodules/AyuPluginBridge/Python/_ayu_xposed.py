@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import functools
 import itertools
+import weakref
 from dataclasses import dataclass
 
 import _ayu_hook_map
@@ -87,6 +88,24 @@ ACTIVITY_RESULT_POINT = HookPoint("activity.result", "intents.launch")
 # The result of a picker the plugin itself started with ``startActivityForResult``.
 ACTIVITY_RESULT = Target("org.telegram.ui.LaunchActivity", "onActivityResult",
                          ("int", "int", "android.content.Intent"), "void", ACTIVITY_RESULT_POINT, live_receiver=True)
+
+# The existing app event is already ordered and bound to this generation. START is
+# plugin activation, which says nothing about creation of Android's main activity.
+ACTIVITY_LIFECYCLE = HookPoint("activity.lifecycle", "hooks.activity_context")
+ACTIVITY_EVENTS = {
+    event: Target(ACTIVITY_RESULT.class_name, method, (), "void", ACTIVITY_LIFECYCLE, contract=Contract())
+    for event, method in (("RESUME", "onResume"), ("PAUSE", "onPause"), ("STOP", "onStop"))
+}
+
+CHAT_LIFECYCLE = HookPoint("screen.lifecycle", "telegram.hooks.chat_lifecycle")
+_CHAT_OBSERVER = Contract()
+_CHAT_READS = frozenset({"getClass", "getCurrentAccount", "getDialogId", "getTopicId", "getThreadId", "getChatMode",
+                         "isThreadChat", "getCurrentUser", "getCurrentChat", "getUserConfig", "getMessagesController",
+                         "getConnectionsManager", "getSendMessagesHelper", "getMessagesStorage", "getAccountInstance"})
+CHAT_EVENTS = {
+    method: Target("org.telegram.ui.ChatActivity", method, (), "void", CHAT_LIFECYCLE, contract=_CHAT_OBSERVER)
+    for method in ("onResume", "onBecomeFullyVisible", "onPause", "onBecomeFullyHidden")
+}
 
 URL_OPEN_POINT = HookPoint("url.open", "hooks.url_open")
 _URL_SIGNATURE = ("android.content.Context", "java.lang.String")
@@ -184,7 +203,7 @@ UNVIEWED_DOWNLOADS = Target("org.telegram.messenger.DownloadController", "hasUnv
                             contract=Contract(constant=(True,)))
 
 TARGETS = {}
-for _target in (ACTIVITY_RESULT, URL_OPEN, URL_OPEN_SYSTEM, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
+for _target in (ACTIVITY_RESULT, *ACTIVITY_EVENTS.values(), *CHAT_EVENTS.values(), URL_OPEN, URL_OPEN_SYSTEM, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
                 BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS, BROWSER_PAGE_SWIPE, CALL_ENTRY, CALL_START, GROUP_CALL_START, GROUP_CALL_CHECKED,
                 GROUP_CALL_ALERT, BOT_BUTTON_COLOR, UNVIEWED_DOWNLOADS):
     # Every overload Android declares under the name: ``hook_all_methods`` hooks them all.
@@ -315,6 +334,16 @@ class MethodHookParam:
         return self._extra
 
 
+class _ActivityParam(MethodHookParam):
+    """A delivered lifecycle transition cannot be cancelled, even by a dynamically registered hook."""
+
+    def setResult(self, result):
+        from ayu_bridge import UnsupportedAPI
+        raise UnsupportedAPI("A lifecycle hook cannot suppress a transition")
+
+    setThrowable = setResult
+
+
 class Unhook:
     """``XC_MethodHook.Unhook``."""
 
@@ -329,6 +358,15 @@ class Unhook:
 
     def unhook(self):
         hook = self._hook
+        if hook.active and hook.target.point is CHAT_LIFECYCLE:
+            from ayu_bridge import runtime
+            import _ayu_threads
+            if _ayu_threads.off_queue(runtime):
+                return _ayu_threads.marshal(runtime, self.unhook)
+            if hook.store is not _store():
+                return
+            if len(hook.store[hook.target]) == 1 and runtime.require().state != "unloading":
+                _unsubscribe_chat(hook.target)
         if hook.active:
             hook.active = False
             installed = hook.store.get(hook.target, [])
@@ -464,7 +502,7 @@ def _passes(item, param, is_before):
     return False
 
 
-def _phases(plugin, xposed_hook, before, after, before_filters, after_filters):
+def _phases(plugin, xposed_hook, before, after, before_filters, after_filters, *, observer=False):
     """``(callback, before, after, before filters, after filters)`` as Android's ``__get_java_callback_instance``.
 
     None when the hook type cannot be determined, which Android logs before it returns None.
@@ -476,6 +514,10 @@ def _phases(plugin, xposed_hook, before, after, before_filters, after_filters):
         hook = xposed_hook
         replace = getattr(hook, "replace_hooked_method", None)
         if isinstance(hook, MethodReplacement) or not isinstance(hook, MethodHook) and callable(replace):
+            if observer:
+                from ayu_bridge import UnsupportedAPI
+                raise UnsupportedAPI("A chat visibility observer cannot replace a method")
+
             def replaced(param):
                 # ``XC_MethodReplacement``: the returned value is the result and the original never runs.
                 try:
@@ -508,12 +550,18 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     from ayu_bridge import BridgeError, runtime
     import _ayu_operations
     scope = runtime.require()
+    chat = targets[0].point is CHAT_LIFECYCLE
+    if chat:
+        import _ayu_threads
+        if _ayu_threads.off_queue(runtime):
+            return _ayu_threads.marshal(runtime, _install, plugin, targets, xposed_hook, priority, before, after,
+                                        before_filters, after_filters)
     if scope.state == "unloading":
         raise BridgeError("PLUGIN_UNLOADING", "Cannot register during unload")
     for target in targets:
         if target.point.operation is not None:
             _ayu_operations.require(target.point.operation, f"A hook on {target.label}")
-    phases = _phases(plugin, xposed_hook, before, after, before_filters, after_filters)
+    phases = _phases(plugin, xposed_hook, before, after, before_filters, after_filters, observer=chat)
     if phases is None:
         _log(f"Could not determine hook type for {type(xposed_hook).__name__}.")
         return None
@@ -533,6 +581,8 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
         hook.callback, hook.before, hook.after, hook.before_filters, hook.after_filters = phases
         hook.priority, hook.order = PRIORITY_DEFAULT if priority is None else priority, next(_order)
         installed = store.setdefault(target, [])
+        if target.point is CHAT_LIFECYCLE and not installed:
+            _subscribe_chat(target)
         installed.append(hook)
         # Xposed runs the higher priority first; equal priorities keep the order they were added in.
         installed.sort(key=lambda item: (-item.priority, item.order))
@@ -617,6 +667,50 @@ def _sync_override(point, store):
     if state.get("enabled", False) != enabled:
         runtime.call(point.operation, {"enabled": enabled})
         state["enabled"] = enabled
+
+
+def _subscribe_chat(target):
+    """One revocable callback per observed method, shared by all its priorities."""
+    from ayu_bridge import runtime
+    routes = _lang().scoped_store("xposed_chat_routes")
+    callback = runtime.callback(functools.partial(_deliver_chat, target))
+    try:
+        runtime.call(CHAT_LIFECYCLE.operation, {"method": target.method, "callback": callback})
+    except BaseException:
+        callback.scope.callbacks.pop(callback.callback_id, None)
+        raise
+    routes[target] = callback
+
+
+def _unsubscribe_chat(target):
+    from ayu_bridge import runtime
+    routes = _lang().scoped_store("xposed_chat_routes")
+    runtime.call(CHAT_LIFECYCLE.operation, {"method": target.method, "callback": None})
+    callback = routes.pop(target)
+    # A queued notification must not reach a later subscription to the same method.
+    callback.scope.callbacks.pop(callback.callback_id, None)
+
+
+def _deliver_chat(target, identity, info):
+    """Use the emitting controller's snapshot even if another chat is now on top."""
+    from ayu_bridge import ProtocolError
+    from _ayu_javalib.telegram_ui import ChatActivity
+    if (not isinstance(identity, str) or not 1 <= len(identity) <= 64 or not isinstance(info, dict)
+            or set(info) != {"account", "dialog_id", "topic_id", "chat_mode"}
+            or any(type(value) is not int for value in info.values())
+            or not 0 <= info["account"] < 2 ** 31 or info["dialog_id"] in (0, -2 ** 63)
+            or not -2 ** 31 <= info["topic_id"] < 2 ** 31 or info["chat_mode"] not in (0, 1, 2)):
+        raise ProtocolError("Invalid chat visibility snapshot")
+    screens = _lang().scoped_store("xposed_chat_screens")
+    if "live" not in screens:
+        screens["live"] = weakref.WeakValueDictionary()
+    key = (identity, info["account"], info["dialog_id"], info["topic_id"], info["chat_mode"])
+    chat = screens["live"].get(key)
+    if chat is None:
+        chat = ChatActivity()
+        screens["live"][key] = chat
+    chat._info = dict(info, kind="chat")
+    fire(target, chat, [])
 
 
 def _deliver_url(url, system_browser):
@@ -723,7 +817,8 @@ def fire(target, this_object, args, original=None):
     without it has nothing to run between the phases. Returns the ``MethodHookParam``.
     """
     hooks = [hook for hook in _store().get(target, ()) if hook.active]
-    param = MethodHookParam(method_of(target) if hooks else None, this_object, args)
+    parameter = _ActivityParam if target.point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE) else MethodHookParam
+    param = parameter(method_of(target) if hooks else None, this_object, args)
     ran = 0
     for hook in hooks:
         ran += 1
@@ -732,11 +827,13 @@ def fire(target, this_object, args, original=None):
             break
     # What the original method would have been called with, and whether Xposed would have skipped it.
     param._call_args, param._call_skipped = list(param.args), param._return_early
-    if original is not None and hooks and not param._return_early:
-        param._result = original(param._call_args)
-    # Xposed walks one snapshot of the callbacks: a hook removed while the point fires still gets its after phase.
-    for hook in reversed(hooks[:ran]):
-        _run(hook.after, hook.after_filters, param, False, target.label)
+    try:
+        if original is not None and not param._return_early:
+            param._result = original(param._call_args)
+    finally:
+        # Xposed walks one snapshot of the callbacks: a hook removed while the point fires still gets its after phase.
+        for hook in reversed(hooks[:ran]):
+            _run(hook.after, hook.after_filters, param, False, target.label)
     if param.hasThrowable():
         _log(f"A hook on {target.label} set {type(param.getThrowable()).__name__}; the bridge has no caller to throw it to")
     return param
@@ -744,6 +841,31 @@ def fire(target, this_object, args, original=None):
 
 def hook_count(target):
     return sum(1 for hook in _store().get(target, ()) if hook.active)
+
+
+def activity_event(event, notify):
+    """Wrap the plugin's normal app event with observers of the same transition."""
+    from ayu_bridge import BridgeError, ProtocolError, RemoteObject, runtime
+    target = ACTIVITY_EVENTS.get(event.value)
+    if target is None or not hook_count(target):
+        notify(event)
+        return
+    try:
+        activity = runtime.call(ACTIVITY_LIFECYCLE.operation)
+        if not isinstance(activity, RemoteObject) or activity._class_name != "android.content.Context":
+            raise ProtocolError("Invalid lifecycle activity context")
+    except BridgeError as error:
+        # Losing an account must not take away the plugin's ordinary lifecycle callback.
+        notify(event)
+        if error.code != "ACCOUNT_UNAVAILABLE":
+            raise
+        _log("Activity hook skipped because no account is active")
+        return
+
+    def original(args):
+        notify(event)
+
+    fire(target, activity, [], original=original)
 
 
 def open_url(url, context=None, system_browser=False):
@@ -1219,6 +1341,9 @@ class _Inspector:
             owners, names = self._classes(first, depth, False), self.value(node.args[1], depth + 1)
             if owners is None or not names or any(item[0] != "str" for item in names):
                 return None
+            # hook_utils.get_method refuses Python-local classes.
+            if MESSAGE_CONTENT.class_name in owners and any(item[1] in CHAT_EVENTS for item in names):
+                return None
             return frozenset(("method", owner, item[1]) for owner in owners for item in names)
         if not isinstance(function, ast.Attribute):
             return None
@@ -1439,6 +1564,20 @@ class _Inspector:
         nodes = [node for statement in body for node in ast.walk(statement)]
         parents = {id(child): node for node in nodes for child in ast.iter_child_nodes(node)}
 
+        if contract is _CHAT_OBSERVER:
+            # The snapshot has no delegated host members or view hierarchy. Check direct
+            # reads and simple aliases without inferring other callbacks' receiver types.
+            receivers = {id(item) for item in nodes if isinstance(item, ast.Attribute) and item.attr == "thisObject"
+                         and isinstance(item.value, ast.Name) and item.value.id == name}
+            names = {item.targets[0].id for item in nodes if isinstance(item, ast.Assign) and len(item.targets) == 1
+                     and isinstance(item.targets[0], ast.Name) and id(item.value) in receivers}
+            for item in nodes:
+                if not isinstance(item, ast.Attribute) or not (id(item.value) in receivers or
+                        isinstance(item.value, ast.Name) and item.value.id in names):
+                    continue
+                if not isinstance(item.ctx, ast.Load) or item.attr not in _CHAT_READS:
+                    return "uses an unavailable chat snapshot member"
+
         def is_args(node):
             return isinstance(node, ast.Attribute) and node.attr == "args" and isinstance(node.value, ast.Name) and node.value.id == name
 
@@ -1469,6 +1608,8 @@ class _Inspector:
                     continue
                 return "rebinds the arguments"
             if isinstance(parent, ast.Subscript) and parent.value is node:
+                if contract is _CHAT_OBSERVER:
+                    return "indexes the empty argument list"
                 if isinstance(parent.ctx, ast.Load):
                     continue
                 position = parent.slice.value if isinstance(parent.slice, ast.Constant) else None
@@ -1565,6 +1706,9 @@ class _Inspector:
                 found = self._target(value[1], value[2]) if value[0] == "method" else None
                 if found is None:
                     return None
+                if value[1] == MESSAGE_CONTENT.class_name and value[2] in CHAT_EVENTS and len(value) > 3:
+                    if value[3] not in ((), ("[]",), ("()",)):
+                        return None
                 labels |= found
                 if value[1] is not None:
                     # One reflected method is one overload: its callback answers to that overload's contract.

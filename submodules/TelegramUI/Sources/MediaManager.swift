@@ -569,13 +569,19 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                                     }
                                 }
                                 
+                                let pauseProfile: Bool
+                                if case .playback(.pause) = control, let location = playlist.location as? PeerMessagesPlaylistLocation, case .savedMusic = location, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.no_profile_autoplay") {
+                                    pauseProfile = true
+                                } else {
+                                    pauseProfile = false
+                                }
                                 var control = control
                                 if case .seek = control {
                                 } else if let timestamp = storedState?.timestamp {
                                     control = .seek(timestamp)
                                 }
                                 strongSelf.musicMediaPlayer?.control(control)
-                                strongSelf.musicMediaPlayer?.control(.playback(.play))
+                                strongSelf.musicMediaPlayer?.control(.playback(pauseProfile ? .pause : .play))
                             }
                         } else {
                             strongSelf.musicMediaPlayer?.stop()

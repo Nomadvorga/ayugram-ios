@@ -1643,10 +1643,26 @@ def static_window_uses(tree):
     at run time is not followed.
     """
     from .android_compose import SERVICE_NAMES
-    functions = {}
+    # Keep ast.walk's order for the fixed-point binding passes. Most modules never
+    # obtain a window or a service and need no flow analysis at all.
+    functions, nodes = {}, []
+    needs_flow = False
+    entry_points = {"getWindow", "getDecorView", "peekDecorView", "getWindowManager", "getDefaultDisplay",
+                    "getSystemService", "hideSoftInputFromWindow", "LayoutParams"}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.setdefault(node.name, []).append(node)
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For, ast.comprehension,
+                             ast.Return, ast.Call, ast.ImportFrom, ast.Attribute)):
+            nodes.append(node)
+        if not needs_flow and isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            # A jclass lookup can give WindowManager.LayoutParams a local alias.
+            if name in entry_points or (node.args and isinstance(node.args[0], ast.Constant)
+                                        and node.args[0].value == "android.view.WindowManager$LayoutParams"):
+                needs_flow = True
+    if not needs_flow:
+        return []
     names, returns_kind, dialog_classes = {}, {}, set()
     return_owner = {}
 
@@ -1670,7 +1686,7 @@ def static_window_uses(tree):
     sheet_classes = set()
     # Names bound to the Dialog class: ``X = jclass("android.app.Dialog")``, ``from android.app import Dialog as X``.
     overlay_params_classes = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.ImportFrom) and node.module == "android.app":
             dialog_classes.update(alias.asname or alias.name for alias in node.names if alias.name == "Dialog")
         elif isinstance(node, ast.ImportFrom) and node.module == "org.telegram.ui.ActionBar":
@@ -1717,15 +1733,15 @@ def static_window_uses(tree):
         if not isinstance(node, ast.Call):
             return None
         function = node.func
-        if _is_dialog_class(function) or ast.unparse(function) in dialog_classes:
+        if _is_dialog_class(function) or dialog_classes and ast.unparse(function) in dialog_classes:
             return "dialog"
-        if ast.unparse(function) in sheet_classes:
+        if sheet_classes and ast.unparse(function) in sheet_classes:
             return "sheet"
-        if isinstance(function, ast.Attribute) and function.attr == "Builder" and ast.unparse(function.value) in sheet_classes:
+        if sheet_classes and isinstance(function, ast.Attribute) and function.attr == "Builder" and ast.unparse(function.value) in sheet_classes:
             return "sheet_builder"
         if isinstance(function, ast.Attribute) and function.attr == "LayoutParams" and "WindowManager" in ast.unparse(function.value):
             return "overlay_params"
-        if ast.unparse(function) in overlay_params_classes:
+        if overlay_params_classes and ast.unparse(function) in overlay_params_classes:
             return "overlay_params"
         name = function.attr if isinstance(function, ast.Attribute) else function.id if isinstance(function, ast.Name) else None
         if name == "list" and node.args:
@@ -1773,7 +1789,7 @@ def static_window_uses(tree):
 
     for _ in range(_MAX_PASSES):
         changed = False
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.Assign):
                 found = kind(node.value)
                 if found:
@@ -1813,9 +1829,7 @@ def static_window_uses(tree):
     # Names are followed through the whole source. A function's own local that it only ever assigns something
     # else (and that is no parameter of it) is not the window object another function calls by that name.
     shadowed = set()
-    for definition in ast.walk(tree):
-        if not isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for definition in (item for group in functions.values() for item in group):
         own_nodes, pending = [], list(definition.body)
         while pending:
             item = pending.pop()
@@ -1836,7 +1850,7 @@ def static_window_uses(tree):
         shadowed.update(id(item) for item in own_nodes if isinstance(item, ast.Name) and item.id in local)
 
     found = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if not isinstance(node, ast.Attribute) or node.attr.startswith("_"):
             continue
         if id(node.value) in shadowed:
@@ -1848,7 +1862,7 @@ def static_window_uses(tree):
         return {name for item in ast.walk(node) for name in (getattr(item, "attr", None) or getattr(item, "id", None),)
                 if isinstance(name, str) and name.startswith(prefix)}
 
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             receiver = kind(node.func.value)
             entry = _ARGUMENT_CONSTANTS.get((receiver, node.func.attr))
@@ -1862,7 +1876,7 @@ def static_window_uses(tree):
                     for name in sorted(constants(node.value, "FLAG_") - _OVERLAY_FLAG_NAMES):
                         found.add(f"WindowManager.LayoutParams.flags({name})")
     # Each way to a window names the operations behind it (``_ayu_operations.SERVICES``).
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("getWindow", "getDecorView"):
             if kind(node) in ("window", "decor"):
                 found.add(node.func.attr + "()")
@@ -1949,6 +1963,11 @@ def _view_tree_observer(view, *args):
 _view_tree_observer.__ayu_receiver__, _view_tree_observer.__ayu_requires__ = True, SCROLL_OPERATIONS
 
 
+@returns("java.util.Locale")
+def _configuration_locale(configuration):
+    return configuration.getLocales().get(0)
+
+
 # Members of the host's classes served here.
 HOST_MEMBERS = {
     "android.content.Context": {
@@ -1960,6 +1979,7 @@ HOST_MEMBERS = {
                                                 "displaySize": HostField(_display_size),
                                                 "hideKeyboard": _hide_keyboard},
     "android.content.res.Resources": {"getDisplayMetrics": _resources_display_metrics},
+    "android.content.res.Configuration": {"locale": HostField(_configuration_locale)},
 }
 HOST_MEMBERS.update({name: {"getWindowToken": _view_window_token, "getViewTreeObserver": _view_tree_observer} for name in _VIEW_CLASSES})
 # ``ScrollView`` is a ``FrameLayout``: its nested ``LayoutParams`` is the one it inherits.

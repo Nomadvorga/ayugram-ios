@@ -8088,6 +8088,48 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         }
     }
 
+    private lazy var pluginChatIdentity = UUID()
+    private var pluginChatPhase = AyuPluginService.ChatVisibility.disappeared
+
+    private func pluginChatVisibility(_ phase: AyuPluginService.ChatVisibility) {
+        // An interactive pop can be cancelled. Only a chat that actually appeared can
+        // leave, and only viewDidDisappear completes that transition.
+        switch phase {
+        case .appeared:
+            guard self.pluginChatPhase != .appeared else { return }
+            self.pluginChatPhase = .disappeared
+        case .leaving:
+            guard self.pluginChatPhase == .appeared else { return }
+            self.pluginChatPhase = .leaving
+        case .disappeared:
+            guard self.pluginChatPhase != .disappeared else { return }
+            self.pluginChatPhase = .disappeared
+        }
+        let accepted = AyuPluginService.shared.chatVisibility(phase) {
+            guard !self.isPreviewingMode, let peer = self.chatLocation.peerId,
+                  let dialog = AyuPluginMessageMenuInvocation.dialogID(for: peer),
+                  let slot = ayuPluginBridgeAccountIndex(for: self.context.account.id) else { return nil }
+            if case .appeared = phase {
+                guard AyuNativePluginRuntime.shared.presenter?() === self else { return nil }
+            }
+            // The stack may already name the next chat. Read only the current values of
+            // the two promises and fail closed if either is unavailable on this turn.
+            let shared = self.context.sharedContext
+            var permitted = false
+            (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked)
+            |> take(1)).start(next: { accounts, locked in
+                permitted = !locked && accounts.primary === self.context
+            }).dispose()
+            guard permitted else { return nil }
+            var mode: Int32 = 0
+            if case .some(.scheduledMessages) = self.subject { mode = 1 }
+            if case .some(.pinnedMessages) = self.subject { mode = 2 }
+            let topic = self.chatLocation.threadId.flatMap { Int32(exactly: $0) }
+            return (self.pluginChatIdentity, slot, AyuPluginTelegramScreen(kind: .chat, dialogID: dialog, topicID: topic, chatMode: mode))
+        }
+        if phase == .appeared && accepted { self.pluginChatPhase = .appeared }
+    }
+
     override public func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         self.chatDisplayNode.ayuSnowView.isActive = true
@@ -8101,6 +8143,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         self.forwardSideListAppearance(.didAppear, animated: animated)
         
         self.didAppear = true
+        self.pluginChatVisibility(.appeared)
         
         self.chatDisplayNode.historyNode.experimentalSnapScrollToItem = false
         self.chatDisplayNode.historyNode.canReadHistory.set(self.computedCanReadHistoryPromise.get())
@@ -8545,6 +8588,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     
     override public func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        self.pluginChatVisibility(.disappeared)
         self.chatDisplayNode.ayuSnowView.isActive = false
         self.ayuHeaderSnowView.isActive = false
         self.forwardSideListAppearance(.didDisappear, animated: animated)
@@ -8552,6 +8596,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     
     override public func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        self.pluginChatVisibility(.leaving)
         self.forwardSideListAppearance(.willDisappear, animated: animated)
 
         self.walletTransferAnimationsVisible = false
@@ -10129,6 +10174,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                     } else if case let .customChatContents(contents) = self.subject, case let .hashTagSearch(publicPostsValue) = contents.kind {
                         publicPosts = publicPostsValue
                     }
+                    if peer != nil && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.hashTagsFix") {
+                        publicPosts = false
+                    }
                     let searchController = HashtagSearchController(context: self.context, peer: peer.flatMap(EnginePeer.init), query: hashtag, mode: peerName != nil ? .chatOnly : .generic, publicPosts: peerName == nil && publicPosts)
                     self.effectiveNavigationController?.pushViewController(searchController)
                 }
@@ -10287,7 +10335,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                             self?.playShakeAnimation()
                         }
                     } else if let navigationController = strongSelf.effectiveNavigationController {
-                        if case let .channel(channel) = peerId, channel.isForum, !channel.displayForumAsTabs {
+                        if case let .channel(channel) = peerId, channel.isForum, !channel.ayuUsesForumTabs {
                             strongSelf.context.sharedContext.navigateToForumChannel(context: strongSelf.context, peerId: peerId.id, navigationController: navigationController)
                         } else {
                             strongSelf.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: strongSelf.context, chatLocation: .peer(peerId), subject: subject, updateTextInputState: !peerId.id.isGroupOrChannel ? textInputState : nil, keepStack: .always, peekData: peekData))

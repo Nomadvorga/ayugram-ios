@@ -219,6 +219,7 @@ public final class WebAppController: ViewController, AttachmentContainable {
         private let topOverscrollNode: ASDisplayNode
         
         fileprivate var webView: WebAppWebView?
+        private var domainObservation: NSKeyValueObservation?
         private var placeholderIcon: (UIImage, Bool)?
         private var placeholderNode: ShimmerEffectNode?
         private var fullscreenControls: ComponentView<Empty>?
@@ -313,6 +314,9 @@ public final class WebAppController: ViewController, AttachmentContainable {
             }
             
             self.webView = webView
+            self.domainObservation = webView.observe(\.url, options: [.new]) { [weak self] view, _ in
+                self?.controller?.updateMiniAppDomain(view.url)
+            }
             
             self.addSubnode(self.backgroundNode)
             self.addSubnode(self.headerBackgroundNode)
@@ -3656,6 +3660,33 @@ public final class WebAppController: ViewController, AttachmentContainable {
     }
     
     private var titleView: WebAppTitleView?
+    private lazy var domainTap = UITapGestureRecognizer(target: self, action: #selector(self.openMiniAppDomain))
+
+    fileprivate func updateMiniAppDomain(_ url: URL?) {
+        guard let titleView = self.titleView else { return }
+        let host = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.mini_app_domain") ? url.flatMap(AyuMiniAppLink.publicURL)?.host?.lowercased() : nil
+        titleView.miniAppDomain = host
+        self.domainTap.isEnabled = host != nil
+    }
+
+    @objc private func domainPluginChanged(_ notification: Notification) {
+        guard notification.object as? String == "mini_app_domain", self.isNodeLoaded else { return }
+        self.updateMiniAppDomain(self.controllerNode.webView?.url)
+    }
+
+    @objc private func openMiniAppDomain() {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.mini_app_domain"),
+              let url = self.controllerNode.webView?.url.flatMap(AyuMiniAppLink.publicURL),
+              let host = url.host, host.lowercased() == self.titleView?.miniAppDomain else { return }
+        let alert = textAlertController(context: self.context, title: host, text: url.absoluteString, actions: [
+            TextAlertAction(type: .genericAction, title: self.presentationData.strings.Common_Cancel, action: {}),
+            TextAlertAction(type: .defaultAction, title: self.presentationData.strings.Conversation_LinkDialogOpen, action: { [weak self] in
+                guard let self, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.mini_app_domain") else { return }
+                self.context.sharedContext.openExternalUrl(context: self.context, urlContext: .generic, url: url.absoluteString, forceExternal: true, presentationData: self.presentationData, navigationController: nil, dismissInput: {})
+            })
+        ])
+        self.present(alert, in: .window(.root))
+    }
     /// The "…" in the bar's own platter, as the chat's; drawn in the bar's button colour (`updateNavigationBarTheme`).
     private let moreBarButton: MoreHeaderButton
     /// Whether the bar's left item is its back button (the app shows one) rather than its close button.
@@ -3757,6 +3788,9 @@ public final class WebAppController: ViewController, AttachmentContainable {
             titleView.title = WebAppTitle(title: params.botName, counter: self.presentationData.strings.WebApp_Miniapp, isVerified: params.botVerified)
             self.navigationItem.titleView = titleView
             self.titleView = titleView
+            self.domainTap.isEnabled = false
+            titleView.addGestureRecognizer(self.domainTap)
+            NotificationCenter.default.addObserver(self, selector: #selector(self.domainPluginChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         }
         
         self.presentationDataDisposable = ((updatedPresentationData?.signal ?? context.sharedContext.presentationData)

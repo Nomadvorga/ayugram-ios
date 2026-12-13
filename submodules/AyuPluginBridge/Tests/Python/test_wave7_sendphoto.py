@@ -127,8 +127,9 @@ class HelperTests(unittest.TestCase):
     def test_member_is_gated_on_its_operations_not_refused(self):
         self.assertNotIn("generatePhotoSizes", _ayu_operations.UNPROVIDED_MEMBERS)
         self.assertEqual(_ayu_operations.METHODS["generatePhotoSizes"], (sizes.OPERATIONS,))
-        for name in ("prepareSendingPhoto", "prepareSendingDocument"):
-            self.assertIn(name, _ayu_operations.UNPROVIDED_MEMBERS)
+        for name in ("prepareSendingPhoto", "prepareSendingDocument", "prepareSendingDocuments", "prepareSendingVideo"):
+            self.assertNotIn(name, _ayu_operations.UNPROVIDED_MEMBERS)
+            self.assertEqual(_ayu_operations.METHODS[name], (("telegram.send_message",),))
 
     def test_helper_passes_the_cache_directory_and_server_time(self):
         helper = messenger.SendMessagesHelper.__new__(messenger.SendMessagesHelper)

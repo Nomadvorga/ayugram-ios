@@ -820,7 +820,7 @@ private final class GiftViewSheetContent: CombinedComponent {
             self.dismiss(animated: true)
         }
         
-        func copyAddress(_ address: String) {
+        func copyAddress(_ address: String, isGiftID: Bool = false) {
             guard let controller = self.getController() as? GiftViewScreen else {
                 return
             }
@@ -832,7 +832,7 @@ private final class GiftViewSheetContent: CombinedComponent {
             controller.present(
                 UndoOverlayController(
                     presentationData: presentationData,
-                    content: .copy(text: presentationData.strings.Gift_View_CopiedAddress),
+                    content: .copy(text: isGiftID ? presentationData.strings.Conversation_TextCopied : presentationData.strings.Gift_View_CopiedAddress),
                     position: .bottom,
                     action: { _ in return true }
                 ),
@@ -4616,6 +4616,16 @@ private final class GiftViewSheetContent: CombinedComponent {
                 }
                 
                 var tableItems: [TableComponent.Item] = []
+                if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.gift_id"), let id = uniqueGift?.id ?? genericGift?.id {
+                    let value = String(id)
+                    tableItems.append(.init(id: "ayuGiftId", title: "ID", component: AnyComponent(Button(
+                        content: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: value, font: tableLargeMonospaceFont, textColor: tableLinkColor)), maximumNumberOfLines: 2)),
+                        action: { [weak state] in
+                            guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.gift_id") else { return }
+                            state?.copyAddress(value, isGiftID: true)
+                        }
+                    ))))
+                }
                 
                 var isWearing = state.pendingWear
                 if !isWearing, !state.pendingTakeOff, isChannelGift, let uniqueGift, let emojiStatus = state.peerMap[wearOwnerPeerId]?.emojiStatus, case let .starGift(id, _, _, _, _, _, _, _, _) = emojiStatus.content, id == uniqueGift.id {

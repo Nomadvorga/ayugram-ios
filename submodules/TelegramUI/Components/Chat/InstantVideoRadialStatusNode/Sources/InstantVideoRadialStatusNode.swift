@@ -78,6 +78,18 @@ public final class InstantVideoRadialStatusNode: ASDisplayNode, ASGestureRecogni
     }
     
     private var seeking = false
+    private var resumeAfterPan = true
+
+    private var resumeAfterSeek: Bool {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.roundseekbarpausefix"), let status = self.statusValue?.status else {
+            return true
+        }
+        switch status {
+        case .paused: return false
+        case .playing: return true
+        case let .buffering(_, whilePlaying, _, _): return whilePlaying
+        }
+    }
     private var seekingProgress: CGFloat?
     
     private var dimmed = false
@@ -264,7 +276,7 @@ public final class InstantVideoRadialStatusNode: ASDisplayNode, ASGestureRecogni
             angle = CGFloat.pi * 2.0 + angle
         }
         let fraction = max(0.0, min(1.0, Double(angle / (2.0 * CGFloat.pi))))
-        self.seekTo?(min(0.99, fraction), true)
+        self.seekTo?(min(0.99, fraction), self.resumeAfterSeek)
     }
     
     @objc private func panGesture(_ gestureRecognizer: UIPanGestureRecognizer) {
@@ -278,6 +290,7 @@ public final class InstantVideoRadialStatusNode: ASDisplayNode, ASGestureRecogni
         
         switch gestureRecognizer.state {
             case .began:
+                self.resumeAfterPan = self.resumeAfterSeek
                 self.seeking = true
                 
                 let playAnimation = POPSpringAnimation()
@@ -341,7 +354,7 @@ public final class InstantVideoRadialStatusNode: ASDisplayNode, ASGestureRecogni
                 }
             case .ended, .cancelled:
                 self.seeking = false
-                self.seekTo?(min(0.99, fraction), true)
+                self.seekTo?(min(0.99, fraction), self.resumeAfterPan)
                 self.seekingProgress = nil
             default:
                 break

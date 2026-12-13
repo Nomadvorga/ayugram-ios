@@ -312,6 +312,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     private let openSavedMusicDisposable = MetaDisposable()
     
     private(set) var validLayout: (ContainerViewLayout, CGFloat)?
+    private var profileRuntimeObservers: [NSObjectProtocol] = []
     private var atmosphericVisible = false
 
     func updateAtmosphericSurfaceVisibility(_ visible: Bool) {
@@ -1627,6 +1628,12 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
         self.headerNode.displaySavedMusic = { [weak self] in
             self?.displaySavedMusic()
         }
+        for name in ["AyuPluginRuntimeChanged", "AyuProfileNumberChanged"] {
+            self.profileRuntimeObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                guard let self, let (layout, height) = self.validLayout else { return }
+                self.containerLayoutUpdated(layout: layout, navigationHeight: height, transition: .immediate)
+            })
+        }
 
         self.headerNode.openWallet = { [weak self] in
             guard let self, let controller = self.controller, let peer = self.data?.peer else { return }
@@ -2817,6 +2824,9 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     }
     
     deinit {
+        for observer in self.profileRuntimeObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         self.dataDisposable?.dispose()
         self.walletStickersPreloadDisposable.dispose()
         self.hiddenMediaDisposable?.dispose()
@@ -3276,7 +3286,8 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                 }
                 playlistLocation = .savedMusic(context: savedMusicContext, at: initialId, canReorder: canReorder)
             } else {
-                self.context.sharedContext.mediaManager.setPlaylist((self.context, PeerMessagesMediaPlaylist(context: self.context, location: playlistLocation, chatLocationContextHolder: nil)), type: .music, control: .playback(.play))
+                let startPaused = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.no_profile_autoplay")
+                self.context.sharedContext.mediaManager.setPlaylist((self.context, PeerMessagesMediaPlaylist(context: self.context, location: playlistLocation, chatLocationContextHolder: nil)), type: .music, control: .playback(startPaused ? .pause : .play))
             }
             
             Queue.mainQueue().after(0.1) {
@@ -6617,6 +6628,11 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
         let entriesPromise = Promise<[AvatarGalleryEntry]>(entries)
         let galleryController = AvatarGalleryController(context: self.context, peer: peer, sourceCorners: .round, remoteEntries: entriesPromise, skipInitial: true, centralEntryIndex: centralEntry.flatMap { entries.firstIndex(of: $0) }, replaceRootController: { controller, ready in
         })
+        if self.controller?.navigationController is NavigationController {
+            galleryController.openAvatarMessage = { [weak self] messageId in
+                self?.openSharedMediaChat(destination: .peer(peer), messageId: messageId, navigation: .push)
+            }
+        }
         galleryController.openAvatarSetup = { [weak self] completion in
             self?.controller?.openAvatarForEditing(fromGallery: true, completion: { _ in
                 completion()

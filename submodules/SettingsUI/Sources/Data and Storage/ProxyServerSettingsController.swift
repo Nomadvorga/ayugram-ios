@@ -32,6 +32,27 @@ private enum ProxySettingsSection: Int32 {
     case share
 }
 
+enum AyuProxyAliases {
+    static let key = "AyuPluginBridge.proxy_name_editor.proxy_names"
+    static let enabledKey = "ayu.plugin.runtime.proxy_name_editor"
+    static func address(_ server: ProxyServerSettings) -> String {
+        return server.webProxyAddress ?? "\(server.host):\(server.port)"
+    }
+    static func names() -> [String: String] {
+        guard UserDefaults.standard.bool(forKey: enabledKey) else { return [:] }
+        return UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+    }
+    static func save(_ text: String, for server: ProxyServerSettings, replacing old: ProxyServerSettings?) {
+        guard UserDefaults.standard.bool(forKey: enabledKey) else { return }
+        var values = names()
+        let name = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
+        if let old { values.removeValue(forKey: address(old)) }
+        values[address(server)] = name.isEmpty ? nil : name
+        UserDefaults.standard.set(values, forKey: key)
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginRuntimeChanged"), object: "proxy_name_editor")
+    }
+}
+
 private enum ProxySettingsEntry: ItemListNodeEntry {
     case usePasteboardSettings(PresentationTheme, String)
     case usePasteboardInfo(PresentationTheme, String)
@@ -43,6 +64,7 @@ private enum ProxySettingsEntry: ItemListNodeEntry {
     case connectionHeader(PresentationTheme, String)
     case connectionServer(PresentationTheme, PresentationStrings, String, String)
     case connectionPort(PresentationTheme, PresentationStrings, String, String)
+    case localName(String)
     
     case credentialsHeader(PresentationTheme, String)
     case credentialsUsername(PresentationTheme, PresentationStrings, String, String)
@@ -57,7 +79,7 @@ private enum ProxySettingsEntry: ItemListNodeEntry {
                 return ProxySettingsSection.pasteboard.rawValue
             case .modeSocks5, .modeMtp, .modeWeb:
                 return ProxySettingsSection.mode.rawValue
-            case .connectionHeader, .connectionServer, .connectionPort:
+            case .connectionHeader, .connectionServer, .connectionPort, .localName:
                 return ProxySettingsSection.connection.rawValue
             case .credentialsHeader, .credentialsUsername, .credentialsPassword, .credentialsSecret:
                 return ProxySettingsSection.credentials.rawValue
@@ -80,18 +102,20 @@ private enum ProxySettingsEntry: ItemListNodeEntry {
                 return 4
             case .connectionHeader:
                 return 5
-            case .connectionServer:
+            case .localName:
                 return 6
-            case .connectionPort:
+            case .connectionServer:
                 return 7
-            case .credentialsHeader:
+            case .connectionPort:
                 return 8
-            case .credentialsUsername:
+            case .credentialsHeader:
                 return 9
-            case .credentialsPassword:
+            case .credentialsUsername:
                 return 10
-            case .credentialsSecret:
+            case .credentialsPassword:
                 return 11
+            case .credentialsSecret:
+                return 12
             case .share:
                 return 13
         }
@@ -130,6 +154,14 @@ private enum ProxySettingsEntry: ItemListNodeEntry {
                 })
             case let .connectionHeader(_, text):
                 return ItemListSectionHeaderItem(presentationData: presentationData, text: text, sectionId: self.section)
+            case let .localName(text):
+                return ItemListSingleLineInputItem(presentationData: presentationData, systemStyle: .glass, title: NSAttributedString(), text: text, placeholder: "Имя прокси на этом устройстве", type: .regular(capitalization: false, autocorrection: false), sectionId: self.section, textUpdated: { value in
+                    arguments.updateState { current in
+                        var state = current
+                        state.localName = String(value.prefix(128))
+                        return state
+                    }
+                }, action: {})
             case let .connectionServer(_, _, placeholder, text):
                 return ItemListSingleLineInputItem(presentationData: presentationData, systemStyle: .glass, title: NSAttributedString(), text: text, placeholder: placeholder, type: .regular(capitalization: false, autocorrection: false), sectionId: self.section, textUpdated: { value in
                     arguments.updateState { current in
@@ -202,6 +234,7 @@ func proxyServerSettingsControllerMode(for connection: ProxyServerConnection) ->
 struct ProxyServerSettingsControllerState: Equatable {
     var mode: ProxyServerSettingsControllerMode
     var host: String
+    var localName: String? = nil
     var port: String
     var username: String
     var password: String
@@ -264,6 +297,7 @@ private func proxyServerSettingsControllerEntries(presentationData: Presentation
     entries.append(.modeWeb(presentationData.theme, presentationData.strings.SocksProxySetup_ProxyWeb, state.mode == .web))
     
     entries.append(.connectionHeader(presentationData.theme, presentationData.strings.SocksProxySetup_Connection.uppercased()))
+    if let name = state.localName { entries.append(.localName(name)) }
     entries.append(.connectionServer(presentationData.theme, presentationData.strings, presentationData.strings.SocksProxySetup_Hostname, state.host))
     if case .web = state.mode {
         // A WEB relay is always HTTPS on 443; ProxyServerSettings.init pins it.
@@ -353,7 +387,10 @@ func proxyServerSettingsController(sharedContext: SharedAccountContext, context:
         }
     }
 
-    let initialState = ProxyServerSettingsControllerState(mode: currentMode, host: currentAddress ?? currentSettings?.host ?? "", port: (currentSettings?.port).flatMap { "\($0)" } ?? "", username: currentUsername ?? "", password: currentPassword ?? "", secret: currentSecret ?? "")
+    var initialState = ProxyServerSettingsControllerState(mode: currentMode, host: currentAddress ?? currentSettings?.host ?? "", port: (currentSettings?.port).flatMap { "\($0)" } ?? "", username: currentUsername ?? "", password: currentPassword ?? "", secret: currentSecret ?? "")
+    if UserDefaults.standard.bool(forKey: AyuProxyAliases.enabledKey) {
+        initialState.localName = currentSettings.flatMap { AyuProxyAliases.names()[AyuProxyAliases.address($0)] } ?? ""
+    }
     let stateValue = Atomic(value: initialState)
     let statePromise = ValuePromise(initialState, ignoreRepeated: true)
     let updateState: ((ProxyServerSettingsControllerState) -> ProxyServerSettingsControllerState) -> Void = { f in
@@ -425,6 +462,7 @@ func proxyServerSettingsController(sharedContext: SharedAccountContext, context:
                     }
                     return settings
                 }) |> deliverOnMainQueue).start(completed: {
+                    if let name = state.localName { AyuProxyAliases.save(name, for: proxyServerSettings, replacing: currentSettings) }
                     dismissImpl?()
                 })
             }

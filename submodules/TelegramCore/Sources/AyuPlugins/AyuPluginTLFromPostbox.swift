@@ -795,6 +795,30 @@ public func ayuPluginMessagesTL(account: Account, dialogId: Int64, ids: [Int32])
     |> castError(AyuPluginCoreError.self)
 }
 
+/// Resolve topic, peer and global settings in the same account snapshot.
+public func ayuPluginDialogMuted(account: Account, dialogId: Int64, topicId: Int64) -> Signal<Bool?, NoError> {
+    let now = account.network.getApproximateRemoteTimestamp()
+    return account.postbox.transaction { transaction -> Bool? in
+        guard let peer = ayuPluginCachedPeer(transaction: transaction, dialogId: dialogId) else { return nil }
+        func explicitMute(_ settings: TelegramPeerNotificationSettings) -> Bool? {
+            switch settings.muteState {
+            case .default: return nil
+            case .unmuted: return false
+            case let .muted(until): return until == Int32.max || until > now
+            }
+        }
+        if topicId > 0, let thread = transaction.getMessageHistoryThreadInfo(peerId: peer.id, threadId: topicId)?.data.get(MessageHistoryThreadData.self),
+           let muted = explicitMute(thread.notificationSettings) {
+            return muted
+        }
+        if let settings = transaction.getPeerNotificationSettings(id: peer.id) as? TelegramPeerNotificationSettings,
+           let muted = explicitMute(settings) {
+            return muted
+        }
+        return !transaction.getGlobalNotificationSettings().defaultIncludePeer(peer)
+    }
+}
+
 /// One row of the chat list for `telegram.dialogs`.
 public struct AyuPluginDialogEntry {
     /// A boxed `dialog`, or the `dialogFolder` of the archive's row in the main list.

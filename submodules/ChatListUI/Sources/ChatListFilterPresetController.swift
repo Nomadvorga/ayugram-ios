@@ -1399,7 +1399,7 @@ private final class ChatListFilterPresetController: ItemListController {
     }
 }
 
-public func chatListFilterPresetController(context: AccountContext, currentPreset initialPreset: ChatListFilter?, updated: @escaping ([ChatListFilter]) -> Void) -> ViewController {
+public func chatListFilterPresetController(context: AccountContext, currentPreset initialPreset: ChatListFilter?, selectedChats: Set<EnginePeer.Id> = [], updated: @escaping ([ChatListFilter]) -> Void) -> ViewController {
     let initialName: ChatFolderTitle
     if let initialPreset {
         initialName = initialPreset.title
@@ -1419,6 +1419,13 @@ public func chatListFilterPresetController(context: AccountContext, currentPrese
         additionallyExcludePeers: initialPreset?.data?.excludePeers ?? [],
         expandedSections: []
     )
+    if !selectedChats.isEmpty {
+        var included = Set(initialState.additionallyIncludePeers)
+        for id in selectedChats.sorted() where included.insert(id).inserted {
+            initialState.additionallyIncludePeers.append(id)
+        }
+        initialState.additionallyExcludePeers.removeAll(where: selectedChats.contains)
+    }
     initialState.colorUpdated = true
     
     let updatedCurrentPreset: Signal<ChatListFilter?, NoError>

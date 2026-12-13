@@ -471,47 +471,48 @@ def _assignments(tree):
     return assignments
 
 
-def static_conditions(tree):
-    """``(conditions, dynamic)``: the literal condition strings of the source's menu items, and how
-    many conditions are computed in a way inspection does not follow."""
-    assignments = _assignments(tree)
-    conditions, dynamic = set(), 0
+def static_condition_sets(tree):
+    """Collect both kinds in one walk. Only build the assignment index for a nonliteral condition."""
+    assignments = None
+    menus, filters = [], []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else None
-        if name not in ("MenuItemData", "add_menu_item"):
-            continue
-        values = [keyword.value for keyword in node.keywords if keyword.arg == "condition"]
-        if name == "MenuItemData" and len(node.args) > 6:
-            values.append(node.args[6])
+        if name in ("MenuItemData", "add_menu_item"):
+            menus.extend(keyword.value for keyword in node.keywords if keyword.arg == "condition")
+            if name == "MenuItemData" and len(node.args) > 6:
+                menus.append(node.args[6])
+        elif name == "Condition" and isinstance(node.func, ast.Attribute):
+            owner = node.func.value
+            if (owner.id if isinstance(owner, ast.Name) else owner.attr if isinstance(owner, ast.Attribute) else None) == "HookFilter":
+                filters.extend(node.args[:1])
+                filters.extend(keyword.value for keyword in node.keywords if keyword.arg == "condition")
+
+    def resolve(values):
+        nonlocal assignments
+        conditions, dynamic = set(), 0
         for value in values:
+            if assignments is None and not isinstance(value, (ast.Constant, ast.Lambda)):
+                assignments = _assignments(tree)
             folded = _fold(value, assignments)
             if isinstance(folded, str):
                 conditions.add(folded)
             elif folded is ...:
                 dynamic += 1
-    return sorted(conditions), dynamic
+        return sorted(conditions), dynamic
+
+    return resolve(menus), resolve(filters)
+
+
+def static_conditions(tree):
+    """The menu condition strings and the count of dynamically computed conditions."""
+    return static_condition_sets(tree)[0]
 
 
 def static_filter_conditions(tree):
     """``(conditions, dynamic)`` for the source's ``HookFilter.Condition(...)`` expressions."""
-    assignments = _assignments(tree)
-    conditions, dynamic = set(), 0
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Condition"):
-            continue
-        owner = node.func.value
-        if (owner.id if isinstance(owner, ast.Name) else owner.attr if isinstance(owner, ast.Attribute) else None) != "HookFilter":
-            continue
-        values = node.args[:1] + [keyword.value for keyword in node.keywords if keyword.arg == "condition"]
-        for value in values:
-            folded = _fold(value, assignments)
-            if isinstance(folded, str):
-                conditions.add(folded)
-            elif folded is ...:
-                dynamic += 1
-    return sorted(conditions), dynamic
+    return static_condition_sets(tree)[1]
 
 
 def blockers(conditions, tables, hook=False):

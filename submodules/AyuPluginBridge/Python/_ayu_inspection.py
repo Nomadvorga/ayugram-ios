@@ -17,9 +17,9 @@ import _ayu_hook_map
 import _ayu_xposed
 
 
-def _window_services(tree):
+def _window_services(tree, calls):
     from _ayu_javalib import android_view
-    return android_view.static_window_services(tree)
+    return android_view.static_window_services(tree, calls)
 
 
 _SDK_ROOT = Path(__file__).resolve().parent
@@ -30,6 +30,11 @@ _MAX_DEPTH = 64
 # class registry (host adapters first, then Python-local classes), never as SDK modules.
 NATIVE_ROOTS = ("android", "androidx", "org", "java", "javax", "com", "dalvik", "kotlin", "de")
 NATIVE_PREFIXES = tuple(root + "." for root in NATIVE_ROOTS)
+# Android's SDK re-exports these Java classes. Resolve them through the current host,
+# without binding a class from a previous plugin generation into the SDK module.
+SDK_JAVA_EXPORTS = {"base_plugin.PluginsController": "com.exteragram.messenger.plugins.PluginsController"}
+# Android plugins explicitly import this private helper. Android's star import still excludes it.
+_EXPLICIT_IMPORTS = {"client_utils": {"_prepare_document"}}
 # Chaquopy's ``java`` package re-exports its extension module ``java.chaquopy``; the bundled
 # ``java`` module registers that name with the same public surface.
 _MODULE_ALIASES = {"java.chaquopy": "java"}
@@ -162,6 +167,8 @@ def _sdk_surface(module, ancestors=()):
     # __all__ controls star imports only. Explicit imports can name other public
     # bindings and importable package children.
     public = {name for name in names if not name.startswith("_")} | children
+    public.update(names.intersection(_EXPLICIT_IMPORTS.get(module, ())))
+    public.update(key.rpartition(".")[2] for key in SDK_JAVA_EXPORTS if key.rpartition(".")[0] == module)
     if exports is not None and not set(exports) <= names | children:
         raise ValueError("Bundled SDK exports an undefined name")
     if exports is not None:
@@ -228,6 +235,12 @@ _PARAMS_NEUTRAL = frozenset({"HookResult", "isinstance", "type", "str", "repr", 
 _PARAMS_FIELD = frozenset({"getattr", "hasattr", "setattr", "delattr"})
 
 
+def _indirect_send_hook(node):
+    return (isinstance(node, ast.Constant) and node.value == _SEND_HOOK
+            or isinstance(node, ast.Name) and node.id == _SEND_HOOK and isinstance(node.ctx, ast.Store)
+            or isinstance(node, ast.Attribute) and node.attr == _SEND_HOOK and isinstance(node.ctx, ast.Store))
+
+
 def send_hook_fields(tree):
     """Send-parameter fields a plugin's ``on_send_message_hook`` touches, sorted; None when unknown.
 
@@ -241,9 +254,7 @@ def send_hook_fields(tree):
             parents[id(child)] = node
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.setdefault(node.name, []).append(node)
-        elif (isinstance(node, ast.Constant) and node.value == _SEND_HOOK
-              or isinstance(node, ast.Name) and node.id == _SEND_HOOK and isinstance(node.ctx, ast.Store)
-              or isinstance(node, ast.Attribute) and node.attr == _SEND_HOOK and isinstance(node.ctx, ast.Store)):
+        elif _indirect_send_hook(node):
             return None  # the hook is installed or looked up by name
     cache = {}
 
@@ -596,6 +607,7 @@ def import_inventory(tree, sdk_modules):
     references = {module + "." + symbol for module, symbols in imports.items() if owned(module)
                   for symbol in symbols if symbol != "*"}
     called, defined, fields = set(), set(), set()
+    calls, indirect_send = [], False
     packages.update(module for module in imports if module.startswith(NATIVE_PREFIXES) and not owned(module))
     package_parents = {".".join(name.split(".")[:index]) for name in packages
                        for index in range(1, name.count(".") + 2)}
@@ -627,16 +639,24 @@ def import_inventory(tree, sdk_modules):
                     classes.add(argument.value)
             else:
                 dynamic.add(node.lineno)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            called.add(node.func.attr)
+        if isinstance(node, ast.Call):
+            calls.append(node)
+            if isinstance(node.func, ast.Attribute):
+                called.add(node.func.attr)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             defined.add(node.name)
+        elif not indirect_send and _indirect_send_hook(node):
+            indirect_send = True
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and node.attr in _ayu_operations.FIELDS:
             fields.add(node.attr)
+    classes.update(name for key, name in SDK_JAVA_EXPORTS.items() if key in references)
+    # Building the parent maps for send hooks is expensive. A module can still install a
+    # hook by name without defining it, which must preserve the unknown-fields result.
+    send_fields = None if indirect_send else send_hook_fields(tree) if _SEND_HOOK in defined else []
     return {"sdk_references": sorted(references), "method_calls": sorted(called - defined), "field_reads": sorted(fields),
-            "send_hook_fields": send_hook_fields(tree), "send_hook_resend": send_hook_resend(tree),
-            "hook_targets": _ayu_xposed.static_targets(tree), "intent_actions": _ayu_intents.static_actions(tree),
-            "window_services": _window_services(tree),
+            "send_hook_fields": send_fields, "send_hook_resend": _SEND_HOOK in defined and send_hook_resend(tree),
+            "hook_targets": _ayu_xposed.static_targets(tree) if called.intersection(_ayu_xposed.APIS) else {},
+            "intent_actions": _ayu_intents.static_actions(tree, calls), "window_services": _window_services(tree, calls),
             "imported_symbols": {module: sorted(symbols) for module, symbols in sorted(imports.items())},
             "unsupported_sdk_symbols": {module: sorted(symbols) for module, symbols in sorted(unsupported.items())},
             "classes": sorted(classes), "dynamic_class_lookup_lines": sorted(dynamic),
@@ -714,7 +734,7 @@ def _probes_member(statement):
     return False
 
 
-def _absorbed_nodes(tree):
+def _absorbed_nodes(nodes):
     """The nodes that run inside a ``try`` whose first handler for ``AttributeError`` does not re-raise.
 
     That includes the body of a private function (``_name``) the plugin only ever calls, and only from such
@@ -730,7 +750,7 @@ def _absorbed_nodes(tree):
             isinstance(kind, ast.Attribute) and isinstance(kind.value, ast.Name) and kind.value.id == "builtins") else None
         return name in ("AttributeError", "Exception", "BaseException")
     found = set()
-    for statement in _bounded_nodes(tree):
+    for statement in nodes:
         if not isinstance(statement, (ast.Try, getattr(ast, "TryStar", ast.Try))):
             continue
         handler = next((item for item in statement.handlers if catches(item.type)), None)
@@ -746,14 +766,14 @@ def _absorbed_nodes(tree):
     if not found:
         return found
     functions, calls, called, loose = {}, {}, set(), set()
-    for node in _bounded_nodes(tree):
+    for node in nodes:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("_") and not node.name.startswith("__"):
             functions.setdefault(node.name, []).append(node)
         elif isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
             name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr
             calls.setdefault(name, []).append(node)
             called.add(id(node.func))
-    for node in _bounded_nodes(tree):
+    for node in nodes:
         if isinstance(node, ast.Name) and id(node) not in called:
             loose.add(node.id)
         elif isinstance(node, ast.Attribute) and id(node) not in called:
@@ -777,7 +797,7 @@ def _absorbed_nodes(tree):
     return found
 
 
-def _dead_nodes(tree, absent):
+def _dead_nodes(nodes, absent):
     """The nodes that never run on Android because a call of a member Android lacks comes first.
 
     ``absent`` holds the reads of such members that a handler absorbs. A statement whose value is a call
@@ -798,7 +818,7 @@ def _dead_nodes(tree, absent):
     dead = set()
     if not absent:
         return dead
-    for owner in _bounded_nodes(tree):
+    for owner in nodes:
         for field in ("body", "orelse", "finalbody"):
             block = getattr(owner, field, None)
             if not isinstance(block, list):
@@ -1015,6 +1035,8 @@ def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
             module, name = binding[1], binding[2]
             if owned(module):
                 full = module + "." + name
+                if full in SDK_JAVA_EXPORTS:
+                    return package_type(SDK_JAVA_EXPORTS[full])
                 if full in getters:
                     return ("getter", getters[full])
                 return _FINDER if full in _CLASS_FINDERS else ("module", full) if bundled(full) else _PYTHON
@@ -1040,6 +1062,8 @@ def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
             return join([binding_type(item, 0) for item in bindings]) if bindings else None
         if kind == "module":
             full = base[1] + "." + name
+            if full in SDK_JAVA_EXPORTS:
+                return package_type(SDK_JAVA_EXPORTS[full])
             if full in getters:
                 return ("getter", getters[full])
             if full in _CLASS_FINDERS:
@@ -1117,7 +1141,7 @@ def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
 
     counts = {"verified": 0, "guarded": 0, "missing_accesses": 0, "unknown": 0, "unknown_java_style": 0}
     missing, unresolved = {}, set()
-    absorbed = _absorbed_nodes(tree)
+    absorbed = _absorbed_nodes(nodes)
     # Reads of members Android lacks that a handler absorbs, and the missing accesses still to be judged:
     # one that runs only after such a read never runs on Android (``_dead_nodes``).
     absent, undecided = set(), []
@@ -1234,7 +1258,7 @@ def member_inventory(tree, sdk_modules, tables, watch=frozenset()):
                     record(node, called, "<init>", "construct")
                 elif isinstance(node.func, ast.Attribute) and node.func.attr in _REFLECTION_LOOKUPS:
                     reflected(node)
-    dead = _dead_nodes(tree, absent) if undecided else set()
+    dead = _dead_nodes(nodes, absent) if undecided else set()
     for node, label, name, use in undecided:
         if id(node) in dead:
             counts["guarded"] += 1

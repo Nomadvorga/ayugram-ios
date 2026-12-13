@@ -202,6 +202,21 @@ class BitmapTests(unittest.TestCase):
         copy.getPixel(0, 0)  # the next call carries the queued release
         self.assertNotIn(identifier, self.host.images)
 
+    def test_canvas_clear_and_host_paint_references(self):
+        bitmap = bitmaps.Bitmap.createBitmap(4, 4, bitmaps.Bitmap.Config.ARGB_8888)
+        canvas = bitmaps.Canvas(bitmap)
+        mode = _ayu_javalib.local_class("android.graphics.PorterDuff$Mode")
+        canvas.drawColor(-1, mode.CLEAR)
+        self.assertEqual(self.host.calls[-1][1]["commands"], [{"op": "fill", "fill": [0, 0, 0, 0]}])
+        with self.assertRaises(bridge.UnsupportedAPI):
+            canvas.drawColor(-1, mode.MULTIPLY)
+        with self.assertRaises(bridge.UnsupportedAPI):
+            canvas.drawCircle(2, 2, 1, {"xfermode": {"mode": "DST_OUT"}})
+        paint = mock.Mock(spec=bridge.RemoteObject)
+        # Canvas checks the actual type, not a duck-typed proxy or a serialized Paint state.
+        with self.assertRaises(bridge.UnsupportedAPI):
+            canvas.drawPaint(paint)
+
     def test_compress_writes_png_and_jpeg_over_black(self):
         Bitmap = bitmaps.Bitmap
         bitmap = Bitmap.createBitmap([lang.i32(0x80FF0000), 0x00FFFFFF, lang.i32(0xFF010203)], 3, 1, Bitmap.Config.ARGB_8888)

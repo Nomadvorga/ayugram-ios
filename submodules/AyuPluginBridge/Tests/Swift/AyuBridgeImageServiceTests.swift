@@ -422,6 +422,65 @@ final class AyuBridgeImageServiceTests: XCTestCase {
         XCTAssertThrowsError(try service.perform(owner: self.owner, operation: "image.draw", arguments: ["image": .string(image), "commands": swapped], resolve: resolver))
     }
 
+    func testPorterDuffDrawCoverageAndValidation() throws {
+        let service = AyuBridgeImageService()
+        let target = try self.create(service, "RGBA", 5, 1, color: [0, 255, 0, 255])
+        let source = try self.create(service, "RGBA", 2, 1, color: [255, 0, 0, 0])
+        let ref: AyuBridgeValue = .object(["$handle": .string("paint"), "$class": .string("android.graphics.Paint")])
+        func numbers(_ list: [Int64]) -> AyuBridgeValue { .array(list.map(AyuBridgeValue.integer)) }
+        let bitmap: AyuBridgeValue = .object(["op": .string("image"), "source": .string(source), "paint": ref,
+            "dst": numbers([0, 0, 2, 1]), "matrix": numbers([1, 0, 0, 1, 2, 0]),
+            "clips": .array([.object(["rect": numbers([0, 0, 3, 1]), "matrix": numbers([1, 0, 0, 1, 0, 0])])])])
+        let rect: AyuBridgeValue = .object(["op": .string("rect"), "paint": ref, "box": numbers([0, 0, 1, 1])])
+        func draw(_ command: AyuBridgeValue, mode: String, extra: [String: AyuBridgeValue] = [:]) throws {
+            var paint: [String: AyuBridgeValue] = ["color": .integer(-1), "style": .string("FILL"), "stroke_width": .number(0),
+                "cap": .string("BUTT"), "join": .string("MITER"), "text_size": .number(12), "xfermode": .object(["mode": .string(mode)])]
+            paint.merge(extra) { _, new in new }
+            _ = try service.perform(owner: self.owner, operation: "image.draw", arguments: ["image": .string(target), "commands": .array([command])],
+                                    resolve: { _ in ("android.graphics.Paint", paint) })
+        }
+        try draw(bitmap, mode: "SRC_IN")
+        XCTAssertEqual(try self.pixels(service, target, [1, 0, 4, 1]), [0, 255, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255])
+        try draw(rect, mode: "DST_OUT", extra: ["color_filter": .object(["color": .integer(0x80FF_0000), "mode": .string("MULTIPLY")])])
+        XCTAssertEqual(try self.pixels(service, target, [0, 0, 1, 1]), [0, 255, 0, 127])
+        try draw(rect, mode: "SRC_IN", extra: ["shader": .object(["colors": numbers([0, 0]), "points": numbers([0, 0, 5, 0])])])
+        XCTAssertEqual(try self.pixels(service, target, [0, 0, 1, 1]), [0, 0, 0, 0])
+        self.assertFailure("UNSUPPORTED_API") { try draw(rect, mode: "SCREEN") }
+        let forged: AyuBridgeValue = .object(["op": .string("fill"), "paint": .object(["xfermode": .object(["mode": .string("CLEAR")])])])
+        self.assertFailure("INVALID_ARGUMENTS") { try draw(forged, mode: "CLEAR") }
+        let document = try self.call(service, "pdf", ["open": .bool(true)])
+        _ = try self.call(service, "pdf", ["document": document, "page": numbers([5, 1])])
+        self.assertFailure("UNSUPPORTED_API") {
+            _ = try service.perform(owner: self.owner, operation: "image.pdf", arguments: ["document": document, "commands": .array([rect])], resolve: { _ in
+                ("android.graphics.Paint", ["color": .integer(-1), "style": .string("FILL"), "stroke_width": .number(0),
+                    "cap": .string("BUTT"), "join": .string("MITER"), "text_size": .number(12), "xfermode": .object(["mode": .string("DST_OUT")])])
+            })
+        }
+        _ = try self.call(service, "pdf", ["document": document, "discard": .bool(true)])
+    }
+
+    func testPaintTextAlignmentAnchorsTheWholeAdvanceOnTheBaseline() throws {
+        let service = AyuBridgeImageService()
+        let text = "Hello   "
+        let font = try self.call(service, "font.load", ["size": .number(20)])
+        let metrics = try self.call(service, "font.measure", ["font": font["font"], "text": .string(text)])
+        let advance = try XCTUnwrap(metrics["advance"].number)
+        func firstColumn(_ alignment: String) throws -> Int {
+            let image = try self.create(service, "RGBA", 200, 40)
+            let command: AyuBridgeValue = .object(["op": .string("text"), "text": .string(text), "font": font["font"],
+                "origin": .array([.number(110), .number(30)]), "paint": .object(["$handle": .string("ink")])])
+            _ = try service.perform(owner: self.owner, operation: "image.draw", arguments: ["image": .string(image), "commands": .array([command])], resolve: { _ in
+                ("android.graphics.Paint", ["color": .integer(-1), "stroke_width": .number(0), "text_size": .number(20),
+                    "style": .string("FILL"), "cap": .string("BUTT"), "join": .string("MITER"), "text_align": .string(alignment)])
+            })
+            let bytes = try self.pixels(service, image, [0, 0, 200, 40])
+            return try XCTUnwrap(stride(from: 3, to: bytes.count, by: 4).filter { bytes[$0] > 32 }.map { ($0 / 4) % 200 }.min())
+        }
+        let left = try firstColumn("LEFT")
+        XCTAssertEqual(Double(left - (try firstColumn("CENTER"))), advance / 2, accuracy: 1.5)
+        XCTAssertEqual(Double(left - (try firstColumn("RIGHT"))), advance, accuracy: 1.5)
+    }
+
     func testFontsLoadFromFilesMeasureAndDrawText() throws {
         let service = AyuBridgeImageService()
         let system = try self.call(service, "font.load", ["size": .number(20)])

@@ -307,7 +307,7 @@ Target.createView()
 
 from .corpus_tests import CorpusTests  # Include corpus contracts in the documented suite.
 from .audit_tests import PinnedAuditTests
-from .preflight_tests import PreflightCorpusTests
+from .preflight_tests import PreflightCorpusTests, SwiftMemberScrapeTests
 
 
 if __name__ == "__main__":

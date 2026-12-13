@@ -55,6 +55,7 @@ private enum ProxyServerAvailabilityStatus: Equatable {
 }
 
 private struct DisplayProxyServerStatus: Equatable {
+    var localName: String? = nil
     let activity: Bool
     let text: String
     let textActive: Bool
@@ -326,7 +327,7 @@ private enum ProxySettingsControllerEntry: ItemListNodeEntry {
                     arguments.addNewServer()
                 })
             case let .server(_, theme, strings, settings, active, status, editing, enabled):
-                return ProxySettingsServerItem(theme: theme, strings: strings, systemStyle: .glass, server: settings, activity: status.activity, active: active, color: enabled ? .accent : .secondary, label: status.text, labelAccent: status.textActive, editing: editing, sectionId: self.section, action: {
+                let item = ProxySettingsServerItem(theme: theme, strings: strings, systemStyle: .glass, server: settings, activity: status.activity, active: active, color: enabled ? .accent : .secondary, label: status.text, labelAccent: status.textActive, editing: editing, sectionId: self.section, action: {
                     arguments.activateServer(settings)
                 }, infoAction: {
                     arguments.editServer(settings)
@@ -335,6 +336,8 @@ private enum ProxySettingsControllerEntry: ItemListNodeEntry {
                 }, removeServer: { _ in
                     arguments.removeServer(settings)
                 })
+                item.localName = status.localName
+                return item
             case let .shareProxyList(_, text):
                 return ProxySettingsActionItem(presentationData: presentationData, systemStyle: .glass, title: text, sectionId: self.section, editing: false, action: {
                     arguments.shareProxyList()
@@ -367,6 +370,7 @@ private func proxySettingsControllerEntries(theme: PresentationTheme, strings: P
     entries.append(.serversHeader(theme, strings.SocksProxySetup_SavedProxies))
     entries.append(.addServer(theme, strings.SocksProxySetup_AddProxy, state.editing))
     var index = 0
+    let aliases = AyuProxyAliases.names()
     var existingServers = Set<ProxyServerSettings>()
     for server in proxySettings.servers {
         if !existingServers.insert(server).inserted {
@@ -424,6 +428,7 @@ private func proxySettingsControllerEntries(theme: PresentationTheme, strings: P
             ayuDisplayStatus = DisplayProxyServerStatus(activity: displayStatus.activity, text: country + ", " + displayStatus.text, textActive: displayStatus.textActive)
         }
         //
+        ayuDisplayStatus.localName = aliases[AyuProxyAliases.address(server)]
         entries.append(.server(index, theme, strings, server, server == proxySettings.activeServer, ayuDisplayStatus, ProxySettingsServerItemEditing(editable: true, editing: state.editing, revealed: state.revealedServer == server), proxySettings.enabled))
         index += 1
     }
@@ -624,7 +629,16 @@ public func proxySettingsController(accountManager: AccountManager<TelegramAccou
     }
     //
 
-    let signal = combineLatest(updatedPresentationData, statePromise.get(), proxySettings.get(), statusesContext.statuses(), network.connectionStatus)
+    let refreshedState = statePromise.get() |> mapToSignal { state -> Signal<ProxySettingsControllerState, NoError> in
+        return Signal { subscriber in
+            let observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { event in
+                if event.object as? String == "proxy_name_editor" { subscriber.putNext(state) }
+            }
+            subscriber.putNext(state)
+            return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
+        }
+    }
+    let signal = combineLatest(updatedPresentationData, refreshedState, proxySettings.get(), statusesContext.statuses(), network.connectionStatus)
     |> map { presentationData, state, proxySettings, statuses, connectionStatus -> (ItemListControllerState, (ItemListNodeState, Any)) in
         var presentationData = presentationData
         let updatedTheme = presentationData.theme.withModalBlocksBackground()

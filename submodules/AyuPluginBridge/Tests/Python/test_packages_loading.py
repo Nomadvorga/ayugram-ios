@@ -215,6 +215,8 @@ class RejectionTests(Case):
 
     def test_blocked_packages_are_rejected_before_authorization(self):
         for files, text in (({"helpers.py": "import ctypes\n"}, "IMPORT ctypes"),
+                            ({"helpers.py": "from android.graphics import Point\nPoint(1, 2).missingMethod()\n"},
+                             "MEMBER android.graphics.Point.missingMethod"),
                             ({"src/extra.pyc": b"\x00" * 20}, "compiled Python bytecode"),
                             ({"helpers.py": "from org.example import Missing\n"}, "CLASS org.example.Missing"),
                             ({"helpers.py": "import not_bundled\n"}, "DEPENDENCY not_bundled"),

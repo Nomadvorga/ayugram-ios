@@ -7,6 +7,17 @@ import WallpaperBackgroundNode
 
 public enum ChatMessageBackgroundMergeType: Equatable {
     case None, Side, Top(side: Bool), Bottom, Both, Extracted
+
+    fileprivate var outlineNeighbors: MessageBubbleImageNeighbors {
+        switch self {
+        case .None: return .none
+        case .Side: return .side
+        case let .Top(side): return .top(side: side)
+        case .Bottom: return .bottom
+        case .Both: return .both
+        case .Extracted: return .extracted
+        }
+    }
     
     public init(top: Bool, bottom: Bool, side: Bool) {
         if top && bottom {
@@ -67,6 +78,8 @@ public class ChatMessageBackground: ASDisplayNode {
     private var graphics: PrincipalThemeEssentialGraphics?
     private var maskMode: Bool?
     private let outlineImageNode: ASImageNode
+    private var ayuCustomOutline: UIImage?
+    private var ayuForceStroke = false
     private weak var backgroundNode: WallpaperBackgroundNode?
     
     private var imageFrame: CGRect?
@@ -105,6 +118,10 @@ public class ChatMessageBackground: ASDisplayNode {
         let imageView = UIImageView()
         self.imageView = imageView
         self.view.addSubview(imageView)
+        if self.ayuCustomOutline != nil {
+            self.view.bringSubviewToFront(self.outlineImageNode.view)
+            self.outlineImageNode.layer.zPosition = self.ayuForceStroke ? 1 : 0
+        }
         
         imageView.image = self.imageViewImage
         imageView.tintColor = self.customHighlightColor
@@ -242,13 +259,25 @@ public class ChatMessageBackground: ASDisplayNode {
     
     public func setType(type: ChatMessageBackgroundType, highlighted: Bool, graphics: PrincipalThemeEssentialGraphics, maskMode: Bool, hasWallpaper: Bool, transition: ContainedViewLayoutTransition, backgroundNode: WallpaperBackgroundNode?) {
         let previousType = self.type
+        let customOutline: UIImage?
+        switch type {
+        case .none: customOutline = nil
+        case let .incoming(merge): customOutline = graphics.ayuBubbleOutline(incoming: true, neighbors: merge.outlineNeighbors)
+        case let .outgoing(merge): customOutline = graphics.ayuBubbleOutline(incoming: false, neighbors: merge.outlineNeighbors)
+        }
         // `self.maskMode` is never stored, so this never returns and the image below follows the
         // wallpaper's `hasBubbleBackground` on every pass. `ChatMessageBubbleBackdrop.updateContent`
         // follows the same answer; a guard that returns here must also compare that answer, or a
         // flip leaves the bubble drawn by neither.
-        if let currentType = previousType, currentType == type, self.currentHighlighted == highlighted, self.graphics === graphics, backgroundNode === self.backgroundNode, self.maskMode == maskMode, self.hasWallpaper == hasWallpaper {
+        let forceStroke = customOutline != nil && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.bubble_chat_editor.force_stroke")
+        if let currentType = previousType, currentType == type, self.currentHighlighted == highlighted, self.graphics === graphics, backgroundNode === self.backgroundNode, self.maskMode == maskMode, self.hasWallpaper == hasWallpaper, self.ayuCustomOutline === customOutline, self.ayuForceStroke == forceStroke {
             return
         }
+        if (self.ayuCustomOutline == nil) != (customOutline == nil), let imageView = self.imageView {
+            self.view.bringSubviewToFront(customOutline == nil ? imageView : self.outlineImageNode.view)
+        }
+        self.ayuCustomOutline = customOutline
+        self.ayuForceStroke = forceStroke
         self.type = type
         self.currentHighlighted = highlighted
         self.graphics = graphics
@@ -401,7 +430,11 @@ public class ChatMessageBackground: ASDisplayNode {
             imageView.image = image
         }
         
-        self.outlineImageNode.image = outlineImage
+        self.outlineImageNode.image = customOutline ?? outlineImage
+        if self.isNodeLoaded {
+            // Forced outlines stay above transient highlight and background transition layers.
+            self.outlineImageNode.layer.zPosition = forceStroke ? 1 : 0
+        }
     }
 
     public func animateFrom(sourceView: UIView, transition: CombinedTransition) {

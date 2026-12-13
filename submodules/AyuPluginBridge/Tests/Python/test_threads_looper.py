@@ -33,6 +33,50 @@ class SeamCase(model.ThreadCase):
 
 
 class MainLooperTests(SeamCase):
+    def test_android_utilities_cancels_only_its_own_posts_for_this_generation(self):
+        utilities = "org.telegram.messenger.AndroidUtilities"
+        self.host.capabilities["classes"].extend([utilities, "java.lang.Runnable"])
+        self.host.capabilities["proxy_interfaces"]["java.lang.Runnable"] = ["run"]
+        from pymembers_fixtures import entry
+        self.host.capabilities["members"] = {"version": 1, "classes": {utilities: entry(static_methods=["runOnUIThread"])}}
+        imports = IMPORTS + "from org.telegram.messenger import AndroidUtilities as UI\nfrom android_utils import R\n"
+        body = '''
+    def on_plugin_load(self):
+        self.seen = []
+        self.task = R(lambda: self.seen.append("proxy"))
+        UI.runOnUIThread(self.task, 10)
+        UI.runOnUIThread(self.task, 20)
+        UI.runOnUIThread(self.tick)
+        Handler(Looper.getMainLooper()).postDelayed(self.tick, 5)
+
+    def tick(self):
+        self.seen.append("tick")
+
+    def cancel(self):
+        UI.cancelRunOnUIThread(self.task)
+        UI.cancelRunOnUIThread(self.tick)
+        UI.cancelRunOnUIThread(self.tick)
+'''
+        report = json.loads(bridge.preflight_plugin_json(fixtures.source("testui", body, imports)))
+        self.assertEqual(report["blockers"], [])
+        first = self.load(body, "first", imports)
+        other = self.load("    pass\n", "other", imports)
+        self.enter(other, lambda: other.module.UI.runOnUIThread(first.instance.tick, 35))
+        self.enter(first, first.instance.cancel)
+        self.assertEqual(self.delays(), [5, 35])
+        self.assertEqual(len(self.operations("scheduler.cancel")), 3)
+        self.host.run_due()
+        self.assertEqual(first.instance.seen, ["tick", "tick"])
+        self.assertEqual(first.registrations, {})
+        self.assertEqual(first.callbacks, {})
+        self.assertFalse(self.operations("java.proxy"))
+        for delay in (-1, 60_001):
+            with self.assertRaisesRegex(bridge.BridgeError, "INVALID_ARGUMENTS"):
+                self.enter(first, lambda: first.module.UI.runOnUIThread(first.instance.tick, delay))
+        self.enter(first, lambda: first.module.UI.runOnUIThread(first.instance.task, 0))
+        self.host.run_due()
+        self.assertEqual(first.instance.seen[-1], "proxy")
+
     BODY = '''
     def on_plugin_load(self):
         self.order = []

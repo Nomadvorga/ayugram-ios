@@ -1643,7 +1643,13 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
         self.resetBadge()
         
         if #available(iOS 9.1, *) {
-            self.quickActionsDisposable.set((self.context.get()
+            let hideShortcuts = Signal<Bool, NoError> { subscriber in
+                let refresh = { subscriber.putNext(UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.hide_shortcuts")) }
+                let observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { _ in refresh() }
+                refresh()
+                return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
+            }
+            let shortcuts = self.context.get()
             |> mapToSignal { context -> Signal<[ApplicationShortcutItem], NoError> in
                 if let context = context {
                     let presentationData = context.context.sharedContext.currentPresentationData.with { $0 }
@@ -1667,6 +1673,8 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                     return .single([])
                 }
             }
+            self.quickActionsDisposable.set((combineLatest(shortcuts, hideShortcuts)
+            |> map { items, hidden in hidden ? items.filter { $0.type == .compose } : items }
             |> distinctUntilChanged
             |> deliverOnMainQueue).start(next: { items in
                 if items.isEmpty {
@@ -3697,4 +3705,3 @@ private final class NavigationBarOverflowMenuReferenceSource: ContextReferenceCo
         return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds)
     }
 }
-

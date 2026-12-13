@@ -280,6 +280,30 @@ final class AyuPluginThemeTests: XCTestCase {
         ayuExpect(try await session.field(utilities, "navigationBarHeight"), .integer(Int64(window.safeAreaInsets.bottom.rounded())))
     }
 
+    func testStringResourcesFollowPresentationAndRejectUnmappedNames() async throws {
+        let application = AyuPluginApplicationBridge()
+        let session = try await self.session(application)
+        let key = ["name": AyuBridgeValue.string("Cancel")]
+        XCTAssertFalse(application.capabilities.contains("resources.strings"))
+        let text = AyuTestBox("Cancel")
+        application.presentation.bind(palette: nil, language: nil, strings: { $0 == "Cancel" ? text.value : nil })
+        let capabilities = try await session.call("runtime.capabilities", owner: "inspector", pluginID: "$runtime")
+        XCTAssertTrue(capabilities["operations"].array?.contains(.string("resources.strings")) == true)
+        ayuExpect(try await session.call("resources.strings", key), .string("Cancel"))
+        text.value = "Отмена"
+        ayuExpect(try await session.call("resources.strings", key), .string("Отмена"))
+        var code = await session.failure { try await session.call("resources.strings", ["name": .string("Missing")]) }
+        XCTAssertEqual(code, "UNSUPPORTED_API")
+        code = await session.failure { try await session.call("resources.strings", ["name": .string("Bad.Key")]) }
+        XCTAssertEqual(code, "INVALID_ARGUMENTS")
+        text.value = String(repeating: "Я", count: 8193)
+        code = await session.failure { try await session.call("resources.strings", key) }
+        XCTAssertEqual(code, "RESOURCE_LIMIT")
+        application.presentation.bind(palette: nil, language: nil)
+        code = await session.failure { try await session.call("resources.strings", key) }
+        XCTAssertEqual(code, "UNSUPPORTED_API")
+    }
+
     func testLocaleInfoNamesTheTelegramLanguagePack() async throws {
         let application = AyuPluginApplicationBridge()
         let session = try await self.session(application)
@@ -293,6 +317,7 @@ final class AyuPluginThemeTests: XCTestCase {
         var capabilities = try await session.call("runtime.capabilities", owner: "inspector", pluginID: "$runtime")
         XCTAssertEqual(capabilities["members"]["classes"][info]["fields"], .array([.string("pluralLangCode")]))
         XCTAssertFalse((capabilities["members"]["classes"][info]["methods"].array ?? []).contains(.string("getLangCode")))
+        XCTAssertFalse((capabilities["members"]["classes"][info]["methods"].array ?? []).contains(.string("hasBaseLang")))
         var localeInfo = try await session.invoke(instance, "getCurrentLocaleInfo")
         var code = await session.failure { try await session.call("java.member", ["target": localeInfo, "name": .string("shortName")]) }
         XCTAssertEqual(code, "UNSUPPORTED_API")
@@ -309,17 +334,24 @@ final class AyuPluginThemeTests: XCTestCase {
         // Android keeps pack codes lowercase with underscores and gives them back with hyphens.
         ayuExpect(try await session.call("java.get_field", ["target": localeInfo, "name": .string("shortName")]), .string("pt_br"))
         ayuExpect(try await session.invoke(localeInfo, "getLangCode"), .string("pt-br"))
+        ayuExpect(try await session.invokeStatic(controller, "getLocaleStringIso639"), .string("pt-br"))
         ayuExpect(try await session.call("java.get_field", ["target": localeInfo, "name": .string("baseLangCode")]), .string(""))
         ayuExpect(try await session.invoke(localeInfo, "getBaseLangCode"), .string(""))
+        ayuExpect(try await session.invoke(localeInfo, "hasBaseLang"), .bool(false))
         let plural = try await session.call("java.get_field", ["target": localeInfo, "name": .string("pluralLangCode")])
         XCTAssertNotNil(plural.string)
 
         // An unofficial pack names its base.
         language.value = AyuPluginLanguage(code: "ru-custom", baseCode: "ru-RU")
+        ayuExpect(try await session.invokeStatic(controller, "getLocaleStringIso639"), .string("ru-custom"))
         localeInfo = try await session.invoke(instance, "getCurrentLocaleInfo")
         ayuExpect(try await session.call("java.get_field", ["target": localeInfo, "name": .string("shortName")]), .string("ru_custom"))
         ayuExpect(try await session.call("java.get_field", ["target": localeInfo, "name": .string("baseLangCode")]), .string("ru_RU"))
         ayuExpect(try await session.invoke(localeInfo, "getBaseLangCode"), .string("ru-RU"))
+        ayuExpect(try await session.invoke(localeInfo, "hasBaseLang"), .bool(true))
+        language.value = AyuPluginLanguage(code: "ru-ru", baseCode: "ru-RU")
+        localeInfo = try await session.invoke(instance, "getCurrentLocaleInfo")
+        ayuExpect(try await session.invoke(localeInfo, "hasBaseLang"), .bool(false))
         language.value = nil
         code = await session.failure { try await session.invoke(instance, "getCurrentLocaleInfo") }
         XCTAssertEqual(code, "DATA_UNAVAILABLE")

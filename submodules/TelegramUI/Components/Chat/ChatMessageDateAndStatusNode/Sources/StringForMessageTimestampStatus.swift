@@ -7,6 +7,7 @@ import TelegramStringFormatting
 import TextFormat
 import LocalizedPeerData
 import AccountContext
+import ChatMessageItemCommon
 
 public enum MessageTimestampStatusFormat {
     case full
@@ -260,17 +261,55 @@ public func stringForMessageTimestampStatus(
     }
     
     // MARK: AyuGram
-    if ExteraMessageSettings.shared.showForwardsCount,
+    if ExteraMessageSettings.shared.showForwardsCount || UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.forwards"),
        let forwards = message.attributes.first(where: { $0 is ForwardCountMessageAttribute }) as? ForwardCountMessageAttribute,
        forwards.count > 0 {
         let count = ExteraSettings.shared.disableNumberRounding ? "\(forwards.count)" : compactNumericCountString(forwards.count, decimalSeparator: dateTimeFormat.decimalSeparator)
         dateText = "↗\u{FE0E} \(count)  \(dateText)"
+    }
+    let defaults = UserDefaults.standard
+    if defaults.bool(forKey: "ayu.plugin.runtime.round_client_detector"),
+       defaults.object(forKey: "ayu.plugin.runtime.round_client_detector.time_badge_enabled") as? Bool ?? true,
+       let video = message.media.first(where: { ($0 as? TelegramMediaFile)?.isInstantVideo == true }) as? TelegramMediaFile {
+        // Telegram doesn't transmit the recording platform. Filename conventions are only hints.
+        let name = video.fileName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let platform: String
+        if name == "video.mp4" {
+            platform = "iOS?"
+        } else if name.hasPrefix("round_") || name.contains("desktop") {
+            platform = "Desktop?"
+        } else {
+            platform = name.isEmpty ? "Android?" : "custom?"
+        }
+        dateText = "\(platform)  \(dateText)"
+    }
+    if defaults.bool(forKey: "ayu.plugin.runtime.reactions_total"),
+       let tag = ayuReactionTotal(message: message, accountId: context.account.peerId, dateTimeFormat: dateTimeFormat) {
+        dateText = defaults.integer(forKey: "ayu.plugin.runtime.reactions_total.position") == 1 ? "\(dateText)  \(tag)" : "\(tag)  \(dateText)"
     }
     if message.attributes.contains(where: { $0 is AyuDeletedMessageAttribute }), let mark = AyuCustomizationSettings.shared.deletedMarkPrefix(lang: strings.baseLanguageCode) {
         dateText = "\(mark) \(dateText)"
     }
     
     return dateText
+}
+
+private func ayuReactionTotal(message: EngineMessage, accountId: EnginePeer.Id, dateTimeFormat: PresentationDateTimeFormat) -> String? {
+    let defaults = UserDefaults.standard
+    let prefix = "ayu.plugin.runtime.reactions_total."
+    guard defaults.object(forKey: prefix + "enabled") as? Bool ?? true else { return nil }
+    if defaults.bool(forKey: prefix + "only_channels") {
+        guard let channel = message.peers[message.id.peerId] as? TelegramChannel, case .broadcast = channel.info else { return nil }
+    }
+    guard let merged = ayuVisibleMessageReactions(message: message._asMessage(), accountPeerId: accountId), !merged.isTags else { return nil }
+    let skipPaid = defaults.bool(forKey: prefix + "skip_paid")
+    let total = merged.reactions.reduce(0) { sum, reaction in
+        return skipPaid && reaction.value == .stars ? sum : sum + Int(reaction.count)
+    }
+    guard total >= max(1, defaults.integer(forKey: prefix + "min_count")) else { return nil }
+    let style = min(2, max(0, defaults.integer(forKey: prefix + "style")))
+    let count = defaults.bool(forKey: prefix + "compact") ? compactNumericCountString(total, decimalSeparator: dateTimeFormat.decimalSeparator) : String(total)
+    return ["♥", "Σ", ""][style] + count
 }
 
 // MARK: AyuGram: exteraGram's "Show Forward Count"

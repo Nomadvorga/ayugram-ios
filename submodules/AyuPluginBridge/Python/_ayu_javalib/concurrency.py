@@ -23,7 +23,7 @@ import threading
 import time
 import weakref
 
-from . import unbox
+from . import requires, unbox
 
 SCHEDULER = ("scheduler.schedule", "scheduler.cancel")
 QUEUE_NAMES = ("stageQueue", "globalQueue", "cacheClearQueue", "searchQueue", "phoneBookQueue",
@@ -2232,6 +2232,52 @@ class Handler(_Java):
         return self._looper._has(self._plain(what, obj))
 
 
+def _ui_handler(runnable):
+    """The application handler, private to one generation and separate from plugin Handlers."""
+    bridge = _bridge()
+    if isinstance(runnable, bridge.DynamicProxy):
+        bridge.runtime.require(runnable._ayu_scope)
+        if "java.lang.Runnable" not in runnable._ayu_interfaces or not callable(getattr(runnable, "run", None)):
+            raise _unsupported("AndroidUtilities requires a Runnable proxy")
+    storage = _threads().state().storage
+    key = "AndroidUtilities.uiHandler"
+    if key not in storage:
+        storage[key] = Handler(Looper.getMainLooper())
+    return storage[key]
+
+
+@requires(*SCHEDULER)
+def _run_on_ui_thread(runnable, delay=0):
+    delay = _integer(delay, "delay")
+    if not 0 <= delay <= 60_000:
+        raise _bridge().BridgeError("INVALID_ARGUMENTS", "AndroidUtilities delay is out of range")
+    # A numeric value would be the Message.obtain(handler, what) overload, not a task.
+    _task(runnable)
+    _ui_handler(runnable).postDelayed(runnable, delay)
+
+
+# Use the same scheduler for posting and cancellation, even when the Swift host can post by itself.
+_run_on_ui_thread.__ayu_overrides_host__ = True
+
+
+@requires(*SCHEDULER)
+def _cancel_run_on_ui_thread(runnable):
+    _task(runnable)
+    handler = _ui_handler(runnable)
+    # Android compares the Runnable by identity. A fresh read of a Python bound method
+    # recreates the wrapper, so compare its function and receiver instead.
+    import types
+
+    def matches(message):
+        if message._target is not handler:
+            return False
+        other = message._callback
+        return other is runnable or (isinstance(runnable, types.MethodType) and isinstance(other, types.MethodType)
+                                     and other.__self__ is runnable.__self__ and other.__func__ is runnable.__func__)
+
+    handler.getLooper()._remove(matches)
+
+
 class HandlerThread(Thread):
     def __init__(self, name, priority=0):
         if not isinstance(name, str):
@@ -2976,7 +3022,9 @@ class Process(_Java):
 
 
 # The host adapts android.animation.ValueAnimator (areAnimatorsEnabled); its float animator is Python-local.
-HOST_MEMBERS = {"android.animation.ValueAnimator": {"ofFloat": _animator_of_float, "ofInt": _animator_of_int}}
+HOST_MEMBERS = {"android.animation.ValueAnimator": {"ofFloat": _animator_of_float, "ofInt": _animator_of_int},
+                "org.telegram.messenger.AndroidUtilities": {"runOnUIThread": _run_on_ui_thread,
+                                                           "cancelRunOnUIThread": _cancel_run_on_ui_thread}}
 
 CLASSES = {
     "java.lang.Runnable": Runnable,

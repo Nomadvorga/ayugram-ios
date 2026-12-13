@@ -73,6 +73,9 @@ final class AyuPyMembersEndToEndTests: XCTestCase {
             self.record("overscroll", lambda: ScrollView(context).setOverScrollMode(View.OVER_SCROLL_NEVER))
             self.record("enum", lambda: [Paint.Align.CENTER.name(), Paint.Align.CENTER.ordinal(), Paint.Style.STROKE.getClass().getName()])
             self.record("enum_to_host", lambda: Paint().setStyle(Paint.Align.CENTER))
+            paint = Paint()
+            paint.setTextAlign(Paint.Align.CENTER)
+            self.record("align", lambda: [paint.getTextAlign() is Paint.Align.CENTER, paint.getTextAlign().compareTo(Paint.Align.RIGHT), str(paint.getTextAlign())])
             uri = Uri.fromFile(File("/data/a b/file (1).txt"))
             self.record("uri", lambda: [uri.toString(), uri.getScheme(), uri.getPath(), uri.getLastPathSegment(), uri.getClass().getName()])
             self.record("class_object", lambda: [View.getClass().getName(), View.getClass().getSimpleName(), Uri.getClass().getName(),
@@ -129,6 +132,7 @@ final class AyuPyMembersEndToEndTests: XCTestCase {
         XCTAssertEqual(first["overscroll"], .null)
         XCTAssertEqual(first["enum"], .array([.string("CENTER"), .integer(1), .string("android.graphics.Paint$Style")]))
         XCTAssertEqual(first["enum_to_host"]?.string?.hasPrefix("!UnsupportedAPI: "), true)
+        XCTAssertEqual(first["align"], .array([.bool(true), .integer(-1), .string("CENTER")]))
         XCTAssertEqual(first["uri"], .array(["file:///data/a%20b/file%20(1).txt", "file", "/data/a b/file (1).txt", "file (1).txt",
                                               "android.net.Uri"].map { .string($0) }))
         XCTAssertEqual(first["class_object"], .array(["android.view.View", "View", "android.net.Uri",

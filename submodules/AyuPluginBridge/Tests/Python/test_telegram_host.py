@@ -766,7 +766,7 @@ class PreflightTests(TelegramCase):
         self.assertEqual(self.blockers(lost)[1], [unprovided])
         for body in cases:
             self.assertEqual(self.blockers(self.hook_source(body))[1], [])
-        # A caller that did not analyse the hook (a package) gets the strict requirement.
+        # A caller that did not analyse the hook gets the strict requirement.
         self.assertEqual(_ayu_operations.requirements([], ["add_on_send_message_hook"]),
                          {"on_send_message_hook params": [["telegram.hooks.send_message"]]})
         self.assertEqual(_ayu_operations.requirements([], ["add_on_send_message_hook"], ["message", "not_android"]),

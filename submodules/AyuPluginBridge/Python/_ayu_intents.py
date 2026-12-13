@@ -490,7 +490,7 @@ def _without_overlay_permission(tree):
     return dead
 
 
-def static_actions(tree):
+def static_actions(tree, calls=None):
     """What a source gives to an ``Intent`` that only Android can serve, sorted.
 
     Found from the AST alone: an action given to the constructor or to ``setAction`` as
@@ -500,12 +500,18 @@ def static_actions(tree):
     ``Settings.canDrawOverlays`` answered false (``_without_overlay_permission``) is not counted.
     """
     found = set()
-    unreached = _without_overlay_permission(tree)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not node.args or id(node) in unreached:
+    unreached = None
+    for node in ast.walk(tree) if calls is None else calls:
+        if not isinstance(node, ast.Call) or not node.args:
             continue
         function = node.func
         name = function.attr if isinstance(function, ast.Attribute) else function.id if isinstance(function, ast.Name) else ""
+        if name not in ("setPackage", "setClassName", "ComponentName", "Intent", "setAction"):
+            continue
+        if unreached is None:
+            unreached = _without_overlay_permission(tree)
+        if id(node) in unreached:
+            continue
         argument = node.args[0]
         if name == "setPackage" and len(node.args) == 1 and not _own_package(argument):
             found.add("package " + argument.value[:128])

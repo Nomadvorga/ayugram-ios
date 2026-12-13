@@ -471,7 +471,7 @@ def _module_imports(tree):
     return modules, symbols, elyx, wildcard
 
 
-def analyze(package):
+def analyze(package, capabilities=None):
     """Static inventory of every Python module in the package; nothing is executed."""
     bridge = _bridge()
     sources = package.python_sources()
@@ -484,6 +484,11 @@ def analyze(package):
     # What the package uses of the SDK's host-backed entry points. A package is one plugin, so a
     # method name counts as its own when any of its modules defines a function of that name.
     references, called, defined, fields = set(), set(), set(), set()
+    send_fields, send_resend, targets = set(), False, {}
+    actions, services = set(), set()
+    unguarded = {"modules": set(), "symbols": set()}
+    member_counts = dict.fromkeys(("verified", "guarded", "missing_accesses", "unknown", "unknown_java_style"), 0)
+    member_findings = {"missing": set(), "gated": set(), "unresolved": set()}
     conditions, dynamic_conditions = set(), False
     filter_conditions, dynamic_filters = set(), False
     environment = {"settings", "refmap", "metainfo", "import_module"}
@@ -527,12 +532,35 @@ def analyze(package):
                           if reference.split(".", 1)[0] not in local)
         called.update(inventory["method_calls"])
         fields.update(inventory.get("field_reads", ()))
-        found, computed = _ayu_mvel.static_conditions(tree)
-        conditions.update(found)
-        dynamic_conditions = dynamic_conditions or bool(computed)
-        found, computed = _ayu_mvel.static_filter_conditions(tree)
-        filter_conditions.update(found)
-        dynamic_filters = dynamic_filters or bool(computed)
+        # A registration and the code using its parameters may be in different modules.
+        # An unknown target in any module keeps that hook API unresolved for the package.
+        if inventory["send_hook_fields"] is None:
+            send_fields = None
+        elif send_fields is not None:
+            send_fields.update(inventory["send_hook_fields"])
+        send_resend |= inventory["send_hook_resend"]
+        for api, labels in inventory["hook_targets"].items():
+            if labels is None:
+                targets[api] = None
+            elif targets.setdefault(api, set()) is not None:
+                targets[api].update(labels)
+        actions.update(inventory["intent_actions"])
+        services.update(inventory["window_services"])
+        for key, names in unguarded.items():
+            names.update(inventory["unguarded_native_imports"][key])
+        if capabilities is not None:
+            # Resolve bindings in their defining module, then discard the AST. Holding a tree
+            # for each source until the whole archive has been read would be unbounded in practice.
+            members = bridge.Runtime._member_accesses(tree, capabilities)
+            for key in member_counts:
+                member_counts[key] += members[key]
+            for key, names in member_findings.items():
+                names.update(members[key])
+        menus, filters = _ayu_mvel.static_condition_sets(tree)
+        conditions.update(menus[0])
+        dynamic_conditions = dynamic_conditions or bool(menus[1])
+        filter_conditions.update(filters[0])
+        dynamic_filters = dynamic_filters or bool(filters[1])
         defined.update(node.name for node in ast.walk(tree)
                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
     if package.main.endswith(".pyc") or package.bytecode_files():
@@ -563,8 +591,9 @@ def analyze(package):
         "unsupported_imports": unsupported_imports,
         "imported_symbols": {module: sorted(names) for module, names in sorted(imported_symbols.items())},
         "unsupported_sdk_symbols": {module: sorted(names) for module, names in sorted(unsupported.items())},
+        "unguarded_native_imports": {key: sorted(names) for key, names in unguarded.items()},
         "sdk_requirements": _ayu_operations.requirements(sorted(references), sorted(called - defined),
-                                                         field_reads=sorted(fields)),
+                                                         send_fields, targets, actions, services, send_resend, fields),
         "package_findings": findings, "menu_conditions": sorted(conditions),
         "hook_filter_conditions": sorted(filter_conditions),
     }
@@ -572,45 +601,14 @@ def analyze(package):
         json.dumps(report, allow_nan=False)
     except (TypeError, ValueError) as error:
         raise _reject("Package metadata must contain finite JSON-compatible values") from error
+    if capabilities is not None:
+        report["member_accesses"] = dict(member_counts, **{k: sorted(v) for k, v in member_findings.items()})
     return report, texts
 
 
 def _blockers(runtime, report, capabilities):
-    """The blockers of an analyzed package, in the order ``preflight_plugin_json`` reports them."""
-    blockers = []
-
-    def block(code, detail):
-        blockers.append({"code": code, "detail": detail})
-
-    for module, symbols in report["unsupported_sdk_symbols"].items():
-        for symbol in symbols:
-            block("SDK_MEMBER", module + "." + symbol)
-    for name in report["unsupported_imports"]:
-        block("IMPORT", name)
-    for name in _ayu_threads.unavailable_imports(report["imports"], capabilities["operations"]):
-        block("IMPORT", name)
-    declared = runtime._declared_classes(capabilities)
-    for name in report["classes"]:
-        if name not in declared:
-            block("CLASS", name)
-    for name in runtime._undeclared_imports(report["imports"], report["imported_symbols"], declared,
-                                            capabilities["modules"]):
-        block("DEPENDENCY", name)
-    for finding in runtime._unbundled_requirements(report["requirements"], capabilities):
-        block("REQUIREMENT", finding)
-    for finding in _ayu_policy.version_findings(report["metadata"]):
-        block("VERSION_POLICY", finding)
-    # SDK entry points the package references whose host operations are not declared.
-    for finding in _ayu_operations.missing(report["sdk_requirements"], capabilities["operations"]):
-        block("OPERATION", finding)
-    for code, detail in _ayu_mvel.preflight(report["menu_conditions"], capabilities):
-        if {"code": code, "detail": detail} not in blockers:
-            block(code, detail)
-    for code, detail in _ayu_mvel.preflight_filters(report["hook_filter_conditions"], capabilities):
-        if {"code": code, "detail": detail} not in blockers:
-            block(code, detail)
-    for finding in report["package_findings"]:
-        block("PACKAGE", finding)
+    blockers = runtime._blockers(report, capabilities)
+    blockers.extend({"code": "PACKAGE", "detail": finding} for finding in report["package_findings"])
     return blockers
 
 
@@ -625,8 +623,14 @@ def inspect_package_json(runtime, path, filename="plugin.elyx"):
 
 
 def preflight_package_json(runtime, path, filename="plugin.elyx"):
-    report = json.loads(inspect_package_json(runtime, path, filename))
-    report["blockers"] = _blockers(runtime, report, runtime._capabilities())
+    runtime.check_queue()
+    package = Package(path)
+    try:
+        capabilities = runtime._capabilities()
+        report, _ = analyze(package, capabilities)
+    finally:
+        package.close()
+    report["blockers"] = _blockers(runtime, report, capabilities)
     return json.dumps(report, allow_nan=False)
 
 
@@ -926,8 +930,7 @@ def load_package(runtime, path, filename="plugin.elyx", expected_id=None):
     runtime.check_queue()
     package = Package(path)
     try:
-        report, texts = analyze(package)
-        metadata = report["metadata"]
+        metadata = package.metadata
         plugin_id = metadata["__id__"]
         if expected_id is not None and expected_id != plugin_id:
             raise _reject("Plugin ID does not match trusted expected ID")
@@ -938,6 +941,7 @@ def load_package(runtime, path, filename="plugin.elyx", expected_id=None):
         capabilities = runtime._capabilities()
         if runtime.scopes and runtime.capabilities != capabilities:
             raise bridge.ProtocolError("Host capabilities changed while plugins are active")
+        report, texts = analyze(package, capabilities)
         runtime.capabilities = capabilities
         for blocker in _blockers(runtime, report, capabilities):
             raise _reject(f"Package is blocked: {blocker['code']} {blocker['detail']}")

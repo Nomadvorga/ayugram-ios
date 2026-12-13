@@ -54,7 +54,6 @@ class MediaCase(base.TelegramCase):
         super().setUp()
         self.host = MediaHost(base.OPERATIONS + list(self.declared))
         sys.modules["_ayu_host"].dispatch = self.host.dispatch
-        messenger._sticker_sets.clear()
 
     def objects(self, *ids, account=1, **options):
         return [messenger.MessageObject(account, track(item, **options), True, True) for item in ids]
@@ -179,10 +178,10 @@ class StickerTests(MediaCase):
             first.putStickerSet(None, False)
             first.putStickerSet(R.TL_messages_stickerSet(), True)
             first.putStickerSet(sticker_set(""), False)
-            self.assertEqual(len(messenger._sticker_sets), 1)
+            self.assertEqual(len(messenger._sticker_sets()), 1)
             for index in range(messenger._STICKER_SET_LIMIT):
                 second.putStickerSet(sticker_set(f"set{index}", index), False)
-            self.assertEqual(len(messenger._sticker_sets), messenger._STICKER_SET_LIMIT)
+            self.assertEqual(len(messenger._sticker_sets()), messenger._STICKER_SET_LIMIT)
             self.assertIsNone(first.getStickerSetByName("RestrictedEmoji"), "The oldest entry leaves a full cache")
             self.assertIsNotNone(second.getStickerSetByName("set0"))
             for call in (lambda: first.putStickerSet(R.TL_stickerSet(), False), lambda: first.putStickerSet(stored, 1),
@@ -199,9 +198,13 @@ class StickerTests(MediaCase):
                 "        controller.putStickerSet(None, False)\n"
                 "        controller.getStickerSetByName('x')\n")
         self.assertEqual(self.blockers(body), [])
-        refused = body + "        controller.setPlaceholderImageByIndex(None, 'x', 4, '130_130')\n        controller.getStickerSet(None, False)\n"
-        self.assertEqual(self.blockers(refused), [("MEMBER", "org.telegram.messenger.MediaDataController.getStickerSet"),
-                                                  ("MEMBER", "org.telegram.messenger.MediaDataController.setPlaceholderImageByIndex")])
+        placeholder = body + "        controller.setPlaceholderImageByIndex(self.cell, 'x', 4, '130_130')\n"
+        self.assertEqual(self.blockers(placeholder), [("OPERATION", "telegram.peer_photo (setPlaceholderImageByIndex())")])
+        self.host.capabilities["operations"].extend(["telegram.peer_photo", "image.decode", "scheduler.schedule"])
+        bridge.runtime.capabilities = None
+        self.assertEqual(self.blockers(placeholder), [])
+        refused = placeholder + "        controller.getStickerSets(0)\n"
+        self.assertEqual(self.blockers(refused), [("MEMBER", "org.telegram.messenger.MediaDataController.getStickerSets")])
         self.assertEqual(_ayu_operations.METHODS["loadStickers"], ((STICKERS,),))
         self.host.capabilities["operations"].remove(STICKERS)
         bridge.runtime.capabilities = None

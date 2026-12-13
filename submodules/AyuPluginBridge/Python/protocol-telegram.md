@@ -4,7 +4,7 @@ Operations the Python SDK uses to reach Telegram itself: API requests, request/u
 editing, cached peers and messages, the chat list, the visible screen, files, the audio player, menus and the plugin list.
 Everything here extends `protocol.md` (transport, ownership, generations, limits) and nothing replaces it.
 
-**No operation of this document is declared by the Swift host yet.** The SDK side exists and is tested against a
+The SDK side is tested against a
 synthetic host (`Tests/Python/test_telegram_*.py`). The Swift bridge side of the `telegram.*` operations exists
 (`Integration/AyuPluginTelegramBridge.swift`: validation, ownership, quotas, hook chains) and is tested against a fake
 backend; it reaches Telegram through `AyuPluginTelegramBackend`, which the app implements for every `telegram.*`
@@ -192,8 +192,20 @@ When it is not declared the SDK uses the existing `hooks.register` kind `send_me
 | | |
 |---|---|
 | Arguments | `{priority:int32, callback:$callback}` |
-| Result | nonempty token; `hooks.unregister {token}` removes the hook. At most one per generation is registered by the SDK; the host allows 16 |
+| Result | Nonempty token. `hooks.unregister {token}` removes the hook. The host allows 16 per generation and calls the highest-priority registration once. |
 | Callback | `(account, params)` → `{strategy, params:object|null}`, called before an outgoing message is enqueued (text, media, forwards excluded) |
+
+The SDK keeps the exact `send_message_hook` registration and the highest priority among matching substring
+registrations independently. Repeating a name with the same match mode keeps its first priority. Removing a
+match restores the highest remaining priority.
+
+Android passes the same `SendMessageParams` object along the chain. To carry edits across the bridge, the SDK
+answers `MODIFY` with the changed fields when the plugin returns `None` or `DEFAULT` or raises an ordinary
+exception after editing the object. With no edits it answers `DEFAULT` with `params: null`. For `MODIFY` and
+`MODIFY_FINAL`, a valid explicit `params` object takes precedence. With a missing or wrong-class object the SDK
+uses the in-place edits and keeps the strategy, so `MODIFY_FINAL` stops the chain even without edits. `CANCEL`
+discards all edits. Bridge errors and timeouts follow the callback failure rules, including *Replaced file* below.
+The three-field route applies the same rules to `message` and `caption`.
 
 `params` to the plugin, all keys optional except `peer`: `peer` (dialog id), `message` (text of a text message),
 `caption` (caption of a media message), `entities` (`[{tl MessageEntity}]`, UTF-16 offsets into message or caption),
@@ -258,10 +270,12 @@ of that request: the server builds the default preview of the new message). With
 name are unreadable (`UNSUPPORTED_API`) and sending the object again is refused, because the new message would
 silently lose what was not described; a hook that cancelled such a message has then dropped it.
 
-`params` from the plugin (MODIFY/MODIFY_FINAL): `peer`, `message`, `caption`, `entities` (`[{tl}]` or `null` for
+`params` from the plugin (MODIFY/MODIFY_FINAL) may contain any subset of `peer`, `message`, `caption`, `entities` (`[{tl}]` or `null` for
 none), `replyToMsg`, `replyToTopMsg` (message id or `null`), `notify`, `scheduleDate`, `scheduleRepeatPeriod`,
 `searchLinks`, `invert_media`, `effect_id`, `hasMediaSpoilers`, and `mediaWebPage`, `replyQuote` and `path` only
-when the hook changed them (see *Link preview*, *Reply quote* and *Replaced file*). The host applies text, caption and entities as given
+when the hook changed them (see *Link preview*, *Reply quote* and *Replaced file*). Omitted keys keep the current
+chain value. In particular, a reply id set by an earlier hook may have no TL message to deliver, so the SDK omits
+an absent reply even in an explicit result. The host applies text, caption and entities as given
 (it does not remap its own entities), and validates everything: an invalid result, or a changed `peer`, reply
 target or other field the host cannot honour, discards that plugin's modification as a whole (and cancels the
 message when the answer names `path`). Text can be rewritten
@@ -281,12 +295,11 @@ hook can run long end differently:
   and goes on with the next one; an answer that arrives later is ignored, including a CANCEL.
 - Computing is bounded by the callback budget of the interpreter, 250 ms of interpreter-thread CPU time
   (`Runtime.budget` in `ayu_bridge.py`; time blocked in I/O does not count, the TLS handshake and parsing do). A
-  hook that spins fails with `EXECUTION_TIMEOUT`, which reaches the host as a failed callback: the wait ends at
-  once and the message is sent unchanged. A hook that returns after using more than the budget fails the same
-  way and its result is discarded.
+  hook that spins or returns after using more than the budget fails with `EXECUTION_TIMEOUT`. The host continues
+  with the prior chain value unless the SDK answers `CANCEL` after a media replacement.
 
-Either way the message is never dropped by a slow or failing hook: the worst case is the text as the user typed
-it (a command such as `.usd 5`), 30 seconds late per stuck plugin. That is a deliberate difference from Android,
+A stuck hook can delay the text as the user typed it (a command such as `.usd 5`) by 30 seconds per plugin.
+That is a deliberate difference from Android,
 where a hook that never returns freezes the app and the message with it. A plugin that later cancels and sends
 its own message after the host stopped waiting produces both messages.
 
@@ -296,6 +309,18 @@ after it. Messages of other chats are independent. The composer is cleared when 
 messages can be typed while one waits; they queue behind it. Messages the app does not show to hooks at all
 (forwards) are outside this order and can overtake a waiting message. A plugin that blocks in its hook also
 blocks the one interpreter thread: every other callback of every plugin waits behind it, exactly as long.
+
+### `hooks.activity_context`
+
+Arguments `{}`. The result is an owned `android.content.Context` for the selected account. The SDK requests it
+only when a plugin observes `LaunchActivity.onResume()`, `onPause()` or `onStop()` and that event arrives for
+its active generation. A single context serves as `thisObject` for both phases. It stays available without a
+visible screen, while window-dependent members still require one. Without a selected account the normal app
+event is delivered alone.
+
+Before observers run in priority order, then the plugin's `on_app_event`, then after observers in reverse order.
+The app transition has already happened. Observers have no arguments and cannot skip the transition or set
+a result or throwable. `START` denotes plugin activation and does not raise an activity hook.
 
 ### `hooks.url_open`
 
@@ -520,6 +545,14 @@ Android writes it. Refused with `UNSUPPORTED_API`: a content `Uri`, an edit, an 
 `SendMessageChatArguments`, and a GIF or WebP without `forceDocument` (Android sends an animation or a sticker).
 A decoded `TLRPC.Document` has `file_name_fixed` filled as Android's `Document.TLdeserialize` fills it.
 
+The public `SendMessagesHelper.prepareSendingPhoto`, `prepareSendingDocument`, `prepareSendingDocuments`,
+`prepareSendingVideo` and `prepareSendingMedia` overloads use the same operation for one local attachment.
+They keep the explicit account, UTF-16 caption entities, reply and topic, silent flag and schedule. Video
+requires an MP4 without conversion. Grouped albums, content URIs, editing and non-default options the app
+cannot represent fail before queuing. Ogg audio requires readable metadata and a supported codec. The SDK
+helper `client_utils._prepare_document` builds a `TL_document` with its filename, MIME type, byte length and
+server timestamp for plugins that prepare a document before sending.
+
 Arguments `{account:int, params:object}`; result `null` once the message is queued for sending (delivery is
 asynchronous, as on Android). `params` holds only the `SendMessageParams` fields that differ from the Android SDK
 defaults; the host rejects (`UNSUPPORTED_API`, naming the key) any key it cannot honour rather than dropping it:
@@ -669,6 +702,38 @@ sticker. The SDK returns without a call for a document without a sticker attribu
 Android does, and refuses every other list (`TYPE_IMAGE` recent stickers included). Android's own "added to
 favourites" bulletin is not shown.
 
+`get_media_data_controller` returns the SDK's `MediaDataController` for that account. `getStickerSet` checks
+the in-memory index by ID or short name. On a miss with `cacheOnly` false it uses `telegram.request` to send
+`messages.getStickerSet`. Requests for the same target and account in one plugin generation share a callback
+delivery. `loadStickersByEmojiOrName` and `getStickerSetByEmojiOrName` use a separate case-sensitive index.
+Each index holds at most 64 sets per plugin generation, keyed by account and cleared on unload.
+The controller does not enumerate the app's installed packs.
+
+`loadRecents(type, gif, cache, force)` asynchronously refreshes a list through `telegram.request`. GIFs use
+`messages.getSavedGifs`, favourites use `messages.getFavedStickers`, greetings and premium stickers use
+`messages.getStickers`, and the other lists use `messages.getRecentStickers` with `attached` set for masks.
+Each plugin load keeps its own in-memory lists by account and type, up to 64 lists of 2,048 documents each.
+`cache` needs no database read. A successful refresh lasts an hour unless forced. Concurrent refreshes of
+one list share a request. The Android document hash covers the first 200 entries. `NotModified` retains the
+list, failed requests allow a retry, and changes through `addRecentSticker(TYPE_FAVE, ...)` made while loading
+are applied to the returned favourites. After a full result or a successful local favourite edit the account
+centre posts `recentDocumentsDidLoad` (87) with `[gif, type]` to this generation. A cache hit, failure or
+`NotModified` does not post. There is no persistent recent-document database.
+
+Until a load completes, getters read the previous list (initially empty). `getRecentStickersNoCopy(type)`
+returns the current mutable list. `getRecentStickers(type[, withEmpty])` copies the first 20 entries and can
+prepend a `TL_documentEmpty` to a nonempty copy. Premium stickers return a full copy with no placeholder.
+`isStickerInFavorites` compares the document ID and DC. `getRecentGifs()` copies the GIF list and
+`hasRecentGif(document)` moves a matching ID to the front.
+
+`MediaDataController.setPlaceholderImageByIndex(view, name, index, filter[, null])` uses the same lookup.
+It clears the `BackupImageView`, tags it and requests the indexed document on the controller's account.
+The file loader serves still images using `telegram.files.path` and `telegram.files.load`. The bounded load queue
+uses `scheduler.schedule` to check for completion and `image.decode` for the resulting file.
+Animated and video stickers use a still thumbnail from `telegram.peer_photo`
+and require a document with a usable preview. Results for a reused view are discarded. A custom resources
+provider is unsupported. There is no intermediate SVG outline or animated playback on this route.
+
 ### `telegram.messages`
 
 Backs `MessagesStorage.getMessage`. Arguments `{account:int, dialog_id:int64, ids:[int]}` with 1 to 100 ids. Result:
@@ -683,6 +748,13 @@ place. A service message is a `messageService` when its action is one the app st
 bot and web-view actions, wallpapers and themes, to-do and poll actions, and the kinds newer than Android's layer.
 The same holds wherever a stored message is handed to a plugin (menu contexts, reply targets of the send hook,
 reaction hooks).
+
+### `telegram.dialog_muted`
+
+`MessagesController.isDialogMuted(did, topicId=0, chat=None)` sends `account`, `dialog_id` and `topic_id`
+and returns a boolean. An explicit topic setting overrides the chat setting, which overrides the account
+default for the stored peer type. A missing topic inherits the chat setting. An unknown cloud peer fails.
+The optional Android `Chat` hint is unnecessary because TelegramCore reads the peer in the same transaction.
 
 ### `telegram.dialogs`
 
@@ -705,8 +777,9 @@ The SDK sets each object's local `id`, `last_message_date`, `pinnedNum` and `isF
 Android's `dialogComparator` does: the archive's row, pinned dialogs by `pinnedNum`, then the newest first.
 `getDialogs(0)` is the main list with the archive's row, `getDialogs(1)` the archive. Deviations: Android's lists
 are live objects, here every read returns a new snapshot (a change to a returned object or list does not reach
-the app), built from one host answer for the reads of a quarter second, which a state change made through the
-SDK ends early; a draft does not move a dialog up; Android lists what it has loaded so far, the host what
+the app). A plugin generation keeps the last account's validated wire entries for a quarter second. A state
+change through the SDK invalidates all generations' snapshots. `getDialog` decodes just the matching entry
+on a cache hit. A draft does not move a dialog up. Android lists what it has loaded so far, the host what
 the bound allows. `dialogsServerOnly`, `dialogsForward` and the other filtered lists are not provided.
 
 ### `telegram.screen`
@@ -719,6 +792,24 @@ chat_mode?:int}`: `kind` is `chat`, `profile`, `dialogs` or `other`; `dialog_id`
 `topic_id` is the forum topic or thread id of a chat (0 or absent for none); `chat_mode` is Android's
 `ChatActivity.MODE_*` (0 default, 1 scheduled, 2 pinned, 3 saved, 5 quick replies). The snapshot and the fragment
 adapter must describe the same screen.
+
+#### Scrolling the visible chat history
+
+`ChatActivity.getChatListView()` and the read-only private `chatListView` field use `client.call` with
+`name="get_chat_list_view"`, `args=[fragment]` and `kwargs={account, dialog_id, topic_id, chat_mode}`.
+The host checks the owned fragment against these `telegram.screen` values (zero for absent topic and mode)
+and the visible history. The result is a nonconstructible `org.telegram.ui.Components.RecyclerListView`
+handle scoped to that history, account, screen and plugin generation. Constructed chats have no list.
+
+`java.invoke` supports `canScrollVertically(direction)` for a nonzero signed int32, returning a boolean
+from the corresponding edge, and `smoothScrollBy(0, dy[, null])` for integer `dy` in −8192…8192.
+One pixel is one point. Positive moves down towards newer messages in a rotated chat, negative up towards
+older ones. Zero requests no motion. A custom interpolator, duration or horizontal movement is unsupported.
+`null` acknowledges queueing. The queue holds eight pending effects per owner and 32 in total. Main checks
+visibility and generation again before moving and on every native frame. Stale queued work is discarded.
+Same-direction steps accumulate up to 8192 outstanding points on one display link. Reversing direction,
+replacing the owner, reaching the edge or manual scrolling ends the previous motion. An unresolved receiver
+of `smoothScrollBy` remains an `sdk.unprovided_member` blocker.
 
 ### `telegram.navigation.open`
 
@@ -759,7 +850,13 @@ flight: none was started, or it ended without an error), `{state:"loading", prog
 0..1) or `{state:"failed"}` (it ended in an error; told once, then `idle`). A host that serves the operation must
 answer this form; one that cannot tell fails with `UNSUPPORTED_API` and never answers `idle` in its place.
 
-The SDK does that polling (every 250 ms on the host scheduler) for each `Document` a plugin loads with
+`NotificationCenter.getInstance(account)`, `client_utils.get_notification_center(account)` and
+`getNotificationCenter()` on `AccountInstance`, `MessagesController` and `BaseFragment` share the same
+account centre within a plugin generation. The no-argument client helper also routes global events to the host.
+
+Each plugin generation owns its account observers and one polling timer for all its pending files. Unloading
+discards those observers and polls. Native downloads and the host's file status remain shared by account.
+The SDK polls every 250 ms on the host scheduler for each `Document` a plugin loads with
 `FileLoader.loadFile`, keyed by `FileLoader.getAttachFileName(document)`. On that account's `NotificationCenter` it
 posts `fileLoadProgressChanged(name, loaded, total)` while the downloaded part grows (`total` is the document's
 `size`) and at completion, `fileLoaded(name, File)` once the file is complete (also when it already was),
@@ -982,12 +1079,23 @@ these places, and to fail with `invalid_arguments` for a name it does not map ra
   `show_with_button` (`raw` or `drawable`). A bulletin shown over a plugin's own dialog takes no icon
   (`UNSUPPORTED_API`, as for its other options).
 
-Nothing else takes a resource id: the host has no `getDrawable`, `getString`, `BulletinFactory.createSimpleBulletin`
-or action-bar menu members, and an alert's top image or animation raises in the SDK. Other kinds are not served:
-`R.string` is gated on `resources.strings` and every other kind (`style`, `id`, `color`, `dimen`, `attr`,
-`layout`, ...) on `resources.android`, both reserved below. Preflight reports their use (`MEMBER
-org.telegram.messenger.R.string`, `CLASS org.telegram.messenger.R$string`), and reading a name of such a kind
-inside a plugin raises `UNSUPPORTED_API`.
+`getDrawable`, `BulletinFactory.createSimpleBulletin`, action-bar menu members and an alert's top image or
+animation remain unsupported. Other kinds (`style`, `id`, `color`, `dimen`, `attr`, `layout`, ...) require
+the reserved `resources.android` operation.
+
+### `resources.strings`
+
+`Resources.getSystem()` returns a resource handle independent of any one activity. Its display metrics and
+configuration use the current window through the same providers as `Context.getResources()`.
+
+`{name: string}` returns a label of at most 16,384 UTF-8 bytes. Only a host bound to the app's string provider
+advertises this operation. The app reads the current `PresentationStrings` snapshot on each lookup and uses
+its bundle display name for app-name keys. The SDK's `R.string` fields match the explicit mapping in
+`AyuPluginThemePalette.swift`. An unmapped field is a preflight `MEMBER` blocker. `Resources.getIdentifier`
+returns zero for unknown names. The SDK resolves `Context.getString(id)`, `Resources.getString(id)` and
+`LocaleController.getString(id)`, `getString(key)` and `getString(key, fallbackId)` over these labels.
+An unknown key without a fallback yields Android's `LOC_ERR:` prefix. Unrecognized numeric IDs, resources of
+another kind, plurals and formatted overloads are unsupported.
 
 ## Images
 
@@ -1055,11 +1163,9 @@ The SDK names these operations in preflight blockers. They have no contract and 
 |---|---|---|
 | `hooks.java_method` | `hook_method`, `hook_all_methods`, `hook_all_constructors` (Xposed) | Patching arbitrary Java methods has no iOS counterpart. A hook is served only on a target `_ayu_xposed.TARGETS` lists, through that point's own operation (`intents.launch`, `hooks.url_open`, `hooks.reaction_send`, `hooks.message_copy`, `hooks.call_start`, `hooks.override.*`), and only while its callback stays inside the target's contract; every other hook is reported under this name |
 | `hooks.partial` | `hook_call_site`, `hook_field_read`/`write`, `hook_string_constant`, `hook_return_value` | Bytecode patching; the SDK always raises |
-| `telegram.stickers` | `get_media_data_controller` | not designed. `MediaDataController` itself is a Python-local class with `getInstance`, the `TYPE_*` constants, `loadStickers`, `putStickerSet` and `getStickerSetByName` (see *State changes*); the helper stays gated because preflight cannot name the members a plugin calls on its result, and everything else on the controller (the installed sets, recent and favourite stickers, reactions, `getStickerSet`, `setPlaceholderImageByIndex`) is unprovided |
 | `telegram.contacts`, `telegram.location`, `telegram.notifications`, `telegram.secret_chats`, `telegram.downloads` | the matching `client_utils.get_*` controller getters | not designed |
-| `resources.strings` | `R.string.<name>` (`LocaleController.getString(R.string.x)`) | Android string names have no iOS table; the corpus uses 59 names and the host has no `getString` member |
 | `resources.android` | `R.style`, `R.id`, `R.color`, `R.dimen`, `R.attr`, `R.layout` and the other Android-only kinds | No iOS counterpart |
-| `sdk.unprovided_member` | A call, on any receiver, of a member listed in `_ayu_operations.UNPROVIDED_MEMBERS` (`smoothScrollBy`, `MessageObject.applyNewText`, `getWindow().getDecorView()`, ...) | Neither a host adapter nor a Python-local class provides the member, so the call fails wherever it is made. The list comes from auditing plugins that otherwise pass preflight; it is not complete (see *Member coverage*) |
+| `sdk.unprovided_member` | A call to a listed member on an unresolved receiver, such as `smoothScrollBy` on an unknown chat list | Known receivers use their own member tables. For example, both plugin-owned scroll views implement `smoothScrollBy`. See *Member coverage*. |
 
 ### Member coverage
 

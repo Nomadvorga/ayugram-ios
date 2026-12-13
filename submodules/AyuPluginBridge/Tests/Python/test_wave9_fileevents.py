@@ -39,9 +39,6 @@ def music(identifier=9):
 class FileEventTests(TelegramCase):
     def setUp(self):
         super().setUp()
-        events._centers.clear()
-        events._loads.clear()
-        del events._polling[:]
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.path = os.path.join(self.folder.name, "store-file")
@@ -70,7 +67,7 @@ class FileEventTests(TelegramCase):
     def test_ids_are_androids(self):
         self.assertEqual({key: value for key, value in events.HOST_MEMBERS[CENTER].items() if key != "getInstance"},
                          {"updateInterfaces": 3, "dialogsNeedReload": 4, "dialogsUnreadCounterChanged": 147, "fileLoadProgressChanged": 141, "fileLoaded": 142,
-                          "fileLoadFailed": 143})
+                          "fileLoadFailed": 143, "recentDocumentsDidLoad": 87})
 
     def statuses(self):
         return [arguments for name, arguments in self.host.calls if name == "telegram.files.load" and "status" in arguments]
@@ -123,9 +120,10 @@ class FileEventTests(TelegramCase):
         self.tick()
         self.tick()
         self.assertEqual((observer.seen, len(self.statuses())), ([], 1))
-        center = events._get_instance(2)
-        for event in (PROGRESS, LOADED, FAILED):
-            center.removeObserver(observer, event)
+        with bridge.runtime.context(self.scope):
+            center = events._get_instance(2)
+            for event in (PROGRESS, LOADED, FAILED):
+                center.removeObserver(observer, event)
         Path(self.path).write_bytes(b"1")
         self.tick()
         self.assertEqual((observer.seen, len(self.timers())), ([], 3))
@@ -171,6 +169,44 @@ class FileEventTests(TelegramCase):
         self.tick()
         self.assertEqual(([item[2][0] for item in observer.seen[2:]], len(self.timers())), (["2_10.mp3", "2_10.mp3"], 2))
 
+    def test_same_file_for_two_plugins_completes_on_each_own_timer(self):
+        other = self.load("another")
+        with bridge.runtime.context(self.scope):
+            first = self.observe()
+            client.get_file_loader(2).loadFile(music(), None, 1, 0)
+        with bridge.runtime.context(other):
+            second = self.observe()
+            loader = client.get_file_loader(2)
+            self.assertFalse(loader.isLoadingFile("2_9.mp3"))
+            loader.loadFile(music(), None, 1, 0)
+        a, b = self.timers()
+        Path(self.path).write_bytes(b"123")
+        self.fire(self.scope, a["callback"])
+        self.assertEqual([ev[0] for ev in first.seen], [PROGRESS, LOADED])
+        self.assertEqual(second.seen, [])
+        with bridge.runtime.context(other):
+            self.assertTrue(loader.isLoadingFile("2_9.mp3"))
+        self.fire(other, b["callback"])
+        self.assertEqual([ev[0] for ev in second.seen], [PROGRESS, LOADED])
+        self.assertEqual((len(first.seen), len(self.timers())), (2, 2))
+
+    def test_unload_releases_observer_and_pending_file_before_reload(self):
+        import gc
+        import weakref
+        with bridge.runtime.context(self.scope):
+            observer = weakref.ref(self.observe())
+            client.get_file_loader(2).loadFile(music(), None, 1, 0)
+            self.assertIsNotNone(observer())
+        callback = self.timers()[-1]["callback"]
+        bridge.unload_plugin(self.scope.plugin_id)
+        gc.collect()
+        self.assertIsNone(observer())
+        with bridge.runtime.context(self.load()):
+            self.assertFalse(events._get_instance(2).hasObservers(LOADED))
+            self.assertFalse(client.get_file_loader(2).isLoadingFile("2_9.mp3"))
+        with self.assertRaises(bridge.DeliveryExpired):
+            self.fire(self.scope, callback)
+
     def test_cancel_posts_reason_one_after_the_call_returns(self):
         document = music()
         with bridge.runtime.context(self.scope):
@@ -197,18 +233,20 @@ class FileEventTests(TelegramCase):
                 self.calls.append(("remove", id))
 
         host, observer = Global(), Observer()
-        center = events.SelectedNotificationCenter(2, host)
-        for event in (LOADED, PROGRESS, 1):
-            center.addObserver(observer, event)
+        with bridge.runtime.context(self.scope):
+            center = events.SelectedNotificationCenter(2, host)
+            for event in (LOADED, PROGRESS, 1):
+                center.addObserver(observer, event)
         self.assertEqual(host.calls, [("add", 1)])
         Path(self.path).write_bytes(b"12")
         with bridge.runtime.context(self.scope):
             client.get_file_loader(2).loadFile(music(), None, 1, 0)
         self.tick()
         self.assertEqual([item[0] for item in observer.seen], [PROGRESS, LOADED])
-        center.removeObserver(observer, LOADED)
-        center.removeObserver(observer, 1)
-        self.assertEqual((host.calls[-1], events._get_instance(2).hasObservers(LOADED)), (("remove", 1), False))
+        with bridge.runtime.context(self.scope):
+            center.removeObserver(observer, LOADED)
+            center.removeObserver(observer, 1)
+            self.assertEqual((host.calls[-1], events._get_instance(2).hasObservers(LOADED)), (("remove", 1), False))
 
     def test_androidx_long_sparse_array(self):
         import hook_utils
@@ -925,7 +963,6 @@ class AutoReadTests(TelegramCase):
 
     def setUp(self):
         super().setUp()
-        events._centers.clear()
         inner = self.host.perform
 
         def perform(request):

@@ -52,8 +52,6 @@ class DialogCase(base.TelegramCase):
 
     def setUp(self):
         super().setUp()
-        messenger._dialog_cache.clear()
-        self.addCleanup(messenger._dialog_cache.clear)
         self.clock = [100.0]
         patched = mock.patch.object(messenger.time, "monotonic", lambda: self.clock[0])
         patched.start()
@@ -110,6 +108,34 @@ class DialogListTests(DialogCase):
                     controller.getDialogs(value)
                 with self.assertRaises(TypeError):
                     controller.getDialog(value)
+
+    def test_id_lookup_reuses_only_validated_wire_data_and_decodes_one_entry(self):
+        scope = self.load()
+        self.answer = [dialog(1, 2), dialog(-3, 4), dialog(5, 6)]
+        with bridge.runtime.context(scope):
+            controller = messenger.MessagesController.getInstance(0)
+            first = controller.getDialog(-3)
+            first.peer.channel_id = 30
+            first.notify_settings.silent = True
+            with mock.patch.object(messenger.tl, "from_bridge", wraps=messenger.tl.from_bridge) as decode:
+                self.assertIsNone(controller.getDialog(-30))
+                value = controller.getDialog(-3)
+                self.assertEqual(decode.call_count, 1)
+                self.assertEqual(value.peer.channel_id, 3)
+                self.assertFalse(value.notify_settings.silent)
+            self.assertEqual([d.id for d in controller.allDialogs], [5, -3, 1])
+        self.answer = [dialog(1, 2), dialog(1, 3)]
+        with bridge.runtime.context(self.load("other")):
+            with self.assertRaises(bridge.ProtocolError):
+                controller.getDialog(1)
+            self.answer = [dialog(1, 80)]
+            self.assertEqual(controller.getDialog(1).last_message_date, 80)
+        with bridge.runtime.context(scope):
+            self.assertEqual(controller.getDialog(1).last_message_date, 2)
+        bridge.unload_plugin(scope.plugin_id)
+        with bridge.runtime.context(self.load()):
+            self.assertEqual(controller.getDialog(1).last_message_date, 80)
+        self.assertEqual(len(self.host.calls), 4)
 
     def test_a_state_change_and_another_account_end_the_reuse(self):
         self.host.capabilities["operations"] += ["telegram.action.add_dialogs_to_folder", "telegram.action.read_all_dialogs"]
@@ -169,6 +195,25 @@ class DialogListTests(DialogCase):
         self.assertEqual(empty.id, 0)
 
 
+class MutedDialogTests(base.TelegramCase):
+    operations = base.OPERATIONS + ["telegram.dialog_muted"]
+
+    def test_topic_and_account_are_preserved_without_loading_the_dialog_list(self):
+        with bridge.runtime.context(self.load()):
+            controller = messenger.MessagesController.getInstance(1)
+            with mock.patch.object(messenger, "_call", side_effect=[True, False, 1]) as call:
+                self.assertTrue(controller.isDialogMuted(-(1 << 38), (1 << 53) + 1, R.TL_channel()))
+                call.assert_called_once_with("telegram.dialog_muted", {"account": 1, "dialog_id": -(1 << 38), "topic_id": (1 << 53) + 1})
+                self.assertFalse(controller.isDialogMuted(42))
+                call.assert_called_with("telegram.dialog_muted", {"account": 1, "dialog_id": 42, "topic_id": 0})
+                with self.assertRaises(bridge.ProtocolError):
+                    controller.isDialogMuted(42)
+                for args in [(0,), (FOLDER_ID,), (True,), (42, -1), (42, 0, object())]:
+                    with self.assertRaises((TypeError, ValueError)):
+                        controller.isDialogMuted(*args)
+                self.assertEqual(call.call_count, 3)
+
+
 class UndeclaredDialogTests(base.TelegramCase):
     def test_every_member_needs_the_operation(self):
         scope = self.load()
@@ -179,6 +224,11 @@ class UndeclaredDialogTests(base.TelegramCase):
                 with self.assertRaises(bridge.UnsupportedAPI):
                     read()
         self.assertNotIn(OPERATION, [name for name, _ in self.host.calls])
+
+    def test_mute_requires_its_own_operation(self):
+        with bridge.runtime.context(self.load()):
+            with self.assertRaises(bridge.UnsupportedAPI):
+                messenger.MessagesController.getInstance(0).isDialogMuted(4)
 
     def test_preflight_gates_field_reads_and_calls_by_name(self):
         def blockers(body):
@@ -195,6 +245,7 @@ class UndeclaredDialogTests(base.TelegramCase):
                  "        self.allDialogs = []\n": []}
         for body, expected in cases.items():
             self.assertEqual(blockers(body), expected, body)
+        self.assertEqual(blockers("        return mc.isDialogMuted(42, 0)\n"), [("OPERATION", "telegram.dialog_muted (isDialogMuted())")])
         self.host.capabilities["operations"] += [OPERATION]
         for body in cases:
             self.assertEqual(blockers(body), [], body)

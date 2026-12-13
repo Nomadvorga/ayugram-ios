@@ -172,6 +172,21 @@ class LaunchActivity(_Java, metaclass=_LaunchMeta):
 
     onActivityResult.__ayu_java_signature__ = (("int", "int", "android.content.Intent"), "void")
 
+    # As for onActivityResult, explicit calls only fire this plugin's hooks.
+    def onResume(self):
+        import _ayu_xposed
+        _ayu_xposed.fire(_ayu_xposed.ACTIVITY_EVENTS["RESUME"], self, [])
+
+    def onPause(self):
+        import _ayu_xposed
+        _ayu_xposed.fire(_ayu_xposed.ACTIVITY_EVENTS["PAUSE"], self, [])
+
+    def onStop(self):
+        import _ayu_xposed
+        _ayu_xposed.fire(_ayu_xposed.ACTIVITY_EVENTS["STOP"], self, [])
+
+    onResume.__ayu_java_signature__ = onPause.__ayu_java_signature__ = onStop.__ayu_java_signature__ = ((), "void")
+
 
 def _bundle_long(arguments, key):
     """A ``Bundle`` number by key (local or host ``Bundle``), 0 when absent."""
@@ -245,6 +260,10 @@ class BaseFragment(_Java):
             return self._info["account"]
         return _client().get_selected_account()
 
+    @returns("com.ayugram.bridge.AccountNotificationCenter")
+    def getNotificationCenter(self):
+        return _client().get_notification_center(self.getCurrentAccount())
+
     def getMessagesController(self):
         return _client().get_messages_controller(self.getCurrentAccount())
 
@@ -303,13 +322,106 @@ class _Navigable(BaseFragment):
         _runtime().call("telegram.navigation.open", arguments)
 
 
+_CHAT_LIST = PACKAGE + "Components.RecyclerListView"
+
+
+def _has_chat_list():
+    caps = _runtime().capabilities or {}
+    table = caps.get("members", {}).get(_CHAT_LIST)
+    return (_CHAT_LIST in caps.get("classes", ()) and _CHAT_LIST in caps.get("local_classes", ())
+            and (table is None or {"smoothScrollBy", "canScrollVertically"}.issubset(table["methods"])))
+
+
+class RecyclerListView(_Java):
+    """The app's history handle. Only ChatActivity can obtain one."""
+    __ayu_requires__ = ("client.call", "telegram.screen", "java.invoke")
+    __ayu_overrides_host__ = True
+
+    def __init__(self, *args):
+        raise _unsupported("Constructing a chat history list")
+
+    def smoothScrollBy(self, dx, dy, interpolator=None, /):
+        if messenger._int(dx, 32, "dx") != 0 or interpolator is not None:
+            raise _unsupported("Chat history supports vertical scrolling with the default interpolator only")
+        dy = messenger._int(dy, 32, "dy")
+        if not -8192 <= dy <= 8192:
+            raise ValueError("Chat scroll distance exceeds 8192 pixels")
+        if self._host.smoothScrollBy(0, dy) is not None:
+            from ayu_bridge import ProtocolError
+            raise ProtocolError("Invalid chat scroll response")
+
+    def canScrollVertically(self, direction, /):
+        direction = messenger._int(direction, 32, "direction")
+        if not direction:
+            raise ValueError("Chat scroll direction must be nonzero")
+        result = self._host.canScrollVertically(direction)
+        if type(result) is not bool:
+            from ayu_bridge import ProtocolError
+            raise ProtocolError("Invalid chat scroll boundary")
+        return result
+
+
+class _ChatFields:
+    # Reflection lists only the fields the running host can actually supply.
+    def __iter__(self):
+        yield "dialog_id"
+        if _has_chat_list():
+            yield "chatListView"
+
+    def get(self, name):
+        if name == "dialog_id":
+            return ChatActivity._dialog
+        if name == "chatListView" and name in self:
+            return ChatActivity.getChatListView
+
+
 class ChatActivity(_Navigable):
     """``ChatActivity``: the visible chat (dialog, topic, peers) or a chat to open."""
     _ayu_kind = "chat"
     MODE_DEFAULT, MODE_SCHEDULED, MODE_PINNED, MODE_SAVED = 0, 1, 2, 3
     MODE_QUICK_REPLIES, MODE_EDIT_BUSINESS_LINK, MODE_SEARCH, MODE_SUGGESTIONS, MODE_WELCOME_MESSAGES = 5, 6, 7, 8, 9
     # Android's ``private long dialog_id``: found by getDeclaredField only, read after setAccessible(true).
-    __ayu_private_fields__ = {"dialog_id": lambda self: self._dialog()}
+    __ayu_private_fields__ = _ChatFields()
+
+    @returns(RecyclerListView)
+    def getChatListView(self):
+        from ayu_bridge import RemoteObject, ProtocolError
+        runtime = _runtime()
+        runtime.require()
+        if (not isinstance(self, ChatActivity) or not isinstance(self._host, RemoteObject)
+                or self._host._class_name != PACKAGE + "ActionBar.BaseFragment"
+                or self._info is None or self._info.get("kind") != "chat" or not _has_chat_list()):
+            raise _unsupported("Chat history needs a visible host chat")
+        host = runtime.call("client.call", {"name": "get_chat_list_view", "args": [self._host], "kwargs": {
+            "account": self.getCurrentAccount(), "dialog_id": self._dialog(),
+            "topic_id": self.getTopicId(), "chat_mode": self.getChatMode()}})
+        if not isinstance(host, RemoteObject) or host._class_name != _CHAT_LIST:
+            raise ProtocolError("Host returned an invalid chat history handle")
+        result = object.__new__(RecyclerListView)
+        result._host = host
+        return result
+
+    getChatListView.__ayu_java_signature__ = ((), _CHAT_LIST)
+
+    # As on LaunchActivity, an explicit call runs only the calling plugin's observers.
+    def onResume(self):
+        import _ayu_xposed
+        _ayu_xposed.fire(_ayu_xposed.CHAT_EVENTS["onResume"], self, [])
+
+    def onPause(self):
+        import _ayu_xposed
+        _ayu_xposed.fire(_ayu_xposed.CHAT_EVENTS["onPause"], self, [])
+
+    def onBecomeFullyVisible(self):
+        import _ayu_xposed
+        _ayu_xposed.fire(_ayu_xposed.CHAT_EVENTS["onBecomeFullyVisible"], self, [])
+
+    def onBecomeFullyHidden(self):
+        import _ayu_xposed
+        _ayu_xposed.fire(_ayu_xposed.CHAT_EVENTS["onBecomeFullyHidden"], self, [])
+
+    onResume.__ayu_java_signature__ = onPause.__ayu_java_signature__ = ((), "void")
+    onBecomeFullyVisible.__ayu_java_signature__ = onBecomeFullyHidden.__ayu_java_signature__ = ((), "void")
 
     @staticmethod
     def of(dialogId, messageId=None):
@@ -1719,6 +1831,7 @@ HOST_MEMBERS = {PACKAGE + "ActionBar.Theme": {"multAlpha": _mult_alpha, "setDraw
                 "android.content.Context": {"presentFragment": _activity_present_fragment}}
 
 CLASSES = {
+    _CHAT_LIST: RecyclerListView,
     PACKAGE + "Components.LayoutHelper": LayoutHelper,
     PACKAGE + "LaunchActivity": LaunchActivity,
     PACKAGE + "ActionBar.BaseFragment": BaseFragment,

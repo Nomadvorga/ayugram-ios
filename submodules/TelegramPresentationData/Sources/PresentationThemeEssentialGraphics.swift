@@ -74,6 +74,32 @@ public func chatBubbleActionButtonImage(fillColor: UIColor, strokeColor: UIColor
 }
 
 public final class PrincipalThemeEssentialGraphics {
+    private let ayuBubbleCorners: PresentationChatBubbleCorners
+    private let ayuOutlineCache = NSCache<NSString, UIImage>()
+
+    public func ayuBubbleOutline(incoming: Bool, neighbors: MessageBubbleImageNeighbors) -> UIImage? {
+        let defaults = UserDefaults.standard
+        let key = "ayu.plugin.runtime.bubble_chat_editor"
+        guard defaults.bool(forKey: key), defaults.object(forKey: key + ".outline_enable") as? Bool ?? true else { return nil }
+        let raw = defaults.string(forKey: key + (incoming ? ".outline_in" : ".outline_out")) ?? "#FFFFFF"
+        let hex = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        let rgb = (hex.count == 6 || hex.count == 8 ? UInt32(hex, radix: 16) : nil) ?? 0xffffff
+        let sizes: [CGFloat] = [0.5, 1, 1.5, 2, 3]
+        let size = defaults.object(forKey: key + ".outline_size") as? Int ?? 1
+        let width = sizes.indices.contains(size) ? sizes[size] : 1
+        let alpha = defaults.object(forKey: key + ".outline_alpha") as? Int ?? 3
+        let opacity = (0 ... 3).contains(alpha) ? CGFloat(alpha + 1) * 0.25 : 1
+        let cacheKey = "\(incoming)-\(neighbors)-\(rgb)-\(width)-\(opacity)" as NSString
+        if let image = self.ayuOutlineCache.object(forKey: cacheKey) { return image }
+        let corners = self.ayuBubbleCorners
+        let radius = corners.mainRadius
+        let small = corners.mergeBubbleCorners && radius >= 10 ? corners.auxiliaryRadius : radius
+        let color = UIColor(rgb: rgb & 0xffffff).withAlphaComponent(opacity)
+        let image = messageBubbleImage(maxCornerRadius: radius, minCornerRadius: small, incoming: incoming, fillColor: .clear, strokeColor: color, neighbors: neighbors, shadow: nil, wallpaper: .color(0xffffff), knockout: false, extendedEdges: true, onlyOutline: true, tail: incoming || corners.bubbleMode, outlineWidth: width)
+        self.ayuOutlineCache.countLimit = 32
+        self.ayuOutlineCache.setObject(image, forKey: cacheKey)
+        return image
+    }
     public let chatMessageBackgroundIncomingMaskImage: UIImage
     public let chatMessageBackgroundIncomingExtractedMaskImage: UIImage
     public let chatMessageBackgroundIncomingImage: UIImage
@@ -204,6 +230,7 @@ public final class PrincipalThemeEssentialGraphics {
     public let hasWallpaper: Bool
     
     init(presentationTheme: PresentationTheme, wallpaper initialWallpaper: TelegramWallpaper, preview: Bool = false, bubbleCorners: PresentationChatBubbleCorners) {
+        self.ayuBubbleCorners = bubbleCorners
         let theme = presentationTheme.chat
         let wallpaper = initialWallpaper
         self.hasWallpaper = !wallpaper.isEmpty

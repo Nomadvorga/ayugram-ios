@@ -123,7 +123,20 @@ import ChatEmptyNode
 import ChatMediaInputStickerGridItem
 
 extension ChatControllerImpl {
+    func pluginBlocksRecording(isVideo: Bool) -> Bool {
+        let defaults = UserDefaults.standard
+        let blocker = "ayu.plugin.runtime.record_blocker"
+        guard defaults.bool(forKey: blocker), defaults.bool(forKey: blocker + ".enabled"),
+              defaults.bool(forKey: blocker + (isVideo ? ".block_round" : ".block_voice")) else { return false }
+        if defaults.bool(forKey: blocker + ".show_bulletin") {
+            let text = isVideo ? "Запись кружков заблокирована" : "Запись голосовых заблокирована"
+            self.controllerInteraction?.displayUndo(.info(title: nil, text: text, timeout: nil, customUndoText: nil))
+        }
+        return true
+    }
+
     func requestAudioRecorder(beginWithTone: Bool, existingDraft: ChatInterfaceMediaDraftState.Audio? = nil) {
+        guard existingDraft != nil || !self.pluginBlocksRecording(isVideo: false) else { return }
         if self.audioRecorderValue == nil {
             if self.recorderFeedback == nil && existingDraft == nil {
                 self.recorderFeedback = HapticFeedback()
@@ -149,6 +162,7 @@ extension ChatControllerImpl {
     }
     
     func requestVideoRecorder(initialFrontCamera: Bool? = nil) {
+        guard !self.pluginBlocksRecording(isVideo: true) else { return }
         if initialFrontCamera == nil, !ExteraMediaSettings.shared.rememberLastUsedCamera,
            ExteraMediaSettings.shared.videoMessagesCamera == 2, self.videoRecorderValue == nil {
             guard !self.exteraCameraSelectionVisible else { return }
@@ -526,6 +540,7 @@ extension ChatControllerImpl {
     }
     
     func resumeMediaRecorder() {
+        guard !self.pluginBlocksRecording(isVideo: self.videoRecorderValue != nil) else { return }
         self.recorderDataDisposable.set(nil)
         
         self.context.sharedContext.mediaManager.playlistControl(.playback(.pause), type: nil)

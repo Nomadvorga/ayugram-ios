@@ -557,6 +557,27 @@ public class ChatListItem: ListViewItem {
         return self.content.chatLocation.flatMap(ChatListSideListHighlightKey.location)
     }
 
+    fileprivate var ayuPinnedBackground: UIColor {
+        let theme = self.presentationData.theme.chatList
+        let defaults = UserDefaults.standard
+        let key = "ayu.plugin.runtime.pincolor_plugin"
+        guard case .chatList = self.index, case .peer = self.content, defaults.bool(forKey: key),
+              defaults.bool(forKey: key + ".enabled") else {
+            return theme.pinnedItemBackgroundColor
+        }
+        var hex = defaults.string(forKey: key + ".custom_color")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if hex.first == "#" { hex.removeFirst() }
+        if hex.count == 6, hex.allSatisfy({ $0.isHexDigit }), let rgb = UInt32(hex, radix: 16) {
+            return UIColor(rgb: rgb)
+        }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+        guard theme.itemBackgroundColor.getRed(&r, green: &g, blue: &b, alpha: nil) else { return theme.pinnedItemBackgroundColor }
+        let brightness = r * 0.299 + g * 0.587 + b * 0.114
+        let delta: CGFloat = brightness > 127.0 / 255.0 ? -8.0 / 255.0 : 10.0 / 255.0
+        func channel(_ x: CGFloat) -> CGFloat { min(1, max(0, x + delta)) }
+        return UIColor(red: channel(r), green: channel(g), blue: channel(b), alpha: 1)
+    }
+
     public var isPinned: Bool {
         if case let .peer(peerData) = self.content, peerData.isSideListAllThreadsItem {
             return false
@@ -1588,6 +1609,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
     private var miniAvatarNode: AvatarNode?
     private var miniAvatarBackgroundNode: ASDisplayNode?
     private var ayuSenderMiniAvatarsObserver: NSObjectProtocol?
+    private var ayuRowPluginObserver: NSObjectProtocol?
     private var ayuSenderMiniAvatarsValue: Bool?
     private var ayuHasMiniAvatar = false
     let pinnedIconNode: ASImageNode
@@ -1974,6 +1996,15 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
 
         // A settings change re-applies the row so the mini avatar appears or disappears at once.
         self.ayuSenderMiniAvatarsValue = ExteraSettings.shared.senderMiniAvatars
+        self.ayuRowPluginObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+            guard let self, let item = self.item, let params = self.layoutParams else { return }
+            if !item.isPinned {
+                guard case let .peer(data) = item.content, case let .user(user) = data.peer.peer,
+                      user.botInfo?.flags.contains(.hasWebApp) == true else { return }
+            }
+            let (_, apply) = self.asyncLayout()(params.0, params.6, params.1, params.2, params.3, params.4, params.5)
+            let _ = apply(false, false)
+        }
         self.ayuSenderMiniAvatarsObserver = NotificationCenter.default.addObserver(forName: ayuSettingsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else {
                 return
@@ -2065,6 +2096,9 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
 
     deinit {
         self.cachedDataDisposable.dispose()
+        if let observer = self.ayuRowPluginObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if let observer = self.ayuSenderMiniAvatarsObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -2480,7 +2514,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
             
             if let item = self.item, case .chatList = item.index {
                 self.onlineNode.setImage(PresentationResourcesChatList.recentStatusOnlineIcon(item.presentationData.theme, state: .highlighted, voiceChat: self.onlineIsVoiceChat), color: nil, transition: transition)
-                let baseColor = item.isPinned ? item.presentationData.theme.chatList.pinnedItemBackgroundColor : item.presentationData.theme.chatList.itemBackgroundColor
+                let baseColor = item.isPinned ? item.ayuPinnedBackground : item.presentationData.theme.chatList.itemBackgroundColor
                 let highlightColor = self.highlightedBackgroundNode.backgroundColor ?? item.presentationData.theme.chatList.itemHighlightedBackgroundColor
                 self.starView?.setOutlineColor(highlightColor.mixedWith(baseColor, alpha: 1.0 - self.highlightedBackgroundNode.alpha), transition: transition)
             }
@@ -2494,7 +2528,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                 let effectiveBackgroundColor: UIColor
                 if item.isPinned {
                     onlineIcon = PresentationResourcesChatList.recentStatusOnlineIcon(item.presentationData.theme, state: .pinned, voiceChat: self.onlineIsVoiceChat)
-                    effectiveBackgroundColor = item.presentationData.theme.chatList.pinnedItemBackgroundColor
+                    effectiveBackgroundColor = item.ayuPinnedBackground
                 } else {
                     onlineIcon = PresentationResourcesChatList.recentStatusOnlineIcon(item.presentationData.theme, state: .regular, voiceChat: self.onlineIsVoiceChat)
                     effectiveBackgroundColor = item.presentationData.theme.chatList.itemBackgroundColor
@@ -2508,7 +2542,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
             if let avatarLiveBadge = self.avatarLiveBadge {
                 let effectiveBackgroundColor: UIColor
                 if item.isPinned {
-                    effectiveBackgroundColor = item.presentationData.theme.chatList.pinnedItemBackgroundColor
+                    effectiveBackgroundColor = item.ayuPinnedBackground
                 } else {
                     effectiveBackgroundColor = item.presentationData.theme.chatList.itemBackgroundColor
                 }
@@ -4034,7 +4068,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
             
             var actionButtonTitleNodeLayoutAndApply: (TextNodeLayout, () -> TextNode)?
             // The side list switches the open chat to a row; a bot's mini app button has no place there.
-            if !item.editing, !item.interaction.isSideListMode, case .none = badgeContent, case .none = mentionBadgeContent, case let .chat(itemPeer) = contentPeer, case let .user(user) = itemPeer.chatMainPeer, let botInfo = user.botInfo, botInfo.flags.contains(.hasWebApp) {
+            if !item.editing, !item.interaction.isSideListMode, case .none = badgeContent, case .none = mentionBadgeContent, case let .chat(itemPeer) = contentPeer, case let .user(user) = itemPeer.chatMainPeer, let botInfo = user.botInfo, botInfo.flags.contains(.hasWebApp), !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.hide_bot_open_button") {
                 actionButtonTitleNodeLayoutAndApply = makeActionButtonTitleNodeLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: item.presentationData.strings.ChatList_InlineButtonOpenApp, font: Font.semibold(floor(item.presentationData.fontSize.itemListBaseFontSize * 15.0 / 17.0)), textColor: theme.unreadBadgeActiveTextColor), backgroundColor: nil, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: CGSize(width: rawContentWidth, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
             }
             
@@ -4878,7 +4912,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         
                         let effectiveBackgroundColor: UIColor
                         if item.isPinned {
-                            effectiveBackgroundColor = item.presentationData.theme.chatList.pinnedItemBackgroundColor
+                            effectiveBackgroundColor = item.ayuPinnedBackground
                         } else {
                             effectiveBackgroundColor = item.presentationData.theme.chatList.itemBackgroundColor
                         }
@@ -4899,7 +4933,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                         effectiveBackgroundColor = item.presentationData.theme.chatList.itemHighlightedBackgroundColor
                     } else if case let .chatList(index) = item.index, index.pinningIndex != nil {
                         onlineIcon = PresentationResourcesChatList.recentStatusOnlineIcon(item.presentationData.theme, state: .pinned, voiceChat: onlineIsVoiceChat)
-                        effectiveBackgroundColor = item.presentationData.theme.chatList.pinnedItemBackgroundColor
+                        effectiveBackgroundColor = item.ayuPinnedBackground
                     } else {
                         onlineIcon = PresentationResourcesChatList.recentStatusOnlineIcon(item.presentationData.theme, state: .regular, voiceChat: onlineIsVoiceChat)
                         effectiveBackgroundColor = item.presentationData.theme.chatList.itemBackgroundColor
@@ -5909,7 +5943,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
                             backgroundColor = groupReferenceData.appearsPinned ? theme.pinnedItemBackgroundColor : theme.itemBackgroundColor
                             highlightedBackgroundColor = groupReferenceData.appearsPinned ? theme.pinnedItemHighlightedBackgroundColor : theme.itemHighlightedBackgroundColor
                         } else {
-                            backgroundColor = theme.pinnedItemBackgroundColor
+                            backgroundColor = item.ayuPinnedBackground
                             highlightedBackgroundColor = theme.pinnedItemHighlightedBackgroundColor
                         }
                     } else {
@@ -6205,7 +6239,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
         transition.updateFrame(node: miniAvatarBackgroundNode, frame: ringFrame)
         // The avatar is drawn with the "Avatar Corners" shape; its backing follows it.
         miniAvatarBackgroundNode.cornerRadius = ExteraSettings.shared.avatarCornerRadius(side: ringFrame.width) ?? ringFrame.width * 0.5
-        miniAvatarBackgroundNode.backgroundColor = item.isPinned ? item.presentationData.theme.chatList.pinnedItemBackgroundColor : item.presentationData.theme.chatList.itemBackgroundColor
+        miniAvatarBackgroundNode.backgroundColor = item.isPinned ? item.ayuPinnedBackground : item.presentationData.theme.chatList.itemBackgroundColor
     }
 
     private func updateVideoVisibility() {

@@ -677,6 +677,52 @@ open class ChatMessageItemView: ListViewItemNode, ChatMessageItemNodeProtocol {
     }
     
     private var fetchEffectDisposable: Disposable?
+    private var ayuRuntimeObserver: NSObjectProtocol?
+    private var ayuLayoutFlags = ChatMessageItemView.ayuCurrentLayoutFlags()
+
+    private static func ayuCurrentLayoutFlags() -> [String] {
+        let defaults = UserDefaults.standard
+        var flags = [String(ayuHidePaidMessageReactions)]
+        for id in ["wide_posts", "forwards", "bubble_chat_editor", "forward_date", "avatar_in_dm_dex", "round_client_detector", "reactions_total"] {
+            let key = "ayu.plugin.runtime." + id
+            guard defaults.bool(forKey: key) else { continue }
+            flags.append(id)
+            if id == "reactions_total" {
+                for option in ["enabled", "position", "style", "compact", "only_channels", "skip_paid", "min_count"] {
+                    flags.append(defaults.string(forKey: key + "." + option) ?? "")
+                }
+            } else if id == "bubble_chat_editor" {
+                for option in ["outline_enable", "outline_size", "outline_alpha", "outline_in", "outline_out", "force_stroke"] {
+                    flags.append(defaults.string(forKey: key + "." + option) ?? "")
+                }
+            } else if id == "round_client_detector" {
+                flags.append(defaults.string(forKey: key + ".time_badge_enabled") ?? "")
+            }
+        }
+        return flags
+    }
+
+    public func ayuHiddenForwardAction() -> InternalBubbleTapAction? {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.HiddenForwardNameCopy"),
+              let item = self.item, item.controllerInteraction.tapMessage == nil,
+              let info = item.message.forwardInfo, info.author == nil, info.source == nil, info.sourceMessageId == nil,
+              let name = info.authorSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return nil
+        }
+        return .action(InternalBubbleTapAction.Action { [weak self] in
+            guard let self, let parent = item.controllerInteraction.navigationController()?.topViewController as? ViewController else { return }
+            let strings = item.presentationData.strings
+            let alert = UIAlertController(title: name, message: nil, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: strings.Common_Cancel, style: .cancel))
+            alert.addAction(UIAlertAction(title: strings.Conversation_ContextMenuCopy, style: .default) { [weak self] _ in
+                UIPasteboard.general.string = name
+                if let self, self.item?.message.id == item.message.id {
+                    item.controllerInteraction.displayMessageTooltip(item.message.id, strings.Conversation_TextCopied, false, self, nil)
+                }
+            })
+            parent.present(alert, animated: true)
+        })
+    }
     
     public var playedEffectAnimation: Bool = false
     public var effectAnimationNodes: [ChatMessageTransitionNode.DecorationItemNode] = []
@@ -686,6 +732,15 @@ open class ChatMessageItemView: ListViewItemNode, ChatMessageItemNodeProtocol {
     
     public required init(rotated: Bool) {
         super.init(layerBacked: false, rotated: rotated)
+        self.ayuRuntimeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            let flags = ChatMessageItemView.ayuCurrentLayoutFlags()
+            guard flags != self.ayuLayoutFlags else { return }
+            self.ayuLayoutFlags = flags
+            if let item = self.item {
+                item.controllerInteraction.requestMessageUpdate(item.message.id, false, nil)
+            }
+        }
         if rotated {
             self.transform = CATransform3DMakeRotation(CGFloat.pi, 0.0, 0.0, 1.0)
         }
@@ -696,6 +751,7 @@ open class ChatMessageItemView: ListViewItemNode, ChatMessageItemNodeProtocol {
     }
     
     deinit {
+        if let observer = self.ayuRuntimeObserver { NotificationCenter.default.removeObserver(observer) }
         self.fetchEffectDisposable?.dispose()
     }
     

@@ -787,7 +787,7 @@ extension ChatControllerImpl {
                         upgradedToPeerId = migrationReference.peerId
                     }
                     if let previous = strongSelf.state.peerView, let channel = previous.peers[previous.peerId] as? TelegramChannel, !channel.isForumOrMonoForum, let updatedChannel = peerView.peers[peerView.peerId] as? TelegramChannel, updatedChannel.isForumOrMonoForum {
-                        if updatedChannel.isForum && updatedChannel.flags.contains(.displayForumAsTabs) {
+                        if updatedChannel.isForum && updatedChannel.ayuUsesForumTabs {
                         } else {
                             movedToForumTopics = true
                         }
@@ -1035,7 +1035,7 @@ extension ChatControllerImpl {
                         }
                     }
                     
-                    if let channel = peerView.peers[peerView.peerId] as? TelegramChannel, channel.flags.contains(.displayForumAsTabs) {
+                    if let channel = peerView.peers[peerView.peerId] as? TelegramChannel, channel.ayuUsesForumTabs {
                         strongSelf.state.viewForumAsMessages = true
                     } else if let cachedData = peerView.cachedData as? CachedChannelData {
                         strongSelf.state.viewForumAsMessages = cachedData.viewForumAsMessages.knownValue ?? false
@@ -1469,7 +1469,7 @@ extension ChatControllerImpl {
                         
                     strongSelf.state.hasScheduledMessages = hasScheduledMessages
                     
-                    if let channel = peerView.peers[peerView.peerId] as? TelegramChannel, channel.flags.contains(.displayForumAsTabs) {
+                    if let channel = peerView.peers[peerView.peerId] as? TelegramChannel, channel.ayuUsesForumTabs {
                         strongSelf.state.viewForumAsMessages = true
                     } else if let cachedData = peerView.cachedData as? CachedChannelData {
                         strongSelf.state.viewForumAsMessages = cachedData.viewForumAsMessages.knownValue ?? false

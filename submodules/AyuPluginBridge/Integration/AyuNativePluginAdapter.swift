@@ -171,13 +171,20 @@ struct AyuNativePluginDescriptor: Sendable {
     let version: String
     let sha256: String
     let make: @MainActor @Sendable (UserDefaults, AyuNativePluginReporter) -> AyuNativePluginAdapter
+    var author: String? = nil
+    var icon: String? = nil
+    var detail: String? = nil
 
     func record(for source: Data) -> AyuInstalledPlugin? {
         guard source.count <= 1_048_576 else { return nil }
         let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
         guard digest == self.sha256 else { return nil }
+        return self.verifiedRecord
+    }
+
+    fileprivate var verifiedRecord: AyuInstalledPlugin {
         return AyuInstalledPlugin(id: self.id, name: self.displayName, version: self.version,
-                                  blockers: [], nativeAdapter: self.adapterID)
+                                  blockers: [], nativeAdapter: self.adapterID, author: self.author, description: self.detail, icon: self.icon)
     }
 }
 
@@ -198,14 +205,19 @@ enum AyuNativePluginCatalog {
         AyuNativePluginDescriptor(id: "premium_dialog_cards", adapterID: "premium_dialog_cards.native.ios.v1", displayName: "Premium Dialog Cards", version: "2.1.1",
             sha256: "0bb3f720881d6921101c17691127ed4833ebcde0a10ac8ee1dd8fecb55ef4180",
             make: { defaults, reporter in AyuPremiumDialogCardsAdapter(defaults: defaults, reportError: reporter.report) }),
-    ]
+    ] + AyuFeatureCatalog.plugins
+
+    private static let byDigest = Dictionary(uniqueKeysWithValues: plugins.map { ($0.sha256, $0) })
+    private static let byID = Dictionary(uniqueKeysWithValues: plugins.map { ($0.id, $0) })
 
     static func descriptor(for source: Data) -> AyuNativePluginDescriptor? {
-        self.plugins.first { $0.record(for: source) != nil }
+        guard source.count <= 1_048_576 else { return nil }
+        let digest = SHA256.hash(data: source).map { String(format: "%02x", $0) }.joined()
+        return self.byDigest[digest]
     }
 
     static func descriptor(id: String) -> AyuNativePluginDescriptor? {
-        self.plugins.first { $0.id == id }
+        self.byID[id]
     }
 
     /// Static text peek only. It never compiles or executes plugin code and is
@@ -227,7 +239,7 @@ enum AyuNativePluginCatalog {
     static func record(for source: Data) -> AyuInstalledPlugin? {
         guard let text = String(data: source, encoding: .utf8) else { return nil }
         if let descriptor = self.descriptor(for: source) {
-            return descriptor.record(for: source)
+            return descriptor.verifiedRecord
         }
         guard let id = self.declaredID(in: text), let known = self.descriptor(id: id) else { return nil }
         return AyuInstalledPlugin(id: id, name: known.displayName, version: known.version,

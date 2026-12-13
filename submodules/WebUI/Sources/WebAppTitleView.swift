@@ -7,6 +7,37 @@ import ComponentFlow
 import EmojiStatusComponent
 import AccountContext
 
+enum AyuMiniAppLink {
+    static func publicURL(_ url: URL) -> URL? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              var host = url.host, !host.isEmpty, host.count <= 253, !host.contains(where: { $0.isWhitespace }),
+              parts.user == nil, parts.password == nil, (0...65535).contains(parts.port ?? 0) else { return nil }
+        while host.last == "." { host.removeLast() }
+        guard !host.isEmpty else { return nil }
+        parts.host = host.lowercased()
+        func clean(_ text: String) -> String? {
+            let values = text.split(separator: "&").filter { item in
+                let key = String(item.prefix { $0 != "=" })
+                guard let decoded = key.removingPercentEncoding else { return false }
+                return !decoded.lowercased().hasPrefix("tgwebapp")
+            }
+            return values.isEmpty ? nil : values.joined(separator: "&")
+        }
+        parts.percentEncodedQuery = parts.percentEncodedQuery.flatMap(clean)
+        if let fragment = parts.percentEncodedFragment {
+            if let separator = fragment.firstIndex(of: "?") {
+                let route = String(fragment[..<separator])
+                let params = clean(String(fragment[fragment.index(after: separator)...]))
+                parts.percentEncodedFragment = route + (params.map { "?" + $0 } ?? "")
+            } else {
+                parts.percentEncodedFragment = clean(fragment)
+            }
+        }
+        return parts.url
+    }
+}
+
 public struct WebAppTitle: Equatable {
     public var title: String
     public var counter: String
@@ -68,14 +99,20 @@ public final class WebAppTitleView: UIView {
         self.update()
     }
     
+    var miniAppDomain: String? {
+        didSet { if oldValue != self.miniAppDomain { self.update() } }
+    }
+
     private func update() {
         let primaryTextColor = self.primaryTextColor ?? self.theme.rootController.navigationBar.primaryTextColor
         let secondaryTextColor = self.secondaryTextColor ?? self.theme.rootController.navigationBar.secondaryTextColor
         self.titleNode.attributedText = NSAttributedString(string: self.title.title, font: Font.semibold(17.0), textColor: primaryTextColor)
-        self.subtitleNode.attributedText = NSAttributedString(string: self.title.counter, font: Font.regular(13.0), textColor: secondaryTextColor)
+        let subtitle = self.miniAppDomain ?? self.title.counter
+        self.subtitleNode.truncationType = self.miniAppDomain == nil ? .end : .middle
+        self.subtitleNode.attributedText = NSAttributedString(string: subtitle, font: Font.regular(13.0), textColor: secondaryTextColor)
         
         self.accessibilityLabel = self.title.title
-        self.accessibilityValue = self.title.counter
+        self.accessibilityValue = subtitle
         
         self.setNeedsLayout()
     }

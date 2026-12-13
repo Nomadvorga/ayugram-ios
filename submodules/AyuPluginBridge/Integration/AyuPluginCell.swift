@@ -3,9 +3,15 @@ import UIKit
 /// The list of exteraGram's `PluginsActivity`: pinned plugins first, each group by name. A search
 /// query keeps the plugins whose name contains it, ignoring case.
 enum AyuPluginListOrder {
-    static func arrange(_ plugins: [AyuInstalledPlugin], pinned: Set<String>, query: String? = nil) -> [AyuInstalledPlugin] {
-        let needle = (query ?? "").lowercased()
-        let visible = needle.isEmpty ? plugins : plugins.filter { $0.name.lowercased().contains(needle) }
+    static func matchesID(_ id: String, query: String) -> Bool {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !needle.isEmpty && id.lowercased().contains(needle)
+    }
+
+    static func arrange(_ plugins: [AyuInstalledPlugin], pinned: Set<String>, query: String? = nil, searchIDs: Bool = false) -> [AyuInstalledPlugin] {
+        let text = query ?? ""
+        let needle = (searchIDs ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text).lowercased()
+        let visible = needle.isEmpty ? plugins : plugins.filter { $0.name.lowercased().contains(needle) || (searchIDs && matchesID($0.id, query: needle)) }
         return visible.sorted { left, right in
             let leftPinned = pinned.contains(left.id), rightPinned = pinned.contains(right.id)
             if leftPinned != rightPinned { return leftPinned }
@@ -229,7 +235,7 @@ final class AyuPluginCell: UITableViewCell {
     /// `selected` is nil outside the batch mode; `locked` disables every control while a batch runs.
     /// `compact` is Android's compact view: one-line name and "vX • author" beside a 49 pt icon,
     /// instead of under a 56 pt one.
-    func configure(_ plugin: AyuInstalledPlugin, pinned: Bool, selected: Bool? = nil, locked: Bool = false, compact: Bool = false, icon: Icon = .none) {
+    func configure(_ plugin: AyuInstalledPlugin, pinned: Bool, selected: Bool? = nil, locked: Bool = false, compact: Bool = false, icon: Icon = .none, showID: Bool = false) {
         let animated = self.pluginID == plugin.id && self.window != nil
         let showsIcon: Bool
         switch icon {
@@ -252,7 +258,7 @@ final class AyuPluginCell: UITableViewCell {
         self.lead.spacing = beside ? 16 : 12
         self.pluginID = plugin.id
         let idle = !plugin.isBusy && !locked
-        self.nameLabel.text = plugin.name
+        self.nameLabel.text = showID ? plugin.name + " " + plugin.id : plugin.name
         self.nameLabel.numberOfLines = compact ? 1 : 3
         self.subtitleLabel.text = Self.subtitle(for: plugin, compact: compact)
         self.subtitleLabel.numberOfLines = compact ? 1 : 2
@@ -293,7 +299,7 @@ final class AyuPluginCell: UITableViewCell {
         // Under a 56 pt icon the text has the whole width: the switch is beside the icon.
         self.titles.directionalLayoutMargins.trailing = !self.toggleControl.isHidden && (compact || !showsIcon) ? Self.switchClearance : 0
         self.toggleControl.isUserInteractionEnabled = showsSwitch && idle
-        self.toggleControl.accessibilityLabel = plugin.name
+        self.toggleControl.accessibilityLabel = self.nameLabel.text
         self.toggleControl.accessibilityValue = selected.map { $0 ? "выбран" : "не выбран" } ?? (plugin.isEnabled ? "включён" : "выключен")
         self.toggleControl.accessibilityTraits = showsSwitch ? (idle ? .button : [.button, .notEnabled]) : .staticText
 

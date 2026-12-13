@@ -83,6 +83,17 @@ extension PeerInfoScreenNode {
             
             var isAnonymousNumber = false
             var items: [ContextMenuItem] = []
+            if AyuProfileNumber.enabled {
+                let accountId = strongSelf.context.account.peerId
+                let peerId = strongSelf.peerId
+                let masked = AyuProfileNumber.masked(account: accountId, peer: peerId)
+                let title = masked ? presentationData.strings.PeerInfo_Gifts_Context_Show : presentationData.strings.PeerInfo_Gifts_Context_Hide
+                items.append(.action(ContextMenuActionItem(text: title, icon: { _ in nil }, action: { c, _ in
+                    c?.dismiss {
+                        AyuProfileNumber.toggle(account: accountId, peer: peerId)
+                    }
+                })))
+            }
             
             if strongSelf.isMyProfile {
                 items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.MyProfile_PhoneActionEdit, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Edit"), color: theme.contextMenu.primaryColor) }, action: { [weak self] c, _ in

@@ -281,12 +281,12 @@ public class ChatMessageForwardInfoNode: ASDisplayNode {
         }
     }
     
-    public static func asyncLayout(_ maybeNode: ChatMessageForwardInfoNode?) -> (_ context: AccountContext, _ presentationData: ChatPresentationData, _ strings: PresentationStrings, _ type: ChatMessageForwardInfoType, _ peer: EnginePeer?, _ authorName: String?, _ inlineBotName: String?, _ psaType: String?, _ storyData: StoryData?, _ constrainedSize: CGSize) -> (CGSize, (CGFloat) -> ChatMessageForwardInfoNode) {
+    public static func asyncLayout(_ maybeNode: ChatMessageForwardInfoNode?) -> (_ context: AccountContext, _ presentationData: ChatPresentationData, _ strings: PresentationStrings, _ type: ChatMessageForwardInfoType, _ peer: EnginePeer?, _ authorName: String?, _ inlineBotName: String?, _ psaType: String?, _ storyData: StoryData?, _ originalDate: Int32?, _ constrainedSize: CGSize) -> (CGSize, (CGFloat) -> ChatMessageForwardInfoNode) {
         let titleNodeLayout = TextNode.asyncLayout(maybeNode?.titleNode)
         let nameNodeLayout = TextNode.asyncLayout(maybeNode?.nameNode)
         let viaBotNodeLayout = TextNode.asyncLayout(maybeNode?.viaBotNode)
         
-        return { context, presentationData, strings, type, peer, authorName, inlineBotName, psaType, storyData, constrainedSize in
+        return { context, presentationData, strings, type, peer, authorName, inlineBotName, psaType, storyData, originalDate, constrainedSize in
             let fontSize = floor(presentationData.fontSize.baseDisplaySize * 14.0 / 17.0)
             let prefixFont = Font.regular(fontSize)
             let peerFont = Font.medium(fontSize)
@@ -437,7 +437,15 @@ public class ChatMessageForwardInfoNode: ASDisplayNode {
                 highlight = false
             }
             
-            let rawTitleString: NSString = titleString.string as NSString
+            let rawTitleString: NSString
+            if let originalDate, originalDate > 0, psaType == nil, storyData == nil, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.forward_date") {
+                var timestamp = time_t(originalDate)
+                var local = tm()
+                localtime_r(&timestamp, &local)
+                rawTitleString = String(format: "%02d.%02d.%02d %02d:%02d:%02d", local.tm_mday, local.tm_mon + 1, (local.tm_year + 1900) % 100, local.tm_hour, local.tm_min, local.tm_sec) as NSString
+            } else {
+                rawTitleString = titleString.string as NSString
+            }
             let string = NSMutableAttributedString(string: rawTitleString as String, attributes: [NSAttributedString.Key.foregroundColor: titleColor, NSAttributedString.Key.font: prefixFont])
             if highlight, let range = titleString.ranges.first?.range {
                 string.addAttributes([NSAttributedString.Key.font: peerFont], range: range)

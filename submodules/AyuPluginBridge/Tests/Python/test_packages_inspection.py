@@ -199,6 +199,54 @@ class ManifestTests(Case):
 
 
 class AnalysisTests(Case):
+    def test_members_use_each_modules_bindings_and_the_current_host_table(self):
+        table = {"constructor": True, "methods": ["echo"], "fields": [], "writable_fields": [],
+                 "static_methods": [], "static_fields": [], "results": {}}
+        self.host.capabilities["members"] = {"version": 1, "classes": {"example.Native": table}}
+        files = {"one.py": "from java import jclass\nT = jclass('example.Native')\nT().echo()\nT().other()\n",
+                 "two.py": "from android.graphics import Point as T\nT(1, 2).offset(2, 1)\n",
+                 "three.py": "from java import jclass\njclass('example.Native')().other()\n"}
+        report = self.preflight(files)
+        self.assertEqual(report["blockers"], [{"code": "MEMBER", "detail": "example.Native.other"}])
+        self.assertEqual(report["member_accesses"]["missing_accesses"], 2)
+        self.assertGreaterEqual(report["member_accesses"]["verified"], 2)
+        table["methods"].append("other")
+        self.assertEqual(self.preflight(files)["blockers"], [])
+
+    def test_send_registration_and_callback_in_distinct_modules(self):
+        files = {"register.py": "def register(plugin):\n    plugin.add_on_send_message_hook()\n"}
+        callback = "class Mixin:\n    def on_send_message_hook(self, account, params):\n        params.{} = None\n"
+        files["callback.py"] = callback.format("message")
+        self.assertEqual(self.preflight(files)["blockers"], [])  # text-only fallback
+        files["callback.py"] = callback.format("entities")
+        self.assertEqual(self.preflight(files)["blockers"], [
+            {"code": "OPERATION", "detail": "telegram.hooks.send_message (on_send_message_hook params.entities)"}])
+        self.host.capabilities["operations"].append("telegram.hooks.send_message")
+        self.assertEqual(self.preflight(files)["blockers"], [])
+        files["extra.py"] = callback.format("poll")
+        self.assertEqual(self.preflight(files)["blockers"], [
+            {"code": "OPERATION", "detail": "sdk.unprovided_member (on_send_message_hook params.poll)"}])
+
+    def test_mapped_hook_does_not_hide_an_unresolved_hook_in_another_module(self):
+        files = {"mapped.py": (
+            "from org.telegram.messenger import BotInlineKeyboard\n"
+            "def clear(param):\n    param.setResult(BotInlineKeyboard.BackgroundColor.NONE)\n"
+            "class Hooks:\n    def register(self):\n"
+            "        self.hook_method(BotInlineKeyboard.ButtonBot.getClass().getDeclaredMethod('getColor'), before=clear)\n")}
+        self.host.capabilities["operations"].append("hooks.override.bot_button_color")
+        self.assertEqual(self.preflight(files)["blockers"], [])
+        for name in ("first.py", "second.py"):
+            extra = "def install(plugin, method, handler):\n    plugin.hook_method(method, handler)\n"
+            self.assertEqual(self.preflight({**files, name: extra})["blockers"], [
+                {"code": "OPERATION", "detail": "hooks.java_method (hook_method())"}])
+
+    def test_resolved_field_lookup_in_one_module_cannot_clear_an_unknown_lookup(self):
+        files = {"point.py": "from android.graphics import Point\nPoint.getClass().getDeclaredField('x')\n"}
+        self.assertEqual(self.preflight(files)["blockers"], [])
+        files["other.py"] = "def read(value):\n    return value.getClass().getDeclaredField('x')\n"
+        self.assertEqual(self.preflight(files)["blockers"], [
+            {"code": "OPERATION", "detail": "sdk.unprovided_member (getDeclaredField())"}])
+
     def test_own_modules_are_not_dependencies_and_foreign_ones_are(self):
         report = self.preflight({
             "main.py": MAIN + "import helpers\nimport src.tools\nfrom src import tools\nfrom . import sibling\n"

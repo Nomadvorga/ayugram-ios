@@ -4,6 +4,26 @@ import Display
 import TelegramCore
 import Emoji
 
+public func ayuShowsDirectAvatar(_ message: EngineRawMessage, accountId: EnginePeer.Id, incoming: Bool, preview: Bool) -> Bool {
+    guard incoming, !preview, message.id.peerId.namespace == Namespaces.Peer.CloudUser,
+          message.id.peerId != accountId, message.author?.id == message.id.peerId,
+          UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.avatar_in_dm_dex") else { return false }
+    return !message.media.contains { $0 is TelegramMediaAction }
+}
+
+public var ayuHidePaidMessageReactions: Bool {
+    let defaults = UserDefaults.standard
+    return defaults.bool(forKey: "ayu.plugin.runtime.hide_paid_reactions") && (defaults.object(forKey: "ayu.plugin.runtime.hide_paid_reactions.enabled") as? Bool ?? true)
+}
+
+public func ayuVisibleMessageReactions(message: EngineRawMessage, accountPeerId: EnginePeer.Id) -> ReactionsMessageAttribute? {
+    let merged = mergedMessageReactions(attributes: message.attributes, isTags: message.areReactionsTags(accountPeerId: accountPeerId))
+    guard let merged, ayuHidePaidMessageReactions else { return merged }
+    return ReactionsMessageAttribute(canViewList: merged.canViewList, isTags: merged.isTags,
+        reactions: merged.reactions.filter { $0.value != .stars },
+        recentPeers: merged.recentPeers.filter { $0.value != .stars }, topPeers: [])
+}
+
 public struct ChatMessageItemWidthFill {
     public var compactInset: CGFloat
     public var compactWidthBoundary: CGFloat

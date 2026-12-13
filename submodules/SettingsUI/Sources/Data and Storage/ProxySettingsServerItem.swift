@@ -23,6 +23,7 @@ final class ProxySettingsServerItem: ListViewItem, ItemListItem, ItemListRevealO
     let strings: PresentationStrings
     let systemStyle: ItemListSystemStyle
     let server: ProxyServerSettings
+    var localName: String?
     let activity: Bool
     let active: Bool
     let color: ItemListCheckboxItemColor
@@ -250,8 +251,9 @@ private final class ProxySettingsServerItemNode: ItemListRevealOptionsItemNode {
             // render as `host/my%5Fapp`. The address is already restricted to ASCII
             // alphanumerics, `-`, `_`, `.` and `/` by canonicalHost/canonicalPath.
             let webProxyAddress = item.server.webProxyAddress
-            titleAttributedString.append(NSAttributedString(string: webProxyAddress ?? urlEncodedStringFromString(item.server.host), font: titleFont, textColor: item.theme.list.itemPrimaryTextColor))
-            if webProxyAddress == nil {
+            let alias = item.localName
+            titleAttributedString.append(NSAttributedString(string: alias ?? webProxyAddress ?? urlEncodedStringFromString(item.server.host), font: titleFont, textColor: item.theme.list.itemPrimaryTextColor))
+            if webProxyAddress == nil && alias == nil {
                 titleAttributedString.append(NSAttributedString(string: ":\(item.server.port)", font: titleFont, textColor: item.theme.list.itemSecondaryTextColor))
             }
             let statusAttributedString = NSAttributedString(string: item.label, font: statusFont, textColor: item.labelAccent ? item.theme.list.itemAccentColor : item.theme.list.itemSecondaryTextColor)

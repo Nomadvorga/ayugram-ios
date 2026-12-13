@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import AppBundle
 import AsyncDisplayKit
 import Display
 import TelegramPresentationData
@@ -27,6 +28,7 @@ public struct NetworkStatusTitle: Equatable {
     public var isPasscodeSet: Bool
     public var isManuallyLocked: Bool
     public var peerStatus: Status?
+    public var telegramLogoPrefix: String? = nil
     
     public init(
         text: String,
@@ -50,6 +52,30 @@ public struct NetworkStatusTitle: Equatable {
 public final class ChatListTitleView: UIView, NavigationBarTitleView, NavigationBarTitleTransitionNode {
     private let context: AccountContext
     public let titleNode: ImmediateTextNode
+    private var telegramLogoNode: ASImageNode?
+
+    private func updateTitleContent() {
+        var text = self.title.text
+        var label = text
+        if let prefix = self.title.telegramLogoPrefix, let image = UIImage(bundleImageName: "Chat/Context Menu/Telegram") {
+            let logo = self.telegramLogoNode ?? ASImageNode()
+            if self.telegramLogoNode == nil {
+                logo.isUserInteractionEnabled = false
+                logo.displaysAsynchronously = false
+                self.titleNode.addSubnode(logo)
+                self.telegramLogoNode = logo
+            }
+            logo.image = generateTintedImage(image: image, color: self.theme.rootController.navigationBar.accentTextColor)
+            text = prefix
+            label = prefix + "Telegram"
+        } else {
+            self.telegramLogoNode?.removeFromSupernode()
+            self.telegramLogoNode = nil
+        }
+        self.titleNode.attributedText = NSAttributedString(string: text, font: titleFont, textColor: self.theme.rootController.navigationBar.primaryTextColor)
+        self.buttonView.accessibilityLabel = label
+        self.titleNode.accessibilityLabel = label
+    }
     private let lockView: ChatListTitleLockView
     private weak var lockSnapshotView: UIView?
     private let activityIndicator: ActivityIndicator
@@ -82,8 +108,7 @@ public final class ChatListTitleView: UIView, NavigationBarTitleView, Navigation
         self._title = title
         
         if self._title != oldValue {
-            self.titleNode.attributedText = NSAttributedString(string: self.title.text, font: titleFont, textColor: self.theme.rootController.navigationBar.primaryTextColor)
-            self.buttonView.accessibilityLabel = self.title.text
+            self.updateTitleContent()
             self.activityIndicator.isHidden = !self.title.activity
            
             self.proxyButton.isHidden = !self.title.hasProxy
@@ -113,7 +138,6 @@ public final class ChatListTitleView: UIView, NavigationBarTitleView, Navigation
             self.buttonView.isHidden = !self.title.isPasscodeSet
             // The lock button carries the title as a heading while it shows; otherwise the text itself does.
             self.titleNode.isAccessibilityElement = !self.title.isPasscodeSet && !self.title.text.isEmpty
-            self.titleNode.accessibilityLabel = self.title.text
             self.titleNode.accessibilityTraits = .header
             if self.title.isPasscodeSet && !self.title.activity {
                 if self.lockView.isHidden && animated {
@@ -215,7 +239,7 @@ public final class ChatListTitleView: UIView, NavigationBarTitleView, Navigation
     public var theme: PresentationTheme {
         didSet {
             if self.theme !== oldValue {
-                self.titleNode.attributedText = NSAttributedString(string: self.title.text, font: titleFont, textColor: self.theme.rootController.navigationBar.primaryTextColor)
+                self.updateTitleContent()
                 
                 self.lockView.updateTheme(self.theme)
                 
@@ -366,7 +390,13 @@ public final class ChatListTitleView: UIView, NavigationBarTitleView, Navigation
             maxTitleWidth -= 10.0
         }
         
-        let titleSize = self.titleNode.updateLayout(CGSize(width: max(1.0, maxTitleWidth), height: size.height))
+        let logoSize: CGFloat = self.telegramLogoNode == nil ? 0 : max(0, min(24, size.height, maxTitleWidth))
+        var titleSize = self.titleNode.updateLayout(CGSize(width: max(1.0, maxTitleWidth - logoSize), height: size.height))
+        if let logo = self.telegramLogoNode {
+            titleSize.height = max(titleSize.height, logoSize)
+            logo.frame = CGRect(x: titleSize.width, y: floor((titleSize.height - logoSize) * 0.5), width: logoSize, height: logoSize)
+            titleSize.width += logoSize
+        }
         
         let combinedHeight = titleSize.height
         

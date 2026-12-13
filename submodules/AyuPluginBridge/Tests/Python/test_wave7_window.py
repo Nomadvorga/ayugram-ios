@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Python"))
 
-import _ayu_inspection as inspection
+import ayu_bridge
+import test_bridge as fixtures
 import _ayu_javalib as javalib
 import _ayu_operations as operations
 from _ayu_javalib import android_view as view
@@ -65,10 +67,9 @@ class WindowManagerTests(unittest.TestCase):
         self.assertEqual(operations.requirements((), ()), {})
 
     def test_inspection_inventory_carries_the_scan(self):
-        source = Path(inspection.__file__).read_text(encoding="utf-8")
-        self.assertIn('"window_services": _window_services(tree)', source)
-        bridge = (Path(inspection.__file__).parent / "ayu_bridge.py").read_text(encoding="utf-8")
-        self.assertIn('inventory.get("window_services", ())', bridge)
+        for source, needed in ((USES_SERVICE, True), (CONSTANTS_ONLY, False)):
+            report = json.loads(ayu_bridge.inspect_plugin_json(fixtures.source("window", imports=source)))
+            self.assertEqual("getSystemService(window)" in report["sdk_requirements"], needed)
 
     def test_the_views_of_the_application_stay_out_of_reach(self):
         scan = lambda source: view.static_window_services(ast.parse(source))

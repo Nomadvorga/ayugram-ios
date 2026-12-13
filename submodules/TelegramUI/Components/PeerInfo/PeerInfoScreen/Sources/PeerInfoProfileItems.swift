@@ -18,6 +18,48 @@ import AvatarNode
 import PeerNameColorItem
 import BoostLevelIconComponent
 
+// Profile UI only. Never replace the number used by contacts, calls or the clipboard.
+enum AyuProfileNumber {
+    private static let key = "ayu.plugin.runtime.number_in_profile_randomizer_rn"
+    static var enabled: Bool { UserDefaults.standard.bool(forKey: key) }
+
+    private struct Profile: Hashable {
+        let account: EnginePeer.Id
+        let peer: EnginePeer.Id
+    }
+    private static var exceptions = Set<Profile>()
+
+    static func masked(account: EnginePeer.Id, peer: EnginePeer.Id) -> Bool {
+        return enabled && ((account == peer) != exceptions.contains(Profile(account: account, peer: peer)))
+    }
+
+    static func toggle(account: EnginePeer.Id, peer: EnginePeer.Id) {
+        guard enabled else { return }
+        exceptions.formSymmetricDifference([Profile(account: account, peer: peer)])
+        NotificationCenter.default.post(name: Notification.Name("AyuProfileNumberChanged"), object: nil)
+    }
+
+    static func display(_ phone: String, account: EnginePeer.Id, peer: EnginePeer.Id) -> String {
+        guard !phone.isEmpty, masked(account: account, peer: peer) else { return phone }
+        func setting(_ name: String) -> String {
+            return UserDefaults.standard.object(forKey: key + "." + name) as? String ?? ""
+        }
+        func digits(_ value: String) -> String {
+            return value.filter { $0.isASCII && $0.isNumber }
+        }
+        // Swift's per-process hash seed keeps the same choice across successive layout passes.
+        let seed = UInt(bitPattern: Profile(account: account, peer: peer).hashValue)
+        let choices = setting("custom_numbers").split(separator: ",").map { digits(String($0)) }.filter { !$0.isEmpty && $0 != digits(phone) }
+        if !choices.isEmpty { return choices[Int(seed % UInt(choices.count))] }
+        let country = digits(setting("country_code"))
+        let code = digits(setting("operator_code"))
+        let prefix = (country.isEmpty ? "7" : country) + (code.count == 3 ? code : String(900 + seed / 10_000_000 % 100))
+        let suffix = seed % 10_000_000
+        let result = prefix + String(format: "%07d", Int32(suffix))
+        return result == digits(phone) ? prefix + String(format: "%07d", Int32((suffix + 1) % 10_000_000)) : result
+    }
+}
+
 private let enabledPublicBioEntities: EnabledEntityTypes = [.allUrl, .mention, .hashtag]
 private let enabledPrivateBioEntities: EnabledEntityTypes = [.allUrl, .mention, .hashtag] // MARK: AyuGram
 
@@ -186,7 +228,7 @@ func infoItems(
         }
         
         if let phone = user.phone ?? ayuCachedProfile.phone, !(SGSimpleSettings.shared.hidePhoneInSettings && isMyProfile) { // MARK: AyuGram
-            let formattedPhone = formatPhoneNumber(context: context, number: phone)
+            let formattedPhone = formatPhoneNumber(context: context, number: AyuProfileNumber.display(phone, account: context.account.peerId, peer: user.id))
             let label: String
             if formattedPhone.hasPrefix("+888 ") {
                 label = presentationData.strings.UserInfo_AnonymousNumberLabel

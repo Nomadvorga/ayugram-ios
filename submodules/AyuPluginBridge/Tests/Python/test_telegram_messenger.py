@@ -266,6 +266,7 @@ class GatingTests(unittest.TestCase):
         overrides = {name for name in list(messenger.CLASSES) + list(ui.CLASSES) + list(exteragram.CLASSES)
                      if _ayu_javalib.overrides_host(_ayu_javalib.local_class(name))}
         self.assertEqual(overrides, {"org.telegram.messenger.MessagesController", "org.telegram.messenger.AccountInstance",
+                                     "org.telegram.ui.Components.RecyclerListView",
                                      "org.telegram.ui.ActionBar.BaseFragment", "org.telegram.ui.ActionBar.AlertDialog"})
 
     def test_constants_mirror_android(self):

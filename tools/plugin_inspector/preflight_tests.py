@@ -151,14 +151,17 @@ class PreflightCorpusTests(unittest.TestCase):
                 '    private let operations = ["runtime.capabilities", "java.member"]\n'
                 '    private static let modules = [\n        "base_plugin", "ui.settings",\n    ]\n'
                 '    private static let proxyInterfaces: [String: [String]] = ["java.lang.Runnable": ["run"], '
-                '"android.view.View$OnClickListener": ["onClick"]]\n'
+                '"android.view.View$OnClickListener": ["onClick"], "com.synthetic.NotRegistered": ["unused"]]\n'
                 '    private static let classes: [String: [String: Int]] = [\n'
+                '        "android.view.View$OnClickListener": [:], "java.lang.Runnable": [:],\n'
                 '        "android.view.View": ["GONE": 8], "org.telegram.messenger.R$drawable": [:],\n    ]\n'
                 '    // "com.synthetic.Commented" is only mentioned in a comment\n'
                 '    let message = "java.construct failed for \\(name)"\n}\n', encoding="utf-8")
             (bridge / "Integration/App.swift").write_text(
                 'struct App {\n    public let capabilities = ["client.call"]\n'
-                '    static let user = "org.telegram.tgnet.TLRPC$User"\n}\n', encoding="utf-8")
+                '    static let user = "org.telegram.tgnet.TLRPC$User"\n'
+                '    static let action = "android.intent.action.VIEW"\n'
+                '    static let adapter = AyuBridgeClassAdapter(name: Self.user)\n}\n', encoding="utf-8")
             self.assertEqual(scrape_capabilities(bridge), {
                 "operations": ["client.call", "java.member", "runtime.capabilities"],
                 "classes": ["android.view.View", "android.view.View$OnClickListener", "java.lang.Runnable",
@@ -253,8 +256,9 @@ final class Host {
     private static let progressReadMethods: Set<String> = ["getMax"]
     private static func methods(for name: String) -> Set<String> {
         if name == "com.synthetic.view.Animator" { return ["alpha", "start"] }
+        if name.hasSuffix("$LayoutParams") { return ["getClass", "setInsets"] }
         guard self.viewClasses.contains(name) else { return [] }
-        var result = self.readMethods.union(self.writeMethods.keys)
+        var result = self.readMethods.union(self.writeMethods.keys).union(["getClass"])
         if name != "com.synthetic.view.Text" { result.subtract(["setText"]) } // a "comment" [ with brackets
         if name == "com.synthetic.view.Text" { result.formUnion(["setHint"]) }
         return result
@@ -307,7 +311,8 @@ enum Adapters {
     static var preset: AyuBridgeClassAdapter {
         let presets: [String: String] = ["FIRST": "a", "SECOND": "b"]
         let fields = Dictionary(uniqueKeysWithValues: presets.map { key, value in (key, { _ in .value(.string(value)) } as Field) })
-        return AyuBridgeClassAdapter(name: "com.synthetic.value.Preset", staticFields: fields)
+        return AyuBridgeClassAdapter(name: "com.synthetic.value.Preset", staticMethods: ["getDefault": handler], staticFields: fields,
+            results: Dictionary(uniqueKeysWithValues: (Array(presets.keys) + ["getDefault"]).map { ($0, "com.synthetic.value.Preset") }))
     }
     static var twice: [AyuBridgeClassAdapter] {
         [AyuBridgeClassAdapter(name: "com.synthetic.value.Twice", methods: ["a": { _, _, _ in .value(.null) }]),
@@ -342,7 +347,17 @@ class SwiftMemberScrapeTests(unittest.TestCase):
                               classes[name]["writable_fields"]), (True, ["flip", "getClass"], ["x", "y"], ["x", "y"]))
         self.assertEqual(classes["com.synthetic.value.Keyed"]["static_fields"], ["key_one", "key_two"])
         self.assertEqual(classes["com.synthetic.value.Preset"]["static_fields"], ["FIRST", "SECOND"])
+        self.assertEqual(classes["com.synthetic.value.Preset"]["results"], {
+            key: "com.synthetic.value.Preset" for key in ("FIRST", "SECOND", "getDefault")})
         self.assertFalse(classes["com.synthetic.value.Keyed"]["constructor"])
+
+    def test_preset_results_require_a_known_disjoint_list_of_factory_methods(self):
+        for replacement in ('moreMethods()', '["SECOND"]', '["getDefault"] + dynamic'):
+            with self.subTest(replacement=replacement):
+                source = ADAPTERS_SWIFT.replace('+ ["getDefault"]', '+ ' + replacement)
+                table = scrape_members({"Host.swift": HOST_SWIFT, "Adapters.swift": source})["table"]["classes"]
+                self.assertNotIn("com.synthetic.value.Preset", table)
+                self.assertIn("com.synthetic.value.Box", table)
 
     def test_adapters_that_are_not_literal_have_no_table(self):
         result = self.scrape()
@@ -351,21 +366,57 @@ class SwiftMemberScrapeTests(unittest.TestCase):
             self.assertNotIn(name, classes)
         self.assertEqual(result["disabled"], ["com.synthetic.value.Disabled"])
 
-    def test_builtin_classes_and_the_view_upper_bound(self):
+    def test_builtin_methods_follow_the_receiver_and_only_referenced_sets(self):
         result = self.scrape()
         classes = result["table"]["classes"]
-        self.assertEqual(result["upper_bound"], ["com.synthetic.view.Plain", "com.synthetic.view.Text"])
-        views = ["getClass", "getMax", "getScrollX", "getWidth", "scrollTo", "setAlpha", "setHint", "setMax", "setText"]
+        self.assertEqual(result["upper_bound"], [])
+        views = ["getClass", "getWidth", "setAlpha"]
         self.assertEqual(classes["com.synthetic.view.Plain"], {
             "constructor": True, "methods": views, "fields": [], "writable_fields": [],
             "static_methods": ["getName", "isArray"], "static_fields": ["VISIBLE"], "results": {}})
-        self.assertEqual(classes["com.synthetic.view.Text"]["methods"], views)
+        self.assertEqual(classes["com.synthetic.view.Text"]["methods"], views + ["setHint", "setText"])
         self.assertEqual(classes["com.synthetic.view.Animator"]["methods"], ["alpha", "start"])
         self.assertEqual((classes["com.synthetic.view.Marker"]["methods"], classes["com.synthetic.view.Marker"]["constructor"]),
                          ([], False))
         params = classes["com.synthetic.view.Plain$LayoutParams"]
         self.assertEqual((params["constructor"], params["methods"], params["fields"], params["writable_fields"],
-                          params["static_fields"]), (True, ["getClass"], ["height", "width"], ["height", "width"], ["MATCH_PARENT"]))
+                          params["static_fields"]), (True, ["getClass", "setInsets"], ["height", "width"], ["height", "width"], ["MATCH_PARENT"]))
+
+    def test_unresolved_set_change_only_omits_the_affected_table(self):
+        host = HOST_SWIFT.replace('result.formUnion(["setHint"])', 'result.formUnion(configuredAtRuntime())')
+        classes = scrape_members({"Host.swift": host})["table"]["classes"]
+        self.assertNotIn("com.synthetic.view.Text", classes)
+        self.assertIn("getWidth", classes["com.synthetic.view.Plain"]["methods"])
+        self.assertIn("start", classes["com.synthetic.view.Animator"]["methods"])
+
+    def test_static_additions_resolve_external_names_and_require_registration(self):
+        host = HOST_SWIFT.replace('    private static func methods', '''
+    static let service = "com.synthetic.value.Box"
+    private func staticMethods(for name: String) -> Set<String> {
+        let adapterMethods = Set(self.classRegistry.adapters[name]?.staticMethods.keys.map { $0 } ?? [])
+        if name == Panel.className { return adapterMethods.union(["arrange"]) }
+        if name == Self.service, self.classRegistry.adapters[name] != nil { return adapterMethods.union(["pulse"]) }
+        return adapterMethods
+    }
+    private static func methods''')
+        sources = {"Host.swift": host, "Other.swift": 'enum Panel { static let className = "com.synthetic.view.Text" }',
+                   "App.swift": '''class App {
+            func classRegistry() throws -> AyuBridgeClassRegistry {
+                let box = AyuBridgeClassAdapter(name: "com.synthetic.value.Box", staticMethods: ["size": handler])
+                let unused = AyuBridgeClassAdapter(name: "com.synthetic.value.Unused")
+                return try .standard.adding([box])
+            }
+        }'''}
+        classes = scrape_members(sources)["table"]["classes"]
+        self.assertEqual(classes["com.synthetic.value.Box"]["static_methods"], ["getName", "isArray", "pulse", "size"])
+        self.assertNotIn("com.synthetic.value.Unused", classes)
+        self.assertIn("arrange", classes["com.synthetic.view.Text"]["static_methods"])
+        self.assertNotIn("arrange", classes["com.synthetic.view.Plain"]["static_methods"])
+        self.assertNotIn("arrange", classes["com.synthetic.view.Text"]["methods"])
+        del sources["App.swift"]
+        self.assertNotIn("com.synthetic.value.Box", scrape_members(sources)["table"]["classes"])
+        sources["Host.swift"] = host.replace("com.synthetic.value.Box", "com.synthetic.view.Marker")
+        self.assertNotIn("pulse", scrape_members(sources)["table"]["classes"]["com.synthetic.view.Marker"]["static_methods"])
 
     def test_unreadable_sources_yield_no_table(self):
         self.assertEqual(scrape_members({"Sources/Host.swift": "struct Host {", "Sources/Other.swift": "struct Other {}"}),
@@ -383,7 +434,8 @@ class SwiftMemberScrapeTests(unittest.TestCase):
             self.assertNotIn("com.synthetic.value.Disabled", capabilities["classes"])
             self.assertIn("com.synthetic.value.Shifting", capabilities["classes"])
             self.assertEqual(set(capabilities["members"]["classes"]) - set(capabilities["classes"]), set())
-            self.assertEqual(notes, {"classes_with_members": 11, "upper_bound_classes": 2, "classes_without_members": 3})
+            self.assertNotIn("com.synthetic.value.Gone", capabilities["classes"])
+            self.assertEqual(notes, {"classes_with_members": 11, "upper_bound_classes": 0, "classes_without_members": 2})
             root = bridge / "plugins"
             root.mkdir()
             write(root, "fine.plugin", "from com.synthetic.value import Box\nBox.of().size()\nBox.shared.flip()\n")
@@ -396,22 +448,154 @@ class SwiftMemberScrapeTests(unittest.TestCase):
                              ["com.synthetic.value.Box.depth (write)", "com.synthetic.value.Box.vanish"])
             self.assertEqual(report["member_accesses"], {"verified": 6, "guarded": 0, "missing_accesses": 2, "unknown": 2, "unknown_java_style": 1})
             self.assertEqual(report["capabilities"]["member_tables"],
-                             {"classes_with_members": 11, "upper_bound_classes": 0, "classes_without_members": 3})
+                             {"classes_with_members": 11, "upper_bound_classes": 0, "classes_without_members": 2})
             text = render_text(report)
-            self.assertIn("Host member tables: 11 classes (0 as an upper bound), 3 unknown", text)
+            self.assertIn("Host member tables: 11 classes (0 as an upper bound), 2 unknown", text)
             self.assertIn("Member accesses: 8 on a known receiver class (2 missing, 0 more missing behind a probe), 2 with an unknown", text)
 
     def test_repository_host_sources_yield_member_tables(self):
         capabilities, notes = scrape_host(DEFAULT_BRIDGE)
         classes = capabilities["members"]["classes"]
         self.assertGreater(notes["classes_with_members"], 80)
-        self.assertIn("setText", classes["android.widget.TextView"]["methods"])
         self.assertIn("putExtra", classes["android.content.Intent"]["methods"])
         self.assertNotIn("startActivity", classes["android.content.Intent"]["methods"])
         self.assertIn("CENTER", classes["android.view.Gravity"]["static_fields"])
-        self.assertNotIn("android.graphics.Canvas", capabilities["classes"])
+        for name in ("android.graphics.Canvas", "android.intent.action.VIEW", "android.intent.category.LAUNCHER"):
+            self.assertNotIn(name, capabilities["classes"])
+        self.assertFalse(any(op.startswith("telegram.") or op == "menus.add" for op in capabilities["operations"]))
+        self.assertIn("BACKGROUND", classes["android.view.ViewOutlineProvider"]["static_fields"])
+        self.assertIn("isEmpty", classes["android.text.TextUtils"]["static_methods"])
+        self.assertIn("getNumberOfLayers", classes["android.graphics.drawable.LayerDrawable"]["methods"])
+        self.assertNotIn("getNumberOfLayers", classes["android.graphics.drawable.ClipDrawable"]["methods"])
+        self.assertEqual(classes["android.widget.ImageView$ScaleType"]["results"]["CENTER_CROP"],
+                         "android.widget.ImageView$ScaleType")
+        self.assertEqual(classes["android.graphics.Paint$Cap"]["static_fields"], ["BUTT", "ROUND", "SQUARE"])
+        self.assertEqual(classes["android.graphics.Paint$Join"]["static_fields"], ["BEVEL", "MITER", "ROUND"])
+        modes = {"CLEAR", "DARKEN", "DST_OUT", "MULTIPLY", "SRC_ATOP", "SRC_IN", "SRC_OVER"}
+        self.assertEqual(classes["android.graphics.PorterDuff$Mode"]["results"], {k: "android.graphics.PorterDuff$Mode" for k in modes})
+        self.assertEqual(classes["java.util.Locale"]["results"]["forLanguageTag"], "java.util.Locale")
+        self.assertIn("[I", classes)
+        self.assertFalse(classes["[I"]["constructor"])
+        self.assertFalse(classes["int"]["constructor"])
         with bridge_runtime(DEFAULT_BRIDGE / "Python", capabilities) as runtime:
             self.assertEqual(set(runtime._capabilities()["members"]), set(classes))
+
+    def test_repository_layout_fields_and_native_methods(self):
+        classes = scrape_capabilities(DEFAULT_BRIDGE)["members"]["classes"]
+        margins = {"height", "width", "leftMargin", "rightMargin", "topMargin", "bottomMargin"}
+        common = margins | {"x", "y", "gravity"}
+        layouts = {"android.view.ViewGroup": common, "android.widget.FrameLayout": common,
+                   "android.widget.LinearLayout": common | {"weight"}, "android.widget.GridLayout": margins,
+                   "android.widget.RelativeLayout": margins}
+        for name, fields in layouts.items():
+            with self.subTest(name=name):
+                params = classes[name + "$LayoutParams"]
+                self.assertTrue(params["constructor"])
+                self.assertEqual(params["methods"], ["getClass", "setMargins"])
+                self.assertEqual(params["fields"], sorted(fields))
+                self.assertEqual(params["writable_fields"], params["fields"])
+                self.assertNotIn("setMargins", classes[name]["methods"])
+                self.assertEqual("spec" in classes[name]["static_methods"], name == "android.widget.GridLayout")
+        spec = classes["android.widget.GridLayout$Spec"]
+        self.assertFalse(spec["constructor"])
+        self.assertEqual(spec["methods"], ["getClass"])
+        self.assertNotIn("spec", classes["android.widget.GridLayout"]["results"])
+        utilities = classes["org.telegram.messenger.AndroidUtilities"]
+        self.assertTrue({"dp", "shakeView", "getName"} <= set(utilities["static_methods"]))
+        self.assertNotIn("shakeView", utilities["methods"])
+
+    def test_repository_ui_methods_are_scoped_to_the_declared_receiver(self):
+        classes = scrape_capabilities(DEFAULT_BRIDGE)["members"]["classes"]
+        cases = [
+            ("android.view.View", "measure", "addView"),
+            ("android.widget.FrameLayout", "addView", "setOrientation"),
+            ("android.widget.LinearLayout", "getWeightSum", "setColumnCount"),
+            ("android.widget.GridLayout", "setColumnCount", "setWeightSum"),
+            ("android.widget.RelativeLayout", "setGravity", "getGravity"),
+            ("android.widget.TextView", "setText", "setChecked"),
+            ("android.widget.Button", "setAllCaps", "setSelection"),
+            ("android.widget.CheckBox", "setChecked", "setTypeface"),
+            ("android.widget.Switch", "isChecked", "setSelection"),
+            ("android.widget.EditText", "setMaxLines", "setEllipsize"),
+            ("org.telegram.ui.Components.EditTextBoldCursor", "setCursorColor", "isAllCaps"),
+            ("android.widget.ImageView", "setImageBitmap", "setText"),
+            ("android.widget.ImageButton", "setScaleType", "getChildAt"),
+            ("org.telegram.ui.Components.BackupImageView", "setImageResource", "setProgress"),
+            ("android.widget.ScrollView", "setVerticalScrollBarEnabled", "setHorizontalScrollBarEnabled"),
+            ("android.widget.HorizontalScrollView", "setHorizontalScrollBarEnabled", "setVerticalScrollBarEnabled"),
+            ("android.widget.ProgressBar", "setProgressDrawable", "setThumbTintList"),
+            ("android.widget.SeekBar", "setProgressBackgroundTintList", "setProgressDrawable"),
+            ("android.widget.NumberPicker", "setValue", "setItemCount"),
+            ("org.telegram.ui.Components.NumberPicker", "setItemCount", "loadUrl"),
+            ("android.webkit.WebView", "loadUrl", "setValue"),
+        ]
+        for name, present, absent in cases:
+            with self.subTest(name=name):
+                methods = classes[name]["methods"]
+                self.assertIn(present, methods)
+                self.assertNotIn(absent, methods)
+                self.assertTrue({"setMargins", "shakeView", "spec"}.isdisjoint(methods))
+
+    def test_scroll_overloads_and_paint_members_are_bound_to_known_receivers(self):
+        profile = scrape_capabilities(DEFAULT_BRIDGE)
+        self.assertEqual(profile["proxy_interfaces"]["android.view.View$OnScrollChangeListener"], ["onScrollChange"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, "drawing.plugin", '''
+from android.graphics import Paint, Path
+from android.widget import ScrollView, HorizontalScrollView
+paint = Paint()
+paint.setTextAlign(Paint.Align.CENTER)
+paint.getTextAlign()
+path = Path()
+path.quadTo(1, 2, 3, 4)
+path.cubicTo(1, 2, 3, 4, 5, 6)
+scroll = ScrollView()
+scroll.setOnScrollChangeListener(None)
+scroll.smoothScrollBy(0, 10)
+HorizontalScrollView().smoothScrollBy(12, 0)
+''')
+            write(root, "unresolved.plugin", 'def move(chat_list):\n    chat_list.smoothScrollBy(0, 40)\n')
+            write(root, "wrong.plugin", 'from android.widget import TextView\nTextView().smoothScrollBy(0, 10)\n')
+            report = preflight_corpus(root, capabilities=profile, include_ids=True)
+            self.assertEqual(report["passing_ids"], ["drawing"])
+            self.assertEqual(report["blocked_by_kind"], {"OPERATION": 1, "MEMBER": 1})
+            self.assertEqual(report["blockers"]["MEMBER"]["ranked"][0]["detail"], "android.widget.TextView.smoothScrollBy")
+
+    def test_native_ui_calls_are_verified_and_wrong_receivers_are_blocked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, "supported.plugin", '''
+from android.view import ViewGroup
+from android.widget import FrameLayout, GridLayout, LinearLayout, RelativeLayout
+from org.telegram.messenger import AndroidUtilities
+p = GridLayout.LayoutParams(GridLayout.spec(0), GridLayout.spec(1))
+p.setMargins(2, 1, 2, 1)
+LinearLayout.LayoutParams(-1, -2).setMargins(0, 0, 0, 0)
+RelativeLayout.LayoutParams(-1, -2).setMargins(0, 0, 0, 0)
+FrameLayout.LayoutParams(-1, -2).setMargins(0, 0, 0, 0)
+ViewGroup.LayoutParams(-1, -2).setMargins(0, 0, 0, 0)
+AndroidUtilities.shakeView(None)
+''')
+            write(root, "unsupported.plugin", '''
+from android.widget import FrameLayout, GridLayout, ImageView, TextView
+from org.telegram.messenger import AndroidUtilities
+GridLayout().spec(1)
+FrameLayout.spec(2)
+GridLayout.LayoutParams().gravity = 1
+TextView().setChecked(True)
+ImageView().setText(1)
+AndroidUtilities.shakeViewSpring(None)
+''')
+            report = preflight_corpus(root, include_ids=True)
+            self.assertEqual(report["passing_ids"], ["supported"])
+            self.assertEqual(report["blocked_by_kind"], {"MEMBER": 1})
+            self.assertEqual(report["member_accesses"]["unknown"], 0)
+            self.assertEqual(report["member_accesses"]["missing_accesses"], 6)
+            self.assertEqual({row["detail"] for row in report["blockers"]["MEMBER"]["ranked"]}, {
+                "android.widget.FrameLayout.spec", "android.widget.GridLayout.spec",
+                "android.widget.GridLayout$LayoutParams.gravity (write)", "android.widget.ImageView.setText",
+                "android.widget.TextView.setChecked", "org.telegram.messenger.AndroidUtilities.shakeViewSpring"})
 
 
 if __name__ == "__main__":

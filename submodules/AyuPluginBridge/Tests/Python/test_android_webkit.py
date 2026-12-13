@@ -12,7 +12,7 @@ WEB = "android.webkit.WebView"
 HOST_METHODS = ["loadUrl", "loadData", "loadDataWithBaseURL", "getUrl", "stopLoading", "clearCache", "clearHistory", "onPause",
                 "setBackgroundColor", "setLayerType", "requestFocus", "removeAllViews", "evaluateScript", "setWebSource",
                 "applyWebSetting", "readWebSetting", "setWebClient", "answerNavigation", "addWebInterface", "removeWebInterface",
-                "destroyWebView"]
+                "setWebConsole", "destroyWebView"]
 
 
 class WebHost(ui.UIHost):
@@ -89,6 +89,12 @@ class SettingsTests(Case):
             self.assertIs(settings.getJavaScriptEnabled(), True)
             self.assertEqual(settings.getCacheMode(), 1)
             self.assertIs(settings.getAllowFileAccess(), False)
+            self.assertFalse(settings.getBlockNetworkLoads())
+            settings.setBlockNetworkLoads(True)
+            self.assertIs(settings.getBlockNetworkLoads(), True)
+            self.assertEqual(self.host.calls("applyWebSetting")[-1], ["blockNetworkLoads", True])
+            with self.assertRaises(TypeError):
+                settings.setBlockNetworkLoads(1)
 
             # Deprecated on Android since API 19 and without effect there: nothing is sent.
             before = len(self.host.web_calls)
@@ -215,6 +221,44 @@ class ScriptTests(Case):
 
 
 class ClientTests(Case):
+    def test_console_overloads_share_the_listener_and_stop_after_removal(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            view = bridge.runtime.jclass(WEB)(None)
+            chrome = bridge.runtime.jclass("android.webkit.WebChromeClient")
+            message = bridge.runtime.jclass("android.webkit.ConsoleMessage")
+            events = []
+
+            class Modern(chrome):
+                def onConsoleMessage(self, msg):
+                    events.append((msg.message(), msg.sourceId(), msg.lineNumber(), msg.messageLevel()))
+                    return True
+
+            class Legacy(chrome):
+                def onConsoleMessage(self, text, line, source):
+                    events.append((text, line, source))
+
+            class Unsupported(chrome):
+                def onJsAlert(self, *args):
+                    raise AssertionError
+
+            self.assertIsNone(view.getWebChromeClient())
+            listener = Modern()
+            view.setWebChromeClient(listener)
+            self.assertIs(view.getWebChromeClient(), listener)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                view.setWebChromeClient(Unsupported())
+            with self.assertRaises(TypeError):
+                view.setWebChromeClient(object())
+            self.event(view, "console", "привет", "page", 81, "WARNING")
+            view.setWebChromeClient(Legacy())
+            self.event(view, "console", "two", "source", 82, "LOG")
+            view.setWebChromeClient(None)
+            self.event(view, "console", "late", "source", 83, "DEBUG")
+            self.assertEqual(events, [("привет", "page", 81, message.MessageLevel.WARNING), ("two", 82, "source")])
+            self.assertEqual(self.host.calls("setWebConsole"), [[True], [True], [False]])
+            self.assertEqual(len(self.host.calls("setWebSource")), 1)
+
     def test_the_base_client_costs_no_callback_and_overrides_are_delivered(self):
         scope = self.load()
         events = []
@@ -338,18 +382,20 @@ class InterfaceTests(Case):
 class PreflightTests(Case):
     BODY = ("    def on_plugin_load(self):\n"
             "        from java import dynamic_proxy\n"
-            "        from android.webkit import WebView, WebViewClient, ValueCallback, CookieManager, WebStorage\n"
+            "        from android.webkit import WebView, WebViewClient, WebChromeClient, ValueCallback, CookieManager, WebStorage\n"
             "        class Result(dynamic_proxy(ValueCallback)):\n"
             "            def onReceiveValue(self, value):\n"
             "                pass\n"
             "        web = WebView(None)\n"
             "        settings = web.getSettings()\n"
             "        settings.setJavaScriptEnabled(True)\n"
+            "        settings.setBlockNetworkLoads(True)\n"
             "        settings.setDomStorageEnabled(True)\n"
             "        settings.setDatabasePath('x')\n"
             "        CookieManager.getInstance().setAcceptThirdPartyCookies(web, False)\n"
             "        WebStorage.getInstance()\n"
             "        web.setWebViewClient(WebViewClient())\n"
+            "        web.setWebChromeClient(WebChromeClient())\n"
             "        web.setLayerType(WebView.LAYER_TYPE_HARDWARE, None)\n"
             "        web.setBackgroundColor(0)\n"
             "        web.loadDataWithBaseURL('https://localhost/', '<p>x</p>', 'text/html', 'utf-8', None)\n"

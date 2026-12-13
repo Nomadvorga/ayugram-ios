@@ -12,6 +12,14 @@ import _ayu_xposed
 from ayu_bridge import BridgeError, Registration, UnsupportedAPI, runtime, void
 
 
+def __getattr__(name):
+    from _ayu_inspection import SDK_JAVA_EXPORTS
+    target = SDK_JAVA_EXPORTS.get(__name__ + "." + name)
+    if target is None:
+        raise AttributeError(name)
+    return runtime.jclass(target)
+
+
 class HookStrategy(IntEnum):
     DEFAULT = 0
     CANCEL = 1
@@ -694,19 +702,7 @@ class BasePlugin:
 
     def add_on_send_message_hook(self, priority=0):
         self._scope()
-        if _ayu_hooks.typed_send_hook():
-            return _ayu_hooks.add_send_hook(self, int(priority))
-        def callback(account, params):
-            if isinstance(params, dict):
-                params = _SendMessageParams(params)
-            return self.on_send_message_hook(account, params)
-        # Android keeps a plugin's hooks in a set: adding the send-message hook again changes nothing.
-        registered = self.__dict__.get("_ayu_send_registration")
-        if registered is None or registered.closed:
-            registered = runtime.register("hook", {"kind": "send_message", "priority": int(priority),
-                                                    "callback": self._account_hook(callback, 0)})
-            self.__dict__["_ayu_send_registration"] = registered
-        return registered
+        return _ayu_hooks.add_send_hook(self, int(priority))
 
     def _account_hook(self, function, account_index):
         @wraps(function)

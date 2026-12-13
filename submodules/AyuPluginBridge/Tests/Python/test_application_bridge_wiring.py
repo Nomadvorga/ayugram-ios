@@ -92,6 +92,15 @@ class ApplicationBridgeWiringTests(unittest.TestCase):
         self.assertIn('context.schedule(callback, delayMilliseconds: delay)', app)
         self.assertIn('"cancelRunOnUIThread"', (BRIDGE / "Tests/Swift/AyuPluginApplicationBridgeTests.swift").read_text())
 
+    def test_screen_routes_publish_availability_under_the_same_lock(self):
+        app = (BRIDGE / "Integration/AyuPluginApplicationBridge.swift").read_text()
+        bind = app.split("public func bindScreen(", 1)[1].split("\n    }", 1)[0]
+        locked = bind.split("self.lock.lock()", 1)[1].split("self.lock.unlock()", 1)
+        self.assertEqual(len(locked), 2)
+        for flag, source in (("urlRouteBound", "openURL"), ("closeRouteBound", "closeScreen"),
+                             ("viewerBound", "photoViewerVisible")):
+            self.assertIn(f"self.{flag} = {source} != nil", locked[0])
+
     def test_finish_fragment_pops_the_visible_screen_through_the_apps_close_route(self):
         app = (BRIDGE / "Integration/AyuPluginApplicationBridge.swift").read_text()
         self.assertIn('"finishFragment": { state, args, _ in .prepared(try self.prepareFinishFragment(state: state, arguments: args)) }', app)
@@ -102,7 +111,6 @@ class ApplicationBridgeWiringTests(unittest.TestCase):
         self.assertNotIn("DispatchQueue.main.sync", finish)
         self.assertIn("current.identity == screen.identity", finish)
         self.assertIn("self.screenCloserSource?(screen, animated)", finish)
-        self.assertIn("self.lock.lock(); self.closeRouteBound = closeScreen != nil; self.lock.unlock()", app)
 
         binding = (ROOT / "submodules/TelegramUI/Sources/AyuPluginApplicationBinding.swift").read_text()
         self.assertIn("self?.closePluginScreen(screen, animated: animated)", binding)
@@ -126,7 +134,6 @@ class ApplicationBridgeWiringTests(unittest.TestCase):
         self.assertNotIn('self.screen(state:', browser)
         self.assertNotIn('self.currentScreen()', browser)
         self.assertIn('guard self.isURLRouteBound()', browser)
-        self.assertIn('self.lock.lock(); self.urlRouteBound = openURL != nil; self.lock.unlock()', app)
         self.assertIn('self.accounts[reservation.account.index]?.identity == reservation.account.identity', browser)
         self.assertIn('current.identity == reservation.screen.identity', browser)
         self.assertIn('current.accountIndex == reservation.screen.accountIndex', browser)

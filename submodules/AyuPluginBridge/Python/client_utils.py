@@ -7,6 +7,7 @@ same name, which rejects what it does not implement; nothing is answered locally
 """
 import contextlib
 import contextvars
+import mimetypes as _mimetypes
 import os
 
 import _ayu_javalib
@@ -181,11 +182,11 @@ def get_media_data_controller(account=None):
 
 def get_notification_center(account=None):
     runtime.require()
-    _account(account)
-    if account is not None:
-        raise UnsupportedAPI("Account-specific notification centers require a native adapter")
+    account = _account(account)
     # The host adapts the global centre only; the account ids are served by the SDK's account centre.
     from _ayu_javalib import telegram_events
+    if account is not None:
+        return telegram_events._get_instance(account)
     return telegram_events.SelectedNotificationCenter(get_selected_account(), _call("get_notification_center"))
 
 
@@ -267,29 +268,72 @@ def _parsed(final, parse_mode):
     return {}
 
 
+def _local_document(path, mime, date):
+    """A new upload description. The original bytes stay at ``path`` for the host to read."""
+    rpc = _tl().TLRPC
+    document = rpc.TL_document()
+    document.file_reference, document.date, document.size = b"", date, os.path.getsize(path)
+    document.mime_type = mime
+    filename = rpc.TL_documentAttributeFilename()
+    filename.file_name = os.path.basename(path)
+    document.attributes.add(filename)
+    return document
+
+
+def _prepare_document(file_path: str, mime_type_str: str = None):
+    """The SDK's editable TL_document, including its filename attribute and server timestamp."""
+    from _ayu_javalib.telegram_messenger import ConnectionsManager
+    runtime.require()
+    if not isinstance(file_path, str) or mime_type_str is not None and not isinstance(mime_type_str, str):
+        raise TypeError("_prepare_document takes a file path and an optional MIME type")
+    if not os.path.isfile(file_path):
+        log("File not found while preparing a document")
+        return None
+    _ayu_operations.require("client.call", "_prepare_document")
+    _ayu_operations.require("telegram.connection", "_prepare_document")
+    account = _resolve_account(None, "get_connections_manager")
+    extension = os.path.splitext(file_path)[1].lower()
+    mime = mime_type_str or _mimetypes.types_map.get(extension) or _mimetypes.common_types.get(extension)
+    return _local_document(file_path, mime or "application/octet-stream", ConnectionsManager(account).getCurrentTime())
+
+
 def _send_wire(params, parse_mode, attach=None):
     """Non-default ``SendMessageParams`` fields in wire form; the host rejects what it cannot send."""
     final = dict(params)
+    if parse_mode and final.get("entities"):
+        raise UnsupportedAPI("parse_mode would replace explicit message entities")
     final.update(_parsed({**SEND_MESSAGE_DEFAULTS, **params}, parse_mode))
     wire = {}
     for key, value in final.items():
         if not isinstance(key, str) or key not in SEND_MESSAGE_DEFAULTS:
+            if attach is not None or key in ("account", "attach", "sendMessageChatArguments"):
+                raise UnsupportedAPI(f"Unsupported send option '{key}'")
             # Android logs a field it cannot set and sends the rest.
             log(f"Could not set parameter '{key}': SendMessageParams has no such field")
             continue
+        value = _ayu_javalib.unbox(value)
         default = SEND_MESSAGE_DEFAULTS[key]
         if value is None or type(value) is type(default) and value == default:
             continue
+        if type(default) is bool and type(value) is not bool:
+            raise TypeError(f"{key} must be a boolean")
+        if type(default) is int:
+            value = _int64(value, key)
         if key == "params":
             if not isinstance(value, dict):
                 raise TypeError("params must be a dictionary")
+            if not value:
+                continue
             value = {str(name): str(item) for name, item in value.items()}
         elif key in ("entities", "richMessageInputUsers"):
+            if isinstance(value, (str, bytes, dict)):
+                raise TypeError(f"{key} must be a sequence of TL objects")
             value = list(value)
-            if key == "entities" and not value:
+            if not value:
                 continue
+            if key == "entities" and any(not isinstance(item, _tl().TLRPC.MessageEntity) for item in value):
+                raise TypeError("entities must contain only TLRPC.MessageEntity objects")
         wire[key] = value
-    _int64(wire.get("peer", 0), "peer")
     if attach is not None:
         wire["attach"] = attach
     return wire
@@ -327,6 +371,15 @@ def _send_file(helper, kind, peer, file_path, caption, account, parse_mode, kwar
         raise TypeError("file_path must be a nonempty string")
     if not isinstance(caption, str):
         raise TypeError("caption must be a string")
+    if kind not in _ATTACH_KINDS or kwargs.get("path", file_path) != file_path:
+        raise UnsupportedAPI("A file send cannot replace the requested attachment")
+    if kwargs.get("message") is not None or kwargs.get("photo") is not None or (
+            kwargs.get("document") is not None and kind != "document"):
+        raise UnsupportedAPI("A file send takes a caption and a single attachment of the requested kind")
+    if kwargs.get("document") is not None and not isinstance(kwargs["document"], _tl().TLRPC.Document):
+        raise TypeError("document must be a TLRPC.Document")
+    if extra.get("sendingHighQuality") and not _ayu_javalib.unbox(kwargs.get("sendingHighQuality", True)):
+        raise UnsupportedAPI("Conflicting photo quality options")
     _ayu_operations.require("telegram.send_message", helper)
     params = {"peer": peer, "path": file_path, "caption": caption}
     params.update(extra)

@@ -71,6 +71,8 @@ final class AyuPluginListTests: XCTestCase {
         XCTAssertEqual(AyuPluginListOrder.arrange(plugins, pinned: ["b"], query: "").map(\.id), ["b", "a", "c"])
         XCTAssertEqual(AyuPluginListOrder.arrange(plugins, pinned: [], query: "a").map(\.id), ["b"], "the id is not searched")
         XCTAssertEqual(AyuPluginListOrder.arrange(plugins, pinned: [], query: "absent").count, 0)
+        XCTAssertEqual(AyuPluginListOrder.arrange(plugins, pinned: ["a"], query: " A ", searchIDs: true).map(\.id), ["a", "b"])
+        XCTAssertFalse(AyuPluginListOrder.matchesID("a", query: "  "))
     }
 
     func testPinsPersistAndAreBounded() {

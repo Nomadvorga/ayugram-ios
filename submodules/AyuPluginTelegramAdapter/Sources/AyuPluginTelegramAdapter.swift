@@ -64,6 +64,7 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
 
     private static let coreOperations: Set<String> = [
         "telegram.request", "telegram.request.cancel", "telegram.connection", "telegram.send_message", "telegram.edit_message",
+        "telegram.dialog_muted",
         "telegram.peer", "telegram.messages", "telegram.dialogs", "telegram.files.path", "telegram.files.load",
         "telegram.peer_photo", "telegram.ghost_mode",
         "telegram.stickers.fave",
@@ -312,6 +313,16 @@ public final class AyuPluginTelegramAdapter: AyuPluginTelegramBackend, @unchecke
             completion(.success(path))
         }))
         return AyuPluginTelegramCancellation { disposable.dispose() }
+    }
+
+    public func dialogMuted(account: AyuPluginTelegramAccount, dialogID: Int64, topicID: Int64,
+                            completion: @escaping @Sendable (Result<Bool, AyuPluginTelegramBackendError>) -> Void) {
+        guard let target = self.account(account) else { completion(.failure(.accountUnavailable)); return }
+        guard AyuPluginTelegramDialog(dialogID: dialogID) != nil else { completion(.failure(.invalidArguments("Invalid dialog"))); return }
+        let _ = ayuPluginDialogMuted(account: target, dialogId: dialogID, topicId: topicID).start(next: { muted in
+            guard let muted else { completion(.failure(.invalidArguments("Unknown dialog"))); return }
+            completion(.success(muted))
+        })
     }
 
     public func dialogs(account: AyuPluginTelegramAccount,

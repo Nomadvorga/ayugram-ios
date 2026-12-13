@@ -228,6 +228,8 @@ import UIKit
         let expected: [(String, String)] = [("ru_RU", "ru"), ("uk-UA", "uk"), ("be_BY", "be"), ("en_GB", "en")]
         for (identifier, code) in expected {
             locale.set(identifier)
+            let iso = try await self.invoke(host, controller, "getLocaleStringIso639")
+            XCTAssertEqual(iso["result"], .string(identifier.replacingOccurrences(of: "_", with: "-")))
             let instance = try await self.invoke(host, controller, "getInstance")
             let info = try await self.invoke(host, instance["result"], "getCurrentLocaleInfo")
             XCTAssertEqual(info["error"], .null)
@@ -428,6 +430,25 @@ import UIKit
         let photo: AyuBridgeValue = .object(["class_name": .string("org.telegram.ui.PhotoViewer")])
         let unsupported = try await self.invoke(host, photo, "getInstance")
         XCTAssertEqual(unsupported["error"]["code"], .string("UNSUPPORTED_API"))
+    }
+
+    func testPhotoViewerReadsCurrentVisibilityAndRejectsExpiredAccounts() async throws {
+        let provider = AyuPluginApplicationBridge()
+        let account = AyuPluginAccountSnapshot(index: 0, identity: UUID(), userID: 12)
+        provider.updateAccounts([account], selected: 0)
+        let gallery = AyuTestBox<Bool?>(false)
+        provider.bindScreen(screen: { nil }, presenter: { nil }, photoViewerVisible: { gallery.value })
+        let host = try await AyuMemberTestHost(provider: provider, registry: provider.classRegistry())
+        let viewer = try await host.invokeStatic("org.telegram.ui.PhotoViewer", "getInstance")
+        ayuExpect(try await host.invoke(viewer, "isVisible"), .bool(false))
+        gallery.update { $0 = true }
+        ayuExpect(try await host.invoke(viewer, "isVisible"), .bool(true))
+        gallery.update { $0 = nil }
+        let unavailable = await host.failure { try await host.invoke(viewer, "isVisible") }
+        XCTAssertEqual(unavailable, "SCREEN_UNAVAILABLE")
+        provider.updateAccounts([AyuPluginAccountSnapshot(index: 0, identity: UUID(), userID: 13)], selected: 0)
+        let stale = await host.failure { try await host.invoke(viewer, "isVisible") }
+        XCTAssertEqual(stale, "INVALID_HANDLE")
     }
 
     func testTrackedBulletinStyleDurationActualVisibilityAndInvalidation() async throws {
@@ -648,11 +669,23 @@ import UIKit
         let toastClass: AyuBridgeValue = .object(["class_name": .string("android.widget.Toast")])
 
         // No screen (the application is inactive, locked or covered): the context is still there.
+        let activity = try await self.call(host, "hooks.activity_context")
+        XCTAssertEqual(activity["result"]["$class"], .string("android.content.Context"))
+        let bad = try await self.call(host, "hooks.activity_context", ["account": .integer(0)])
+        XCTAssertEqual(bad["error"]["code"], .string("INVALID_ARGUMENTS"))
+        let activityResources = try await self.invoke(host, activity["result"], "getResources")
+        let inactive = try await self.invoke(host, activityResources["result"], "getConfiguration")
+        XCTAssertEqual(inactive["error"]["code"], .string("SCREEN_UNAVAILABLE"))
         let member = try await self.call(host, "java.member", ["target": loader, "name": .string("applicationContext")])
         let context = member["result"]["value"]
         XCTAssertEqual(context["$class"], .string("android.content.Context"))
         let resources = try await self.invoke(host, context, "getResources")
         XCTAssertEqual(resources["result"]["$class"], .string("android.content.res.Resources"))
+        let resourceType: AyuBridgeValue = .object(["class_name": .string("android.content.res.Resources")])
+        let system = try await self.invoke(host, resourceType, "getSystem")
+        XCTAssertEqual(system["result"]["$class"], .string("android.content.res.Resources"))
+        let hidden = try await self.invoke(host, system["result"], "getConfiguration")
+        XCTAssertEqual(hidden["error"]["code"], .string("SCREEN_UNAVAILABLE"))
         // What shows something or reads the window answers at the call.
         let configuration = try await self.invoke(host, resources["result"], "getConfiguration")
         XCTAssertEqual(configuration["error"]["code"], .string("SCREEN_UNAVAILABLE"))
@@ -1033,6 +1066,21 @@ import UIKit
         let metrics = try await self.call(host, "window.metrics", [:])
         let configuration = try await self.invoke(host, resources["result"], "getConfiguration")
         XCTAssertEqual(configuration["result"]["$class"], .string("android.content.res.Configuration"))
+        let resourceType: AyuBridgeValue = .object(["class_name": .string("android.content.res.Resources")])
+        let system = try await self.invoke(host, resourceType, "getSystem")
+        let current = try await self.invoke(host, system["result"], "getConfiguration")
+        XCTAssertEqual(current["result"]["$class"], .string("android.content.res.Configuration"))
+        let locales = try await self.invoke(host, current["result"], "getLocales")
+        let count = try await self.invoke(host, locales["result"], "size")
+        let first = try await self.invoke(host, locales["result"], "get", args: [.integer(0)])
+        let language = try await self.invoke(host, first["result"], "getLanguage")
+        let preferred = Locale.preferredLanguages.first ?? Locale.current.identifier
+        XCTAssertEqual(language["result"].string, (Locale(identifier: preferred) as NSLocale).object(forKey: .languageCode) as? String)
+        for index in [AyuBridgeValue.integer(-1), count["result"]] {
+            let outside = try await self.invoke(host, locales["result"], "get", args: [index])
+            XCTAssertEqual(outside["result"], .null)
+            XCTAssertEqual(outside["error"], .null)
+        }
         let orientation = try await self.call(host, "java.get_field", ["target": configuration["result"], "name": .string("orientation")])
         let expectedOrientation: Int64
         switch window.windowScene?.interfaceOrientation ?? .unknown {

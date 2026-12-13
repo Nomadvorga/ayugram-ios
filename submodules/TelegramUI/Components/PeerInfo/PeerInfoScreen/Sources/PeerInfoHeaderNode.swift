@@ -249,6 +249,9 @@ final class PeerInfoHeaderNode: ASDisplayNode {
     /// The track the music strip shows for `peer` and `screenData` (`peerInfoProfileMusic`): none on Settings and on the
     /// account's own peer opened as a profile.
     func profileMusic(peer: EnginePeer?, screenData: PeerInfoScreenData?) -> TelegramMediaFile? {
+        if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.fuck_now_playing") {
+            return nil
+        }
         guard let peer, peer.id != self.context.account.peerId || self.isMyProfile, let screenData else {
             return nil
         }
@@ -1325,7 +1328,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             // MARK: AyuGram
             if title.isEmpty {
                 if case let .user(user) = peer, let phone = user.phone, !SGSimpleSettings.shared.hidePhoneInSettings {
-                    title = formatPhoneNumber(context: self.context, number: phone)
+                    title = formatPhoneNumber(context: self.context, number: AyuProfileNumber.display(phone, account: self.context.account.peerId, peer: user.id))
                 } else if let addressName = peer.addressName {
                     title = "@\(addressName)"
                 } else {
@@ -1340,7 +1343,7 @@ final class PeerInfoHeaderNode: ASDisplayNode {
             
             if self.isSettings, case let .user(user) = peer {
                 // MARK: AyuGram
-                var formattedPhone = formatPhoneNumber(context: self.context, number: user.phone ?? "")
+                var formattedPhone = formatPhoneNumber(context: self.context, number: AyuProfileNumber.display(user.phone ?? "", account: self.context.account.peerId, peer: user.id))
                 if !formattedPhone.isEmpty && SGSimpleSettings.shared.hidePhoneInSettings {
                     formattedPhone = ""
                 }

@@ -244,6 +244,31 @@ public final class HorizontalTabsComponent: Component {
         public let content: Content
         public let badge: Badge?
         public let selectionTintColor: UIColor?
+        public struct Chip: Equatable {
+            public let active: Bool
+            public let fill: UIColor
+            public let border: UIColor?
+            public let radius: CGFloat
+            public let spacing: CGFloat
+            public let animation: Int
+            public let speed: Int
+
+            public let label: UIColor?
+            public let height: CGFloat
+
+            public init(active: Bool, fill: UIColor, border: UIColor?, radius: CGFloat, spacing: CGFloat, animation: Int, speed: Int, label: UIColor?, height: CGFloat) {
+                self.label = label
+                self.height = height
+                self.active = active
+                self.fill = fill
+                self.border = border
+                self.radius = radius
+                self.spacing = spacing
+                self.animation = animation
+                self.speed = speed
+            }
+        }
+        fileprivate let chip: Chip?
         public let action: () -> Void
         public let contextAction: ((ContextExtractedContentContainingView, ContextGesture?) -> Void)?
         public let deleteAction: (() -> Void)?
@@ -256,11 +281,12 @@ public final class HorizontalTabsComponent: Component {
         /// The name of the VoiceOver custom action that opens the long-press menu (`contextAction`).
         public let contextAccessibilityLabel: String?
         
-        public init(id: AnyHashable, content: Content, badge: Badge?, selectionTintColor: UIColor? = nil, action: @escaping () -> Void, contextAction: ((ContextExtractedContentContainingView, ContextGesture?) -> Void)? = nil, deleteAction: (() -> Void)? = nil, accessibilityLabel: String? = nil, accessibilityValue: String? = nil, deleteAccessibilityLabel: String? = nil, contextAccessibilityLabel: String? = nil) {
+        public init(id: AnyHashable, content: Content, badge: Badge?, selectionTintColor: UIColor? = nil, chip: Chip? = nil, action: @escaping () -> Void, contextAction: ((ContextExtractedContentContainingView, ContextGesture?) -> Void)? = nil, deleteAction: (() -> Void)? = nil, accessibilityLabel: String? = nil, accessibilityValue: String? = nil, deleteAccessibilityLabel: String? = nil, contextAccessibilityLabel: String? = nil) {
             self.id = id
             self.content = content
             self.badge = badge
             self.selectionTintColor = selectionTintColor
+            self.chip = chip
             self.action = action
             self.contextAction = contextAction
             self.deleteAction = deleteAction
@@ -280,7 +306,7 @@ public final class HorizontalTabsComponent: Component {
             if lhs.badge != rhs.badge {
                 return false
             }
-            if lhs.selectionTintColor != rhs.selectionTintColor {
+            if lhs.selectionTintColor != rhs.selectionTintColor || lhs.chip != rhs.chip {
                 return false
             }
             if (lhs.contextAction == nil) != (rhs.contextAction == nil) {
@@ -1203,6 +1229,7 @@ private final class ItemComponent: Component {
     
     final class View: UIView {
         let extractedContainerView: ContextExtractedContentContainingView
+        private var chipBackground: UIView?
         let containerView: ContextControllerSourceView
         
         var titleContent: ComponentView<Empty>?
@@ -1324,7 +1351,34 @@ private final class ItemComponent: Component {
             self.component?.tab.deleteAction?()
         }
         
+        private func animateChip(_ chip: HorizontalTabsComponent.Tab.Chip) {
+            let scales: [(CGFloat, CGFloat)]
+            let duration: Double
+            switch chip.animation {
+            case 1:
+                scales = [(1, 1), (1.06, 0.84), (0.94, 1.09), (1.02, 0.97), (1, 1)]
+                duration = 0.44
+            case 2:
+                scales = [(1, 1), (0.83, 1.04), (1, 1)]
+                duration = 0.27
+            case 3:
+                scales = [(1, 1), (0.91, 0.91), (1, 1)]
+                duration = 0.18
+            case 4:
+                scales = [(0.88, 0.88), (1.06, 1.06), (0.98, 0.98), (1, 1)]
+                duration = 0.36
+            default:
+                return
+            }
+            let animation = CAKeyframeAnimation(keyPath: "transform")
+            animation.values = scales.map { NSValue(caTransform3D: CATransform3DMakeScale($0.0, $0.1, 1)) }
+            animation.duration = duration * 100 / Double(max(50, chip.speed))
+            animation.calculationMode = .cubic
+            self.extractedContainerView.contentView.layer.add(animation, forKey: "chipSelection")
+        }
+
         func update(component: ItemComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<Empty>, transition: ComponentTransition) -> CGSize {
+            let previousChip = self.component?.tab.chip
             self.component = component
             
             self.containerView.isGestureEnabled = component.editing == nil
@@ -1357,7 +1411,7 @@ private final class ItemComponent: Component {
                 let titleString = NSMutableAttributedString(attributedString: rawAttributedString)
                 titleString.addAttributes([
                     .font: font,
-                    .foregroundColor: component.theme.chat.inputPanel.panelControlColor
+                    .foregroundColor: component.tab.chip?.label ?? component.theme.chat.inputPanel.panelControlColor
                 ], range: NSRange(location: 0, length: titleString.length))
                 
                 titleContentSize = titleContent.update(
@@ -1521,6 +1575,32 @@ private final class ItemComponent: Component {
             transition.setFrame(view: self.extractedContainerView.contentView, frame: CGRect(origin: CGPoint(), size: size))
             
             let extractedBackgroundFrame = CGRect(origin: CGPoint(), size: size)
+            if let chip = component.tab.chip {
+                let background = self.chipBackground ?? UIView()
+                if self.chipBackground == nil {
+                    background.isUserInteractionEnabled = false
+                    self.extractedContainerView.contentView.insertSubview(background, at: 0)
+                    self.chipBackground = background
+                }
+                let verticalInset = max(0, min((extractedBackgroundFrame.height - 20) * 0.5, 2 + (48 - chip.height) * 0.25))
+                let frame = extractedBackgroundFrame.insetBy(dx: chip.spacing * 0.5, dy: verticalInset)
+                background.layer.cornerRadius = min(chip.radius, frame.height * 0.5)
+                background.layer.borderWidth = chip.border == nil ? 0 : 1
+                background.layer.borderColor = chip.border?.cgColor
+                background.backgroundColor = chip.fill
+                transition.setFrame(view: background, frame: frame)
+                if !chip.active || chip.animation == 0 || UIAccessibility.isReduceMotionEnabled {
+                    self.extractedContainerView.contentView.layer.removeAnimation(forKey: "chipSelection")
+                } else if previousChip?.active == false {
+                    self.animateChip(chip)
+                }
+            } else {
+                if previousChip != nil {
+                    self.extractedContainerView.contentView.layer.removeAnimation(forKey: "chipSelection")
+                }
+                self.chipBackground?.removeFromSuperview()
+                self.chipBackground = nil
+            }
             
             self.extractedContainerView.contentRect = CGRect(origin: CGPoint(x: extractedBackgroundFrame.minX, y: 0.0), size: CGSize(width: extractedBackgroundFrame.width, height: size.height))
             transition.setFrame(view: self.containerView, frame: CGRect(origin: CGPoint(), size: size))

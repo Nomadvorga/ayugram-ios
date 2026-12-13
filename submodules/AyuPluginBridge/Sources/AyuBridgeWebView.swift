@@ -7,6 +7,7 @@ import WebKit
 /// targets API 30 or later.
 struct AyuBridgeWebSettings: Equatable {
     var javaScriptEnabled = false
+    var blockNetworkLoads = false
     var domStorageEnabled = false
     var databaseEnabled = false
     var useWideViewPort = false
@@ -44,7 +45,7 @@ enum AyuBridgeWebMembers {
         "setBackgroundColor": 1, "setVerticalScrollBarEnabled": 1, "setHorizontalScrollBarEnabled": 1,
         "setLayerType": 2, "setFocusableInTouchMode": 1, "requestFocus": 0, "removeAllViews": 0,
         "evaluateScript": 2, "setWebSource": 1, "applyWebSetting": 2, "readWebSetting": 1,
-        "setWebClient": 2, "answerNavigation": 2, "addWebInterface": 2, "removeWebInterface": 1,
+        "setWebClient": 2, "setWebConsole": 1, "answerNavigation": 2, "addWebInterface": 2, "removeWebInterface": 1,
     ]
 
     /// `WebViewClient` methods a plugin's subclass may override; only those are delivered.
@@ -53,7 +54,7 @@ enum AyuBridgeWebMembers {
     static let booleanSettings: Set<String> = [
         "javaScriptEnabled", "domStorageEnabled", "databaseEnabled", "useWideViewPort", "loadWithOverviewMode",
         "supportZoom", "builtInZoomControls", "displayZoomControls", "mediaPlaybackRequiresUserGesture",
-        "javaScriptCanOpenWindowsAutomatically",
+        "javaScriptCanOpenWindowsAutomatically", "blockNetworkLoads",
     ]
     /// Switches this host cannot turn on: files and `content:` are never readable from a page,
     /// and a second window is never created.
@@ -131,7 +132,7 @@ enum AyuBridgeWebMembers {
             try text(0); try text(1, nullable: true); try text(2, nullable: true)
         case "loadDataWithBaseURL":
             try text(0, nullable: true); try text(1); try text(2, nullable: true); try text(3, nullable: true); try text(4, nullable: true)
-        case "clearCache", "setVerticalScrollBarEnabled", "setHorizontalScrollBarEnabled":
+        case "clearCache", "setVerticalScrollBarEnabled", "setHorizontalScrollBarEnabled", "setWebConsole":
             _ = try flag(0)
         case "setFocusableInTouchMode":
             // A web view takes the focus when it is touched; there is nothing to switch off.
@@ -255,6 +256,7 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
     private var sourceID: String?
     private(set) var hasClient = false
     private var clientOverrides: Set<String> = []
+    private var reportsConsole = false
     private(set) var interfaces: [String: [String]] = [:]
     /// Loads the plugin started whose navigation decision is still to come.
     private var appLoads = 0
@@ -362,6 +364,39 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
 
     // MARK: The WKWebView
 
+    /// Compile one immutable list for every offline view. Only the worker making the first
+    /// request waits for WebKit. Main stays free to run the completion and service the UI.
+    private static var offlineRules: WKContentRuleList?
+    private static var compilingRules: DispatchGroup?
+
+    nonisolated static func prepareOfflineRules() throws {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let pending = try DispatchQueue.main.sync { try self.beginOfflineRules() }
+        if let pending, pending.wait(timeout: .now() + 3) == .timedOut {
+            throw AyuBridgeFailure.unsupported("WebKit network rules timed out")
+        }
+    }
+
+    private static func beginOfflineRules() throws -> DispatchGroup? {
+        if self.offlineRules != nil { return nil }
+        if let pending = self.compilingRules { return pending }
+        guard let store = WKContentRuleListStore.default() else { throw AyuBridgeFailure.unsupported("WebKit network rules") }
+        let pending = DispatchGroup()
+        pending.enter()
+        self.compilingRules = pending
+        let rules = #"""
+        [{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^ftp://"},"action":{"type":"block"}}]
+        """#
+        store.compileContentRuleList(forIdentifier: "AyuPluginBridge.Offline.v1", encodedContentRuleList: rules) { list, _ in
+            self.offlineRules = list
+            self.compilingRules = nil
+            pending.leave()
+        }
+        return pending
+    }
+
     /// The web view, created at the first load or script: an unused `WebView` object costs nothing.
     private func realized() throws -> WKWebView {
         if let webView = self.webView { return webView }
@@ -369,6 +404,10 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
             throw AyuBridgeFailure("resource_limit", "A plugin has at most \(Self.maximumLivePerPlugin) loaded web views; destroy() one first")
         }
         let configuration = WKWebViewConfiguration()
+        if self.settings.blockNetworkLoads {
+            guard let list = Self.offlineRules else { throw AyuBridgeFailure.unsupported("WebKit network rules") }
+            configuration.userContentController.add(list)
+        }
         configuration.websiteDataStore = Self.dataStore(owner: self.owner)
         configuration.defaultWebpagePreferences.allowsContentJavaScript = self.settings.javaScriptEnabled
         configuration.allowsInlineMediaPlayback = true
@@ -401,6 +440,9 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
     private func installScripts() {
         guard let controller = self.webView?.configuration.userContentController else { return }
         controller.removeAllUserScripts()
+        if self.reportsConsole {
+            controller.addUserScript(WKUserScript(source: Self.consoleScript(true), injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         for name in self.interfaces.keys.sorted() {
             controller.addUserScript(WKUserScript(source: Self.interfaceScript(name: name, methods: self.interfaces[name] ?? []),
                                                   injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -412,6 +454,42 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
 
     private static func literal(_ value: Any) -> String {
         (try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed)).flatMap { String(data: $0, encoding: .utf8) } ?? "null"
+    }
+
+    /// Public WebKit has no console delegate. Forward explicit console calls and keep the
+    /// original method, arguments and return value. The live page can opt in or out too.
+    static func consoleScript(_ enabled: Bool) -> String {
+        #"""
+        (function(enabled) {
+            const c = window.console, key = Symbol.for('AyuPluginBridge.console');
+            if (!c) return;
+            if (!enabled) { if (c[key]) c[key](); return; }
+            if (c[key]) return;
+            const levels = {log:'LOG',info:'LOG',debug:'DEBUG',warn:'WARNING',error:'ERROR'};
+            const restore = [];
+            c[key] = function() { restore.forEach(f => f()); delete c[key]; };
+            for (const name of Object.keys(levels)) {
+                const original = c[name];
+                if (typeof original !== 'function') continue;
+                const wrapped = function(...args) {
+                    const result = original.apply(c, args);
+                    try {
+                        const text = args.map(String).join(' ');
+                        if (text.length > 16384) return result;
+                        const caller = (new Error().stack || '').split('\n')[1] || '';
+                        const match = /@(.*):(\d+):\d+$/.exec(caller);
+                        window.webkit.messageHandlers.\#(Self.messageHandlerName).postMessage({
+                            level:levels[name], text, line:match ? Number(match[2]) : 0,
+                            source:(match && match[1] || location.href).slice(0, 2048)
+                        });
+                    } catch (_) {}
+                    return result;
+                };
+                c[name] = wrapped;
+                restore.push(() => { if (c[name] === wrapped) c[name] = original; });
+            }
+        })(\#(enabled ? "true" : "false"));
+        """#
     }
 
     /// The object a page sees for `addJavascriptInterface(object, name)`: each method posts its
@@ -441,6 +519,12 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
         let flag = value.bool ?? false
         switch name {
         case "javaScriptEnabled": self.settings.javaScriptEnabled = flag
+        case "blockNetworkLoads":
+            guard self.webView == nil || flag == self.settings.blockNetworkLoads else {
+                throw AyuBridgeFailure.unsupported("WebSettings.setBlockNetworkLoads after the first load")
+            }
+            guard !flag || Self.offlineRules != nil else { throw AyuBridgeFailure.unsupported("WebKit network rules") }
+            self.settings.blockNetworkLoads = flag
         // WebKit has no switch for DOM storage or WebSQL (which neither engine has any more): the value is kept.
         case "domStorageEnabled": self.settings.domStorageEnabled = flag
         case "databaseEnabled": self.settings.databaseEnabled = flag
@@ -473,6 +557,7 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
     private func read(setting name: String) -> AyuBridgeValue {
         switch name {
         case "javaScriptEnabled": return .bool(self.settings.javaScriptEnabled)
+        case "blockNetworkLoads": return .bool(self.settings.blockNetworkLoads)
         case "domStorageEnabled": return .bool(self.settings.domStorageEnabled)
         case "databaseEnabled": return .bool(self.settings.databaseEnabled)
         case "useWideViewPort": return .bool(self.settings.useWideViewPort)
@@ -519,7 +604,9 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
             throw AyuBridgeFailure("invalid_arguments", "Invalid WebView URL")
         }
         switch scheme {
-        case "https", "data": break
+        case "https":
+            guard !self.settings.blockNetworkLoads else { throw AyuBridgeFailure.unsupported("WebView network loads are blocked") }
+        case "data": break
         case "about":
             guard text.lowercased() == "about:blank" else { throw AyuBridgeFailure.unsupported("WebView.loadUrl of " + text) }
         case "http": throw AyuBridgeFailure.unsupported("WebView.loadUrl of a cleartext http: URL")
@@ -657,14 +744,27 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
         self.send?(source, arguments)
     }
 
-    fileprivate func receive(_ message: WKScriptMessage) {
-        guard !self.destroyed, message.frameInfo.isMainFrame, let body = message.body as? [String: Any],
-              let interface = body["i"] as? String, let method = body["m"] as? String, let arguments = body["a"] as? String,
-              self.interfaces[interface]?.contains(method) == true, arguments.utf8.count <= Self.maximumMessageBytes else { return }
+    private func acceptMessage() -> Bool {
         let second = Int(ProcessInfo.processInfo.systemUptime)
         if second != self.messageSecond { self.messageSecond = second; self.messagesThisSecond = 0 }
-        guard self.messagesThisSecond < Self.maximumMessagesPerSecond else { return }
+        guard self.messagesThisSecond < Self.maximumMessagesPerSecond else { return false }
         self.messagesThisSecond += 1
+        return true
+    }
+
+    fileprivate func receive(_ message: WKScriptMessage) {
+        guard !self.destroyed, message.frameInfo.isMainFrame, let body = message.body as? [String: Any] else { return }
+        if let level = body["level"] as? String {
+            guard self.reportsConsole, ["LOG", "DEBUG", "WARNING", "ERROR"].contains(level),
+                  let text = body["text"] as? String, text.utf8.count <= 16_384,
+                  let source = body["source"] as? String, source.utf8.count <= 8_192,
+                  let line = body["line"] as? Int, (0...Int(Int32.max)).contains(line), self.acceptMessage() else { return }
+            self.emit([.string("console"), .string(text), .string(source), .integer(Int64(line)), .string(level)])
+            return
+        }
+        guard let interface = body["i"] as? String, let method = body["m"] as? String, let arguments = body["a"] as? String,
+              self.interfaces[interface]?.contains(method) == true, arguments.utf8.count <= Self.maximumMessageBytes,
+              self.acceptMessage() else { return }
         self.emit([.string("js"), .string(interface), .string(method), .string(arguments)])
     }
 
@@ -750,6 +850,13 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
         case "setWebClient":
             self.hasClient = args[0].bool ?? false
             self.clientOverrides = self.hasClient ? Set((args[1].array ?? []).compactMap(\.string)) : []
+        case "setWebConsole":
+            let enabled = args[0].bool ?? false
+            if enabled != self.reportsConsole {
+                self.reportsConsole = enabled
+                self.installScripts()
+                self.webView?.evaluateJavaScript(Self.consoleScript(enabled)) { _, _ in }
+            }
         case "answerNavigation": self.decisions.take(Int(args[0].integer ?? -1))?(args[1].bool ?? true)
         case "addWebInterface":
             let name = args[0].string ?? ""
@@ -790,6 +897,12 @@ final class AyuBridgeWebView: UIView, WKNavigationDelegate, WKUIDelegate {
         preferences.allowsContentJavaScript = self.settings.javaScriptEnabled
         guard !self.destroyed, let url = navigationAction.request.url else { decisionHandler(.cancel, preferences); return }
         let scheme = (url.scheme ?? "").lowercased()
+        if self.settings.blockNetworkLoads, scheme == "https" {
+            // A local document supplied to loadDataWithBaseURL has an HTTPS address but its
+            // bytes come from the caller. No link, subframe or new window gets this exception.
+            guard navigationAction.targetFrame?.isMainFrame == true, navigationAction.navigationType == .other,
+                  self.appLoads > 0, self.dataLoad?.base == url else { decisionHandler(.cancel, preferences); return }
+        }
         guard let target = navigationAction.targetFrame else {
             // `window.open` and `target=_blank`: Android without multiple windows loads them in this view.
             decisionHandler(.cancel, preferences)

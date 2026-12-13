@@ -2026,8 +2026,20 @@ class Optional(Object):
 
 # --- Locale / time -------------------------------------------------------------------------
 
+# The two-letter language codes returned by Java's Locale.getISOLanguages, including the
+# historical spellings (in, iw, ji). This is a code table, independent of the installed languages.
+_ISO_LANGUAGES = tuple((
+    "aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy "
+    "da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz "
+    "ia id ie ig ii ik in io is it iu iw ja ji jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv "
+    "mg mh mi mk ml mn mo mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu rm rn ro ru rw "
+    "sa sc sd se sg si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty ug uk ur uz "
+    "ve vi vo wa wo xh yi yo za zh zu"
+).split())
+
+
 class Locale(Object):
-    """Language/country/variant value. Display names and the ISO code tables are not provided.
+    """Language/script/country/variant value. Localized display names require the host.
 
     The default locale comes from ``LC_ALL``/``LC_MESSAGES``/``LANG`` and is ``en_US`` when the
     process environment names none; the device language is only known to the host.
@@ -2037,6 +2049,7 @@ class Locale(Object):
         if language is None or country is None or variant is None:
             raise NullPointerException()
         self._language, self._country, self._variant = language.lower(), country.upper(), variant
+        self._script = ""
 
     def getLanguage(self):
         return self._language
@@ -2048,22 +2061,22 @@ class Locale(Object):
         return self._variant
 
     def getScript(self):
-        return ""
+        return self._script
 
     def toString(self):
         if not self._language and not self._country:
             return ""
-        return self._language + ("_" + self._country if self._country or self._variant else "") + \
-            ("_" + self._variant if self._variant else "")
+        return self._language + ("_" + self._country if self._country or self._variant or self._script else "") + \
+            ("_" + self._variant if self._variant else "") + ("_#" + self._script if self._script else "")
 
     def toLanguageTag(self):
-        return "-".join(item for item in (self._language or "und", self._country, self._variant) if item)
+        return "-".join(item for item in (self._language or "und", self._script, self._country, self._variant.replace("_", "-")) if item)
 
     def __eq__(self, other):
         return isinstance(other, Locale) and self._key() == other._key()
 
     def _key(self):
-        return self._language, self._country, self._variant
+        return self._language, self._script, self._country, self._variant
 
     def __hash__(self):
         return hash(self._key())
@@ -2079,11 +2092,43 @@ class Locale(Object):
 
     @staticmethod
     def forLanguageTag(tag):
-        parts = [item for item in tag.replace("_", "-").split("-") if item]
-        language = parts[0] if parts and parts[0].lower() != "und" else ""
-        country = next((item for item in parts[1:] if len(item) == 2 and item.isalpha()
-                        or len(item) == 3 and item.isdigit()), "")
-        return Locale(language, country)
+        if tag is None:
+            raise NullPointerException()
+        if not isinstance(tag, str):
+            raise TypeError("Locale.forLanguageTag needs a string")
+        if len(tag.encode("utf-8")) > 128:
+            raise IllegalArgumentException("Locale language tag exceeds 128 bytes")
+        parts = tag.split("-")
+        language = parts[0]
+        if not (2 <= len(language) <= 8 and language.isascii() and language.isalpha()):
+            return Locale.ROOT
+        index = 1
+        while index < min(len(parts), 4) and len(parts[index]) == 3 and parts[index].isascii() and parts[index].isalpha():
+            if index == 1:
+                language = parts[index]
+            index += 1
+        language = {"und": "", "iw": "he", "in": "id", "ji": "yi"}.get(language.lower(), language)
+        script = country = ""
+        if index < len(parts) and len(parts[index]) == 4 and parts[index].isascii() and parts[index].isalpha():
+            script = parts[index].title()
+            index += 1
+        if index < len(parts):
+            region = parts[index]
+            if region.isascii() and (len(region) == 2 and region.isalpha() or len(region) == 3 and region.isdigit()):
+                country = region
+                index += 1
+        variants = []
+        for value in parts[index:]:
+            if not (value.isascii() and value.isalnum() and (5 <= len(value) <= 8 or len(value) == 4 and value[0].isdigit())):
+                break
+            variants.append(value)
+        result = Locale(language, country, "_".join(variants))
+        result._script = script
+        return result
+
+    @staticmethod
+    def getISOLanguages():
+        return list(_ISO_LANGUAGES)
 
     @staticmethod
     def of(language, country="", variant=""):
@@ -2105,6 +2150,9 @@ class Locale(Object):
         if args[-1] is None:
             raise NullPointerException("Can't set default locale to NULL")
         _l.scoped_store("locale")["default"] = args[-1]
+
+
+HOST_MEMBERS = {"java.util.Locale": {"getISOLanguages": Locale.getISOLanguages}}
 
 
 for _name, _value in {

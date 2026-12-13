@@ -346,10 +346,10 @@ func headerTopicsPanelForChatPresentationInterfaceState(_ chatPresentationInterf
             ))
         }
     } else if let channel = chatPresentationInterfaceState.renderedPeer?.peer as? TelegramChannel, channel.isForum, chatPresentationInterfaceState.search == nil {
-        if !chatPresentationInterfaceState.viewForumAsMessages {
+        if !chatPresentationInterfaceState.viewForumAsMessages && !channel.ayuForcesForumTabs {
             return nil
         }
-        let topicListDisplayModeOnTheSide = chatPresentationInterfaceState.persistentData.topicListPanelLocation == .side && context.sharedContext.energyUsageSettings.exteraAllows(.topicSidebar)
+        let topicListDisplayModeOnTheSide = !channel.ayuForcesForumTabs && chatPresentationInterfaceState.persistentData.topicListPanelLocation == .side && context.sharedContext.energyUsageSettings.exteraAllows(.topicSidebar)
         if !topicListDisplayModeOnTheSide {
             return AnyComponent(ChatTopicsHeaderPanelComponent(
                 context: context,
@@ -469,10 +469,10 @@ func floatingTopicsPanelForChatPresentationInterfaceState(_ chatPresentationInte
             )
         }
     } else if let channel = chatPresentationInterfaceState.renderedPeer?.peer as? TelegramChannel, channel.isForum, chatPresentationInterfaceState.search == nil {
-        if !chatPresentationInterfaceState.viewForumAsMessages {
+        if !chatPresentationInterfaceState.viewForumAsMessages && !channel.ayuForcesForumTabs {
             return nil
         }
-        let topicListDisplayModeOnTheSide = chatPresentationInterfaceState.persistentData.topicListPanelLocation == .side && context.sharedContext.energyUsageSettings.exteraAllows(.topicSidebar)
+        let topicListDisplayModeOnTheSide = !channel.ayuForcesForumTabs && chatPresentationInterfaceState.persistentData.topicListPanelLocation == .side && context.sharedContext.energyUsageSettings.exteraAllows(.topicSidebar)
         if topicListDisplayModeOnTheSide {
             return ChatFloatingTopicsPanel(
                 context: context,

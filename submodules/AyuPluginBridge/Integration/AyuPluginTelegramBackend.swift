@@ -366,6 +366,8 @@ public protocol AyuPluginTelegramBackend: AnyObject, Sendable {
     /// One entry per id, in order: the boxed `Message` rebuilt from the local store, or nil.
     func messages(account: AyuPluginTelegramAccount, dialogID: Int64, ids: [Int32],
                   completion: @escaping @Sendable (Result<[Data?], AyuPluginTelegramBackendError>) -> Void)
+    func dialogMuted(account: AyuPluginTelegramAccount, dialogID: Int64, topicID: Int64,
+                     completion: @escaping @Sendable (Result<Bool, AyuPluginTelegramBackendError>) -> Void)
     /// The account's chat list for `telegram.dialogs`: at most
     /// `AyuPluginTelegramBridge.dialogListLimit` entries; the default refuses.
     func dialogs(account: AyuPluginTelegramAccount,
@@ -430,6 +432,11 @@ public extension AyuPluginTelegramBackend {
                        completion: @escaping @Sendable (Result<String?, AyuPluginTelegramBackendError>) -> Void) -> AyuPluginTelegramCancellation {
         completion(.failure(.unsupported("telegram.peer_photo of a document")))
         return AyuPluginTelegramCancellation {}
+    }
+
+    func dialogMuted(account: AyuPluginTelegramAccount, dialogID: Int64, topicID: Int64,
+                     completion: @escaping @Sendable (Result<Bool, AyuPluginTelegramBackendError>) -> Void) {
+        completion(.failure(.unsupported("telegram.dialog_muted")))
     }
 
     func dialogs(account: AyuPluginTelegramAccount,

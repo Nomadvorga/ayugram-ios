@@ -1,4 +1,16 @@
 import Foundation
+import AVFoundation
+
+enum AyuAudioQuality {
+    static func label(name: String?, mime: String, bytes: Int64?, duration: Double, streamRate: Double?) -> String {
+        let ext = ((name ?? "") as NSString).pathExtension
+        let type = mime.split(separator: "/").last.map(String.init) ?? ""
+        let format = String((ext.isEmpty ? (type.isEmpty || type == "octet-stream" ? "Audio" : type) : ext).uppercased().prefix(12))
+        let rate = streamRate ?? (duration > 0 ? Double(bytes ?? 0) * 8.0 / duration : 0)
+        guard rate.isFinite, rate >= 500, rate < Double(Int32.max) else { return format }
+        return "\(format) • \(Int((rate / 1000).rounded())) kbps"
+    }
+}
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -185,6 +197,39 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     private var lyricsVisible = false
     private var lyricsEnabled = SGSimpleSettings.shared.lyricsInPlayer
     private var currentTrackKey: String?
+    private let qualityLabel = UILabel()
+    private var qualityFile: TelegramMediaFile?
+    private var qualityRate: Double?
+    private var qualityPath: String?
+    private var qualityAsset: AVURLAsset?
+
+    @objc private func qualityChanged(_ event: Notification) {
+        guard event.object as? String == "audio_quality_chip" else { return }
+        self.updateQuality()
+    }
+
+    private func updateQuality() {
+        self.qualityLabel.isHidden = true
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.audio_quality_chip"), let file = self.qualityFile else {
+            self.qualityAsset?.cancelLoading()
+            self.qualityAsset = nil
+            return
+        }
+        self.qualityLabel.text = AyuAudioQuality.label(name: file.fileName, mime: file.mimeType, bytes: file.size, duration: self.currentDuration, streamRate: self.qualityRate)
+        self.qualityLabel.isHidden = false
+        guard let path = self.qualityPath, self.qualityRate == nil, self.qualityAsset == nil else { return }
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        self.qualityAsset = asset
+        asset.loadValuesAsynchronously(forKeys: ["tracks"]) { [weak self, weak asset] in
+            guard let asset, asset.statusOfValue(forKey: "tracks", error: nil) == .loaded, let audio = asset.tracks(withMediaType: .audio).first else { return }
+            let rate = Double(audio.estimatedDataRate)
+            DispatchQueue.main.async {
+                guard let self, self.qualityAsset === asset, rate > 0 else { return }
+                self.qualityRate = rate
+                self.updateQuality()
+            }
+        }
+    }
     private let lyricsButton: IconButtonNode
     private let lyricsNode: OverlayAudioPlayerLyricsNode
     private let lyricsResourceDisposable = MetaDisposable()
@@ -334,6 +379,13 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         self.addSubnode(self.leftDurationLabel)
         self.addSubnode(self.rightDurationLabel)
         self.addSubnode(self.infoNode)
+        self.qualityLabel.font = Font.medium(11.0)
+        self.qualityLabel.textColor = presentationData.theme.list.itemSecondaryTextColor
+        self.qualityLabel.textAlignment = .center
+        self.qualityLabel.adjustsFontSizeToFitWidth = true
+        self.qualityLabel.minimumScaleFactor = 0.75
+        self.qualityLabel.isHidden = true
+        NotificationCenter.default.addObserver(self, selector: #selector(self.qualityChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         self.addSubnode(self.scrubberNode)
         
         self.addSubnode(self.orderButton)
@@ -470,6 +522,15 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                     let trackKey = (try? JSONEncoder().encode(keyParts)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
                     if itemUpdated || trackKey != strongSelf.currentTrackKey {
                         strongSelf.currentTrackKey = trackKey
+                        strongSelf.qualityAsset?.cancelLoading()
+                        strongSelf.qualityAsset = nil
+                        strongSelf.qualityRate = nil
+                        strongSelf.qualityPath = nil
+                        strongSelf.qualityFile = nil
+                        if let source = value.item.playbackData?.source, case let .telegramFile(reference, _, _) = source {
+                            strongSelf.qualityFile = reference.media
+                        }
+                        strongSelf.updateQuality()
                         strongSelf.lyricsResourceDisposable.set(nil)
                         strongSelf.lyricsNode.setTrack(title: title, performer: performer, duration: value.status.duration, trackId: resourceId)
                         if let resource {
@@ -480,6 +541,8 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                             |> deliverOnMainQueue).start(next: { [weak self] data in
                                 guard let self, self.currentTrackKey == trackKey else { return }
                                 self.lyricsNode.updateCachedFilePath(data.path, trackId: resourceId)
+                                self.qualityPath = data.path
+                                self.updateQuality()
                             }))
                         }
                     }
@@ -530,6 +593,10 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
                 }
             }
             
+            if strongSelf.currentTrackKey == nil, strongSelf.qualityFile != nil {
+                strongSelf.qualityFile = nil
+                strongSelf.updateQuality()
+            }
             if itemUpdated {
                 strongSelf.requestLayout?(.animated(duration: 0.2, curve: .easeInOut))
             }
@@ -620,6 +687,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     }
     
     deinit {
+        self.qualityAsset?.cancelLoading()
         self.statusDisposable?.dispose()
         self.chapterDisposable?.dispose()
         self.lyricsResourceDisposable.dispose()
@@ -627,6 +695,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
     
     override func didLoad() {
         super.didLoad()
+        self.view.addSubview(self.qualityLabel)
         
         self.albumArtNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.albumArtTap(_:))))
         
@@ -734,6 +803,7 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         self.lyricsNode.updateTheme(presentationData)
         self.scrubberNode.updateColors(backgroundColor: presentationData.theme.list.controlSecondaryColor.withMultipliedAlpha(0.5), foregroundColor: presentationData.theme.list.itemPrimaryTextColor)
         self.leftDurationLabel.textColor = presentationData.theme.list.itemSecondaryTextColor
+        self.qualityLabel.textColor = presentationData.theme.list.itemSecondaryTextColor
         self.rightDurationLabel.textColor = presentationData.theme.list.itemSecondaryTextColor
         self.backwardButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/Previous"), color: presentationData.theme.list.itemPrimaryTextColor)
         self.forwardButton.icon = generateTintedImage(image: UIImage(bundleImageName: "GlobalMusicPlayer/Next"), color: presentationData.theme.list.itemPrimaryTextColor)
@@ -951,6 +1021,9 @@ final class OverlayAudioPlayerControlsNode: ASDisplayNode {
         
         
         let rateRightOffset = timestampLabelWidthForDuration(self.currentDuration)
+        let qualityLeft = leftInset + sideInset + scrubberInset + rateRightOffset + 4.0
+        let qualityRight = width - sideInset - rightInset - rateRightOffset - 76.0
+        self.qualityLabel.frame = CGRect(x: qualityLeft, y: scrubberVerticalOrigin + (infoSize.height > 0 ? 31 : 19), width: max(0, qualityRight - qualityLeft), height: 16)
         transition.updateFrame(node: self.rateButton, frame: CGRect(origin: CGPoint(x: width - sideInset - rightInset - rateRightOffset - 38.0, y: scrubberVerticalOrigin + 10.0 + rightLabelVerticalOffset - 6.0 + UIScreenPixel), size: CGSize(width: 24.0, height: 44.0)))
         self.lyricsButton.isHidden = !isMusic
         self.lyricsButton.icon = generateTintedImage(image: UIImage(bundleImageName: "Chat List/Search/Music"), color: self.lyricsVisible ? self.presentationData.theme.list.itemAccentColor : self.presentationData.theme.list.itemPrimaryTextColor)

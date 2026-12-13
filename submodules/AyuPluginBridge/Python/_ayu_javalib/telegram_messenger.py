@@ -24,7 +24,7 @@ import time
 import unicodedata
 import zlib
 
-from . import HostField, returns, unbox
+from . import HostField, requires, returns, unbox
 from . import java_lang as _l
 from . import telegram_tl as tl
 from .android_graphics import Point
@@ -72,27 +72,57 @@ def _java_util():
     return java_util
 
 
-# One ``telegram.dialogs`` answer serves the reads of the next quarter second, so a loop over
-# ``getDialog`` or ``dialogs_dict`` is one host call. Any state change made through this module drops it.
+# Invalidate every generation's read cache on a write without sharing any account data.
 _DIALOGS_TTL = 0.25
-_dialog_cache = {}
+_dialog_revision = object()
 
 
-def _dialog_entries(account):
-    now = time.monotonic()
-    cached = _dialog_cache.get(account)
-    if cached is not None and 0 <= now - cached[0] < _DIALOGS_TTL:
-        return cached[1]
+def _invalidate_dialogs():
+    global _dialog_revision
+    _dialog_revision = object()
+
+
+def _decode_dialog(entry):
+    dialog = tl.from_bridge(entry["dialog"], TLRPC.Dialog)
+    DialogObject.initDialog(dialog)
+    if dialog is None or dialog.id == 0:
+        raise _runtime_error("Host returned an invalid dialog")
+    dialog.last_message_date, dialog.pinnedNum = entry["last_message_date"], entry["pinned_num"]
+    dialog.isFolder = isinstance(dialog, TLRPC.TL_dialogFolder)
+    return dialog
+
+
+def _dialog_snapshot(account, did):
+    # Only wire values live in the cache. A caller may freely mutate a returned dialog or its peer.
+    stores = _runtime().require().java_stores
+    cached = stores.get("dialogs")
+    now, revision = time.monotonic(), _dialog_revision
+    if cached is not None:
+        owner, updated, version, index = cached
+        if owner == account and version is revision and 0 <= now - updated < _DIALOGS_TTL:
+            if did is None:
+                return [_decode_dialog(entry) for entry in index.values()]
+            return _decode_dialog(index[did]) if did in index else None
     result = _call("telegram.dialogs", {"account": account})
     if not isinstance(result, list) or len(result) > 2000:
         raise _runtime_error("Host returned an invalid dialog list")
+    wire, dialogs, selected = {}, [], None
     for entry in result:
         if (not isinstance(entry, dict) or set(entry) != {"dialog", "last_message_date", "pinned_num"}
                 or any(type(entry[key]) is not int or not 0 <= entry[key] < 1 << 31 for key in ("last_message_date", "pinned_num"))):
             raise _runtime_error("Host returned an invalid dialog")
-    _dialog_cache.clear()
-    _dialog_cache[account] = (now, result)
-    return result
+        dialog = _decode_dialog(entry)
+        if dialog.id in wire:
+            raise _runtime_error("Host returned a duplicate dialog")
+        wire[dialog.id] = entry
+        dialogs.append(dialog)
+        if dialog.id == did:
+            selected = dialog
+    # Validate the entire answer before publishing the index, even on a single-ID lookup.
+    # ``dialogComparator``: archive row, pinned dialogs by ``pinnedNum``, then newest first.
+    dialogs.sort(key=lambda d: (not d.isFolder, not d.pinned, -d.pinnedNum if d.pinned else -d.last_message_date))
+    stores["dialogs"] = (account, now, revision, {dialog.id: wire[dialog.id] for dialog in dialogs})
+    return dialogs if did is None else selected
 
 
 def _int(value, bits, what):
@@ -101,6 +131,13 @@ def _int(value, bits, what):
     value = unbox(value)
     if type(value) is not int or not -(1 << (bits - 1)) <= value < 1 << (bits - 1):
         raise TypeError(f"{what} must be a {bits}-bit integer")
+    return value
+
+
+def _bool(value, name):
+    value = unbox(value)
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a boolean")
     return value
 
 
@@ -213,24 +250,97 @@ def _require_resource_kind(kind):
             raise UnsupportedAPI(f"R.{kind.__name__} needs host operation {operation}")
 
 
+# Only names with an iOS translation in AyuPluginThemePalette.swift. Declare them as fields so
+# preflight catches unmapped R.string keys, including through a nested class import or alias.
+_STRING_NAMES = frozenset("""
+    AppName AppNameBeta exteraAppName Cancel Delete Done Back Next Send OK Search Save Details Settings
+    FilterAllChats PinMessageAlertTitle PinMessage UnpinMessage PinOldMessageAlert TelegramPremium
+    TelegramBusiness TelegramStars SendAGift ChooseUser LinkCopied Calls Default PrivacyTitle PrivacyProfilePhoto
+    PrivacyInvites PrivacyLastSeen PrivacyVoiceMessages PrivacyPhone PrivacyP2PHeader PrivacyForwards PrivacyBio
+    PrivacyGifts PrivacyBirthday PrivacyMusic PrivacyMessages DeleteContactTitle Username UsernameCopied
+    AutoDownloadCustom Proceed PremiumPreviewPaidMessages Generate FwdMessageToSavedMessages Add Remove Copy Close
+    Open Clear Edit SavedMessages Retry BlockUser CopyLink AddContact Contacts Chats Notifications NewChannel
+    NewGroup Online Message Forward Reply Select Mute Unmute MarkAsRead MarkAsUnread Archive Unarchive
+    LeaveGroupTitle Report2 Reset Language Hide AddPhoto SaveVideo ShortToday Yesterday Info NewMessageTitle
+""".split())
+_STRING_IDS = {int(ResourceId("string", name)): name for name in _STRING_NAMES}
+
+
+class _StringField:
+    def __init__(self, name):
+        self.name = name
+
+    def __get__(self, instance, owner):
+        _require_resource_kind(owner)
+        return ResourceId("string", self.name)
+
+
 class R:
-    """``org.telegram.messenger.R``; every identifier names a resource the host resolves when it is used.
+    """``org.telegram.messenger.R``; the host resolves each resource when it is used.
 
     Usable only on a host that declares ``resources.resolve``: no adapter accepts the symbolic form
     otherwise, and Android's integers mean nothing on iOS. That operation covers ``R.drawable`` and
     ``R.raw`` (icons). ``R.string`` needs ``resources.strings`` and the remaining kinds
-    ``resources.android``; no host declares those two (see ``protocol-telegram.md``).
+    ``resources.android`` (see ``protocol-telegram.md``).
     """
     __ayu_requires__ = ("resources.resolve",)
+
+    class string:
+        __ayu_requires__ = ("resources.resolve", "resources.strings")
+
+
+for _name in _STRING_NAMES:
+    setattr(R.string, _name, _StringField(_name))
 
 
 _RESOURCE_KINDS = ("drawable", "raw", "string", "style", "id", "color", "dimen", "attr", "layout", "mipmap",
                    "font", "xml", "anim", "array", "plurals", "bool", "integer", "menu", "styleable")
 _ICON_KINDS = ("drawable", "raw")
 for _kind in _RESOURCE_KINDS:
-    _extra = () if _kind in _ICON_KINDS else ("resources.strings",) if _kind == "string" else ("resources.android",)
+    if _kind == "string":
+        continue
+    _extra = () if _kind in _ICON_KINDS else ("resources.android",)
     setattr(R, _kind, _ResourceKind(_kind, (), {"__module__": __name__, "__qualname__": "R." + _kind,
                                                 "__ayu_requires__": R.__ayu_requires__ + _extra}))
+
+
+def _string_name(value):
+    if isinstance(value, ResourceId):
+        if value.kind == "string" and value.name in _STRING_NAMES:
+            return value.name
+    elif type(value) is int and value in _STRING_IDS:
+        return _STRING_IDS[value]
+    raise _l.unsupported("Expected a mapped R.string resource")
+
+
+def _localized_label(name):
+    from ayu_bridge import ProtocolError, runtime
+    text = runtime.call("resources.strings", {"name": name})
+    if not isinstance(text, str) or len(text.encode("utf-8")) > 16_384:
+        raise ProtocolError("resources.strings must return a bounded string")
+    return text
+
+
+@requires("resources.strings")
+def _resource_string(resource):
+    return _localized_label(_string_name(resource))
+
+
+@requires("resources.strings")
+def _locale_string(*args):
+    """The int, key, and legacy (key, fallback id) overloads of LocaleController.getString."""
+    if len(args) == 1 and isinstance(args[0], int):
+        return _resource_string(args[0])
+    if len(args) not in (1, 2) or (args[0] is not None and not isinstance(args[0], str)):
+        raise TypeError("getString expects a resource id, key, or key and resource id")
+    key = args[0]
+    if len(args) == 2 and not isinstance(args[1], int):
+        raise TypeError("getString fallback must be a resource id")
+    if key in _STRING_NAMES:
+        return _localized_label(key)
+    if len(args) == 2 and args[1] != 0:
+        return _resource_string(args[1])
+    return "LOC_ERR:" + ("null" if key is None else key)
 
 
 # --- Static helpers over TL objects --------------------------------------------
@@ -1893,7 +2003,7 @@ class MessagesController(_Java):
         if operation not in _runtime().capabilities["operations"]:
             raise _unsupported("MessagesController." + member + " needs host operation " + operation)
         arguments["account"] = self.currentAccount
-        _dialog_cache.clear()
+        _invalidate_dialogs()
         return _call(operation, arguments)
 
     def deleteMessages(self, messages, randoms, encryptedChat, dialogId, *rest):
@@ -2028,29 +2138,11 @@ class MessagesController(_Java):
     # The chat list (``telegram.dialogs``). Android keeps live lists; here every read returns a new
     # snapshot of the host's answer, in Android's order (drafts do not move a dialog up).
 
-    def _dialogs(self, member):
+    def _dialogs(self, member, did=None):
         operation = "telegram.dialogs"
         if operation not in _runtime().capabilities["operations"]:
             raise _unsupported("MessagesController." + member + " needs host operation " + operation)
-        dialogs, seen = [], set()
-        try:
-            for entry in _dialog_entries(self.currentAccount):
-                dialog = tl.from_bridge(entry["dialog"], TLRPC.Dialog)
-                DialogObject.initDialog(dialog)
-                if dialog is None or dialog.id == 0 or dialog.id in seen:
-                    raise _runtime_error("Host returned an invalid dialog")
-                seen.add(dialog.id)
-                dialog.last_message_date, dialog.pinnedNum = entry["last_message_date"], entry["pinned_num"]
-                dialog.isFolder = isinstance(dialog, TLRPC.TL_dialogFolder)
-                dialogs.append(dialog)
-        except Exception:
-            # An answer that cannot be decoded is not kept for the next read.
-            _dialog_cache.clear()
-            raise
-        # ``dialogComparator``: the archive's row, pinned dialogs by ``pinnedNum``, then the newest first.
-        dialogs.sort(key=lambda dialog: (not dialog.isFolder, not dialog.pinned,
-                                         -dialog.pinnedNum if dialog.pinned else -dialog.last_message_date))
-        return dialogs
+        return _dialog_snapshot(self.currentAccount, did)
 
     @property
     def allDialogs(self):
@@ -2074,8 +2166,24 @@ class MessagesController(_Java):
         return result
 
     def getDialog(self, did):
-        did = _int(did, 64, "did")
-        return next((dialog for dialog in self._dialogs("getDialog") if dialog.id == did), None)
+        return self._dialogs("getDialog", _int(did, 64, "did"))
+
+    @returns("com.ayugram.bridge.AccountNotificationCenter")
+    def getNotificationCenter(self):
+        return _events()._get_instance(self.currentAccount)
+
+    def isDialogMuted(self, did, topicId=0, chat=None):
+        # Android uses the optional Chat only to classify the peer for global defaults.
+        # TelegramCore already knows the peer type in the account's local store.
+        if chat is not None and not isinstance(chat, TLRPC.Chat):
+            raise TypeError("chat must be a Chat")
+        dialog, topic = _int(did, 64, "did"), _int(topicId, 64, "topicId")
+        if not 0 < abs(dialog) < 1 << 52 or topic < 0:
+            raise ValueError("Expected a cloud dialog and a nonnegative topic id")
+        muted = _call("telegram.dialog_muted", {"account": self.currentAccount, "dialog_id": dialog, "topic_id": topic})
+        if type(muted) is not bool:
+            raise _runtime_error("Host returned an invalid mute state")
+        return muted
 
     def getUserConfig(self):
         return _client().get_user_config(self.currentAccount)
@@ -2145,9 +2253,9 @@ class AccountInstance(_Java):
     def getNotificationsSettings(self):
         return _client().get_notifications_settings(self.currentAccount)
 
+    @returns("com.ayugram.bridge.AccountNotificationCenter")
     def getNotificationCenter(self):
-        # The host has one global notification center; an account-scoped one is not provided.
-        raise _unsupported("AccountInstance.getNotificationCenter needs an account-scoped notification adapter")
+        return _events()._get_instance(self.currentAccount)
 
 
 def _delegate(value):
@@ -2476,10 +2584,160 @@ class SendMessageParams(_Java):
         return wire
 
 
+class SendingMediaInfo(_Java):
+    """Single media entry for the Android picker. Every field has its Java default."""
+    __slots__ = ("uri", "imagePath", "path", "caption", "thumbPath", "coverPath", "coverPhoto", "paintPath", "ttl",
+                 "entities", "masks", "videoEditedInfo", "searchImage", "inlineResult", "params", "isVideo", "isLivePhoto",
+                 "discardLivePhoto", "canDeleteAfter", "forceImage", "updateStickersOrder", "hasMediaSpoilers", "emojiMarkup",
+                 "stars", "highQuality", "originalPhotoEntry", "livePhotoVideoOffset", "livePhotoTimestampUs", "pollIndex")
+
+    def __init__(self):
+        self.uri = self.imagePath = self.path = self.caption = self.thumbPath = self.coverPath = self.coverPhoto = None
+        self.paintPath = self.entities = self.masks = self.videoEditedInfo = self.searchImage = self.inlineResult = None
+        self.params = self.emojiMarkup = self.originalPhotoEntry = None
+        self.ttl = self.stars = self.livePhotoVideoOffset = self.livePhotoTimestampUs = self.pollIndex = 0
+        self.isVideo = self.isLivePhoto = self.discardLivePhoto = self.canDeleteAfter = self.forceImage = False
+        self.updateStickersOrder = self.hasMediaSpoilers = self.highQuality = False
+
+    def __setattr__(self, name, value):
+        if name not in self.__slots__:
+            raise AttributeError(f"SendingMediaInfo has no field {name}")
+        object.__setattr__(self, name, value)
+
+
+def _send_options(account, dialog, notify, schedule, repeat=0, effect=0):
+    """Resolve the explicit Android account and validate the primitive slots before dispatch."""
+    if not isinstance(account, AccountInstance):
+        raise TypeError("Expected an AccountInstance")
+    peer = _int(dialog, 64, "dialogId")
+    if not peer or DialogObject.isEncryptedDialog(peer) or DialogObject.isFolderDialogId(peer):
+        raise _unsupported("A send needs a user, group or channel dialog")
+    date = _int(schedule, 32, "scheduleDate")
+    period = _int(repeat, 32, "scheduleRepeatPeriod")
+    if date < 0 or period < 0 or period and not date:
+        raise ValueError("A repeating send needs a positive schedule date and period")
+    return _account(account.getCurrentAccount()), peer, {
+        "notify": _bool(notify, "notify"), "scheduleDate": date, "scheduleRepeatPeriod": period,
+        "effect_id": _int(effect, 64, "effectId"),
+    }
+
+
+def _send_reply(message, account, name, thread=None):
+    if message is None:
+        return None
+    if not isinstance(message, MessageObject):
+        raise TypeError(f"{name} must be a MessageObject")
+    if _account(message.currentAccount) != account or _int(message.getId(), 32, name) <= 0:
+        raise _unsupported(f"{name} must be a sent message of the sending account")
+    dialog = _int(message.getDialogId(), 64, name)
+    if not dialog or DialogObject.isEncryptedDialog(dialog) or DialogObject.isFolderDialogId(dialog) or (
+            thread is not None and dialog != thread):
+        raise _unsupported(f"{name} has an invalid dialog")
+    return message
+
+
+def _caption_entities(caption, entities):
+    if entities is None:
+        return None
+    if not isinstance(entities, (list, tuple)):
+        raise TypeError("Expected a list of caption entities")
+    if not entities:
+        return None
+    units = _l.units(caption)
+    for item in entities:
+        if not isinstance(item, TLRPC.MessageEntity):
+            raise TypeError("Expected TLRPC.MessageEntity")
+        start = _int(item.offset, 32, "offset")
+        end = start + _int(item.length, 32, "length")
+        if not 0 <= start < end <= len(units) or any(
+                index < len(units) and '\udc00' <= units[index] <= '\udfff' for index in (start, end)):
+            raise ValueError("Invalid UTF-16 caption entity range")
+    return entities
+
+
+_AUDIO_EXTENSIONS = (".mp3", ".m4a", ".flac", ".opus", ".ogg")
+
+
+def _ogg_document(path):
+    """Android sends Ogg Opus as a voice note. The host's ordinary audio route creates a music track."""
+    from .android_media import MediaMetadataRetriever
+    with open(path, "rb") as source:
+        header = source.read(27)
+        if not header.startswith(b"OggS") or len(header) != 27:
+            raise _unsupported("Cannot determine the audio type of this Ogg file")
+        source.seek(header[26], os.SEEK_CUR)
+        codec = source.read(8)
+    if codec != b"OpusHead" and not codec.startswith(b"\x01vorbis"):
+        raise _unsupported("Unsupported Ogg audio codec")
+    metadata = MediaMetadataRetriever()
+    try:
+        metadata.setDataSource(path)
+        duration = metadata.extractMetadata(metadata.METADATA_KEY_DURATION)
+        if not duration or int(duration) <= 0:
+            raise _unsupported("Cannot determine the duration of this Ogg file")
+        audio = TLRPC.TL_documentAttributeAudio()
+        audio.duration = math.ceil(int(duration) / 1000)
+        audio.voice = codec == b"OpusHead"
+        audio.title = metadata.extractMetadata(metadata.METADATA_KEY_TITLE) or ""
+        audio.performer = metadata.extractMetadata(metadata.METADATA_KEY_ARTIST) or ""
+        audio.flags |= 3
+    finally:
+        metadata.release()
+    document = _client()._local_document(path, "audio/ogg", int(time.time()))
+    document.attributes.add(audio)
+    return document
+
+
+def _prepare_file(kind, account, path, dialog, reply, top, caption, entities, notify, schedule, *, repeat=0, mode=0,
+                  effect=0, invert=False, spoiler=False, high_quality=False, force_document=False, ttl=0, pay=0, mono=0,
+                  masks=None, **unsupported):
+    """Shared by the static Java overloads. No fallback from a rejected send to another media type."""
+    account_id, peer, options = _send_options(account, dialog, notify, schedule, repeat, effect)
+    path = unbox(path)
+    if not isinstance(path, str) or not path or "\0" in path or not (path.startswith("/") or os.path.isabs(path)):
+        raise TypeError("Expected an absolute local file path")
+    for key, value in unsupported.items():
+        if value is not None:
+            raise _unsupported(f"Preparing media with {key} is not supported")
+    # MODE_SCHEDULED is represented on the wire by the date itself. Never turn it into an immediate send.
+    from .telegram_ui import ChatActivity
+    mode = _int(mode, 32, "mode")
+    if mode != ChatActivity.MODE_DEFAULT and not (mode == ChatActivity.MODE_SCHEDULED and options["scheduleDate"]):
+        raise _unsupported("Unsupported chat mode or missing schedule date")
+    for key, value, bits in (("ttl", ttl, 32), ("payStars", pay, 64), ("monoForumPeer", mono, 64)):
+        if _int(value, bits, key) != 0:
+            raise _unsupported(f"Preparing media with {key} is not supported")
+    if masks is not None and (not isinstance(masks, (list, tuple)) or masks):
+        raise _unsupported("Preparing media with attached stickers is not supported")
+    text = "" if caption is None else _l._text(caption, "caption")
+    options.update(replyToMsg=_send_reply(reply, account_id, "replyToMsg"),
+                   replyToTopMsg=_send_reply(top, account_id, "replyToTopMsg", peer),
+                   entities=_caption_entities(text, entities), invert_media=_bool(invert, "invertMedia"),
+                   hasMediaSpoilers=_bool(spoiler, "hasMediaSpoilers"),
+                   sendingHighQuality=_bool(high_quality, "highQuality"))
+    if _bool(force_document, "forceDocument"):
+        kind = "document"
+    if (kind != "photo" and options["sendingHighQuality"]) or (kind == "document" and options["hasMediaSpoilers"]):
+        raise _unsupported("The requested media type cannot carry this quality or spoiler option")
+    extension = os.path.splitext(path)[1].lower()
+    if kind == "photo" and extension in (".gif", ".webp"):
+        raise _unsupported("Android may send this image as an animation or sticker")
+    if kind == "video" and extension != ".mp4":
+        raise _unsupported("Preparing a video without Android conversion needs an MP4 file")
+    if kind == "document" and extension in _AUDIO_EXTENSIONS:
+        if extension == ".ogg":
+            _operations().require("telegram.send_message", "SendMessagesHelper")
+            options["document"] = _ogg_document(path)
+        else:
+            kind = "audio"
+    _client()._send_file("SendMessagesHelper", kind, peer, path, text, account_id, None, options)
+
+
 class SendMessagesHelper(_Java):
-    """``SendMessagesHelper``: ``sendMessage(SendMessageParams)`` through the host's send route."""
+    """``sendMessage`` and the single-file preparation overloads over ``telegram.send_message``."""
     __ayu_requires__ = ("telegram.send_message",)
     SendMessageParams = SendMessageParams
+    SendingMediaInfo = SendingMediaInfo
 
     def __init__(self, account):
         self.__dict__["currentAccount"] = _account(account)
@@ -2487,6 +2745,130 @@ class SendMessagesHelper(_Java):
     @staticmethod
     def getInstance(num):
         return SendMessagesHelper(num)
+
+    @staticmethod
+    def prepareSendingPhoto(*args):
+        """Short and extended Android overloads. Accept the legacy tail only in its neutral form."""
+        thumb = story = edited = chat = suggestion = None
+        repeat = effect = pay = mono = 0
+        force = False
+        if len(args) == 17:
+            (account, path, uri, dialog, reply, top, quote, caption, entities, masks, content, ttl, editing,
+             notify, schedule, mode, chat) = args
+        elif len(args) in (23, 24, 26):
+            (account, path, thumb, uri, dialog, reply, top, story, quote, entities, masks, content, ttl, editing,
+             edited, notify, schedule) = args[:17]
+            if len(args) == 26:
+                repeat, mode, force, caption, chat, effect, pay, mono, suggestion = args[17:]
+            elif len(args) == 24:
+                mode, force, caption, chat = args[17:21]
+                if any(_int(item, 64, "legacy option") for item in args[21:]):
+                    raise _unsupported("Non-default legacy photo options are not supported")
+            else:
+                mode, force, caption, chat, effect, pay = args[17:]
+        else:
+            raise TypeError("prepareSendingPhoto expects 17, 23, 24 or 26 arguments")
+        _prepare_file("photo", account, path, dialog, reply, top, caption, entities, notify, schedule,
+                      repeat=repeat, mode=mode, force_document=force, effect=effect, pay=pay, mono=mono, ttl=ttl,
+                      masks=masks, uri=uri, thumbPath=thumb, inputContent=content, editingMessageObject=editing,
+                      videoEditedInfo=edited, storyItem=story, replyQuote=quote, sendMessageChatArguments=chat,
+                      suggestionParams=suggestion)
+
+    @staticmethod
+    def prepareSendingDocument(accountInstance, path, originalPath, uri, caption, mime, dialogId, replyToMsg,
+                               replyToTopMsg, storyItem, quote, editingMessageObject, notify, scheduleDate,
+                               inputContent, sendMessageChatArguments, *tail):
+        """Android's path overload. ``originalPath`` is a cache key and ``mime`` is used for a Uri only."""
+        if len(tail) not in (1, 2):
+            raise TypeError("prepareSendingDocument expects 17 or 18 arguments")
+        if len(tail) == 2 and _int(tail[0], 32, "legacy option"):
+            raise _unsupported("Non-default legacy document options are not supported")
+        if uri is not None:
+            raise _unsupported("prepareSendingDocument of a content Uri")
+        if not isinstance(originalPath, str) or not originalPath or mime is not None and not isinstance(mime, str):
+            raise TypeError("prepareSendingDocument needs an original path and optional MIME string")
+        if caption is not None and not isinstance(caption, str):
+            raise TypeError("prepareSendingDocument takes a String caption")
+        _prepare_file("document", accountInstance, path, dialogId, replyToMsg, replyToTopMsg, caption, None, notify,
+                      scheduleDate, invert=tail[-1], inputContent=inputContent, storyItem=storyItem, replyQuote=quote,
+                      editingMessageObject=editingMessageObject, sendMessageChatArguments=sendMessageChatArguments)
+
+    @staticmethod
+    def prepareSendingDocuments(*args):
+        """One path, with optional explicit caption entities. Never split an album into separate sends."""
+        if len(args) not in (19, 23, 27):
+            raise TypeError("prepareSendingDocuments expects 19, 23 or 27 arguments")
+        account, paths, originals, uris, caption = args[:5]
+        if uris is not None and (not isinstance(uris, (list, tuple)) or uris):
+            raise _unsupported("prepareSendingDocuments of content Uris")
+        if not all(isinstance(items, (list, tuple)) and len(items) == 1 for items in (paths, originals)):
+            raise _unsupported("prepareSendingDocuments requires exactly one path and one original path")
+        if not isinstance(originals[0], str) or not originals[0]:
+            raise TypeError("Invalid original path")
+        entities = suggestion = None
+        repeat = mono = 0
+        if len(args) == 19:
+            (mime, dialog, reply, top, story, quote, editing, notify, schedule, content, chat, effect, invert, pay) = args[5:]
+        else:
+            (entities, mime, dialog, reply, top, story, quote, editing, notify, schedule, repeat, content, chat,
+             effect, invert, pay, mono, suggestion) = args[5:23]
+            if len(args) == 27 and (any(item is not None for item in args[23:26]) or _bool(args[26], "forcedPoll")):
+                raise _unsupported("prepareSendingDocuments with poll arguments")
+        if mime is not None and not isinstance(mime, str):
+            raise TypeError("Expected a MIME string")
+        _prepare_file("document", account, paths[0], dialog, reply, top, caption, entities, notify, schedule,
+                      repeat=repeat, effect=effect, invert=invert, pay=pay, mono=mono, inputContent=content,
+                      storyItem=story, replyQuote=quote, editingMessageObject=editing, sendMessageChatArguments=chat,
+                      suggestionParams=suggestion)
+
+    @staticmethod
+    def prepareSendingVideo(*args):
+        """A local video without Android editing, conversion or a custom cover."""
+        if len(args) not in (22, 24, 25):
+            raise TypeError("prepareSendingVideo expects 22, 24 or 25 arguments")
+        (account, path, info, cover_path, cover, dialog, reply, top, story, quote, entities, ttl, editing,
+         notify, schedule, repeat, force, spoiler, caption, chat, effect, pay) = args[:22]
+        mono, suggestion = args[22:24] if len(args) >= 24 else (0, None)
+        _prepare_file("video", account, path, dialog, reply, top, caption, entities, notify, schedule,
+                      repeat=repeat, effect=effect, invert=args[24] if len(args) == 25 else False, pay=pay, mono=mono,
+                      force_document=force, spoiler=spoiler, ttl=ttl, videoEditedInfo=info, coverPath=cover_path,
+                      coverPhoto=cover, editingMessageObject=editing, storyItem=story, replyQuote=quote,
+                      sendMessageChatArguments=chat, suggestionParams=suggestion)
+
+    @staticmethod
+    def prepareSendingMedia(*args):
+        """One local photo, MP4 or file. A grouped send cannot be represented by separate host calls."""
+        if len(args) not in (22, 23, 25):
+            raise TypeError("prepareSendingMedia expects 22, 23 or 25 arguments")
+        account, media, dialog, reply, top, story, quote, force, group, editing = args[:10]
+        if not isinstance(media, (list, tuple)) or len(media) != 1 or _bool(group, "groupMedia"):
+            raise _unsupported("prepareSendingMedia needs a single, ungrouped item")
+        info = media[0]
+        if not isinstance(info, SendingMediaInfo):
+            raise TypeError("Expected SendingMediaInfo")
+        if len(args) == 25 and (args[23] is not None or _bool(args[24], "forcedPoll")):
+            raise _unsupported("Preparing poll media is not supported")
+        poll_answer = args[10] if len(args) != 22 else None
+        (notify, schedule, repeat, mode, update, content, chat, effect, invert, pay, mono, suggestion) = (
+            args[10:] if len(args) == 22 else args[11:23])
+        if _bool(update, "updateStickersOrder"):
+            raise _unsupported("Preparing media with sticker reordering is not supported")
+        for name in ("isLivePhoto", "discardLivePhoto", "canDeleteAfter", "forceImage", "updateStickersOrder"):
+            if _bool(getattr(info, name), name):
+                raise _unsupported(f"Preparing media with {name} is not supported")
+        for name in ("stars", "livePhotoVideoOffset", "livePhotoTimestampUs", "pollIndex"):
+            if _int(getattr(info, name), 32 if name == "pollIndex" else 64, name):
+                raise _unsupported(f"Preparing media with {name} is not supported")
+        kind = "video" if _bool(info.isVideo, "isVideo") else "photo"
+        _prepare_file(kind, account, info.path, dialog, reply, top, info.caption, info.entities, notify, schedule,
+                      repeat=repeat, mode=mode, force_document=force, effect=effect, invert=invert, pay=pay, mono=mono,
+                      spoiler=info.hasMediaSpoilers, high_quality=info.highQuality, ttl=info.ttl, masks=info.masks,
+                      storyItem=story, replyQuote=quote, editingMessageObject=editing, pollAnswer=poll_answer,
+                      inputContent=content, sendMessageChatArguments=chat, suggestionParams=suggestion, uri=info.uri,
+                      imagePath=info.imagePath, thumbPath=info.thumbPath, coverPath=info.coverPath, coverPhoto=info.coverPhoto,
+                      paintPath=info.paintPath, videoEditedInfo=info.videoEditedInfo, searchImage=info.searchImage,
+                      inlineResult=info.inlineResult, params=info.params, emojiMarkup=info.emojiMarkup,
+                      originalPhotoEntry=info.originalPhotoEntry)
 
     def generatePhotoSizes(self, *args):
         from . import telegram_photo_sizes
@@ -2543,11 +2925,9 @@ class SendMessagesHelper(_Java):
                 not all(type(item) is bool for item in (isGroupFinal, notify, forceDocument, invertMedia)) or \
                 not all(type(item) is int for item in (scheduleDate, scheduleRepeatPeriod, effectId, payStars, monoForumPeerId, pollIndex)):
             raise TypeError(name + ": an argument is not of its Java type")
-        if not path:
-            if uri is None:
-                return 1
+        if uri is not None:
             raise _unsupported(name + " of a content Uri")
-        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
             return 1
         if editingMessageObject is not None:
             raise _unsupported(name + " editing a message")
@@ -2556,7 +2936,7 @@ class SendMessagesHelper(_Java):
         if groupId is not None and unbox(groupId[0]) != 0:
             raise _unsupported(name + " as part of an album")
         extension = os.path.splitext(path)[1][1:].lower()
-        audio = extension in ("mp3", "m4a", "flac", "opus", "ogg")
+        audio = "." + extension in _AUDIO_EXTENSIONS
         if extension in ("gif", "webp") and not forceDocument:
             raise _unsupported(name + " of a GIF or a WebP without forceDocument: Android sends an animation or a sticker")
         if docType is not None:
@@ -2671,7 +3051,7 @@ class MessagesStorage(_Java):
         operation = "telegram.action.read_all_dialogs"
         if operation not in _runtime().capabilities["operations"]:
             raise _unsupported("MessagesStorage.readAllDialogs needs host operation " + operation)
-        _dialog_cache.clear()
+        _invalidate_dialogs()
         _call(operation, {"account": self.currentAccount, "folder_id": _int(folderId, 32, "folderId")})
 
 
@@ -2686,7 +3066,7 @@ class MessagesStorage(_Java):
         if message <= 0:
             # Android's table of unread reactions has no such row. The host's 0 means the whole dialog.
             return
-        _dialog_cache.clear()
+        _invalidate_dialogs()
         _call(operation, {"account": self.currentAccount, "dialog_id": dialog, "message_id": message})
 
 
@@ -2884,14 +3264,149 @@ class MediaController(_Java):
 
 
 _PLAYLIST_LIMIT = 100
-# ``putStickerSet`` values by account and lowercased short name, oldest first. Android's cache also
-# holds the installed sets; this one holds what plugins stored, for every plugin, until the process ends.
+# The SDK caches sets stored or fetched by plugins. Android's separate index for dice and
+# named packs is case-sensitive. Neither index is a list of the user's installed packs.
 _STICKER_SET_LIMIT = 64
-_sticker_sets = {}
+_RECENT_DOCUMENT_LIMIT = 2048
+
+
+class _RecentDocuments:
+    """One Android recent list, per account and generation. At most one refresh can be in flight."""
+    def __init__(self):
+        self.documents = _java_util().ArrayList()
+        self.updated = None
+        self.pending = None
+
+    def load(self, account, kind, force, notification_type):
+        # Android reads its database before checking the age. This cache is already in memory.
+        if self.pending is not None or (not force and self.updated is not None and time.monotonic() - self.updated < 3600):
+            return
+        if kind == "gifs":
+            request = TLRPC.TL_messages_getSavedGifs()
+            full, unchanged = TLRPC.TL_messages_savedGifs, TLRPC.TL_messages_savedGifsNotModified
+        elif kind == MediaDataController.TYPE_FAVE:
+            request = TLRPC.TL_messages_getFavedStickers()
+            full, unchanged = TLRPC.TL_messages_favedStickers, TLRPC.TL_messages_favedStickersNotModified
+        elif kind in (MediaDataController.TYPE_GREETINGS, MediaDataController.TYPE_PREMIUM_STICKERS):
+            request = TLRPC.TL_messages_getStickers()
+            request.emoticon = "👋⭐" if kind == MediaDataController.TYPE_GREETINGS else "📂⭐"
+            full, unchanged = TLRPC.TL_messages_stickers, TLRPC.TL_messages_stickersNotModified
+        else:
+            request = TLRPC.TL_messages_getRecentStickers()
+            request.attached = kind == MediaDataController.TYPE_MASK
+            full, unchanged = TLRPC.TL_messages_recentStickers, TLRPC.TL_messages_recentStickersNotModified
+        request.hash = MediaDataController.calcDocumentsHash(self.documents)
+        edits = self.pending = {}
+
+        def received(response, error):
+            self.pending = None
+            if error is not None or response is None:
+                return
+            if isinstance(response, unchanged):
+                self.updated = None if edits else time.monotonic()
+            elif isinstance(response, full):
+                items = response.gifs if kind == "gifs" else response.stickers
+                if len(items) > _RECENT_DOCUMENT_LIMIT or not all(isinstance(item, TLRPC.Document) for item in items):
+                    from ayu_bridge import ProtocolError
+                    raise ProtocolError("Invalid recent document list")
+                if edits:
+                    # Keep other server favourites while preserving changes made during this refresh.
+                    latest = [item for item in reversed(edits.values()) if item is not None]
+                    latest.extend(item for item in items if item.id not in edits)
+                    items = _java_util().ArrayList(latest[:_RECENT_DOCUMENT_LIMIT])
+                self.documents = items
+                self.updated = None if edits else time.monotonic()
+                _events().recent_documents_loaded(account, kind == "gifs", notification_type)
+            else:
+                from ayu_bridge import ProtocolError
+                raise ProtocolError("Unexpected recent document response")
+
+        try:
+            _client().send_request(request, received, account=account)
+        except BaseException:
+            self.pending = None
+            raise
+
+    def favorite(self, document, remove):
+        self.updated = None
+        for index, current in enumerate(self.documents):
+            if current.id == document.id:
+                document = self.documents.pop(index)
+                break
+        if not remove:
+            self.documents.insert(0, document)
+            del self.documents[_RECENT_DOCUMENT_LIMIT:]
+        if self.pending is not None:
+            self.pending.pop(document.id, None)
+            if len(self.pending) >= _RECENT_DOCUMENT_LIMIT:
+                del self.pending[next(iter(self.pending))]
+            self.pending[document.id] = None if remove else document
+
+
+def _recents(account, kind):
+    from ayu_bridge import BridgeError
+    if kind != "gifs":
+        kind = _int(kind, 32, "type")
+        if not 0 <= kind <= MediaDataController.TYPE_PREMIUM_STICKERS:
+            raise _l.ArrayIndexOutOfBoundsException(f"length=8; index={kind}")
+    lists = _runtime().require().java_stores.setdefault("recent_documents", {})
+    key = (account, kind)
+    if key not in lists:
+        if len(lists) >= 64:
+            raise BridgeError("RESOURCE_LIMIT", "Too many recent document lists")
+        lists[key] = _RecentDocuments()
+    return lists[key]
+
+
+def _sticker_sets(*, named=False):
+    # Mutable TL values must not carry plugin-owned objects into another generation.
+    key = "named_sticker_sets" if named else "sticker_sets"
+    return _runtime().require().java_stores.setdefault(key, {})
+
+
+def _cache_sticker_set(cache, key, value):
+    cache.pop(key, None)
+    while len(cache) >= _STICKER_SET_LIMIT:
+        del cache[next(iter(cache))]
+    cache[key] = value
+
+
+def _request_sticker_set(account, target, complete):
+    """Coalesce lookups only inside one plugin generation and account. The TL request owns delivery."""
+    from ayu_bridge import BridgeError
+    _operations().require("telegram.request", "messages.getStickerSet")
+    pending = _runtime().require().java_stores.setdefault("sticker_requests", {})
+    key = (account, tl.encode(target))
+    if key in pending:
+        if len(pending[key]) >= _STICKER_SET_LIMIT:
+            raise BridgeError("RESOURCE_LIMIT", "Too many callbacks waiting for a sticker set")
+        pending[key].append(complete)
+        return
+    if len(pending) >= _STICKER_SET_LIMIT:
+        raise BridgeError("RESOURCE_LIMIT", "Too many pending sticker sets")
+    request = TLRPC.TL_messages_getStickerSet()
+    request.stickerset = target
+
+    def received(response, error):
+        callbacks = pending.pop(key)
+        if error is not None or not isinstance(response, TLRPC.TL_messages_stickerSet) or response.set is None:
+            response = None
+        for callback in callbacks:
+            try:
+                callback(response)
+            except Exception:
+                _client().log("Sticker set callback failed")
+
+    pending[key] = [complete]
+    try:
+        _client().send_request(request, received, account=account)
+    except BaseException:
+        pending.pop(key, None)
+        raise
 
 
 class MediaDataController(_Java):
-    """``MediaDataController``: the refresh of the installed sticker sets and the sticker sets plugins cache by name."""
+    """Per-account sticker set lookup, refresh and favourites."""
     TYPE_IMAGE, TYPE_MASK, TYPE_FAVE, TYPE_FEATURED, TYPE_EMOJI = 0, 1, 2, 3, 4
     TYPE_EMOJIPACKS, TYPE_FEATURED_EMOJIPACKS, TYPE_PREMIUM_STICKERS, TYPE_GREETINGS = 5, 6, 7, 3
 
@@ -2901,6 +3416,75 @@ class MediaDataController(_Java):
     @staticmethod
     def getInstance(num):
         return MediaDataController(num)
+
+    @staticmethod
+    def calcHash(hash, id):
+        # Java's unsigned right shifts and wrapping long arithmetic.
+        mask = (1 << 64) - 1
+        value = _int(hash, 64, "hash") & mask
+        value ^= value >> 21
+        value ^= (value << 35) & mask
+        return tl._signed((value ^ (value >> 4)) + _int(id, 64, "id"), 64)
+
+    @staticmethod
+    def calcDocumentsHash(documents, limit=200):
+        limit = _int(limit, 32, "limit")
+        if documents is None:
+            return 0
+        value = 0
+        for index in range(min(len(documents), limit)):
+            item = documents[index]
+            if item is not None:
+                if not isinstance(item, TLRPC.Document):
+                    raise TypeError("calcDocumentsHash needs a list of Documents")
+                value = MediaDataController.calcHash(value, item.id)
+        return value
+
+    def loadRecents(self, type, gif, cache, force):
+        """Asynchronously refresh the selected account list. The getters only read completed loads."""
+        _operations().require("telegram.request", "MediaDataController.loadRecents")
+        type, gif = _int(type, 32, "type"), _bool(gif, "gif")
+        _bool(cache, "cache")
+        force = _bool(force, "force")
+        kind = "gifs" if gif else type
+        _recents(self.currentAccount, kind).load(self.currentAccount, kind, force, type)
+
+    @returns(_java_util().ArrayList)
+    def getRecentStickersNoCopy(self, type):
+        return _recents(self.currentAccount, _int(type, 32, "type")).documents
+
+    @returns(_java_util().ArrayList)
+    def getRecentStickers(self, type, withEmpty=False):
+        type, withEmpty = _int(type, 32, "type"), _bool(withEmpty, "withEmpty")
+        documents = _recents(self.currentAccount, type).documents
+        if type == self.TYPE_PREMIUM_STICKERS:
+            return _java_util().ArrayList(documents)
+        result = _java_util().ArrayList(documents[:20])
+        if withEmpty and result:
+            result.add(0, TLRPC.TL_documentEmpty())
+        return result
+
+    def isStickerInFavorites(self, document):
+        if document is None:
+            return False
+        if not isinstance(document, TLRPC.Document):
+            raise TypeError("isStickerInFavorites needs a Document")
+        return any(item.id == document.id and item.dc_id == document.dc_id
+                   for item in self.getRecentStickersNoCopy(self.TYPE_FAVE))
+
+    @returns(_java_util().ArrayList)
+    def getRecentGifs(self):
+        return _java_util().ArrayList(_recents(self.currentAccount, "gifs").documents)
+
+    def hasRecentGif(self, document):
+        if not isinstance(document, TLRPC.Document):
+            raise TypeError("hasRecentGif needs a Document")
+        gifs = _recents(self.currentAccount, "gifs").documents
+        for index, entry in enumerate(gifs):
+            if entry.id == document.id:
+                gifs.insert(0, gifs.pop(index))
+                return True
+        return False
 
     def loadStickers(self, type, cache, force, scheduleIfLoading=False, onFinish=None):
         """Brings the installed sets of ``type`` up to date with the server.
@@ -2912,9 +3496,10 @@ class MediaDataController(_Java):
         operation = "telegram.action.load_stickers"
         if operation not in _runtime().capabilities["operations"]:
             raise _unsupported("MediaDataController.loadStickers needs host operation " + operation)
-        _int(type, 32, "type")
-        if any(value.__class__ is not bool for value in (cache, force, scheduleIfLoading)):
-            raise TypeError("cache, force and scheduleIfLoading must be booleans")
+        type = _int(type, 32, "type")
+        _bool(cache, "cache")
+        _bool(force, "force")
+        _bool(scheduleIfLoading, "scheduleIfLoading")
         if onFinish is not None:
             raise _unsupported("MediaDataController.loadStickers with a completion callback is not implemented")
         if type not in (self.TYPE_IMAGE, self.TYPE_MASK, self.TYPE_EMOJIPACKS):
@@ -2929,15 +3514,11 @@ class MediaDataController(_Java):
         """
         if set is not None and not isinstance(set, TLRPC.TL_messages_stickerSet):
             raise TypeError("MediaDataController.putStickerSet needs a TL_messages_stickerSet")
-        if notify.__class__ is not bool:
-            raise TypeError("notify must be a boolean")
+        _bool(notify, "notify")
         if set is None or set.set is None or not set.set.short_name:
             return
         key = (self.currentAccount, set.set.short_name.lower())
-        _sticker_sets.pop(key, None)
-        while len(_sticker_sets) >= _STICKER_SET_LIMIT:
-            del _sticker_sets[next(iter(_sticker_sets))]
-        _sticker_sets[key] = set
+        _cache_sticker_set(_sticker_sets(), key, set)
 
     def getStickerSetByName(self, name):
         """The set stored under ``name`` by ``putStickerSet``, else null: as on Android, a miss means "ask the server"."""
@@ -2945,7 +3526,118 @@ class MediaDataController(_Java):
             return None
         if not isinstance(name, str):
             raise TypeError("name must be a string")
-        return _sticker_sets.get((self.currentAccount, name.lower()))
+        return _sticker_sets().get((self.currentAccount, name.lower()))
+
+    @staticmethod
+    def getInputStickerSet(value):
+        if value is None:
+            return None
+        if isinstance(value, TLRPC.StickerSet):
+            target = TLRPC.TL_inputStickerSetID()
+            target.id, target.access_hash = value.id, value.access_hash
+            return target
+        if not isinstance(value, TLRPC.Document):
+            raise TypeError("getInputStickerSet takes a StickerSet or Document")
+        for attribute in value.attributes:
+            if isinstance(attribute, TLRPC.TL_documentAttributeSticker):
+                target = attribute.stickerset
+                return None if isinstance(target, TLRPC.TL_inputStickerSetEmpty) else target
+        return None
+
+    @staticmethod
+    def getInputStickerSetItem(document, emoji):
+        if not isinstance(document, TLRPC.Document) or not isinstance(emoji, str):
+            raise TypeError("getInputStickerSetItem takes a Document and an emoji string")
+        item = TLRPC.TL_inputStickerSetItem()
+        item.document = TLRPC.TL_inputDocument()
+        item.document.id, item.document.access_hash = document.id, document.access_hash
+        item.document.file_reference, item.emoji = document.file_reference, emoji
+        return item
+
+    def getStickerSet(self, target, *args):
+        """Return a memory hit synchronously, otherwise request the set unless ``cacheOnly``.
+
+        Android uses the optional hash only for its persistent cache. The SDK has only the
+        in-memory index, and requests a full set (hash zero) on a miss, as Android does.
+        """
+        if not 1 <= len(args) <= 4:
+            raise TypeError("getStickerSet takes 2 to 5 arguments")
+        if isinstance(target, TLRPC.StickerSet):
+            if len(args) != 1:
+                raise TypeError("The StickerSet overload takes only cacheOnly")
+            target = self.getInputStickerSet(target)
+        if len(args) >= 2 and args[0] is not None:
+            _int(args[0], 32, "hash")
+        cache_only = _bool(args[0] if len(args) == 1 else args[1], "cacheOnly")
+        remote_only = len(args) == 4 and _bool(args[2], "runWhenRemote")
+        callback = _delegate(args[-1]) if len(args) >= 3 else None
+        if target is None:
+            return None
+        if isinstance(target, TLRPC.TL_inputStickerSetID):
+            found = self.getStickerSetById(target.id)
+        elif isinstance(target, TLRPC.TL_inputStickerSetShortName):
+            if not target.short_name:
+                raise ValueError("Expected a sticker set short name")
+            found = self.getStickerSetByName(target.short_name)
+        elif isinstance(target, TLRPC.InputStickerSet):
+            found = None
+        else:
+            raise TypeError("getStickerSet takes an InputStickerSet or StickerSet")
+        if found is not None:
+            if callback is not None and not remote_only:
+                callback(found)
+            return found
+        if not cache_only:
+            def loaded(result):
+                if result is not None:
+                    self.putStickerSet(result, False)
+                if callback is not None:
+                    callback(result)
+
+            _request_sticker_set(self.currentAccount, target, loaded)
+        return None
+
+    def setPlaceholderImageByIndex(self, view, name, index, filter, resourcesProvider=None):
+        """Show a set's indexed document in a BackupImageView, using its still preview for motion stickers."""
+        from . import telegram_avatars
+        if not _is_host(view) or view._class_name != telegram_avatars.VIEW or not hasattr(view, "_handle"):
+            raise TypeError("setPlaceholderImageByIndex needs a BackupImageView")
+        if not isinstance(name, str) or not name or (filter is not None and not isinstance(filter, str)):
+            raise TypeError("Expected a sticker set name and optional image filter")
+        if resourcesProvider is not None:
+            raise _unsupported("setPlaceholderImageByIndex with a custom ResourcesProvider")
+        index = _int(index, 32, "index")
+        ops = _operations()
+        for operation in ops.STICKER_IMAGE:
+            ops.require(operation, "MediaDataController.setPlaceholderImageByIndex")
+        telegram_avatars.sticker_by_index(self, view, name, index, filter)
+
+    def getStickerSetByEmojiOrName(self, emoji):
+        if emoji is not None and not isinstance(emoji, str):
+            raise TypeError("Expected an emoji or sticker set name")
+        entry = _sticker_sets(named=True).get((self.currentAccount, emoji))
+        return entry[1] if entry is not None else None
+
+    def loadStickersByEmojiOrName(self, name, isEmoji, cache):
+        if not isinstance(name, str) or not name:
+            raise TypeError("Expected an emoji or sticker set name")
+        is_emoji, use_cache = _bool(isEmoji, "isEmoji"), _bool(cache, "cache")
+        key = (self.currentAccount, name)
+        entry = _sticker_sets(named=True).get(key)
+        if entry and (is_emoji or use_cache and time.monotonic() - entry[0] < 86400):
+            return
+        if is_emoji:
+            target = TLRPC.TL_inputStickerSetDice()
+            target.emoticon = name
+        else:
+            target = TLRPC.TL_inputStickerSetShortName()
+            target.short_name = name
+
+        def loaded(result):
+            if result is not None:
+                _cache_sticker_set(_sticker_sets(named=True), key, (time.monotonic(), result))
+
+        _request_sticker_set(self.currentAccount, target, loaded)
 
     def addRecentSticker(self, type, parentObject, document, date, remove):
         """``TYPE_FAVE``: the sticker joins the account's favourites, or leaves them with ``remove``.
@@ -2957,8 +3649,7 @@ class MediaDataController(_Java):
         """
         operation = "telegram.stickers.fave"
         type, date = _int(type, 32, "type"), _int(date, 32, "date")
-        if remove.__class__ is not bool:
-            raise TypeError("remove must be a boolean")
+        remove = _bool(remove, "remove")
         if document is None:
             raise _l.NullPointerException("document is null")
         if not isinstance(document, TLRPC.Document):
@@ -2971,7 +3662,10 @@ class MediaDataController(_Java):
             raise _unsupported("MediaDataController.addRecentSticker serves TYPE_FAVE only")
         if operation not in _runtime().capabilities["operations"]:
             raise _unsupported("MediaDataController.addRecentSticker needs host operation " + operation)
+        favorites = _recents(self.currentAccount, self.TYPE_FAVE)
         _call(operation, {"account": self.currentAccount, "document": document, "remove": remove})
+        favorites.favorite(document, remove)
+        _events().recent_documents_loaded(self.currentAccount, False, type)
 
     def getStickerSetById(self, id):
         """The set of that id stored by ``putStickerSet``, else null.
@@ -2980,10 +3674,15 @@ class MediaDataController(_Java):
         here, so a set no plugin stored is a miss, which Android's callers already handle (a set not yet loaded).
         """
         id = _int(id, 64, "id")
-        for (account, _), found in _sticker_sets.items():
+        for (account, _), found in _sticker_sets().items():
             if account == self.currentAccount and found.set is not None and found.set.id == id:
                 return found
         return None
+
+
+# Tell static inspection which members a chained AccountInstance getter exposes.
+returns(MediaDataController)(AccountInstance.getMediaDataController)
+returns(SendMessagesHelper)(AccountInstance.getSendMessagesHelper)
 
 
 # --- Utilities and build constants ----------------------------------------------
@@ -3028,8 +3727,40 @@ class _UtilitiesMeta(_Meta):
 
 
 class _Callback:
-    def run(self, *args):
-        raise NotImplementedError("run is not implemented")
+    getClass = _l._GetClass()
+
+    def __init__(self, function=None):
+        if function is None and "_method" not in vars(type(self)):
+            # A dynamic_proxy subclass provides its own implementation.
+            return
+        if not callable(function) or isinstance(function, type):
+            raise TypeError("A Utilities callback needs a callable")
+        self._function = function
+
+    def __call__(self, *args):
+        return getattr(self, self._method)(*args)
+
+
+def _callback_interface(name, count):
+    indexed = name == "IndexedConsumer"
+    method = "accept" if indexed else "run"
+    returns_value = name.endswith("Return")
+
+    def dispatch(self, *args):
+        if len(args) != count:
+            raise TypeError(f"Utilities.{name}.{method} requires {count} arguments")
+        if not hasattr(self, "_function"):
+            raise TypeError(f"Utilities.{name} requires an implementation of {method}")
+        if indexed:
+            args = (args[0], _int(args[1], 32, "index"))
+        result = self._function(*args)
+        if returns_value:
+            return result
+
+    parameters = ("java.lang.Object", "int") if indexed else ("java.lang.Object",) * count
+    dispatch.__ayu_java_signature__ = (parameters, "java.lang.Object" if returns_value else "void")
+    return type(name, (_Callback,), {"__module__": __name__, "__qualname__": "Utilities." + name,
+                                     "_method": method, method: dispatch})
 
 
 class Utilities(_Java, metaclass=_UtilitiesMeta):
@@ -3127,11 +3858,10 @@ class Utilities(_Java, metaclass=_UtilitiesMeta):
         return Utilities.clamp(value, 1.0, 0.0)
 
 
-for _name in ("Callback", "CallbackVoidReturn", "Callback0Return", "CallbackReturn", "Callback2Return", "Callback3Return",
-              "Callback2", "Callback3", "Callback4", "Callback4Return", "Callback5", "Callback5Return", "IndexedConsumer"):
-    type.__setattr__(Utilities, _name, type(_name, (_Callback,), {
-        "__module__": __name__, "__qualname__": "Utilities." + _name,
-        "__doc__": f"``Utilities.{_name}``: implement ``run``."}))
+for _name, _count in {"Callback": 1, "CallbackVoidReturn": 0, "Callback0Return": 0, "CallbackReturn": 1,
+                      "Callback2Return": 2, "Callback3Return": 3, "Callback2": 2, "Callback3": 3, "Callback4": 4,
+                      "Callback4Return": 4, "Callback5": 5, "Callback5Return": 5, "IndexedConsumer": 2}.items():
+    type.__setattr__(Utilities, _name, _callback_interface(_name, _count))
 
 
 class BuildVars(_Java):
@@ -3248,6 +3978,9 @@ _CONTROLLER_CONSTANTS = {name: value for name, value in vars(MessagesController)
                          if name.startswith(("UPDATE_MASK_", "DIALOG_FILTER_FLAG_")) and name != "UPDATE_MASK_CHAT_ADMINS"}
 
 HOST_MEMBERS = {
+    PACKAGE + "LocaleController": {"getString": _locale_string},
+    "android.content.res.Resources": {"getString": _resource_string},
+    "android.content.Context": {"getString": _resource_string},
     PACKAGE + "ApplicationLoader": {"getFilesDirFixed": _files_dir_fixed, "getApplicationId": _application_id},
     PACKAGE + "AndroidUtilities": {
         "density": HostField(_density), "getCacheDir": _utilities_cache_dir,
@@ -3280,6 +4013,7 @@ CLASSES = {
     PACKAGE + "AccountInstance": AccountInstance,
     PACKAGE + "SendMessagesHelper": SendMessagesHelper,
     PACKAGE + "SendMessagesHelper$SendMessageParams": SendMessageParams,
+    PACKAGE + "SendMessagesHelper$SendingMediaInfo": SendingMediaInfo,
     PACKAGE + "MessagesStorage": MessagesStorage,
     PACKAGE + "MediaController": MediaController,
     "org.telegram.ui.Stories.StoriesController": StoriesController,

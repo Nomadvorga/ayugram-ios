@@ -385,7 +385,11 @@ def constructors(owner):
 def _accepts(cls, name, static, count):
     """Whether a local method can be called with ``count`` arguments (what its parameter types can select)."""
     try:
-        signature = inspect.signature(getattr(cls, name))
+        method = getattr(cls, name)
+        declared = getattr(method, "__ayu_java_signature__", None)
+        if declared is not None:
+            return len(declared[0]) == count
+        signature = inspect.signature(method)
         signature.bind(*([None] * (count + (0 if static else 1))))
     except TypeError:
         return False

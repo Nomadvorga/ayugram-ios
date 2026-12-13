@@ -43,7 +43,6 @@ class AccountCenterTests(unittest.TestCase):
         self.host = EventsHost()
         sys.modules["_ayu_host"].dispatch = self.host.dispatch
         self.scope = self.load()
-        events._centers.clear()
         context = bridge.runtime.context(self.scope)
         context.__enter__()
         self.addCleanup(context.__exit__, None, None, None)
@@ -55,7 +54,7 @@ class AccountCenterTests(unittest.TestCase):
         self.assertIs(type(interfaces), int)
         self.assertEqual(len({reload, interfaces, 1}), 3)
         self.assertEqual(set(events.HOST_MEMBERS[CENTER]), {"getInstance", "dialogsNeedReload", "updateInterfaces", "dialogsUnreadCounterChanged", "fileLoaded", "fileLoadProgressChanged",
-                          "fileLoadFailed"})
+                          "fileLoadFailed", "recentDocumentsDidLoad"})
 
     def test_instance_is_per_account(self):
         first = self.center_class.getInstance(0)
@@ -66,6 +65,18 @@ class AccountCenterTests(unittest.TestCase):
                 self.center_class.getInstance(bad)
         with self.assertRaises(TypeError):
             self.center_class.getInstance()
+
+    def test_fragment_and_controllers_share_the_account_center(self):
+        from _ayu_javalib import telegram_messenger as messenger, telegram_ui as ui
+        fragment = ui.ChatActivity()
+        fragment.__dict__["_info"] = {"account": 1}
+        center = self.center_class.getInstance(1)
+        observer = Observer()
+        event = self.center_class.dialogsNeedReload
+        fragment.getNotificationCenter().addObserver(observer, event)
+        self.assertTrue(messenger.AccountInstance(1).getNotificationCenter().hasObservers(event))
+        self.assertIs(messenger.MessagesController(1).getNotificationCenter(), center)
+        self.assertFalse(messenger.AccountInstance(0).getNotificationCenter().hasObservers(event))
 
     def test_post_reaches_observers_of_that_id_and_account_only(self):
         reload, interfaces = self.center_class.dialogsNeedReload, self.center_class.updateInterfaces
@@ -83,6 +94,22 @@ class AccountCenterTests(unittest.TestCase):
         center.removeObserver(observer, reload)
         center.postNotificationName(reload)
         self.assertEqual(len(observer.seen), 2)
+
+    def test_observers_are_owned_by_one_generation_even_if_a_center_escapes(self):
+        event = self.center_class.recentDocumentsDidLoad
+        center, observer = self.center_class.getInstance(0), Observer()
+        center.addObserver(observer, event)
+        other = self.load("another")
+        with bridge.runtime.context(other):
+            current = bridge.runtime.jclass(CENTER).getInstance(0)
+            self.assertFalse(current.hasObservers(event))
+            current.postNotificationName(event, False, 2)
+            with self.assertRaises(bridge.BridgeError) as error:
+                center.postNotificationName(event, False, 2)
+            self.assertEqual(error.exception.code, "OWNERSHIP")
+        self.assertEqual(observer.seen, [])
+        center.postNotificationName(event, True, 0)
+        self.assertEqual(observer.seen, [(87, 0, [True, 0])])
 
     def test_removal_during_a_post_still_delivers_that_post(self):
         reload = self.center_class.dialogsNeedReload

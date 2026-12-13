@@ -63,6 +63,19 @@ class PluginPathTests(HostCase):
         body = body.replace("getPluginPath", "deletePlugin")
         self.assertEqual(self.blockers(IMPORT, body), [("MEMBER", PLUGINS + ".deletePlugin")])
 
+    def test_sdk_controller_export_is_the_same_class_with_the_same_host_requirements(self):
+        imports = IMPORT + "from base_plugin import PluginsController as Controller\nimport base_plugin\n"
+        scope = self.load(imports=imports)
+        with bridge.runtime.context(scope):
+            self.assertIs(scope.module.Controller, scope.module.PluginsController)
+            self.assertIs(scope.module.base_plugin.PluginsController, scope.module.PluginsController)
+            self.assertTrue(scope.module.Controller.getInstance().isInitialized())
+        for name in ("Controller", "base_plugin.PluginsController"):
+            self.assertEqual(self.blockers(imports + name + ".getInstance().deletePlugin('sample')\n"),
+                             [("MEMBER", PLUGINS + ".deletePlugin")])
+        self.operations(remove=("plugins.settings",))
+        self.assertEqual(self.blockers("from base_plugin import PluginsController\n"), [("CLASS", PLUGINS)])
+
 
 class AndroidAbsentNamesTests(HostCase):
     """Android's SDK has no ``ui.dialogs`` and no ``client_utils.get_current_fragment``: both imports fail there."""
@@ -91,9 +104,9 @@ class AndroidAbsentNamesTests(HostCase):
         self.assertEqual(self.blockers(handled, code="SDK_MEMBER"), ["ui.dialogs"])
 
     def test_guarded_import_of_a_name_android_has_still_blocks(self):
-        guarded = ("try:\n    from client_utils import _prepare_document\n    from ui.sheets import show\n"
+        guarded = ("try:\n    from client_utils import _add_video_attributes\n    from ui.sheets import show\n"
                    "except ImportError:\n    pass\n")
-        self.assertEqual(sorted(self.blockers(guarded, code="SDK_MEMBER")), ["client_utils._prepare_document", "ui.sheets"])
+        self.assertEqual(sorted(self.blockers(guarded, code="SDK_MEMBER")), ["client_utils._add_video_attributes", "ui.sheets"])
 
 
 if __name__ == "__main__":

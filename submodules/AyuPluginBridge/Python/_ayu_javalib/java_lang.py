@@ -33,7 +33,7 @@ LONG_MIN, LONG_MAX = -(2 ** 63), 2 ** 63 - 1
 
 _names = {}
 _missing_type = None
-_stores = {}
+_unscoped_stores = {}
 
 
 def register(classes):
@@ -85,16 +85,11 @@ def active_scope():
 
 def scoped_store(kind):
     """Mutable state owned by the current plugin generation (one shared store outside a plugin)."""
-    scope = active_scope()
-    key = scope.generation if scope is not None else None
-    try:
-        from ayu_bridge import runtime
-        live = {item.generation for item in runtime.scopes.values()}
-        for stale in [item for item in _stores if item[0] is not None and item[0] not in live]:
-            del _stores[stale]
-    except ImportError:
-        pass
-    return _stores.setdefault((key, kind), {})
+    bridge = sys.modules.get("ayu_bridge")
+    if bridge is None or bridge._current.get() is None:
+        return _unscoped_stores.setdefault(kind, {})
+    # Expired workers must not fall through to the process defaults.
+    return bridge.runtime.require().java_stores.setdefault(kind, {})
 
 
 def resolve(name, local):

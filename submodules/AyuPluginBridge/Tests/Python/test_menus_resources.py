@@ -10,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Python"))
 import ayu_bridge as bridge
 import test_bridge as harness
 import test_telegram_host as telegram
+from pymembers_fixtures import CONTEXT, RESOURCES as RESOURCE_CLASS, HostCase, entry
+from _ayu_javalib.android_compose import PACKAGE_NAME
 from _ayu_javalib import telegram_messenger as messenger
 from ui.bulletin import BulletinHelper
 
@@ -22,6 +24,17 @@ OPERATION_LISTS = re.compile(r"\blet\s+(?:operations|capabilities)\s*=\s*\[([^\]
 
 
 class SwiftDeclarationTests(unittest.TestCase):
+    def test_string_ids_match_the_bound_nonformatted_presentation_labels(self):
+        path = REPOSITORY / "submodules/TelegramUI/Sources/AyuPluginThemePalette.swift"
+        switch = path.read_text(encoding="utf-8").split("static func string(named", 1)[1]
+        names = {name for group in re.findall(r"case (.*?):", switch) for name in re.findall(r'"(\w+)"', group)}
+        self.assertEqual(names, {name for name in vars(messenger.R.string) if not name.startswith("_")})
+        self.assertEqual(len(names), len({int(getattr(messenger.R.string, key)) for key in names}))
+        self.assertNotIn("resources.strings", self.literals())
+        english = (REPOSITORY / "Telegram/Telegram-iOS/en.lproj/Localizable.strings").read_text(encoding="utf-8-sig")
+        labels = {key.replace(".", "_") for key in re.findall(r'^"([\w.]+)"\s*=\s*"[^%"\n]*";', english, re.M)}
+        self.assertFalse(set(re.findall(r"return strings\.(\w+)", switch)) - labels)
+
     def literals(self):
         found = set()
         for folder in ("Sources", "Integration"):
@@ -120,10 +133,10 @@ class ResourceKindTests(ResourceCase):
             self.assertEqual(messenger.R.raw.info.to_bridge(), {"resource": "raw", "name": "info"})
             for kind in ("string", "style", "color"):
                 with self.subTest(kind=kind), self.assertRaises(bridge.UnsupportedAPI) as raised:
-                    getattr(getattr(messenger.R, kind), "Name")
+                    getattr(getattr(messenger.R, kind), "Cancel")
                 self.assertIn("resources.", str(raised.exception))
         # Outside a plugin the value is only symbolic.
-        self.assertEqual(repr(messenger.R.string.Name), "R.string.Name")
+        self.assertEqual(repr(messenger.R.string.Cancel), "R.string.Cancel")
 
     def test_bulletin_icons_are_resource_ids_on_a_declaring_host(self):
         scope = self.load()
@@ -141,6 +154,58 @@ class ResourceKindTests(ResourceCase):
             None, {"resource": "raw", "name": "info"}, {"resource": "drawable", "name": "msg_info"},
             {"resource": "raw", "name": "error"}])
         self.assertNotIn("icon", configs[0])
+
+
+class StringResourceTests(HostCase):
+    imports = "from org.telegram.messenger import LocaleController as LC, R\n"
+    controller = "org.telegram.messenger.LocaleController"
+
+    def setUp(self):
+        super().setUp()
+        for name in (self.controller, CONTEXT, RESOURCE_CLASS):
+            self.declare(name, table=entry())
+        self.operations("resources.resolve", "resources.strings")
+        self.labels = {"Cancel": "Отмена", "Delete": "Удалить"}
+        original = self.host.perform
+
+        def perform(request):
+            if request["operation"] == "resources.strings":
+                return self.labels[request["arguments"]["name"]]
+            return original(request)
+
+        self.host.perform = perform
+
+    def test_static_lookup_is_limited_to_mapped_keys_and_the_bound_host(self):
+        self.assertEqual(self.blockers(self.imports + "LC.getString(R.string.Cancel)\n"), [])
+        self.assertEqual(self.blockers(self.imports + "s = R.string\nLC.getString(s.MissingResource)\n"),
+                         [("MEMBER", "org.telegram.messenger.R$string.MissingResource")])
+        self.operations(remove=("resources.strings",))
+        self.assertCountEqual(self.blockers(self.imports + "LC.getString(R.string.Cancel)\n"),
+                              [("MEMBER", self.controller + ".getString"), ("MEMBER", "org.telegram.messenger.R.string")])
+
+    def test_keys_fallbacks_and_identifiers_track_the_current_language(self):
+        scope = self.load(imports=self.imports)
+        with bridge.runtime.context(scope):
+            lc, resources = scope.module.LC, self.reference(RESOURCE_CLASS, "res")
+            cancel = scope.module.R.string.Cancel
+            self.assertEqual(resources.getIdentifier("Cancel", "string", PACKAGE_NAME), cancel)
+            self.assertEqual(resources.getIdentifier("string/Unknown", None, PACKAGE_NAME), 0)
+            self.assertEqual(lc.getString(cancel), "Отмена")
+            self.assertEqual(lc.getString("Delete", cancel), "Удалить")
+            self.assertEqual(lc.getString(None, cancel), "Отмена")
+            self.assertEqual(lc.getString("Missing", cancel), "Отмена")
+            self.assertEqual(lc.getString("Missing"), "LOC_ERR:Missing")
+            self.labels["Cancel"] = "Annulla"
+            self.assertEqual(lc.getString("Cancel"), "Annulla")
+            self.assertEqual(resources.getString(int(cancel)), "Annulla")
+            self.assertEqual(self.reference(CONTEXT, "ctx").getString(cancel), "Annulla")
+            with self.assertRaises(bridge.UnsupportedAPI):
+                lc.getString(scope.module.R.drawable.msg_info)
+            with self.assertRaises(bridge.UnsupportedAPI):
+                resources.getString(123)
+            self.labels["Cancel"] = False
+            with self.assertRaises(bridge.ProtocolError):
+                lc.getString(cancel)
 
 
 class UndeclaredResourceTests(ResourceCase):

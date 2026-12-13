@@ -1161,6 +1161,7 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         self.recordMoreButton.addTarget(self, action: #selector(self.recordMorePressed), forControlEvents: [.touchUpInside])
         
         self.view.addSubview(self.recordMoreButton.view)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.pluginLineLimitChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         
         if let viewForOverlayContent = self.viewForOverlayContent {
             viewForOverlayContent.addSubnode(self.viewOnceButton)
@@ -1571,7 +1572,14 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             
             let unboundTextFieldHeight = max(textFieldMinHeight, ceil(measuredHeight))
             
-            let maxNumberOfLines = max(1, min(12, (Int(fieldMaxHeight - 11.0) - 33) / 22))
+            let defaults = UserDefaults.standard
+            let maxNumberOfLines: Int
+            if defaults.bool(forKey: "ayu.plugin.runtime.chatInputLines") {
+                let limit = defaults.integer(forKey: "ayu.plugin.runtime.chatInputLines.max_lines")
+                maxNumberOfLines = max(1, min(50, limit, Int((fieldMaxHeight - 10.0) / 24.0)))
+            } else {
+                maxNumberOfLines = max(1, min(12, (Int(fieldMaxHeight - 11.0) - 33) / 22))
+            }
             
             let updatedMaxHeight = (CGFloat(maxNumberOfLines) * (22.0 + 2.0) + 10.0)
             
@@ -2863,6 +2871,14 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         self.menuButton.isUserInteractionEnabled = hasMenuButton
         
         var textFieldInsets = self.textFieldInsets(metrics: metrics, bottomInset: bottomInset)
+        let pinAttachment = inputHasText && displayMediaButton && !isAgentLayout && mediaRecordingState == nil
+            && self.customLeftAction == nil && self.customSecondaryLeftAction == nil && !isEditingMedia
+            && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.persistent_attach_button")
+            && !(self.richTextInputNode?.inputContentIsEmptyWhitespaceTrimmed ?? true)
+        // Transfer the existing paperclip slot to the send side without changing the text width.
+        let attachmentSlot: CGFloat = pinAttachment ? 46.0 : 0.0
+        textFieldInsets.left -= attachmentSlot
+        textFieldInsets.right += attachmentSlot
         if additionalSideInsets.right > 0.0 {
             textFieldInsets.right += additionalSideInsets.right / 3.0
         }
@@ -3757,7 +3773,10 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
             transition.updateFrame(view: starReactionButtonView, frame: starReactionButtonFrame)
         }
         
-        var sendActionButtonsFrame = CGRect(origin: CGPoint(x: textInputContainerBackgroundFrame.maxX - sendActionButtonsSize.width, y: textInputContainerBackgroundFrame.maxY - sendActionButtonsSize.height), size: sendActionButtonsSize)
+        var sendActionButtonsFrame = CGRect(origin: CGPoint(x: textInputContainerBackgroundFrame.maxX + attachmentSlot - sendActionButtonsSize.width, y: textInputContainerBackgroundFrame.maxY - sendActionButtonsSize.height), size: sendActionButtonsSize)
+        if pinAttachment {
+            attachmentButtonX = sendActionButtonsFrame.minX - attachmentSlot
+        }
         if isAgentLayout {
             // The capsule (inset 3pt in its node) keeps the same distance from the container's right and bottom edges.
             let sendEdgeInset: CGFloat = 6.0
@@ -5136,6 +5155,15 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
         self.mediaActionButtons.updateAccessibility()
     }
     
+    @objc private func pluginLineLimitChanged(_ notification: Notification) {
+        if notification.object as? String == "persistent_attach_button" {
+            DispatchQueue.main.async { [weak self] in self?.requestLayout(transition: .immediate) }
+            return
+        }
+        guard notification.object as? String == "chatInputLines" else { return }
+        self.updateTextHeight(animated: false)
+    }
+
     private func updateTextHeight(animated: Bool) {
         if let (width, leftInset, rightInset, bottomInset, additionalSideInsets, maxHeight, _, metrics, _, _, deviceMetrics) = self.validLayout, let interfaceState = self.presentationInterfaceState {
             var leftInset = leftInset

@@ -428,6 +428,7 @@ public final class AyuBridgeImageService: @unchecked Sendable {
                 let target = AyuBridgePixelImage(mode: .rgba, width: 1, height: 1, color: [0, 0, 0, 0])
                 let prepared = try commands.map { try renderer.prepare($0, target: target) }
                 guard !prepared.contains(where: { $0.gradient != nil }) else { throw AyuBridgeFailure.unsupported("a shader on a PDF canvas") }
+                guard !prepared.contains(where: { $0.effects != nil }) else { throw AyuBridgeFailure.unsupported("PorterDuff effects on a PDF canvas") }
                 for command in prepared { document.draw(command) }
                 return .null
             }
@@ -522,7 +523,8 @@ public final class AyuBridgeImageService: @unchecked Sendable {
     /// Replaces references to host objects in a draw command by their state.
     private static func resolved(_ command: AyuBridgeValue, _ resolve: Resolver?) throws -> AyuBridgeValue {
         guard var fields = command.object else { return command }
-        if let paint = fields["paint"], paint["$handle"] != .null {
+        if let paint = fields["paint"] {
+            guard paint["$handle"].string != nil else { throw AyuBridgeFailure("invalid_arguments", "Expected a Paint reference") }
             guard let resolve else { throw AyuBridgeFailure.unsupported("image.draw paint reference") }
             let object = try resolve(paint)
             guard object.className == "android.graphics.Paint" else { throw AyuBridgeFailure("invalid_arguments", "Expected a Paint") }
@@ -535,11 +537,14 @@ public final class AyuBridgeImageService: @unchecked Sendable {
                 throw AyuBridgeFailure("invalid_arguments", "Expected a Path")
             }
             fields["path"] = nil
-            fields["segments"] = .array(commands.map { item in
+            fields["segments"] = .array(try commands.map { item in
                 switch item["op"].string {
                 case "move": return .array([.string("M"), item["x"], item["y"]])
                 case "line": return .array([.string("L"), item["x"], item["y"]])
-                default: return .array([.string("Z")])
+                case "quad": return .array([.string("Q"), item["x1"], item["y1"], item["x"], item["y"]])
+                case "cubic": return .array([.string("C"), item["x1"], item["y1"], item["x2"], item["y2"], item["x"], item["y"]])
+                case "close": return .array([.string("Z")])
+                default: throw AyuBridgeFailure("invalid_arguments", "Unknown Path command")
                 }
             })
         }

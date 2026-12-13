@@ -362,7 +362,7 @@ func updateChatPresentationInterfaceStateImpl(
                             url: webpageUrl,
                             webPage: webpage,
                             positionBelowText: $0.urlPreview?.positionBelowText ?? true,
-                            largeMedia: $0.urlPreview?.largeMedia
+                            largeMedia: AyuPreviewLinks.largeMedia(webpage, fallback: $0.urlPreview?.largeMedia)
                         )
                         return $0.updatedUrlPreview(updatedPreview)
                     } else {
@@ -378,7 +378,7 @@ func updateChatPresentationInterfaceStateImpl(
                     url: webpageUrl,
                     webPage: webpage,
                     positionBelowText: updatedChatPresentationInterfaceState.urlPreview?.positionBelowText ?? true,
-                    largeMedia: updatedChatPresentationInterfaceState.urlPreview?.largeMedia
+                    largeMedia: AyuPreviewLinks.largeMedia(webpage, fallback: updatedChatPresentationInterfaceState.urlPreview?.largeMedia)
                 )
                 updatedChatPresentationInterfaceState = updatedChatPresentationInterfaceState.updatedUrlPreview(updatedPreview)
             } else {
@@ -407,7 +407,7 @@ func updateChatPresentationInterfaceStateImpl(
                             url: webpageUrl,
                             webPage: webpage,
                             positionBelowText: $0.editingUrlPreview?.positionBelowText ?? true,
-                            largeMedia: $0.editingUrlPreview?.largeMedia
+                            largeMedia: AyuPreviewLinks.largeMedia(webpage, fallback: $0.editingUrlPreview?.largeMedia)
                         )
                         return $0.updatedEditingUrlPreview(updatedPreview)
                     } else {
@@ -423,7 +423,7 @@ func updateChatPresentationInterfaceStateImpl(
                     url: webpageUrl,
                     webPage: webpage,
                     positionBelowText: updatedChatPresentationInterfaceState.editingUrlPreview?.positionBelowText ?? true,
-                    largeMedia: updatedChatPresentationInterfaceState.editingUrlPreview?.largeMedia
+                    largeMedia: AyuPreviewLinks.largeMedia(webpage, fallback: updatedChatPresentationInterfaceState.editingUrlPreview?.largeMedia)
                 )
                 updatedChatPresentationInterfaceState = updatedChatPresentationInterfaceState.updatedEditingUrlPreview(updatedPreview)
             } else {

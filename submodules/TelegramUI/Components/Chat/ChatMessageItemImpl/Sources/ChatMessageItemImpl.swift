@@ -170,6 +170,10 @@ public final class ChatMessageItemImpl: ChatMessageItem, CustomStringConvertible
                     }
                 }
                 displayAuthorInfo = incoming && peerId.isGroupOrChannel && effectiveAuthor != nil
+                if ayuShowsDirectAvatar(content.firstMessage, accountId: context.account.peerId, incoming: incoming, preview: presentationData.isPreview) {
+                    displayAuthorInfo = true
+                    effectiveAuthor = content.firstMessage.author
+                }
                 
                 if let _ = content.firstMessage.guestChatAttribute {
                     displayAuthorInfo = true

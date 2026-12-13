@@ -10,12 +10,12 @@ enum AyuBridgeJavaRuntime {
     /// Canvas, ScrollView and widget adapter models remain excluded when the
     /// native-host view registry owns those classes. Paint is a value-only model.
     static var integratedAdapters: [AyuBridgeClassAdapter] {
-        let enabled: Set<String> = ["android.os.Bundle", "android.os.SystemClock", "android.content.Intent", "android.net.Uri", "android.graphics.Color", "android.graphics.Matrix", "android.graphics.Paint", "android.graphics.Paint$Cap", "android.graphics.Paint$Join", "android.graphics.Paint$Style", "android.graphics.LinearGradient", "android.graphics.Shader$TileMode", "android.graphics.Path", "android.graphics.Rect", "android.graphics.RectF", "android.graphics.Typeface", "android.text.TextUtils$TruncateAt", "android.widget.ImageView$ScaleType", "java.util.Locale", "java.nio.ByteBuffer", "android.graphics.drawable.ColorDrawable", "android.graphics.drawable.GradientDrawable", "android.graphics.PorterDuff$Mode", "android.graphics.PorterDuffColorFilter", "android.view.MotionEvent", "android.view.View$MeasureSpec", "android.view.ViewConfiguration", "android.os.Handler", "android.view.animation.LinearInterpolator", "android.view.animation.DecelerateInterpolator", "android.view.animation.OvershootInterpolator", "android.view.animation.AccelerateDecelerateInterpolator", "android.view.animation.AccelerateInterpolator", "android.view.animation.AnticipateInterpolator", "android.view.animation.AnticipateOvershootInterpolator", "android.view.animation.BounceInterpolator", "android.animation.ValueAnimator"]
+        let enabled: Set<String> = ["android.os.Bundle", "android.os.SystemClock", "android.content.Intent", "android.net.Uri", "android.graphics.Color", "android.graphics.Matrix", "android.graphics.Paint", "android.graphics.Paint$Align", "android.graphics.Paint$Cap", "android.graphics.Paint$Join", "android.graphics.Paint$Style", "android.graphics.LinearGradient", "android.graphics.Shader$TileMode", "android.graphics.Path", "android.graphics.Rect", "android.graphics.RectF", "android.graphics.Typeface", "android.text.TextUtils$TruncateAt", "android.widget.ImageView$ScaleType", "java.util.Locale", "java.nio.ByteBuffer", "android.graphics.drawable.ColorDrawable", "android.graphics.drawable.GradientDrawable", "android.graphics.PorterDuff$Mode", "android.graphics.PorterDuffColorFilter", "android.graphics.PorterDuffXfermode", "android.view.MotionEvent", "android.view.View$MeasureSpec", "android.view.ViewConfiguration", "android.os.Handler", "android.view.animation.LinearInterpolator", "android.view.animation.DecelerateInterpolator", "android.view.animation.OvershootInterpolator", "android.view.animation.AccelerateDecelerateInterpolator", "android.view.animation.AccelerateInterpolator", "android.view.animation.AnticipateInterpolator", "android.view.animation.AnticipateOvershootInterpolator", "android.view.animation.BounceInterpolator", "android.animation.ValueAnimator"]
         return self.adapters.filter { enabled.contains($0.name) }
     }
 
     static var adapters: [AyuBridgeClassAdapter] {
-        [bundle, intent, uri, view, layoutConstraints, motionEvent, paint, paintCap, paintJoin, paintStyle, linearGradient, shaderTileMode, path, matrix, canvas, color, rect, rectF, typeface, truncateAt, imageScaleType, locale, byteBuffer, colorDrawable, gradientDrawable, porterDuffMode, porterDuffColorFilter, runnable, handler, measureSpec, viewConfiguration, systemClock, textView, editText, linearLayout, frameLayout, imageView, scrollView, checkBox, toast, linearInterpolator, decelerateInterpolator, overshootInterpolator, accelerateDecelerateInterpolator, accelerateInterpolator, anticipateInterpolator, anticipateOvershootInterpolator, bounceInterpolator, valueAnimator]
+        [bundle, intent, uri, view, layoutConstraints, motionEvent, paint, paintAlign, paintCap, paintJoin, paintStyle, linearGradient, shaderTileMode, path, matrix, canvas, color, rect, rectF, typeface, truncateAt, imageScaleType, locale, byteBuffer, colorDrawable, gradientDrawable, porterDuffMode, porterDuffColorFilter, porterDuffXfermode, runnable, handler, measureSpec, viewConfiguration, systemClock, textView, editText, linearLayout, frameLayout, imageView, scrollView, checkBox, toast, linearInterpolator, decelerateInterpolator, overshootInterpolator, accelerateDecelerateInterpolator, accelerateInterpolator, anticipateInterpolator, anticipateOvershootInterpolator, bounceInterpolator, valueAnimator]
     }
 
     private static let maximumByteBufferBytes = 4096
@@ -453,33 +453,113 @@ enum AyuBridgeJavaRuntime {
             })
     }
 
-    static var locale: AyuBridgeClassAdapter {
-        @Sendable func snapshot(_ locale: Locale, identifier: String? = nil) -> [String: AyuBridgeValue] {
-            let nativeLocale = locale as NSLocale
-            return [
-                "identifier": .string(identifier ?? locale.identifier),
-                "language": .string(nativeLocale.object(forKey: .languageCode) as? String ?? ""),
-                "country": .string(nativeLocale.object(forKey: .countryCode) as? String ?? ""),
-                "variant": .string(nativeLocale.object(forKey: .variantCode) as? String ?? ""),
-            ]
+    static func localeSnapshot(_ locale: Locale, identifier: String? = nil) -> [String: AyuBridgeValue] {
+        let nativeLocale = locale as NSLocale
+        let language = nativeLocale.object(forKey: .languageCode) as? String ?? ""
+        return [
+            "identifier": .string(identifier ?? locale.identifier),
+            "language": .string(language == "und" ? "" : language),
+            "script": .string(nativeLocale.object(forKey: .scriptCode) as? String ?? ""),
+            "country": .string(nativeLocale.object(forKey: .countryCode) as? String ?? ""),
+            "variant": .string(nativeLocale.object(forKey: .variantCode) as? String ?? ""),
+        ]
+    }
+
+    // java.util.Locale accepts the well-formed prefix of a BCP 47 tag. Foundation also accepts
+    // underscore identifiers and infers components, which would change Java's component getters.
+    private static func localeForLanguageTag(_ tag: String) -> [String: AyuBridgeValue] {
+        let legacy = ["art-lojban": "jbo", "en-gb-oed": "en-GB-x-oed", "i-ami": "ami", "i-bnn": "bnn",
+                      "i-default": "en-x-i-default", "i-enochian": "und-x-i-enochian", "i-hak": "hak",
+                      "i-klingon": "tlh", "i-lux": "lb", "i-mingo": "see-x-i-mingo", "i-navajo": "nv",
+                      "i-pwn": "pwn", "i-tao": "tao", "i-tay": "tay", "i-tsu": "tsu", "no-bok": "nb", "no-nyn": "nn",
+                      "sgn-be-fr": "sfb", "sgn-be-nl": "vgt", "sgn-ch-de": "sgg", "zh-guoyu": "cmn", "zh-hakka": "hak",
+                      "zh-min": "nan-x-zh-min", "zh-min-nan": "nan", "zh-xiang": "hsn"]
+        let parts = (legacy[tag.lowercased()] ?? tag).split(separator: "-", omittingEmptySubsequences: false)
+        var index = 0
+        var current: Substring { index < parts.count ? parts[index] : "" }
+        func letters(_ length: ClosedRange<Int>) -> Bool {
+            length.contains(current.utf8.count) && current.allSatisfy { $0.isASCII && $0.isLetter }
         }
+        func alphanumeric(_ length: ClosedRange<Int>) -> Bool {
+            length.contains(current.utf8.count) && current.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        }
+        func consume() -> String {
+            defer { index += 1 }
+            return String(current)
+        }
+        var language = "", script = "", country = ""
+        var variants: [String] = []
+        if letters(2...8) {
+            language = consume().lowercased()
+            for i in 0..<3 {
+                guard letters(3...3) else { break }
+                let extlang = consume()
+                if i == 0 { language = extlang.lowercased() }
+            }
+            language = ["und": "", "iw": "he", "in": "id", "ji": "yi"][language] ?? language
+            if letters(4...4) { script = consume().capitalized }
+            if letters(2...2) || (current.utf8.count == 3 && current.allSatisfy({ $0.isASCII && $0.isNumber })) {
+                country = consume().uppercased()
+            }
+            while alphanumeric(5...8) || (alphanumeric(4...4) && current.first?.isNumber == true) {
+                variants.append(consume())
+            }
+        }
+        var extensions: [String: String] = [:]
+        while index > 0 && letters(1...1) && current.lowercased() != "x" {
+            let key = consume().lowercased()
+            let start = index
+            while alphanumeric(2...8) { index += 1 }
+            guard index > start else { break }
+            if extensions[key] == nil { extensions[key] = parts[(start - 1)..<index].joined(separator: "-").lowercased() }
+        }
+        if current.lowercased() == "x" {
+            let start = index
+            index += 1
+            while alphanumeric(1...8) { index += 1 }
+            if index > start + 1 { extensions["x"] = parts[start..<index].joined(separator: "-").lowercased() }
+        }
+        let keys = extensions.keys.filter { $0 != "x" }.sorted() + ["x"]
+        let suffix = keys.compactMap { extensions[$0] }.joined(separator: "-")
+        let variant = variants.joined(separator: "_")
+        let privateOnly = language.isEmpty && script.isEmpty && country.isEmpty && variants.isEmpty && suffix.hasPrefix("x-")
+        let components = [language.isEmpty ? "und" : language, script, country] + variants + [suffix]
+        let identifier = privateOnly ? suffix : components.filter { !$0.isEmpty }.joined(separator: "-")
+        var description = language
+        if !language.isEmpty || !country.isEmpty {
+            if !country.isEmpty || !variant.isEmpty || !script.isEmpty || !suffix.isEmpty { description += "_" + country }
+            if !variant.isEmpty { description += "_" + variant }
+            if !script.isEmpty || !suffix.isEmpty { description += "_#" + [script, suffix].filter { !$0.isEmpty }.joined(separator: "_") }
+        }
+        return ["identifier": .string(identifier), "language": .string(language), "script": .string(script),
+                "country": .string(country), "variant": .string(variant), "javaString": .string(description)]
+    }
+
+    static var locale: AyuBridgeClassAdapter {
         let presets: [String: String] = [
             "CANADA": "en_CA", "CANADA_FRENCH": "fr_CA", "CHINA": "zh_CN", "CHINESE": "zh",
             "ENGLISH": "en", "FRANCE": "fr_FR", "FRENCH": "fr", "GERMANY": "de_DE", "GERMAN": "de",
             "ITALY": "it_IT", "ITALIAN": "it", "JAPAN": "ja_JP", "JAPANESE": "ja",
-            "KOREA": "ko_KR", "KOREAN": "ko", "ROOT": "und", "SIMPLIFIED_CHINESE": "zh_CN",
+            "KOREA": "ko_KR", "KOREAN": "ko", "ROOT": "", "SIMPLIFIED_CHINESE": "zh_CN",
             "TAIWAN": "zh_TW", "TRADITIONAL_CHINESE": "zh_TW", "UK": "en_GB", "US": "en_US",
         ]
         let staticFields = Dictionary(uniqueKeysWithValues: presets.map { key, identifier in
             (key, { _ in
-                .instance(className: "java.util.Locale", state: snapshot(Locale(identifier: identifier)))
+                .instance(className: "java.util.Locale", state: Self.localeSnapshot(Locale(identifier: identifier)))
             } as AyuBridgeClassAdapter.StaticField)
         })
+        let languageTag: AyuBridgeClassAdapter.InstanceMethod = { state, args, _ in
+            try Self.arity(args, 0)
+            if state["javaString"] != nil, let tag = state["identifier"] { return .value(tag) }
+            let language = state["language"]?.string ?? ""
+            let parts = [language.isEmpty ? "und" : language] + ["script", "country", "variant"].compactMap { state[$0]?.string }
+            return .value(.string(parts.filter { !$0.isEmpty }.joined(separator: "-").replacingOccurrences(of: "_", with: "-")))
+        }
         return AyuBridgeClassAdapter(name: "java.util.Locale",
             constructor: { args, _ in
                 let identifier: String
                 switch args.count {
-                case 0: return snapshot(Locale.current)
+                case 0: return Self.localeSnapshot(Locale.current)
                 case 1:
                     guard let value = args[0].string, value.utf8.count <= 128 else { throw AyuBridgeFailure("invalid_arguments", "Invalid Locale identifier") }
                     identifier = value
@@ -499,35 +579,48 @@ enum AyuBridgeJavaRuntime {
                     }
                 default: throw AyuBridgeFailure.unsupported("Locale constructor overload")
                 }
-                return snapshot(Locale(identifier: identifier), identifier: identifier)
+                return Self.localeSnapshot(Locale(identifier: identifier), identifier: identifier)
             },
             staticMethods: ["getDefault": { args, _ in
                 guard args.isEmpty else { throw AyuBridgeFailure("invalid_arguments", "Wrong Locale.getDefault arity") }
-                return .instance(className: "java.util.Locale", state: snapshot(Locale.current))
+                return .instance(className: "java.util.Locale", state: Self.localeSnapshot(Locale.current))
+            }, "forLanguageTag": { args, _ in
+                try Self.arity(args, 1)
+                guard let tag = args[0].string, tag.utf8.count <= 128 else {
+                    throw AyuBridgeFailure("invalid_arguments", "Invalid Locale language tag")
+                }
+                return .instance(className: "java.util.Locale", state: Self.localeForLanguageTag(tag))
             }],
             staticFields: staticFields,
             methods: [
                 "getLanguage": { state, args, _ in try Self.arity(args, 0); return .value(state["language"] ?? .string("")) },
+                "getScript": { state, args, _ in try Self.arity(args, 0); return .value(state["script"] ?? .string("")) },
                 "getCountry": { state, args, _ in try Self.arity(args, 0); return .value(state["country"] ?? .string("")) },
                 "getVariant": { state, args, _ in try Self.arity(args, 0); return .value(state["variant"] ?? .string("")) },
-                "getLanguageTag": { state, args, _ in
-                    try Self.arity(args, 0)
-                    let identifier = state["identifier"]?.string ?? ""
-                    guard !identifier.isEmpty else { return .value(.string("und")) }
-                    let nativeLocale = Locale(identifier: identifier) as NSLocale
-                    let language = nativeLocale.object(forKey: .languageCode) as? String ?? "und"
-                    let script = nativeLocale.object(forKey: .scriptCode) as? String
-                    let region = nativeLocale.object(forKey: .countryCode) as? String
-                    let variant = nativeLocale.object(forKey: .variantCode) as? String
-                    return .value(.string(([language] + [script, region, variant].compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: "-")))
+                "getLanguageTag": languageTag, "toLanguageTag": languageTag,
+                "getDisplayLanguage": { state, args, context in
+                    let display: Locale
+                    if args.isEmpty {
+                        display = .current
+                    } else {
+                        try Self.arity(args, 1)
+                        let other = try context.snapshot(of: args[0])
+                        guard other.className == "java.util.Locale", let identifier = other.state["identifier"]?.string else {
+                            throw AyuBridgeFailure("invalid_arguments", "Expected a Locale for the display language")
+                        }
+                        display = Locale(identifier: identifier)
+                    }
+                    let code = state["language"]?.string ?? ""
+                    guard !code.isEmpty else { return .value(.string("")) }
+                    return .value(.string(display.localizedString(forLanguageCode: code) ?? code))
                 },
-                "toString": { state, args, _ in try Self.arity(args, 0); return .value(state["identifier"] ?? .string("")) },
+                "toString": { state, args, _ in try Self.arity(args, 0); return .value(state["javaString"] ?? state["identifier"] ?? .string("")) },
             ],
-            results: Dictionary(uniqueKeysWithValues: (Array(presets.keys) + ["getDefault"]).map { ($0, "java.util.Locale") }),
+            results: Dictionary(uniqueKeysWithValues: (Array(presets.keys) + ["getDefault", "forLanguageTag"]).map { ($0, "java.util.Locale") }),
             validateState: { state in
-                let allowed: Set<String> = ["identifier", "language", "country", "variant"]
-                guard Set(state.keys) == allowed,
-                      state.values.allSatisfy({ $0.string.map { $0.utf8.count <= 128 } ?? false }) else {
+                let allowed: Set<String> = ["identifier", "language", "script", "country", "variant"]
+                guard Set(state.keys).subtracting(["javaString"]) == allowed,
+                      state.allSatisfy({ key, value in value.string.map { $0.utf8.count <= (key == "javaString" ? 132 : 128) } ?? false }) else {
                     throw AyuBridgeFailure("invalid_arguments", "Invalid Locale state")
                 }
             })
@@ -1253,10 +1346,12 @@ enum AyuBridgeJavaRuntime {
 
     private static let paintName = "android.graphics.Paint"
     private static let paintStyleName = "android.graphics.Paint$Style"
+    private static let paintAlignName = "android.graphics.Paint$Align"
     private static let paintCapName = "android.graphics.Paint$Cap"
     private static let paintJoinName = "android.graphics.Paint$Join"
     private static let paintFlags: Int64 = 0x07
     private static let paintStyles = ["FILL", "STROKE", "FILL_AND_STROKE"]
+    private static let paintAligns = ["LEFT", "CENTER", "RIGHT"]
     private static let paintCaps = ["BUTT", "ROUND", "SQUARE"]
     private static let paintJoins = ["MITER", "ROUND", "BEVEL"]
 
@@ -1270,10 +1365,30 @@ enum AyuBridgeJavaRuntime {
     }
 
     private static func paintEnum(_ name: String, values: [String]) -> AyuBridgeClassAdapter {
+        let ordinals = name == Self.porterDuffModeName
+            ? Dictionary(uniqueKeysWithValues: AyuBridgePorterDuff.allCases.map { ($0.rawValue, $0.ordinal) })
+            : Dictionary(uniqueKeysWithValues: zip(values, values.indices))
         let fields = Dictionary(uniqueKeysWithValues: values.map { value in
             (value, { _ in AyuBridgeAdapterResult.instance(className: name, state: ["value": .string(value)]) } as AyuBridgeClassAdapter.StaticField)
         })
-        return AyuBridgeClassAdapter(name: name, staticFields: fields, results: Dictionary(uniqueKeysWithValues: values.map { ($0, name) }), validateState: { state in
+        let enumName: AyuBridgeClassAdapter.InstanceMethod = { state, args, _ in
+            try Self.arity(args, 0)
+            return .value(state["value"] ?? .null)
+        }
+        return AyuBridgeClassAdapter(name: name, staticFields: fields, methods: [
+            "name": enumName, "toString": enumName,
+            "ordinal": { state, args, _ in
+                try Self.arity(args, 0)
+                guard let value = state["value"]?.string, let ordinal = ordinals[value] else { throw Self.unsupported(name) }
+                return .value(.integer(Int64(ordinal)))
+            },
+            "compareTo": { state, args, context in
+                try Self.arity(args, 1)
+                let other = try Self.paintEnumValue(args[0], name: name, allowed: values, context: context)
+                guard let value = state["value"]?.string, let lhs = ordinals[value], let rhs = ordinals[other] else { throw Self.unsupported(name) }
+                return .value(.integer(Int64(lhs - rhs)))
+            },
+        ], results: Dictionary(uniqueKeysWithValues: values.map { ($0, name) }), validateState: { state in
             guard Set(state.keys) == ["value"], let value = state["value"]?.string, values.contains(value) else {
                 throw Self.unsupported(name)
             }
@@ -1293,6 +1408,13 @@ enum AyuBridgeJavaRuntime {
         if let typeface = state["typeface"]?.object { _ = try AyuBridgeTypefaceValue(state: typeface) }
         var optional: Set<String> = state["typeface"]?.object == nil ? [] : ["typeface"]
         if let shader = state["shader"]?.object { try Self.linearGradientState(shader); optional.insert("shader") }
+        for field in ["color_filter", "xfermode"] {
+            guard let effect = state[field] else { continue }
+            _ = try Self.paintEffectState(effect, field: field)
+            optional.insert(field)
+            if state[field + "_handle"]?.string != nil { optional.insert(field + "_handle") }
+        }
+        if let alignment = state["text_align"]?.string, Self.paintAligns.contains(alignment) { optional.insert("text_align") }
         guard Set(state.keys).subtracting(optional) == ["flags", "color", "stroke_width", "text_size", "style", "cap", "join", "anti_alias", "filter_bitmap", "dither"],
               let flags = state["flags"]?.integer, flags >= 0, flags & ~Self.paintFlags == 0,
               let color = state["color"]?.integer, (Int64(Int32.min)...Int64(Int32.max)).contains(color),
@@ -1318,6 +1440,39 @@ enum AyuBridgeJavaRuntime {
             state["flags"] = .integer(flags)
             state[field] = .bool(enabled)
             return .value(.null)
+        }
+    }
+
+    private static func paintEffectState(_ value: AyuBridgeValue, field: String) throws -> [String: AyuBridgeValue] {
+        guard let state = value.object else { throw AyuBridgeFailure("invalid_arguments", "Invalid Paint effect") }
+        if field == "color_filter" { _ = try AyuBridgePorterDuff.Filter(state: state) }
+        else { _ = try AyuBridgePorterDuff(xfermode: state) }
+        return state
+    }
+
+    private static func setPaintEffect(_ field: String, _ className: String) -> AyuBridgeClassAdapter.InstanceMethod {
+        { state, args, context in
+            try Self.arity(args, 1)
+            if args[0] == .null {
+                state[field] = nil
+                state[field + "_handle"] = nil
+                return .value(.null)
+            }
+            let snapshot = try context.snapshot(of: args[0])
+            guard snapshot.className == className else { throw Self.unsupported("Paint expects " + className) }
+            let effect = try Self.paintEffectState(.object(snapshot.state), field: field)
+            // Keep the immutable value for rasterization even after an explicit java.release.
+            state[field] = .object(effect)
+            state[field + "_handle"] = args[0].object?["$handle"]
+            return .instance(className: className, state: effect)
+        }
+    }
+
+    private static func getPaintEffect(_ field: String, _ className: String) -> AyuBridgeClassAdapter.InstanceMethod {
+        { state, args, _ in
+            try Self.arity(args, 0)
+            guard let effect = state[field]?.object else { return .value(.null) }
+            return .instance(className: className, state: effect)
         }
     }
 
@@ -1356,6 +1511,10 @@ enum AyuBridgeJavaRuntime {
                 return try Self.paintState(snapshot.state)
             }, methods: [
                 "set": copy,
+                "setColorFilter": Self.setPaintEffect("color_filter", Self.porterDuffColorFilterName),
+                "getColorFilter": Self.getPaintEffect("color_filter", Self.porterDuffColorFilterName),
+                "setXfermode": Self.setPaintEffect("xfermode", Self.porterDuffXfermodeName),
+                "getXfermode": Self.getPaintEffect("xfermode", Self.porterDuffXfermodeName),
                 "setShader": { state, args, context in
                     try Self.arity(args, 1)
                     if args[0] == .null { state["shader"] = nil; return .value(.null) }
@@ -1366,7 +1525,7 @@ enum AyuBridgeJavaRuntime {
                     state["shader"] = .object(snapshot.state)
                     return .instance(className: Self.linearGradientName, state: snapshot.state)
                 },
-            "reset": { state, args, _ in try Self.arity(args, 0); state = Self.paintDefaultState(); return .value(.null) },
+                "reset": { state, args, _ in try Self.arity(args, 0); state = Self.paintDefaultState(); return .value(.null) },
                 "setColor": { state, args, _ in
                     try Self.arity(args, 1)
                     guard let color = args[0].integer, (Int64(Int32.min)...Int64(Int32.max)).contains(color) else { throw Self.unsupported("Paint.setColor") }
@@ -1411,6 +1570,15 @@ enum AyuBridgeJavaRuntime {
                     state["text_size"] = .number(Double(Float(size))); return .value(.null)
                 },
                 "getTextSize": { state, args, _ in try Self.arity(args, 0); return .value(state["text_size"] ?? .number(12)) },
+                "setTextAlign": { state, args, context in
+                    try Self.arity(args, 1)
+                    state["text_align"] = .string(try Self.paintEnumValue(args[0], name: Self.paintAlignName, allowed: Self.paintAligns, context: context))
+                    return .value(.null)
+                },
+                "getTextAlign": { state, args, _ in
+                    try Self.arity(args, 0)
+                    return .instance(className: Self.paintAlignName, state: ["value": state["text_align"] ?? .string("LEFT")])
+                },
                 "measureText": { state, args, _ in
                     try Self.arity(args, 1)
                     guard let text = args[0].string, text.utf8.count <= 16_384 else { throw Self.unsupported("Paint.measureText overload") }
@@ -1461,7 +1629,9 @@ enum AyuBridgeJavaRuntime {
                     return .value(.bool(AyuBridgeGlyphCoverage.hasGlyph(text, typeface: typeface)))
                 },
             ], results: ["setShader": Self.linearGradientName, "setTypeface": "android.graphics.Typeface", "getTypeface": "android.graphics.Typeface",
-                         "getStyle": Self.paintStyleName, "getStrokeCap": Self.paintCapName, "getStrokeJoin": Self.paintJoinName],
+                         "setColorFilter": Self.porterDuffColorFilterName, "getColorFilter": Self.porterDuffColorFilterName,
+                         "setXfermode": Self.porterDuffXfermodeName, "getXfermode": Self.porterDuffXfermodeName,
+                         "getStyle": Self.paintStyleName, "getTextAlign": Self.paintAlignName, "getStrokeCap": Self.paintCapName, "getStrokeJoin": Self.paintJoinName],
                validateState: { _ = try Self.paintState($0) })
     }
 
@@ -1519,17 +1689,30 @@ enum AyuBridgeJavaRuntime {
     }
 
     static var paintStyle: AyuBridgeClassAdapter { Self.paintEnum(Self.paintStyleName, values: Self.paintStyles) }
+    static var paintAlign: AyuBridgeClassAdapter { Self.paintEnum(Self.paintAlignName, values: Self.paintAligns) }
     static var paintCap: AyuBridgeClassAdapter { Self.paintEnum(Self.paintCapName, values: Self.paintCaps) }
     static var paintJoin: AyuBridgeClassAdapter { Self.paintEnum(Self.paintJoinName, values: Self.paintJoins) }
 
-    // MARK: Porter-Duff SRC_IN tint value subset
+    // MARK: Porter-Duff effects shared with image.draw and ImageView
 
     private static let porterDuffModeName = "android.graphics.PorterDuff$Mode"
-    private static let porterDuffModeValues = ["SRC_IN"]
+    private static let porterDuffModeValues = ["CLEAR", "SRC_OVER", "SRC_IN", "DST_OUT", "SRC_ATOP", "DARKEN", "MULTIPLY"]
     private static let porterDuffColorFilterName = "android.graphics.PorterDuffColorFilter"
+    private static let porterDuffXfermodeName = "android.graphics.PorterDuffXfermode"
 
     static var porterDuffMode: AyuBridgeClassAdapter {
         Self.paintEnum(Self.porterDuffModeName, values: Self.porterDuffModeValues)
+    }
+
+    private static func porterDuffArgument(_ reference: AyuBridgeValue, context: AyuBridgeAdapterContext) throws -> AyuBridgeValue {
+        .string(try Self.paintEnumValue(reference, name: Self.porterDuffModeName, allowed: Self.porterDuffModeValues, context: context))
+    }
+
+    static var porterDuffXfermode: AyuBridgeClassAdapter {
+        AyuBridgeClassAdapter(name: Self.porterDuffXfermodeName, constructor: { args, context in
+            try Self.arity(args, 1)
+            return ["mode": try Self.porterDuffArgument(args[0], context: context)]
+        }, validateState: { _ = try AyuBridgePorterDuff(xfermode: $0) })
     }
 
     static var porterDuffColorFilter: AyuBridgeClassAdapter {
@@ -1537,13 +1720,7 @@ enum AyuBridgeJavaRuntime {
             constructor: { args, context in
                 try Self.arity(args, 2)
                 let color = try Self.colorInteger(args[0], "ARGB color")
-                let mode = try context.snapshot(of: args[1])
-                guard mode.className == Self.porterDuffModeName,
-                      Set(mode.state.keys) == ["value"],
-                      mode.state["value"]?.string == "SRC_IN" else {
-                    throw AyuBridgeFailure.unsupported("PorterDuffColorFilter mode")
-                }
-                return ["color": .integer(color), "mode": .string("SRC_IN")]
+                return ["color": .integer(color), "mode": try Self.porterDuffArgument(args[1], context: context)]
             }, methods: [
                 "getColor": { state, args, _ in
                     try Self.arity(args, 0)
@@ -1551,21 +1728,15 @@ enum AyuBridgeJavaRuntime {
                 },
                 "getMode": { state, args, _ in
                     try Self.arity(args, 0)
-                    guard state["mode"]?.string == "SRC_IN" else {
-                        throw AyuBridgeFailure("invalid_state", "Invalid PorterDuffColorFilter mode")
-                    }
-                    return .instance(className: Self.porterDuffModeName, state: ["value": .string("SRC_IN")])
+                    let filter = try AyuBridgePorterDuff.Filter(state: state)
+                    return .instance(className: Self.porterDuffModeName, state: ["value": .string(filter.mode.rawValue)])
                 },
             ], results: ["getMode": Self.porterDuffModeName], validateState: { state in
-                try Self.rejectState(["color", "mode"], state: state, className: Self.porterDuffColorFilterName)
-                _ = try Self.colorInteger(state["color"] ?? .null, "ARGB color")
-                guard state["mode"]?.string == "SRC_IN" else {
-                    throw AyuBridgeFailure("invalid_arguments", "Unsupported PorterDuffColorFilter mode")
-                }
+                _ = try AyuBridgePorterDuff.Filter(state: state)
             })
     }
 
-    // MARK: Bounded Path command values (no Canvas renderer)
+    // MARK: Bounded Path command values for the image service
 
     private static let pathName = "android.graphics.Path"
     private static let maximumPathCommands = 1_024
@@ -1603,10 +1774,10 @@ enum AyuBridgeJavaRuntime {
                 throw AyuBridgeFailure("invalid_arguments", "Invalid Path command")
             }
             switch operation {
-            case "move", "line":
-                guard Set(object.keys) == ["op", "x", "y"] else { throw AyuBridgeFailure("invalid_arguments", "Invalid Path command") }
-                _ = try Self.pathCoordinate(object["x"] ?? .null)
-                _ = try Self.pathCoordinate(object["y"] ?? .null)
+            case "move", "line", "quad", "cubic":
+                let keys = Self.pathCoordinates(for: operation)
+                guard object.count == keys.count + 1 else { throw AyuBridgeFailure("invalid_arguments", "Invalid Path command") }
+                for key in keys { _ = try Self.pathCoordinate(object[key] ?? .null) }
             case "close":
                 guard Set(object.keys) == ["op"] else { throw AyuBridgeFailure("invalid_arguments", "Invalid Path command") }
             default: throw AyuBridgeFailure("invalid_arguments", "Invalid Path command")
@@ -1622,6 +1793,35 @@ enum AyuBridgeJavaRuntime {
         guard commands.count < Self.maximumPathCommands else { throw AyuBridgeFailure("resource_limit", "Path command limit exceeded") }
         commands.append(.object(command))
         state["commands"] = .array(commands)
+    }
+
+    private static func pathCoordinates(for operation: String) -> [String] {
+        switch operation {
+        case "cubic": return ["x1", "y1", "x2", "y2", "x", "y"]
+        case "quad": return ["x1", "y1", "x", "y"]
+        default: return ["x", "y"]
+        }
+    }
+
+    private static func pathSegment(_ operation: String) -> AyuBridgeClassAdapter.InstanceMethod {
+        let coordinates = Self.pathCoordinates(for: operation)
+        return { state, args, _ in
+            guard args.count == coordinates.count else { throw AyuBridgeFailure.unsupported("Path.\(operation)To overload") }
+            var command: [String: AyuBridgeValue] = ["op": .string(operation)]
+            for (key, value) in zip(coordinates, args) { command[key] = .number(try Self.pathCoordinate(value)) }
+            // Skia starts the first contour at the origin and resumes at the last contour's start after close().
+            if state["has_current"]?.bool != true || state["commands"]?.array?.last?["op"].string == "close" {
+                guard (state["commands"]?.array?.count ?? 0) <= Self.maximumPathCommands - 2 else {
+                    throw AyuBridgeFailure("resource_limit", "Path command limit exceeded")
+                }
+                let start = try Self.pathPair(state["start"]?.array)
+                try Self.appendPathCommand(&state, ["op": .string("move"), "x": .number(start.0), "y": .number(start.1)])
+                state["has_current"] = .bool(true)
+            }
+            try Self.appendPathCommand(&state, command)
+            state["current"] = .array([command["x"] ?? .null, command["y"] ?? .null])
+            return .instance(className: Self.pathName, state: state)
+        }
     }
 
     static var path: AyuBridgeClassAdapter {
@@ -1650,29 +1850,6 @@ enum AyuBridgeJavaRuntime {
             state["has_current"] = .bool(true)
             return .instance(className: Self.pathName, state: state)
         }
-        let lineTo: AyuBridgeClassAdapter.InstanceMethod = { state, args, _ in
-            guard args.count == 2 else { throw AyuBridgeFailure.unsupported("Path.lineTo overload") }
-            let x = try Self.pathCoordinate(args[0]); let y = try Self.pathCoordinate(args[1])
-            if state["has_current"]?.bool != true {
-                guard (state["commands"]?.array?.count ?? 0) <= Self.maximumPathCommands - 2 else {
-                    throw AyuBridgeFailure("resource_limit", "Path command limit exceeded")
-                }
-                try Self.appendPathCommand(&state, ["op": .string("move"), "x": .number(0), "y": .number(0)])
-                state["current"] = .array([.number(0), .number(0)])
-                state["start"] = .array([.number(0), .number(0)])
-                state["has_current"] = .bool(true)
-            } else if state["commands"]?.array?.last?.object?["op"]?.string == "close" {
-                // Skia begins a new contour from the previous contour's start
-                // when a segment follows close().
-                guard (state["commands"]?.array?.count ?? 0) <= Self.maximumPathCommands - 2 else {
-                    throw AyuBridgeFailure("resource_limit", "Path command limit exceeded")
-                }
-                try Self.appendPathCommand(&state, ["op": .string("move"), "x": state["start"]?.array?[0] ?? .number(0), "y": state["start"]?.array?[1] ?? .number(0)])
-            }
-            try Self.appendPathCommand(&state, ["op": .string("line"), "x": .number(x), "y": .number(y)])
-            state["current"] = .array([.number(x), .number(y)])
-            return .instance(className: Self.pathName, state: state)
-        }
         let close: AyuBridgeClassAdapter.InstanceMethod = { state, args, _ in
             try Self.arity(args, 0)
             guard state["has_current"]?.bool == true else { return .instance(className: Self.pathName, state: state) }
@@ -1689,14 +1866,15 @@ enum AyuBridgeJavaRuntime {
             return .instance(className: Self.pathName, state: state)
         }
         return AyuBridgeClassAdapter(name: Self.pathName, constructor: constructor, methods: [
-            "set": set, "moveTo": moveTo, "lineTo": lineTo, "close": close,
+            "set": set, "moveTo": moveTo, "lineTo": Self.pathSegment("line"), "close": close,
+            "quadTo": Self.pathSegment("quad"), "cubicTo": Self.pathSegment("cubic"),
             "reset": clear, "rewind": clear,
             "isEmpty": { state, args, _ in
                 try Self.arity(args, 0)
                 let commands = state["commands"]?.array ?? []
                 return .value(.bool(commands.isEmpty))
             },
-        ], receiverMethods: ["set", "moveTo", "lineTo", "close", "reset", "rewind"],
+        ], receiverMethods: ["set", "moveTo", "lineTo", "quadTo", "cubicTo", "close", "reset", "rewind"],
            validateState: { try Self.validatePath($0) })
     }
 

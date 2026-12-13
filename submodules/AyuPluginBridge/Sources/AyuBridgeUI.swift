@@ -229,12 +229,8 @@ final class AyuBridgeUI: @unchecked Sendable {
         case "getGravity": return .integer(view.gravity.rawValue)
         case "getClipChildren": return .bool(view.bridgeClipChildren)
         case "getClipToOutline": return .bool(view.bridgeClipToOutline)
-        case "getScrollX":
-            let offset = view.className == "android.widget.HorizontalScrollView" ? (view.scrollingView?.contentOffset.x ?? 0) : 0
-            return .integer(Int64(max(0, offset.isFinite ? offset.rounded(.towardZero) : 0)))
-        case "getScrollY":
-            let offset = view.className == "android.widget.ScrollView" ? (view.scrollingView?.contentOffset.y ?? 0) : 0
-            return .integer(Int64(max(0, offset.isFinite ? offset.rounded(.towardZero) : 0)))
+        case "getScrollX": return .integer(view.scrollPosition.x)
+        case "getScrollY": return .integer(view.scrollPosition.y)
         case "isFillViewport": return .bool(view.scrollFillViewport)
         case "isEnabled": return .bool(view.bridgeEnabled)
         case "isClickable": return .bool(view.bridgeClickable)
@@ -757,29 +753,21 @@ final class AyuBridgeUI: @unchecked Sendable {
             view.checkedChangeCallbackID = args.first?["$callback"].string
         case "performHapticFeedback":
             if let feedback = args.first?.integer { view.performBridgeHapticFeedback(feedback) }
-        case "scrollTo", "smoothScrollTo":
+        case "setOnScrollChangeListener":
+            view.setScrollListener(args.first?["$callback"].string)
+        case "scrollTo", "smoothScrollTo", "scrollBy", "smoothScrollBy":
             guard Self.isScrollViewClass(view.className), let scroll = view.scrollingView,
                   let x = args.first?.integer, let y = args.last?.integer else { break }
+            let relative = command.method == "scrollBy" || command.method == "smoothScrollBy"
+            let animated = command.method == "smoothScrollTo" || command.method == "smoothScrollBy"
             if view.className == "android.widget.ScrollView" {
                 let maximum = max(0, scroll.contentSize.height - scroll.bounds.height)
-                let target = min(CGFloat(max(0, y)), maximum)
-                scroll.setContentOffset(CGPoint(x: 0, y: target), animated: command.method == "smoothScrollTo")
+                let requested = (relative ? scroll.contentOffset.y : 0) + CGFloat(y)
+                scroll.setContentOffset(CGPoint(x: 0, y: min(max(0, requested), maximum)), animated: animated)
             } else {
                 let maximum = max(0, scroll.contentSize.width - scroll.bounds.width)
-                let target = min(CGFloat(max(0, x)), maximum)
-                scroll.setContentOffset(CGPoint(x: target, y: 0), animated: command.method == "smoothScrollTo")
-            }
-        case "scrollBy":
-            guard Self.isScrollViewClass(view.className), let scroll = view.scrollingView,
-                  let deltaX = args.first?.integer, let deltaY = args.last?.integer else { break }
-            if view.className == "android.widget.ScrollView" {
-                let maximum = max(0, scroll.contentSize.height - scroll.bounds.height)
-                let requested = scroll.contentOffset.y + CGFloat(deltaY)
-                scroll.setContentOffset(CGPoint(x: 0, y: min(max(0, requested), maximum)), animated: false)
-            } else {
-                let maximum = max(0, scroll.contentSize.width - scroll.bounds.width)
-                let requested = scroll.contentOffset.x + CGFloat(deltaX)
-                scroll.setContentOffset(CGPoint(x: min(max(0, requested), maximum), y: 0), animated: false)
+                let requested = (relative ? scroll.contentOffset.x : 0) + CGFloat(x)
+                scroll.setContentOffset(CGPoint(x: min(max(0, requested), maximum), y: 0), animated: animated)
             }
         case "setOutlineProvider":
             if let isBackground = args.first?.bool {
@@ -955,7 +943,7 @@ final class AyuBridgeUI: @unchecked Sendable {
                 let icon: AyuPluginIcon = kind == "asset" ? .asset(name) : .symbol(name)
                 view.setBridgeImage(icon.image()?.withRenderingMode(.alwaysTemplate))
             }
-        case "setColorFilter": view.setBridgeColorFilter(args.first?.integer)
+        case "setColorFilter": view.setBridgeColorFilter(args.first?.object.flatMap { try? AyuBridgePorterDuff.Filter(state: $0) })
         case "unmount": self.mountedRoots[command.owner]?.remove(command.handle); view.removeFromSuperview()
         case "animate":
             let options = args[0].object ?? [:]
@@ -1352,6 +1340,9 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     /// A field without a key listener: no typing, no keyboard; its text can still be selected and set.
     var bridgeReadOnly = false
     var scrollChanged: ((AyuBridgeView) -> Void)?
+    private var scrollListener: String?
+    private var lastScrollPosition: (x: Int64, y: Int64) = (0, 0)
+    private var scrollEventPending = false
     /// `View.setFocusable` / `setFocusableInTouchMode`. A field starts with both, as Android's `EditText`, any other
     /// view with neither. UIKit is always in touch mode, so a view takes the focus only with both.
     private var focusableSet: Bool?
@@ -1411,7 +1402,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     private(set) var bridgeClickable = false
     var bridgeBackgroundColor: UIColor = .clear
     private var bridgeOriginalImage: UIImage?
-    private var bridgeColorFilter: Int64?
+    private var bridgeColorFilter: AyuBridgePorterDuff.Filter?
     var backgroundShape = 0
     var backgroundCornerRadius: CGFloat = 0
     var backgroundStrokeWidth: CGFloat = 0
@@ -1698,24 +1689,70 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.updateBridgeImage()
     }
 
-    @MainActor func setBridgeColorFilter(_ color: Int64?) {
-        self.bridgeColorFilter = color
+    @MainActor func setBridgeColorFilter(_ filter: AyuBridgePorterDuff.Filter?) {
+        guard filter != self.bridgeColorFilter else { return }
+        self.bridgeColorFilter = filter
         self.updateBridgeImage()
     }
 
     @MainActor private func updateBridgeImage() {
         guard let imageView = self.image else { return }
-        guard let color = self.bridgeColorFilter else {
+        guard let filter = self.bridgeColorFilter else {
             imageView.image = self.bridgeOriginalImage
             imageView.tintColor = nil
             return
         }
-        let bits = UInt32(truncatingIfNeeded: color)
-        imageView.tintColor = UIColor(red: CGFloat((bits >> 16) & 255) / 255,
-                                      green: CGFloat((bits >> 8) & 255) / 255,
-                                      blue: CGFloat(bits & 255) / 255,
-                                      alpha: CGFloat((bits >> 24) & 255) / 255)
-        imageView.image = self.bridgeOriginalImage?.withRenderingMode(.alwaysTemplate)
+        let bits = UInt32(truncatingIfNeeded: filter.color)
+        let tint = UIColor(red: CGFloat((bits >> 16) & 255) / 255, green: CGFloat((bits >> 8) & 255) / 255,
+                           blue: CGFloat(bits & 255) / 255, alpha: CGFloat(bits >> 24) / 255)
+        if filter.usesTemplate {
+            imageView.tintColor = tint
+            imageView.image = self.bridgeOriginalImage?.withRenderingMode(.alwaysTemplate)
+            return
+        }
+        imageView.tintColor = nil
+        guard let original = self.bridgeOriginalImage else { imageView.image = nil; return }
+        let blend: CGBlendMode
+        switch filter.mode {
+        case .sourceOver: blend = .normal
+        case .sourceIn: blend = .sourceIn
+        case .sourceAtop: blend = .sourceAtop
+        case .destinationOut: blend = .destinationOut
+        case .darken: blend = .darken
+        case .clear: blend = .clear
+        case .multiply:
+            imageView.image = Self.modulatedImage(original, color: bits)
+            return
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = original.scale
+        format.preferredRange = .standard
+        let bounds = CGRect(origin: .zero, size: original.size)
+        imageView.image = UIGraphicsImageRenderer(size: original.size, format: format).image { renderer in
+            let context = renderer.cgContext
+            // Rasterize template assets and symbols as their original pixels. Never accumulate tints.
+            original.withRenderingMode(.alwaysOriginal).draw(in: bounds)
+            context.setFillColor(tint.cgColor)
+            if blend == .clear { context.clear(bounds); return }
+            context.setBlendMode(blend)
+            context.fill(bounds)
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
+    @MainActor private static func modulatedImage(_ image: UIImage, color: UInt32) -> UIImage? {
+        let width = Int((image.size.width * image.scale).rounded()), height = Int((image.size.height * image.scale).rounded())
+        guard width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+              let data = context.data else { return nil }
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: image.scale, y: -image.scale)
+        UIGraphicsPushContext(context)
+        image.withRenderingMode(.alwaysOriginal).draw(in: CGRect(origin: .zero, size: image.size))
+        UIGraphicsPopContext()
+        AyuBridgePorterDuff.modulate(UnsafeMutableBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: width * height * 4), color: color)
+        guard let result = context.makeImage() else { return nil }
+        return UIImage(cgImage: result, scale: image.scale, orientation: .up).withRenderingMode(.alwaysOriginal)
     }
 
     @MainActor func addTextWatcher(handle: String, callbacks: [String: String]) {
@@ -1822,7 +1859,41 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     /// A number field keeps the digits of what is typed or pasted, as `DigitsKeyListener` filters it.
     var takesDigitsOnly = false
 
-    func scrollViewDidScroll(_ scrollView: UIScrollView) { self.scrollChanged?(self) }
+    var scrollPosition: (x: Int64, y: Int64) {
+        guard let scroll = self.scrollingView else { return (0, 0) }
+        let vertical = self.className == "android.widget.ScrollView"
+        let offset = vertical ? scroll.contentOffset.y : scroll.contentOffset.x
+        let value = offset.isFinite ? Int64(min(CGFloat(Int32.max), max(0, offset))) : 0
+        return vertical ? (0, value) : (value, 0)
+    }
+
+    func setScrollListener(_ callback: String?) {
+        self.scrollListener = callback
+        self.lastScrollPosition = self.scrollPosition
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        self.scrollChanged?(self)
+        guard scrollView === self.scrollingView, self.scrollListener != nil, !self.scrollEventPending else { return }
+        self.scrollEventPending = true
+        DispatchQueue.main.async { [weak self] in self?.deliverScrollChange() }
+    }
+
+    /// At most one delivery per view in flight. A slow listener gets the latest offset when it finishes.
+    private func deliverScrollChange() {
+        let old = self.lastScrollPosition, current = self.scrollPosition
+        guard let id = self.scrollListener, old != current else { self.scrollEventPending = false; return }
+        self.lastScrollPosition = current
+        let args: [AyuBridgeValue] = [.integer(current.x), .integer(current.y), .integer(old.x), .integer(old.y)]
+        guard let tracked = self.trackedCallback else {
+            self.scrollEventPending = false
+            self.callback?(id, args)
+            return
+        }
+        tracked(id, args) { [weak self] in
+            DispatchQueue.main.async { [weak self] in self?.deliverScrollChange() }
+        }
+    }
 
     @MainActor func applyReadOnly() {
         self.textView?.isEditable = self.bridgeEnabled && !self.bridgeReadOnly

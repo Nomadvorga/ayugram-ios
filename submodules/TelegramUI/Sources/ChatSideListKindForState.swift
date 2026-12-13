@@ -25,7 +25,7 @@ func chatSideListKindForChatPresentationInterfaceState(_ state: ChatPresentation
     var isSidebarBot = false
     if let channel = peer as? TelegramChannel {
         isForum = channel.isForum
-        isSidebarForum = channel.isForum && state.viewForumAsMessages && channel.flags.contains(.displayForumAsSidebar)
+        isSidebarForum = channel.isForum && state.viewForumAsMessages && channel.flags.contains(.displayForumAsSidebar) && !channel.ayuForcesForumTabs
         isMonoforum = channel.isMonoForum
         if channel.isMonoForum, let linkedMonoforumId = channel.linkedMonoforumId, let mainChannel = state.renderedPeer?.peers[linkedMonoforumId] as? TelegramChannel, mainChannel.hasPermission(.manageDirect) {
             isAdminMonoforum = true

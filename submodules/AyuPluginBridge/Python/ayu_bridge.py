@@ -143,6 +143,8 @@ class Scope:
     metadata: dict = field(default_factory=dict)
     settings_callbacks: set = field(default_factory=set)
     instance: Any = None
+    # Java facade state, including listeners and mutable TL caches, belongs to this load only.
+    java_stores: dict = field(default_factory=dict, repr=False, compare=False)
     # The facades of this generation's host objects and what the host has to be told about them.
     lifetimes: Any = field(default_factory=_ayu_lifetimes.Lifetimes, repr=False, compare=False)
 
@@ -849,6 +851,10 @@ class Runtime:
         return caps
 
     def inspect(self, source, filename="plugin.plugin"):
+        return self._inspect(source, filename)[:4]
+
+    def _inspect(self, source, filename):
+        # One bounded parse per entry. Keep the tree local to this call since load rewrites __name__.
         self.check_queue()
         if not isinstance(source, str) or len(source.encode("utf-8")) > 4_194_304:
             raise BridgeError("LOAD_REJECTED", "Plugin source must be bounded UTF-8 text")
@@ -890,36 +896,40 @@ class Runtime:
         except (TypeError, ValueError, RecursionError) as error:
             raise BridgeError("LOAD_REJECTED", "Metadata must contain finite JSON-compatible literals") from error
         classes.update(inventory["classes"])
-        return tree, metadata, sorted(imports), sorted(classes)
+        return tree, metadata, sorted(imports), sorted(classes), inventory
 
-    def inspect_plugin_json(self, source, filename="plugin.plugin"):
-        tree, metadata, imports, classes = self.inspect(source, filename)
-        inventory = _inventory(tree)
+    def _inspection_report(self, source, filename):
+        tree, metadata, imports, classes, inventory = self._inspect(source, filename)
         requirements = self._requirements(metadata)
         warnings = []
         if any(name.split(".")[0] == "_thread" for name in imports):
             warnings.append("UNSUPPORTED_THREADING: plugin-created Python threads cannot enter the native bridge")
         unsupported = {name: UNSUPPORTED_IMPORTS[name.split(".")[0]] for name in imports
                        if name.split(".")[0] in UNSUPPORTED_IMPORTS}
-        return json.dumps({"metadata": metadata, "imports": imports, "classes": classes,
-                           "requirements": requirements, "warnings": warnings,
-                           "sdk_modules": sorted(SDK_MODULES),
-                           "python_stdlib_candidates": sorted(getattr(sys, "stdlib_module_names", ())),
-                            "unsupported_imports": unsupported,
-                            "imported_symbols": inventory["imported_symbols"],
-                             "unsupported_sdk_symbols": inventory["unsupported_sdk_symbols"],
-                             "optional_imports": inventory.get("optional_imports", []),
-                             "sdk_requirements": _ayu_operations.requirements(
-                                 inventory["sdk_references"], inventory["method_calls"],
-                                 inventory["send_hook_fields"], inventory.get("hook_targets"),
-                                 inventory.get("intent_actions", ()), inventory.get("window_services", ()),
-                                 inventory.get("send_hook_resend", False), inventory.get("field_reads", ())),
-                            "unguarded_native_imports": inventory["unguarded_native_imports"],
-                            "dynamic_class_lookup_lines": inventory["dynamic_class_lookup_lines"]}, allow_nan=False)
+        return tree, {
+            "metadata": metadata, "imports": imports, "classes": classes,
+            "requirements": requirements, "warnings": warnings,
+            "sdk_modules": sorted(SDK_MODULES),
+            "python_stdlib_candidates": sorted(getattr(sys, "stdlib_module_names", ())),
+            "unsupported_imports": unsupported,
+            "imported_symbols": inventory["imported_symbols"],
+            "unsupported_sdk_symbols": inventory["unsupported_sdk_symbols"],
+            "optional_imports": inventory.get("optional_imports", []),
+            "sdk_requirements": _ayu_operations.requirements(
+                inventory["sdk_references"], inventory["method_calls"],
+                inventory["send_hook_fields"], inventory["hook_targets"],
+                inventory["intent_actions"], inventory["window_services"],
+                inventory["send_hook_resend"], inventory["field_reads"]),
+            "unguarded_native_imports": inventory["unguarded_native_imports"],
+            "dynamic_class_lookup_lines": inventory["dynamic_class_lookup_lines"],
+        }
 
-    def preflight_plugin_json(self, source, filename="plugin.plugin"):
-        report = json.loads(self.inspect_plugin_json(source, filename))
-        capabilities = self._capabilities()
+    def inspect_plugin_json(self, source, filename="plugin.plugin"):
+        _, report = self._inspection_report(source, filename)
+        return json.dumps(report, allow_nan=False)
+
+    def _blockers(self, report, capabilities):
+        """Shared checks for a source or an entire archive. Consume the private member findings."""
         blockers = []
 
         def block(code, detail):
@@ -955,7 +965,6 @@ class Runtime:
         for name in required:
             if name not in capabilities["operations"]:
                 block("OPERATION", name)
-        report["member_accesses"] = self._member_accesses(ast.parse(source, filename=filename), capabilities)
         # The curated list of unprovided members is the net under receivers inspection cannot
         # resolve; where every use of a name was resolved, the MEMBER check has spoken for it.
         unresolved = set(report["member_accesses"].pop("unresolved"))
@@ -969,26 +978,29 @@ class Runtime:
             block("OPERATION", finding)
         for finding in report["member_accesses"].pop("missing"):
             block("MEMBER", finding)
-        # Android's menu conditions are MVEL strings; the typed menus evaluate a subset of it.
         import _ayu_mvel
-        conditions, dynamic = _ayu_mvel.static_conditions(ast.parse(source, filename=filename))
-        report["menu_conditions"] = conditions
-        for code, detail in _ayu_mvel.preflight(conditions, capabilities):
+        for code, detail in _ayu_mvel.preflight(report["menu_conditions"], capabilities):
             if {"code": code, "detail": detail} not in blockers:
                 block(code, detail)
-        if dynamic:
+        for code, detail in _ayu_mvel.preflight_filters(report["hook_filter_conditions"], capabilities):
+            if {"code": code, "detail": detail} not in blockers:
+                block(code, detail)
+        return blockers
+
+    def preflight_plugin_json(self, source, filename="plugin.plugin"):
+        import _ayu_mvel
+        tree, report = self._inspection_report(source, filename)
+        capabilities = self._capabilities()
+        report["member_accesses"] = self._member_accesses(tree, capabilities)
+        menus, filters = _ayu_mvel.static_condition_sets(tree)
+        report["menu_conditions"], report["hook_filter_conditions"] = menus[0], filters[0]
+        if menus[1]:
             report["warnings"].append("DYNAMIC_MENU_CONDITIONS: computed menu conditions are checked only at runtime")
-        # So are ``HookFilter.Condition`` expressions; a hook with one outside the subset cannot be installed.
-        conditions, dynamic = _ayu_mvel.static_filter_conditions(ast.parse(source, filename=filename))
-        report["hook_filter_conditions"] = conditions
-        for code, detail in _ayu_mvel.preflight_filters(conditions, capabilities):
-            if {"code": code, "detail": detail} not in blockers:
-                block(code, detail)
-        if dynamic:
+        if filters[1]:
             report["warnings"].append("DYNAMIC_HOOK_CONDITIONS: computed hook filter conditions are checked only at runtime")
         if report["dynamic_class_lookup_lines"]:
             report["warnings"].append("DYNAMIC_CLASSES: computed native classes are checked only at runtime")
-        report["blockers"] = blockers
+        report["blockers"] = self._blockers(report, capabilities)
         return json.dumps(report, allow_nan=False)
 
     @staticmethod
@@ -1043,9 +1055,7 @@ class Runtime:
         return path
 
     def load_plugin(self, source, filename="plugin.plugin", expected_id=None):
-        self.check_queue()
-        tree, metadata, imports, classes = self.inspect(source, filename)
-        inventory = _inventory(tree)
+        tree, metadata, imports, classes, inventory = self._inspect(source, filename)
         plugin_id = metadata["__id__"]
         if expected_id is not None and expected_id != plugin_id:
             raise BridgeError("LOAD_REJECTED", "Plugin ID does not match trusted expected ID")
@@ -1159,6 +1169,7 @@ class Runtime:
         finally:
             scope.state = "unloaded"
             _ayu_threads.close(scope)
+            scope.java_stores.clear()
             if scope.module is not None:
                 sys.modules.pop(scope.module_key, None)
             scope.instance = None
@@ -1268,7 +1279,12 @@ class Runtime:
         with self.context(scope):
             try:
                 with self.budget(scope, "event"):
-                    scope.instance.on_app_event(AppEvent(event["arguments"][0]))
+                    transition = AppEvent(event["arguments"][0])
+                    if scope.java_stores.get("xposed_hooks"):
+                        import _ayu_xposed
+                        _ayu_xposed.activity_event(transition, scope.instance.on_app_event)
+                    else:
+                        scope.instance.on_app_event(transition)
             finally:
                 # The application left the foreground: what the plugin no longer uses is freed now, on nobody's time.
                 if event["arguments"][0] in ("PAUSE", "STOP"):

@@ -114,6 +114,7 @@ private final class GiftSetupScreenComponent: Component {
         private let starsSection = ComponentView<Empty>()
         private let upgradeSection = ComponentView<Empty>()
         private let hideSection = ComponentView<Empty>()
+        private let giftIdButton = ComponentView<Empty>()
         
         private let glassContainerView = GlassBackgroundContainerView()
         private let inputPanel = ComponentView<Empty>()
@@ -1761,6 +1762,24 @@ private final class GiftSetupScreenComponent: Component {
                     contentHeight += sectionSpacing
                 }
                 
+                if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.gift_id") {
+                    let value = String(gift.id)
+                    let size = self.giftIdButton.update(transition: transition, component: AnyComponent(Button(
+                        content: AnyComponent(MultilineTextComponent(text: .plain(NSAttributedString(string: "ID  " + value + "   ·   " + environment.strings.Conversation_ContextMenuCopy, font: Font.medium(15.0), textColor: theme.list.itemAccentColor)), maximumNumberOfLines: 2)),
+                        action: { [weak self] in
+                            guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.gift_id"), let controller = self?.environment?.controller() else { return }
+                            UIPasteboard.general.string = value
+                            controller.present(UndoOverlayController(presentationData: presentationData, content: .copy(text: presentationData.strings.Conversation_TextCopied), action: { _ in true }), in: .current)
+                        }
+                    )), environment: {}, containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 60.0))
+                    if let view = self.giftIdButton.view {
+                        if view.superview == nil { self.scrollContentView.addSubview(view) }
+                        transition.setFrame(view: view, frame: CGRect(x: (availableSize.width - size.width) * 0.5, y: contentHeight + 10.0, width: size.width, height: size.height))
+                    }
+                    contentHeight += size.height + 20.0 + sectionSpacing
+                } else {
+                    self.giftIdButton.view?.removeFromSuperview()
+                }
                 let hideSectionFooterString: String
                 if isSelfGift {
                     hideSectionFooterString = environment.strings.Gift_SendSelf_HideMyName_Info

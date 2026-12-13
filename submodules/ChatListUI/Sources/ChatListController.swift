@@ -293,6 +293,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     
     private var storyProgressDisposable: Disposable?
     private var storySubscriptionsDisposable: Disposable?
+    private var ayuFolderAppearanceObserver: NSObjectProtocol?
     private var preloadStorySubscriptionsDisposable: Disposable?
     private var preloadStoryResourceDisposables: [MediaId: Disposable] = [:]
     
@@ -927,6 +928,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
         self.actionDisposables.dispose()
         self.powerSavingMonitoringDisposable?.dispose()
         self.storySubscriptionsDisposable?.dispose()
+        if let observer = self.ayuFolderAppearanceObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         self.storyArchiveSubscriptionsDisposable?.dispose()
         self.preloadStorySubscriptionsDisposable?.dispose()
         self.storyProgressDisposable?.dispose()
@@ -1575,7 +1579,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                     
                     if case let .channel(channel) = peer, channel.flags.contains(.isMonoforum) {
                         openAsInlineForum = false
-                    } else if case let .channel(channel) = peer, channel.flags.contains(.displayForumAsTabs) {
+                    } else if case let .channel(channel) = peer, channel.ayuUsesForumTabs {
                         openAsInlineForum = false
                     } else {
                         if let cachedData = cachedPeerData as? CachedChannelData, case let .known(viewForumAsMessages) = cachedData.viewForumAsMessages, viewForumAsMessages {
@@ -1931,7 +1935,14 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
                             if case .chatList(.root) = strongSelf.location {
                                 navigationAnimationOptions = .removeOnMasterDetails
                             }
-                            if case let .channel(channel) = peer, channel.isForumOrMonoForum, let threadId {
+                            if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.search_open_profile"),
+                               threadId == nil, case .chatList = strongSelf.location,
+                               !strongSelf.chatListDisplayNode.isEditing,
+                               case let .user(user) = peer, user.botInfo == nil, user.id != strongSelf.context.account.peerId,
+                               peer.restrictionText(platform: "ios", contentSettings: strongSelf.context.currentContentSettings.with { $0 }) == nil,
+                               let controller = strongSelf.context.sharedContext.makePeerInfoController(context: strongSelf.context, updatedPresentationData: nil, peer: peer, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
+                                navigationController.pushViewController(controller)
+                            } else if case let .channel(channel) = peer, channel.isForumOrMonoForum, let threadId {
                                 let _ = strongSelf.context.sharedContext.navigateToForumThread(context: strongSelf.context, peerId: peer.id, threadId: threadId, messageId: nil, navigationController: navigationController, activateInput: nil, scrollToEndIfExists: false, keepStack: .never, animated: true).startStandalone()
                             } else {
                                 strongSelf.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: strongSelf.context, chatLocation: .peer(peer), purposefulAction: { [weak self] in
@@ -2516,6 +2527,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     }
     
     public override func displayNodeDidLoad() {
+        self.ayuFolderAppearanceObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+            self?.requestLayout(transition: .immediate)
+        }
         super.displayNodeDidLoad()
         
         Queue.mainQueue().after(1.0) {
@@ -3785,6 +3799,61 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
         //
     }
     
+    fileprivate func ayuAddSelectedToFolder() {
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.add_to_folder") else { return }
+        let node = self.chatListDisplayNode.effectiveContainerNode.currentItemNode
+        let selected = node.currentState.selectedPeerIds
+        guard node.currentState.editing, !selected.isEmpty, !selected.contains(where: { $0.namespace == Namespaces.Peer.SecretChat }) else { return }
+        let sourceId = node.chatListFilter?.id
+        let _ = combineLatest(queue: .mainQueue(),
+            self.context.engine.data.get(
+                TelegramEngine.EngineData.Item.Peer.Peer(id: self.context.account.peerId),
+                TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: false),
+                TelegramEngine.EngineData.Item.Configuration.UserLimits(isPremium: true)
+            ),
+            self.context.engine.peers.currentChatListFilters()
+        ).startStandalone(next: { [weak self] config, filters in
+            guard let self, node.currentState.editing, node.currentState.selectedPeerIds == selected else { return }
+            let limits = config.0?.isPremium == true ? config.2 : config.1
+            let strings = self.presentationData.strings
+            let sheet = ActionSheetController(presentationData: self.presentationData)
+            var items: [ActionSheetItem] = [ActionSheetTextItem(title: strings.ChatList_Context_AddToFolder)]
+            let folders = filters.filter { filter in
+                if case .filter = filter { return true }
+                return false
+            }
+            func addOption(_ preset: ChatListFilter?, title: String, count: Int) {
+                items.append(ActionSheetButtonItem(title: title, color: .accent, action: { [weak self, weak sheet] in
+                    sheet?.dismissAnimated()
+                    guard let self, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.add_to_folder") else { return }
+                    if count > limits.maxFolderChatsCount {
+                        self.push(PremiumLimitScreen(context: self.context, subject: .chatsPerFolder, count: Int32(count), action: { true }))
+                    } else if preset == nil && folders.count >= limits.maxFoldersCount {
+                        self.push(PremiumLimitScreen(context: self.context, subject: .folders, count: Int32(folders.count), action: { true }))
+                    } else {
+                        self.donePressed()
+                        self.push(chatListFilterPresetController(context: self.context, currentPreset: preset, selectedChats: selected, updated: { _ in }))
+                    }
+                }))
+            }
+            for folder in folders.prefix(Int(limits.maxFoldersCount)) {
+                guard case let .filter(id, title, _, original) = folder, id != sourceId else { continue }
+                var data = original
+                let previousCount = data.includePeers.peers.count
+                for id in selected { _ = data.addIncludePeer(peerId: id) }
+                if data.includePeers.peers.count > previousCount {
+                    addOption(folder, title: title.text, count: data.includePeers.peers.count)
+                }
+            }
+            addOption(nil, title: strings.ChatListFilterList_CreateFolder, count: selected.count)
+            sheet.setItemGroups([
+                ActionSheetItemGroup(items: items),
+                ActionSheetItemGroup(items: [ActionSheetButtonItem(title: strings.Common_Cancel, color: .accent, font: .bold, action: { [weak sheet] in sheet?.dismissAnimated() })])
+            ])
+            self.present(sheet, in: .window(.root))
+        })
+    }
+
     @objc fileprivate func donePressed() {
         let skipLayoutUpdate = self.reorderingDonePressed()
         
@@ -4272,10 +4341,18 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
         
         // MARK: AyuGram
         let experimentalUISettingsKey: ValueBoxKey = ApplicationSpecificSharedDataKeys.experimentalUISettings
-        let displayTabsAtBottomSignal = self.context.sharedContext.accountManager.sharedData(keys: Set([experimentalUISettingsKey]))
-        |> map { sharedData -> Bool in
+        let forceBottom = Signal<Bool, NoError> { subscriber in
+            let refresh = {
+                subscriber.putNext(UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.folders_below"))
+            }
+            let observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { _ in refresh() }
+            refresh()
+            return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
+        }
+        let displayTabsAtBottomSignal = combineLatest(self.context.sharedContext.accountManager.sharedData(keys: Set([experimentalUISettingsKey])), forceBottom)
+        |> map { sharedData, forceBottom -> Bool in
             let settings: ExperimentalUISettings = sharedData.entries[experimentalUISettingsKey]?.get(ExperimentalUISettings.self) ?? ExperimentalUISettings.defaultSettings
-            return settings.foldersTabAtBottom
+            return forceBottom || settings.foldersTabAtBottom
         }
         |> distinctUntilChanged
         //
@@ -7164,6 +7241,7 @@ private final class ChatListLocationContext {
     var rightButton: NavigationBarComponent.Button?
     var settingsButton: NavigationBarComponent.Button? // MARK: AyuGram
     var ayuHidesSearchButton = false // MARK: AyuGram
+    private var ayuFolderButton: NavigationBarComponent.Button?
     var proxyButton: NavigationBarComponent.Button?
     var storyButton: NavigationBarComponent.Button?
     
@@ -7181,6 +7259,9 @@ private final class ChatListLocationContext {
         //
         if let rightButton = self.rightButton {
             result.append(rightButton)
+        }
+        if let ayuFolderButton, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.add_to_folder") {
+            result.append(ayuFolderButton)
         }
         if let storyButton = self.storyButton {
             result.append(storyButton)
@@ -7260,7 +7341,7 @@ private final class ChatListLocationContext {
         
         // Only the root's normal title uses the account name. Keep status and name in one peer
         // subscription so profile edits refresh the rendered header without timers or polling.
-        let peerTitle: Signal<(status: NetworkStatusTitle.Status?, nameTitle: String), NoError>
+        let peerTitle: Signal<(status: NetworkStatusTitle.Status?, nameTitle: String, logo: Bool), NoError>
         switch self.location {
         case .chatList(.root):
             let titleSettings = Signal<ExteraSettings.ChatListTitle, NoError> { subscriber in
@@ -7272,11 +7353,35 @@ private final class ChatListLocationContext {
                     NotificationCenter.default.removeObserver(observer)
                 }
             } |> distinctUntilChanged
+            let accountId = context.account.peerId.id._internalGetInt64Value()
+            let customTitle = Signal<(text: String?, logo: Bool), NoError> { subscriber in
+                let refresh = {
+                    let defaults = UserDefaults.standard
+                    let key = "ayu.plugin.runtime.custom_chats_title"
+                    guard defaults.bool(forKey: key) else {
+                        subscriber.putNext((nil, false))
+                        return
+                    }
+                    let titles = defaults.string(forKey: key + ".account_titles") ?? ""
+                    let accountTitle = titles.split(whereSeparator: { $0.isNewline }).compactMap { line -> String? in
+                        let pair = line.split(separator: "=", maxSplits: 1)
+                        guard pair.count == 2, Int64(pair[0].trimmingCharacters(in: .whitespaces)) == accountId else { return nil }
+                        return String(pair[1])
+                    }.last
+                    let text = accountTitle ?? defaults.string(forKey: "\(key).custom_chats_title") ?? ""
+                    let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    subscriber.putNext((title.isEmpty ? nil : title, defaults.bool(forKey: key + ".telegram_logo")))
+                }
+                let observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { _ in refresh() }
+                refresh()
+                return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
+            }
             peerTitle = combineLatest(
                 context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)),
                 titleSettings,
+                customTitle,
                 parentController.updatedPresentationData.1
-            ) |> map { peer, _, presentationData -> (status: NetworkStatusTitle.Status?, nameTitle: String) in
+            ) |> map { peer, _, customTitle, presentationData -> (status: NetworkStatusTitle.Status?, nameTitle: String, logo: Bool) in
                 var status: NetworkStatusTitle.Status?
                 var firstName = ""
                 var lastName = ""
@@ -7291,12 +7396,12 @@ private final class ChatListLocationContext {
                         status = .premium
                     }
                 }
-                return (status, ExteraSettings.shared.chatListTitleText(firstName: firstName, lastName: lastName, chatsTitle: presentationData.strings.DialogList_Title, username: username))
+                return (status, customTitle.text ?? ExteraSettings.shared.chatListTitleText(firstName: firstName, lastName: lastName, chatsTitle: presentationData.strings.DialogList_Title, username: username), customTitle.logo)
             } |> distinctUntilChanged(isEqual: { lhs, rhs in
-                return lhs.status == rhs.status && lhs.nameTitle == rhs.nameTitle
+                return lhs.status == rhs.status && lhs.nameTitle == rhs.nameTitle && lhs.logo == rhs.logo
             })
         default:
-            peerTitle = .single((nil, ""))
+            peerTitle = .single((nil, "", false))
         }
         
         let networkState: Signal<AccountNetworkState, NoError>
@@ -7366,6 +7471,7 @@ private final class ChatListLocationContext {
                         isReorderingTabs: isReorderingTabs,
                         peerStatus: peerTitle.status,
                         nameTitle: peerTitle.nameTitle,
+                        telegramLogo: peerTitle.logo,
                         presentationData: presentationData,
                         storyPostingAvailable: storyPostingAvailable
                     )
@@ -7641,6 +7747,7 @@ private final class ChatListLocationContext {
         isReorderingTabs: Bool,
         peerStatus: NetworkStatusTitle.Status?,
         nameTitle: String,
+        telegramLogo: Bool,
         presentationData: PresentationData,
         storyPostingAvailable: Bool
     ) {
@@ -7662,12 +7769,20 @@ private final class ChatListLocationContext {
         var titleContent: NetworkStatusTitle
         
         self.ayuHidesSearchButton = stateAndFilterId.state.editing || isReorderingTabs // MARK: AyuGram
+        self.ayuFolderButton = nil
         
         if stateAndFilterId.state.editing {
             if case .chatList(.root) = self.location {
                 self.rightButton = nil
                 self.storyButton = nil
                 self.proxyButton = nil
+            }
+            if case .chatList = self.location, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.add_to_folder"),
+               !stateAndFilterId.state.selectedPeerIds.isEmpty,
+               !stateAndFilterId.state.selectedPeerIds.contains(where: { $0.namespace == Namespaces.Peer.SecretChat }) {
+                self.ayuFolderButton = NavigationBarComponent.Button(id: "ayuAddToFolder", content: .icon(imageName: "Chat/Context Menu/AddToFolder"), action: { [weak self] _ in
+                    self?.parentController?.ayuAddSelectedToFolder()
+                }, accessibilityLabel: presentationData.strings.ChatList_Context_AddToFolder)
             }
             let title = !stateAndFilterId.state.selectedPeerIds.isEmpty ? presentationData.strings.ChatList_SelectedChats(Int32(stateAndFilterId.state.selectedPeerIds.count)) : defaultTitle
             
@@ -7839,6 +7954,9 @@ private final class ChatListLocationContext {
             case .online:
                 let ayuTitle = isRoot && self.ayuShowsGhostStatus ? "👻 \(defaultTitle)" : defaultTitle // MARK: AyuGram
                 titleContent = NetworkStatusTitle(text: ayuTitle, activity: false, hasProxy: isRoot && hasProxy, connectsViaProxy: connectsViaProxy, isPasscodeSet: isRoot && isPasscodeSet, isManuallyLocked: isRoot && isManuallyLocked, peerStatus: hideActionBarStatus ? nil : peerStatus)
+                if isRoot && telegramLogo {
+                    titleContent.telegramLogoPrefix = self.ayuShowsGhostStatus ? "👻 " : ""
+                }
             }
             
             if titleContent.hasProxy {

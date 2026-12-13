@@ -447,6 +447,29 @@ public class AttachmentController: ViewController, MinimizableController {
     private let isScheduledMessages: Bool
     private let isEditingMessage: Bool
     private var buttons: [AttachmentButtonType]
+    private let originalButtons: [AttachmentButtonType]
+
+    private func visibleButtons() -> [AttachmentButtonType] {
+        let defaults = UserDefaults.standard
+        guard originalButtons.count > 1, defaults.bool(forKey: "ayu.plugin.runtime.hide_attach_buttons") else { return originalButtons }
+        let visible = originalButtons.filter { button in
+            let key: String
+            switch button {
+            case .gallery: key = "gallery"
+            case .file: key = "document"
+            case .audio: key = "music"
+            case .contact: key = "contact"
+            case .location: key = "location"
+            case .poll: key = "poll"
+            case .quickReply: key = "quick_replies"
+            case .richText: key = "article"
+            case .app: key = "all_bots"
+            default: return true
+            }
+            return !defaults.bool(forKey: "ayu.plugin.runtime.hide_attach_buttons.hide_" + key)
+        }
+        return visible.isEmpty ? Array(originalButtons.prefix(1)) : visible
+    }
     private let initialButton: AttachmentButtonType
     private let fromMenu: Bool
     private var hasTextInput: Bool
@@ -893,6 +916,7 @@ public class AttachmentController: ViewController, MinimizableController {
         }
 
         deinit {
+            if let buttonSettingsObserver { NotificationCenter.default.removeObserver(buttonSettingsObserver) }
             self.captionDisposable.dispose()
             self.mediaSelectionCountDisposable.dispose()
             self.loadingProgressDisposable.dispose()
@@ -904,15 +928,35 @@ public class AttachmentController: ViewController, MinimizableController {
 
         private var inputContainerHeight: CGFloat?
         private var inputContainerNode: ASDisplayNode?
+        private var buttonSettingsObserver: NSObjectProtocol?
+
+        private func refreshButtons() {
+            guard let controller = self.controller, controller.buttons != [.standalone] else { return }
+            let visible = controller.visibleButtons()
+            guard visible != controller.buttons, let first = visible.first else { return }
+            if let current = self.currentType, !visible.contains(current), !self.switchToController(first, animated: false) { return }
+            controller.buttons = visible
+            self.panel.updateSelectedIndex(visible.firstIndex(of: self.currentType ?? first) ?? 0)
+            controller.requestLayout(transition: .immediate)
+        }
+
         override func didLoad() {
             super.didLoad()
+            self.buttonSettingsObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] _ in
+                self?.refreshButtons()
+            }
 
             self.view.disablesInteractiveModalDismiss = true
 
             self.dim.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.dimTapGesture(_:))))
 
             if let controller = self.controller {
-                let _ = self.switchToController(controller.initialButton)
+                if controller.buttons != [.standalone] { controller.buttons = controller.visibleButtons() }
+                if controller.originalButtons.contains(controller.initialButton), !controller.buttons.contains(controller.initialButton), let first = controller.buttons.first {
+                    let _ = self.switchToController(first)
+                } else {
+                    let _ = self.switchToController(controller.initialButton)
+                }
                 if case let .app(bot) = controller.initialButton {
                     if let index = controller.buttons.firstIndex(where: {
                         if case let .app(otherBot) = $0, otherBot.peer.id == bot.peer.id {
@@ -1750,6 +1794,7 @@ public class AttachmentController: ViewController, MinimizableController {
         self.isScheduledMessages = isScheduledMessages
         self.isEditingMessage = isEditingMessage
         self.buttons = buttons
+        self.originalButtons = buttons
         self.initialButton = initialButton
         self.fromMenu = fromMenu
         self.hasTextInput = hasTextInput

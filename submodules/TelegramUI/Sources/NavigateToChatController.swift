@@ -47,7 +47,7 @@ public func navigateToChatControllerImpl(_ params: NavigateToChatControllerParam
             viewForumAsMessages = .single(false)
         }
     } else if case let .peer(peer) = params.chatLocation, case let .channel(channel) = peer, channel.flags.contains(.isForum) {
-        if channel.flags.contains(.displayForumAsTabs) {
+        if channel.ayuUsesForumTabs {
             viewForumAsMessages = .single(true)
         } else {
             viewForumAsMessages = params.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.CachedData(id: peer.id))
