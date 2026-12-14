@@ -2,6 +2,7 @@
 """Read-only Python dyld/marker checks on the final IPA, without loading its code."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import plistlib
@@ -127,7 +128,7 @@ def verify_packages(ipa: zipfile.ZipFile, app: str, lock_path: Path) -> dict:
     return {"python_packages": len(pinned), "python_package_files": len(files)}
 
 
-def _read_thin_macho(stream: BinaryIO, start: int, slice_size: int | None) -> dict:
+def _read_thin_macho(stream: BinaryIO, start: int, slice_size: int | None, *, simulator: bool) -> dict:
     stream.seek(start)
     header = stream.read(32)
     if len(header) != 32:
@@ -179,12 +180,15 @@ def _read_thin_macho(stream: BinaryIO, start: int, slice_size: int | None) -> di
         offset += length
     if offset != size:
         raise VerificationError("Mach-O load-command count/size mismatch")
-    if any(platform != 2 for platform in result["platforms"]):
-        raise VerificationError("non-device platform in an iOS device IPA")
+    target = 'simulator' if simulator else 'device'
+    if not result['platforms']:
+        raise VerificationError('missing Mach-O platform')
+    if any(platform != (7 if simulator else 2) for platform in result['platforms']):
+        raise VerificationError(f'non-{target} platform in an iOS {target} IPA')
     return result
 
 
-def read_macho(stream: BinaryIO, file_size: int | None = None) -> list[dict]:
+def read_macho(stream: BinaryIO, file_size: int | None = None, *, simulator: bool = False) -> list[dict]:
     """Read thin or FAT arm64 load commands without loading executable code.
 
     A FAT wrapper can contain just one architecture. Keep slice metadata
@@ -198,7 +202,7 @@ def read_macho(stream: BinaryIO, file_size: int | None = None) -> list[dict]:
         b"\xca\xfe\xba\xbf": (">", True), b"\xbf\xba\xfe\xca": ("<", True),
     }
     if magic not in formats:
-        return [_read_thin_macho(stream, 0, file_size)]
+        return [_read_thin_macho(stream, 0, file_size, simulator=simulator)]
     endian, wide = formats[magic]
     raw_count = stream.read(4)
     if len(raw_count) != 4:
@@ -235,7 +239,7 @@ def read_macho(stream: BinaryIO, file_size: int | None = None) -> list[dict]:
         raise VerificationError("overlapping FAT slices")
     metadata = []
     for cpu, subtype, start, size in sorted(slices, key=lambda entry: entry[2]):
-        item = _read_thin_macho(stream, start, size)
+        item = _read_thin_macho(stream, start, size, simulator=simulator)
         if item["architecture"][0] != cpu or item["raw_subtype"] != subtype:
             raise VerificationError("FAT table/header architecture mismatch")
         metadata.append(item)
@@ -260,7 +264,7 @@ def _expand_rpath(path: str, loader: str, executable: str) -> str | None:
     return None
 
 
-def verify_ipa(path: Path, *, sdk_sources: Path | None = None, packages_lock: Path = PACKAGES_LOCK) -> dict:
+def verify_ipa(path: Path, *, sdk_sources: Path | None = None, packages_lock: Path = PACKAGES_LOCK, simulator: bool = False) -> dict:
     with zipfile.ZipFile(path) as ipa:
         entries = ipa.namelist()
         names = set(entries)
@@ -281,7 +285,7 @@ def verify_ipa(path: Path, *, sdk_sources: Path | None = None, packages_lock: Pa
                 raise VerificationError(f"missing embedded binary: {name}")
             with ipa.open(name) as stream:
                 try:
-                    return read_macho(stream, ipa.getinfo(name).file_size)
+                    return read_macho(stream, ipa.getinfo(name).file_size, simulator=simulator)
                 except VerificationError as error:
                     raise VerificationError(f"{name}: {error}") from error
 
@@ -377,12 +381,13 @@ def verify_ipa(path: Path, *, sdk_sources: Path | None = None, packages_lock: Pa
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: verify_ipa.py <debug_arm64.ipa>", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--simulator', action='store_true', help='Require iOS Simulator in every arm64 slice')
+    parser.add_argument('ipa', type=Path)
+    args = parser.parse_args()
     try:
         sdk_sources = Path(__file__).resolve().parents[2] / "submodules/AyuPluginBridge/Python"
-        result = verify_ipa(Path(sys.argv[1]), sdk_sources=sdk_sources)
+        result = verify_ipa(args.ipa, sdk_sources=sdk_sources, simulator=args.simulator)
     except (VerificationError, OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
         print(f"Python IPA verification failed: {error}", file=sys.stderr)
         return 1

@@ -185,7 +185,12 @@ jobs:
 
       - name: Verify packaged Python dylibs before upload
         id: verify_ipa
-        run: python3 third-party/ayu-python/verify_ipa.py build/artifacts/AyuGram.ipa
+        run: |
+          flags=()
+          if [[ "$CONFIGURATION" == *_sim_arm64 ]]; then
+            flags+=(--simulator)
+          fi
+          python3 third-party/ayu-python/verify_ipa.py "${flags[@]}" build/artifacts/AyuGram.ipa
 
       - name: Upload IPA
         if: success() && steps.build.outcome == 'success' && steps.verify_ipa.outcome == 'success'

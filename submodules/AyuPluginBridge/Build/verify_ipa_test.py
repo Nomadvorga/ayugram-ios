@@ -84,10 +84,10 @@ def with_subtype(binary, subtype):
     return binary[:8] + struct.pack("<I", subtype) + binary[12:]
 
 
-def fixture():
+def fixture(*, platform=2):
     entries = {
         f"{APP}/Info.plist": plistlib.dumps({"CFBundleExecutable": "Swiftgram"}),
-        f"{APP}/Swiftgram": macho(loads=(PYTHON_ID,), rpaths=("@executable_path/Frameworks",)),
+        f"{APP}/Swiftgram": macho(platform=platform, loads=(PYTHON_ID,), rpaths=("@executable_path/Frameworks",)),
         MARKER: f"Frameworks/{EXT}.framework/{EXT}\n".encode(),
         ENCODINGS: b"# synthetic encodings fixture\n",
         SMOKE: b"# synthetic smoke source\n",
@@ -97,7 +97,7 @@ def fixture():
     for framework, install_id in (("Python", PYTHON_ID), (EXT, EXT_ID)):
         base = f"{APP}/Frameworks/{framework}.framework"
         entries[base + "/Info.plist"] = plistlib.dumps({"CFBundleExecutable": framework})
-        entries[base + "/" + framework] = macho(install_id=install_id, loads=("/usr/lib/libSystem.B.dylib",) + ((PYTHON_ID,) if framework == EXT else ()))
+        entries[base + "/" + framework] = macho(platform=platform, install_id=install_id, loads=("/usr/lib/libSystem.B.dylib",) + ((PYTHON_ID,) if framework == EXT else ()))
     return entries
 
 
@@ -114,13 +114,23 @@ def add_extension(entries, module, *, loads=(PYTHON_ID,), subtype=0):
 
 
 class VerifyIPAHelperTests(unittest.TestCase):
-    def verify_entries(self, entries, *, sdk_sources=None):
+    def verify_entries(self, entries, *, sdk_sources=None, simulator=False):
         with tempfile.TemporaryDirectory() as temporary:
             ipa = Path(temporary) / "fixture.ipa"
             with zipfile.ZipFile(ipa, "w") as archive:
                 for name, data in entries.items():
                     archive.writestr(name, data)
-            return verify.verify_ipa(ipa, sdk_sources=sdk_sources)
+            return verify.verify_ipa(ipa, sdk_sources=sdk_sources, simulator=simulator)
+
+    def test_simulator_requires_explicit_target_and_matching_frameworks(self):
+        entries = fixture(platform=7)
+        with self.assertRaisesRegex(verify.VerificationError, 'non-device platform'):
+            self.verify_entries(entries)
+        self.assertEqual(self.verify_entries(entries, simulator=True)['python_frameworks'], 2)
+        name = f'{APP}/Frameworks/{EXT}.framework/{EXT}'
+        entries[name] = fixture()[name]
+        with self.assertRaisesRegex(verify.VerificationError, 'non-simulator platform'):
+            self.verify_entries(entries, simulator=True)
 
     def test_complete_python_graph_and_fwork_inventory(self):
         result = self.verify_entries(fixture())
