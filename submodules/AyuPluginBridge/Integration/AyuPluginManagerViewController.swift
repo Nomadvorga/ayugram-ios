@@ -399,10 +399,22 @@ struct AyuManagerCompatibility {
         let generation = self.latestBatchLogRefreshGeneration
         Task { @MainActor in
             let url = try? await self.service.latestBatchLog()
-            guard generation == self.latestBatchLogRefreshGeneration else { return }
-            self.latestBatchLogURL = url ?? nil
-            self.reloadActionRows([3])
+            guard generation == self.latestBatchLogRefreshGeneration, self.latestBatchLogURL != url else { return }
+            self.latestBatchLogURL = url
+            // Reloading a self-sizing row during a scroll can shift the whole table.
+            // Offscreen rows pick up the cached URL when they are configured.
+            if let index = self.actionRows.firstIndex(of: 3),
+               let cell = self.tableView.cellForRow(at: IndexPath(row: index, section: 0)) {
+                self.configureBatchLog(cell)
+            }
         }
+    }
+    private func configureBatchLog(_ cell: UITableViewCell) {
+        cell.detailTextLabel?.numberOfLines = 1
+        cell.detailTextLabel?.lineBreakMode = .byTruncatingMiddle
+        cell.detailTextLabel?.text = self.latestBatchLogURL?.lastPathComponent ?? "Отчёт появится после первой серии"
+        cell.accessoryType = self.latestBatchLogURL == nil ? .none : .disclosureIndicator
+        cell.selectionStyle = self.latestBatchLogURL == nil ? .none : .default
     }
     /// The table asks this first on every reload, so the list is arranged once per reload and
     /// every later question of that pass is answered from the same rows.
@@ -620,14 +632,7 @@ struct AyuManagerCompatibility {
             default:
                 cell.textLabel?.text = "Последний отчёт серии"
                 cell.imageView?.image = UIImage(systemName: "doc.text.magnifyingglass")
-                if let url = self.latestBatchLogURL {
-                    cell.detailTextLabel?.text = url.lastPathComponent
-                    cell.detailTextLabel?.numberOfLines = 2
-                    cell.accessoryType = .disclosureIndicator
-                } else {
-                    cell.detailTextLabel?.text = "Отчёт появится после первой серии"
-                    cell.accessoryType = .none
-                }
+                self.configureBatchLog(cell)
             }
             cell.textLabel?.numberOfLines = 0
             cell.textLabel?.font = row == 5 ? UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 16, weight: .semibold)) : .preferredFont(forTextStyle: .body)
