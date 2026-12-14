@@ -15,7 +15,7 @@ class FeatureProbeTests(unittest.TestCase):
             source = smoke.output / 'probe.json'
             saved = smoke.output / 'import.json'
             saved.write_text('{"phase":"prepare"}')
-            for payload in ('{"phase":"loadProbe"}', '{', None):
+            for payload in ('{"phase":"loadProbe"}', '{', '{}', 'null', '{"phase":false}', '{"phase":" "}', None):
                 if payload is None:
                     source.unlink()
                 else:

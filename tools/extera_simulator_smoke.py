@@ -336,6 +336,8 @@ class Smoke:
         def snapshot():
             payload = result.read_bytes()
             report = json.loads(payload)
+            if not isinstance(report, dict) or not isinstance(report.get('phase'), str) or not report['phase'].strip():
+                raise ValueError(f'Missing simulator phase during {name}')
             destination.write_bytes(payload)
             return report
 
