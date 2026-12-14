@@ -25,6 +25,9 @@ public func ayuPluginProbeEntityRemapping() -> Bool {
         && moved("Link", "Link👋", 0..<4).map(\.range) == [0..<4]
         && moved("a Link b", "👋 Link c", 2..<6).map(\.range) == [3..<7]
         && moved("a Link b", "x Link Link y", 2..<6).isEmpty
+        && moved("a Link b", "a Lank b Link", 2..<6).isEmpty
+        && moved("a Link b", "Link a Lank b", 2..<6).isEmpty
+        && moved("a Link b", "a L👋ink b Link", 2..<6).isEmpty
         && ayuPluginRemappedEntities([bold], from: "Link", to: "Other").map(\.range) == [0..<5]
 }
 #endif
@@ -325,7 +328,9 @@ private func ayuPluginRemappedEntities(_ entities: [MessageTextEntity], from old
         // Edits on both sides can leave a label intact. Match exact UTF-16 text only.
         let original = NSRange(location: start, length: end - start)
         let label = a.substring(with: original)
-        if let match = uniqueRange(label, in: b), uniqueRange(label, in: a) == original {
+        // Any part of the label in the unchanged prefix or suffix anchors its position.
+        if let match = uniqueRange(label, in: b), start >= prefix || match.location == start,
+           end <= oldEnd || match.location == start + delta, uniqueRange(label, in: a) == original {
             return MessageTextEntity(range: match.location..<NSMaxRange(match), type: entity.type)
         }
         // Only formatting that covered the whole edit can follow a replacement.

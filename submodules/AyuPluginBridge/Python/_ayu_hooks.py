@@ -343,7 +343,10 @@ def _send_range_mapper(old, new):
         # Two edits can surround an intact label. Only relocate an unambiguous match.
         label = old[start:stop]
         position = new.find(label)
-        if position >= 0 and new.find(label, position + 1) < 0 and old.find(label) == old.rfind(label):
+        # Any part of the label in the unchanged prefix or suffix anchors its position.
+        if (position >= 0 and (start >= prefix or position == start)
+                and (stop <= end or b[position] == item.offset + delta)
+                and new.find(label, position + 1) < 0 and old.find(label) == old.rfind(label)):
             return b[position], item.length
         # A style covering the entire edit follows the replacement. Never transfer a
         # hidden URL, mention or custom emoji to unrelated replacement text.

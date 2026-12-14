@@ -62,6 +62,21 @@ class InPlaceSendHookTests(SendHookCase):
             self.assertEqual((style.offset, style.length), (0, length))
             self.assertEqual((url.offset, url.length, url.url), (length + 1, 4, link.url))
 
+    def test_partial_label_edits_do_not_move_links_to_new_copies(self):
+        send = self.hook('''
+            params.message = ['a Lank b Link', 'Link a Lank b', 'a L👋ink b Link', '👋 Link c'][account]
+        ''')
+        link = quotes.entity('TL_messageEntityTextUrl', 2, 4, url='https://example.org')
+        for account in range(4):
+            with self.subTest(account=account):
+                fields = dict(message='a Link b', entities=[link.to_bridge()])
+                fields.update(send(account, **fields)['params'])
+                if account == 3:
+                    item = tl.from_bridge(fields['entities'][0])
+                    self.assertEqual((item.offset, item.length, item.url), (3, 4, link.url))
+                else:
+                    self.assertIsNone(fields['entities'])
+
     def test_retained_ranges_and_explicit_edits_in_captions(self):
         send = self.hook('''
             params.caption = ['😀site!', '🔥 a site z', '😀gone', '😀site!', '', 'a site site z'][account]
