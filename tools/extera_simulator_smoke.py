@@ -91,12 +91,19 @@ def verify_load(samples):
             raise RuntimeError('Missing load timings')
 
 
+def verify_composer(checks):
+    failed = [key for key in ('shortcuts', 'link', 'code', 'quote', 'bold', 'disabled') if checks.get(key) is not True]
+    if failed:
+        raise RuntimeError('Composer checks failed: ' + ', '.join(failed))
+
+
 def verify_plugin_reports(first, second):
     # Independent inventory of the 506 checked-in files. Four IDs occur twice.
     # The native descriptor stores PremiumDialogCards as premium_dialog_cards.
     expected = '02a2df411e7f8ce69d72f2de1d89a141105de015a31023da2c7605147ae47bd3'
     ids = first.get('ids', [])
     batch = first.get('batch', {})
+    verify_composer(first.get('composer', {}))
     verify_load(first.get('loadSamples', []))
     verify_features(first.get('featureProbes', []))
     if (first.get('phase') != 'done' or second.get('phase') != 'done'

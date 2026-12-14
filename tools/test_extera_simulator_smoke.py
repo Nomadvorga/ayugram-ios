@@ -1,9 +1,17 @@
 import unittest
 
-from extera_simulator_smoke import feature_catalog, select_device, verify_features, verify_load
+from extera_simulator_smoke import feature_catalog, select_device, verify_composer, verify_features, verify_load
 
 
 class FeatureProbeTests(unittest.TestCase):
+    def test_composer_requires_both_link_and_code_after_styling(self):
+        checks = dict(shortcuts=True, link=True, code=True, quote=True, bold=True, disabled=True)
+        verify_composer(checks)
+        del checks['code']
+        checks['link'] = False
+        with self.assertRaisesRegex(RuntimeError, 'link, code'):
+            verify_composer(checks)
+
     def test_load_requires_settings_for_every_active_owner(self):
         samples = [dict(active=n, verified=n, addMs=12, readMs=8) for n in (10, 50, 100, 192)]
         verify_load(samples)

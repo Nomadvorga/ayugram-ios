@@ -123,6 +123,8 @@ import AyuPluginTelegramAdapter
             try await service.prepare()
             if !ProcessInfo.processInfo.arguments.contains("--ayu-restore") {
                 guard service.plugins.isEmpty else { throw AyuPluginService.Failure.busy }
+                try save("composer")
+                report["composer"] = ayuComposerProbe()
                 let file = dir.appendingPathComponent("probe.plugin")
                 try fixture.write(to: file, atomically: true, encoding: .utf8)
                 try save("hookImport")

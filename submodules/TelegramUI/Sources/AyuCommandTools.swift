@@ -16,6 +16,45 @@ final class AyuPencilGesture: UILongPressGestureRecognizer {
     }
 }
 
+enum AyuShortcuts {
+    static func rules(_ source: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for line in source.split(whereSeparator: { $0.isNewline || $0 == ";" }) {
+            let rule = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            if rule.count == 2, !rule[0].isEmpty, !rule[1].isEmpty { result[rule[0]] = rule[1] }
+        }
+        return result
+    }
+
+    static func variables(title: String, id: String, now: Date = Date()) -> [String: String] {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        let time = formatter.string(from: now)
+        formatter.dateFormat = "dd.MM.yyyy"
+        return ["{chat}": title, "{ct}": title, "{cid}": id, "{peer}": id, "{chatid}": id, "{time}": time, "{date}": formatter.string(from: now)]
+    }
+
+    // Look up only placeholders present in the original template. A chat title
+    // can contain braces and must never be interpreted as another placeholder.
+    static func expand(_ template: String, variables: [String: String]) -> String {
+        var result = ""
+        var rest = template[...]
+        while let brace = rest.firstIndex(of: "{") {
+            result += rest[..<brace]
+            rest = rest[brace...]
+            if let key = variables.keys.first(where: { rest.hasPrefix($0) }) {
+                result += variables[key] ?? ""
+                rest = rest.dropFirst(key.count)
+            } else {
+                result.append("{")
+                rest = rest.dropFirst()
+            }
+        }
+        return result + rest
+    }
+}
+
 enum AyuCommandTools {
     static let prefix = "ayu.plugin.runtime."
 
@@ -146,25 +185,18 @@ enum AyuCommandTools {
             return true
         default:
             guard enabled("EasyShortcuts") else { return false }
-            var rules = [String: String]()
-            for line in value("EasyShortcuts.rules").components(separatedBy: CharacterSet(charactersIn: "\n;")) {
-                let rule = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-                if rule.count == 2, !rule[0].isEmpty, !rule[1].isEmpty { rules[rule[0]] = rule[1] }
-            }
+            let rules = AyuShortcuts.rules(value("EasyShortcuts.rules"))
             guard !rules.isEmpty else { return false }
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            let now = Date()
-            formatter.dateFormat = "HH:mm"
-            let time = formatter.string(from: now)
-            formatter.dateFormat = "dd.MM.yyyy"
             let chat = peer?.compactDisplayTitle ?? ""
             let cid = peer.map { String($0.id.id._internalGetInt64Value()) } ?? ""
-            let variables = ["{chat}": chat, "{ct}": chat, "{cid}": cid, "{peer}": cid, "{chatid}": cid, "{time}": time, "{date}": formatter.string(from: now)]
+            var expansions: [String: String] = [:]
+            lazy var variables = AyuShortcuts.variables(title: chat, id: cid)
             var output = "", token = ""
             func flush() {
                 if let template = rules[token] {
-                    output += variables.reduce(template) { $0.replacingOccurrences(of: $1.key, with: $1.value) }
+                    let expanded = expansions[token] ?? AyuShortcuts.expand(template, variables: variables)
+                    expansions[token] = expanded
+                    output += expanded
                 } else { output += token }
                 token = ""
             }

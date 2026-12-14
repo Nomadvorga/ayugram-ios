@@ -77,15 +77,10 @@ private func ayuStyleCharacter(_ c: Character, russian: Int, english: Int) -> St
     return String(c)
 }
 
-extension ChatControllerImpl {
-    func ayuStyledText(_ input: NSAttributedString) -> NSAttributedString {
-        let latin = AyuChatOption.enabled("LatRussLang") && AyuChatOption.flag("LatRussLang.latin_rus_on", true)
-        let replacement = AyuChatOption.enabled("TextReplacement")
-        let format = AyuChatOption.enabled("formatsend")
-        guard input.length > 0, latin || replacement || format else { return input }
+private enum AyuComposerStyle {
+    static func apply(_ input: NSAttributedString, latin: Bool, ru: Int, en: Int, replacementMode: Int, formatMode: Int) -> NSAttributedString {
+        guard input.length > 0, latin || ru != 0 || en != 0 || replacementMode != 0 || formatMode != 0 else { return input }
         let result = NSMutableAttributedString(attributedString: input)
-        let ru = replacement ? AyuChatOption.int("TextReplacement.russian_style", 0, 0...2) : 0
-        let en = replacement ? AyuChatOption.int("TextReplacement.english_style", 0, 0...5) : 0
         if latin || ru != 0 || en != 0 {
             let tokens = try? NSRegularExpression(pattern: #"\S+"#)
             let original = input.string as NSString
@@ -98,7 +93,7 @@ extension ChatControllerImpl {
                 let wordEn = latin || hasLatin ? en : 0
                 let styleDigits = wordRu != 0 || hasLatin
                 input.enumerateAttributes(in: token.range, options: .reverse) { attrs, range, _ in
-                    if attrs[ChatTextInputAttributes.customEmoji] != nil || attrs[ChatTextInputAttributes.textMention] != nil || attrs[ChatTextInputAttributes.textUrl] != nil || attrs[ChatTextInputAttributes.monospace] != nil { return }
+                    if attrs[ChatTextInputAttributes.customEmoji] != nil || attrs[ChatTextInputAttributes.textMention] != nil || attrs[ChatTextInputAttributes.textUrl] != nil || attrs[ChatTextInputAttributes.date] != nil || attrs[ChatTextInputAttributes.monospace] != nil { return }
                     if let block = attrs[ChatTextInputAttributes.block] as? ChatTextInputTextQuoteAttribute, case .code = block.kind { return }
                     let value = original.substring(with: range).map { c in
                         if !styleDigits && c.isNumber { return String(c) }
@@ -108,12 +103,7 @@ extension ChatControllerImpl {
                 }
             }
         }
-        var modes: [Int] = []
-        if replacement { modes.append([0, 2, 3, 5, 8, 1, 4][AyuChatOption.int("TextReplacement.message_format", 0, 0...6)]) }
-        if format {
-            let override = UserDefaults.standard.object(forKey: "ayu.chat.format." + self.ayuScope) as? Int
-            modes.append(override ?? AyuChatOption.int("formatsend.mode", 0, 0...8))
-        }
+        let modes = [[0, 2, 3, 5, 8, 1, 4][replacementMode], formatMode]
         let full = NSRange(location: 0, length: result.length)
         for mode in modes {
             let keys: [NSAttributedString.Key]
@@ -126,13 +116,64 @@ extension ChatControllerImpl {
             case 6: keys = [ChatTextInputAttributes.strikethrough]
             case 7: keys = [ChatTextInputAttributes.underline]
             case 8:
-                result.addAttribute(ChatTextInputAttributes.block, value: ChatTextInputTextQuoteAttribute(kind: .quote, isCollapsed: false), range: full)
+                result.enumerateAttribute(ChatTextInputAttributes.block, in: full, options: .reverse) { value, range, _ in
+                    guard value == nil else { return }
+                    result.addAttribute(ChatTextInputAttributes.block, value: ChatTextInputTextQuoteAttribute(kind: .quote, isCollapsed: false), range: range)
+                }
                 continue
             default: continue
             }
-            for key in keys { result.addAttribute(key, value: true, range: full) }
+            result.enumerateAttributes(in: full, options: .reverse) { attrs, range, _ in
+                if let block = attrs[ChatTextInputAttributes.block] as? ChatTextInputTextQuoteAttribute, case .code = block.kind { return }
+                if attrs[ChatTextInputAttributes.monospace] != nil { return }
+                if mode == 5, attrs[ChatTextInputAttributes.textUrl] != nil || attrs[ChatTextInputAttributes.textMention] != nil || attrs[ChatTextInputAttributes.date] != nil || attrs[ChatTextInputAttributes.customEmoji] != nil { return }
+                for key in keys { result.addAttribute(key, value: true, range: range) }
+            }
         }
         return result
+    }
+}
+
+#if targetEnvironment(simulator)
+func ayuComposerProbe() -> [String: Bool] {
+    let rules = AyuShortcuts.rules("!hi=old;!hi={chat} = {time} 👋\r\n!key={peer}=1;=no;!hi=")
+    let values = ["{chat}": "Team {time}", "{time}": "10:59", "{peer}": "42"]
+    let shortcuts = AyuShortcuts.expand(rules["!hi"] ?? "", variables: values) == "Team {time} = 10:59 👋"
+        && AyuShortcuts.expand(rules["!key"] ?? "", variables: values) == "42=1"
+    let source = NSMutableAttributedString(string: "A 👋 Link\nlet x = 2")
+    let url = "https://example.org/test"
+    source.addAttribute(ChatTextInputAttributes.textUrl, value: ChatTextInputTextUrlAttribute(url: url), range: NSRange(location: 5, length: 4))
+    source.addAttribute(ChatTextInputAttributes.block, value: ChatTextInputTextQuoteAttribute(kind: .code(language: "swift"), isCollapsed: false), range: NSRange(location: 10, length: 9))
+    let styled = AyuComposerStyle.apply(source, latin: false, ru: 0, en: 5, replacementMode: 1, formatMode: 8)
+    let pieces = chatComposerTextMessages(effectiveInputText: styled).pieces
+    var checks = ["shortcuts": shortcuts, "link": false, "code": false, "quote": false, "bold": false,
+                  "disabled": AyuComposerStyle.apply(source, latin: false, ru: 0, en: 0, replacementMode: 0, formatMode: 0) === source]
+    guard pieces.count == 1, let piece = pieces.first, piece.text.string == "𝐀 👋 Link\nlet x = 2" else { return checks }
+    for entity in piece.entities {
+        switch entity.type {
+        case let .TextUrl(value) where value == url && entity.range == 6..<10: checks["link"] = true
+        case let .Pre(language) where language == "swift" && entity.range == 11..<20: checks["code"] = true
+        case .BlockQuote where entity.range.contains(0) && entity.range.upperBound <= 11: checks["quote"] = true
+        case .Bold where entity.range.contains(0) && entity.range.upperBound <= 11: checks["bold"] = true
+        default: break
+        }
+    }
+    return checks
+}
+#endif
+
+extension ChatControllerImpl {
+    func ayuStyledText(_ input: NSAttributedString) -> NSAttributedString {
+        let latin = AyuChatOption.enabled("LatRussLang") && AyuChatOption.flag("LatRussLang.latin_rus_on", true)
+        let replacement = AyuChatOption.enabled("TextReplacement")
+        let format = AyuChatOption.enabled("formatsend")
+        guard input.length > 0, latin || replacement || format else { return input }
+        let override = format ? UserDefaults.standard.object(forKey: "ayu.chat.format." + self.ayuScope) as? Int : nil
+        return AyuComposerStyle.apply(input, latin: latin,
+            ru: replacement ? AyuChatOption.int("TextReplacement.russian_style", 0, 0...2) : 0,
+            en: replacement ? AyuChatOption.int("TextReplacement.english_style", 0, 0...5) : 0,
+            replacementMode: replacement ? AyuChatOption.int("TextReplacement.message_format", 0, 0...6) : 0,
+            formatMode: format ? (override ?? AyuChatOption.int("formatsend.mode", 0, 0...8)) : 0)
     }
 
     func ayuComposerActions() -> [AyuChatAction] {
@@ -390,24 +431,12 @@ extension ChatControllerImpl {
     private func ayuShortcutSuggestion(_ draft: ChatTextInputState) -> (String, NSRange)? {
         guard draft.selectionRange.isEmpty, draft.content.ayuIsPlainDraft,
               let (word, range) = ayuShortcutToken(draft.content.plainText, caret: draft.selectionRange.lowerBound) else { return nil }
-        let rules = AyuChatOption.text("EasyShortcuts.rules").components(separatedBy: CharacterSet(charactersIn: "\n;"))
-        for line in rules.reversed() {
-            let pair = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard pair.count == 2, pair[0] == word, !pair[1].isEmpty else { continue }
-            let now = Date()
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = "HH:mm"
-            let time = formatter.string(from: now)
-            formatter.dateFormat = "dd.MM.yyyy"
-            let peer = self.presentationInterfaceState.renderedPeer?.chatMainPeer.flatMap(EnginePeer.init)
-            let title = peer?.compactDisplayTitle ?? ""
-            let id = peer.map { String($0.id.id._internalGetInt64Value()) } ?? ""
-            let values = ["{time}": time, "{date}": formatter.string(from: now), "{ct}": title, "{chat}": title, "{cid}": id, "{peer}": id, "{chatid}": id]
-            let result = values.reduce(pair[1]) { $0.replacingOccurrences(of: $1.key, with: $1.value) }
-            return result.isEmpty || result == word ? nil : (result, range)
-        }
-        return nil
+        guard let template = AyuShortcuts.rules(AyuChatOption.text("EasyShortcuts.rules"))[word] else { return nil }
+        let peer = self.presentationInterfaceState.renderedPeer?.chatMainPeer.flatMap(EnginePeer.init)
+        let id = peer.map { String($0.id.id._internalGetInt64Value()) } ?? ""
+        let variables = AyuShortcuts.variables(title: peer?.compactDisplayTitle ?? "", id: id)
+        let result = AyuShortcuts.expand(template, variables: variables)
+        return result.isEmpty || result == word ? nil : (result, range)
     }
 
     func updateAyuInputAccessories(frame: CGRect?) {
