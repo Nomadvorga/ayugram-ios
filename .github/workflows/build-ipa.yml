@@ -29,10 +29,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ contains(inputs.configuration, '_sim_arm64') && 'macos-26-intel' || 'xcode-27' }}
-    outputs:
-      started: ${{ steps.build.outputs.started }}
-      sha256: ${{ steps.build.outputs.sha256 }}
+    runs-on: xcode-27
     timeout-minutes: 355
     env:
       CONFIGURATION: ${{ inputs.configuration || 'debug_arm64' }}
@@ -160,14 +157,31 @@ jobs:
           if [[ "$CONFIGURATION" == *_sim_arm64 ]]; then
             # Make.py copies this exact output after a successful build; never pick a stale glob match.
             mv build/artifacts/Swiftgram.ipa build/artifacts/AyuGram.ipa
-            test build/artifacts/AyuGram.ipa -nt build/simulator-build-start.txt
-            echo "started=$(cat build/simulator-build-start.txt)" >> "$GITHUB_OUTPUT"
-            echo "sha256=$(shasum -a 256 build/artifacts/AyuGram.ipa | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           else
             for ipa in build/artifacts/*.ipa; do
               [ "$ipa" = build/artifacts/AyuGram.ipa ] || mv "$ipa" build/artifacts/AyuGram.ipa
             done
           fi
+
+      - name: Simulator onboarding smoke
+        if: success() && contains(env.CONFIGURATION, '_sim_arm64')
+        timeout-minutes: 42
+        env:
+          AYU_PLUGIN_PROBE: '1'
+        run: |
+          python3 tools/extera_simulator_smoke.py \
+            --ipa build/artifacts/AyuGram.ipa \
+            --build-start-file build/simulator-build-start.txt \
+            --output build/simulator-validation
+
+      - name: Upload simulator evidence
+        if: always() && contains(env.CONFIGURATION, '_sim_arm64')
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuGram-simulator-evidence-${{ env.CONFIGURATION }}-${{ github.run_number }}
+          path: build/simulator-validation/
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Verify packaged Python dylibs before upload
         run: python3 third-party/ayu-python/verify_ipa.py build/artifacts/AyuGram.ipa
@@ -228,39 +242,3 @@ jobs:
           grep -vx "$CURRENT" <<< "$KEYS" | while read -r key; do
             [ -n "$key" ] && gh cache delete "$key" --repo "$GITHUB_REPOSITORY" || true
           done
-
-  simulator:
-    needs: build
-    if: contains(inputs.configuration, '_sim_arm64')
-    runs-on: xcode-27
-    timeout-minutes: 55
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
-        with:
-          name: AyuGram-iOS-${{ inputs.configuration }}-${{ github.run_number }}
-          path: build/artifacts
-      - name: Simulator onboarding smoke
-        timeout-minutes: 42
-        env:
-          AYU_PLUGIN_PROBE: '1'
-          BUILD_STARTED: ${{ needs.build.outputs.started }}
-          IPA_SHA256: ${{ needs.build.outputs.sha256 }}
-        run: |
-          set -euo pipefail
-          echo "$IPA_SHA256  build/artifacts/AyuGram.ipa" | shasum -a 256 -c -
-          echo "$BUILD_STARTED" > build/simulator-build-start.txt
-          python3 tools/extera_simulator_smoke.py \
-            --ipa build/artifacts/AyuGram.ipa \
-            --build-start-file build/simulator-build-start.txt \
-            --output build/simulator-validation
-      - name: Upload simulator evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: AyuGram-simulator-evidence-${{ inputs.configuration }}-${{ github.run_number }}
-          path: build/simulator-validation/
-          if-no-files-found: warn
-          retention-days: 14
