@@ -161,6 +161,9 @@ class BuildEnvironmentVersions:
                 bazel_version, bazel_version_sha256 = configuration_dict['bazel'].split(':')
                 self.bazel_version = bazel_version
                 self.bazel_version_sha256 = bazel_version_sha256
+                self.bazel_version_sha256_by_arch = configuration_dict.get('bazel_sha256', {})
+                if not isinstance(self.bazel_version_sha256_by_arch, dict):
+                    raise Exception('bazel_sha256 must be an object in {}'.format(configuration_path))
             if configuration_dict['xcode'] is None:
                 raise Exception('Missing xcode version in {}'.format(configuration_path))
             else:
@@ -169,6 +172,13 @@ class BuildEnvironmentVersions:
                 raise Exception('Missing macos version in {}'.format(configuration_path))
             else:
                 self.macos_version = configuration_dict['macos']
+
+    def bazel_sha256_for_arch(self, arch):
+        if not self.bazel_version_sha256_by_arch:
+            return self.bazel_version_sha256
+        if arch not in self.bazel_version_sha256_by_arch:
+            raise Exception('Missing Bazel SHA256 for {} in versions.json'.format(arch))
+        return self.bazel_version_sha256_by_arch[arch]
 
 class BuildEnvironment:
     def __init__(
