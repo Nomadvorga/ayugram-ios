@@ -4,10 +4,19 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from extera_simulator_smoke import Smoke, feature_catalog, select_device, verify_composer, verify_features, verify_inventory, verify_load
+from extera_simulator_smoke import Smoke, feature_catalog, select_device, verify_composer, verify_features, verify_inventory, verify_load, verify_manager
 
 
 class FeatureProbeTests(unittest.TestCase):
+    def test_empty_manager_cannot_pass_by_scrolling(self):
+        report = dict(scrolled=True, returned=True)
+        with self.assertRaises(RuntimeError):
+            verify_manager(report)
+        for counts in ([0] * 4, [1, 3, 0, 1], [1, 3, 3, 2]):
+            with self.assertRaises(RuntimeError):
+                verify_manager(dict(report, managerCards=counts))
+        verify_manager(dict(report, managerCards=[1, 3, 3, 1]))
+
     def test_exit_preserves_last_phase_and_original_error(self):
         with tempfile.TemporaryDirectory() as directory:
             smoke = Mock(output=Path(directory))

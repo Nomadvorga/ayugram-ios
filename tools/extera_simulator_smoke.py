@@ -114,6 +114,13 @@ def verify_inventory(report, expected=PLUGIN_INVENTORY):
             raise RuntimeError(f'Unexpected plugin inventory for {key}')
 
 
+def verify_manager(report):
+    counts = report.get('managerCards')
+    if (not isinstance(counts, list) or len(counts) != 4 or any(type(n) is not int or n <= 0 for n in counts)
+            or counts[0] != counts[-1] or report.get('scrolled') is not True or report.get('returned') is not True):
+        raise RuntimeError('Manager cards or scroll endpoints failed verification')
+
+
 def verify_plugin_reports(first, second):
     verify_inventory(first)
     batch = first.get('batch', {})
@@ -399,8 +406,7 @@ class Smoke:
             for log in (data / "Library/Application Support/AyuPlugins/BatchLogs").glob("batch-*.jsonl"):
                 shutil.copyfile(log, self.output / log.name)
         verify_plugin_reports(first, second)
-        if not second.get('scrolled') or not second.get('returned'):
-            raise RuntimeError('Manager scroll did not reach both endpoints')
+        verify_manager(second)
 
     def finish(self):
         errors = []

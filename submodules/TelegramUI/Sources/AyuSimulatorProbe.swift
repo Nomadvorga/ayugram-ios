@@ -170,7 +170,11 @@ import AyuPluginTelegramAdapter
                 } else {
                     window = UIWindow(frame: UIScreen.main.bounds)
                 }
-                let controller = AyuPluginManagerViewController(service: service)
+                let suite = "ayu.manager.preview." + UUID().uuidString
+                guard let defaults = UserDefaults(suiteName: suite) else { throw AyuPluginService.Failure.storage }
+                defer { defaults.removePersistentDomain(forName: suite) }
+                defaults.set(true, forKey: AyuPluginManagerViewController.engineKey)
+                let controller = AyuPluginManagerViewController(service: service, defaults: defaults)
                 window.rootViewController = UINavigationController(rootViewController: controller)
                 window.windowLevel = .alert + 1
                 window.overrideUserInterfaceStyle = .light
@@ -179,15 +183,41 @@ import AyuPluginTelegramAdapter
                 try save("manager")
                 try await Task.sleep(nanoseconds: 1_000_000_000)
                 let table = controller.tableView!
+                func cards() throws -> [IndexPath] {
+                    table.layoutIfNeeded()
+                    let paths = (table.indexPathsForVisibleRows ?? []).filter { $0.section == 1 || $0.section == 2 }.sorted()
+                    guard !paths.isEmpty, !service.plugins.contains(where: { $0.isEnabled }),
+                          table.numberOfRows(inSection: 1) + table.numberOfRows(inSection: 2) == service.plugins.count else {
+                        throw AyuPluginService.Failure.protocolError
+                    }
+                    for path in paths {
+                        guard let cell = table.cellForRow(at: path) else { throw AyuPluginService.Failure.protocolError }
+                        var views = [cell.contentView]
+                        var labels = 0
+                        while let view = views.popLast() {
+                            if view.isHidden || view.alpha == 0 { continue }
+                            if let label = view as? UILabel, label.accessibilityIdentifier == "AyuPluginCompatibility",
+                               !label.bounds.isEmpty, label.text?.isEmpty == false { labels += 1 }
+                            views.append(contentsOf: view.subviews)
+                        }
+                        guard labels == 1 else { throw AyuPluginService.Failure.protocolError }
+                    }
+                    return paths
+                }
+                let initial = try cards()
                 let start = table.contentOffset
                 table.setContentOffset(CGPoint(x: start.x, y: start.y + 400), animated: true)
                 try await Task.sleep(nanoseconds: 1_000_000_000)
-                report["scrolled"] = table.contentOffset.y > start.y + 350
+                let down = try cards()
+                report["scrolled"] = abs(table.contentOffset.y - start.y - 400) < 2 && !Set(down).isSubset(of: Set(initial))
                 window.overrideUserInterfaceStyle = .dark
                 try await Task.sleep(nanoseconds: 800_000_000)
+                let dark = try cards()
                 table.setContentOffset(start, animated: true)
                 try await Task.sleep(nanoseconds: 1_000_000_000)
-                report["returned"] = abs(table.contentOffset.y - start.y) < 2
+                let restored = try cards()
+                report["returned"] = abs(table.contentOffset.y - start.y) < 2 && restored == initial
+                report["managerCards"] = [initial.count, down.count, dark.count, restored.count]
             }
             try save("done")
         } catch {
