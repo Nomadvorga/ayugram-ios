@@ -97,11 +97,25 @@ def verify_composer(checks):
         raise RuntimeError('Composer checks failed: ' + ', '.join(failed))
 
 
+# Checked-in corpus, run 200. Four duplicate IDs, PremiumDialogCards stored as premium_dialog_cards.
+PLUGIN_INVENTORY = {
+    'ids': (502, '02a2df411e7f8ce69d72f2de1d89a141105de015a31023da2c7605147ae47bd3'),
+    'native': (358, 'a9eb7fc1fa2fd57495c3e96bd1371458c8a6b4fc44a6d6f7d2b2642fba0c4ed0'),
+    'blocked': (11, '1b3af51598a384838930daf95222922a66fb7ec80b35dfbc8602fd7cd0ed4c97'),
+}
+
+
+def verify_inventory(report, expected=PLUGIN_INVENTORY):
+    for key, (count, digest) in expected.items():
+        values = report.get(key)
+        if (not isinstance(values, list) or len(values) != count
+                or not all(isinstance(value, str) and '\n' not in value for value in values)
+                or hashlib.sha256('\n'.join(sorted(values)).encode()).hexdigest() != digest):
+            raise RuntimeError(f'Unexpected plugin inventory for {key}')
+
+
 def verify_plugin_reports(first, second):
-    # Independent inventory of the 506 checked-in files. Four IDs occur twice.
-    # The native descriptor stores PremiumDialogCards as premium_dialog_cards.
-    expected = '02a2df411e7f8ce69d72f2de1d89a141105de015a31023da2c7605147ae47bd3'
-    ids = first.get('ids', [])
+    verify_inventory(first)
     batch = first.get('batch', {})
     verify_composer(first.get('composer', {}))
     verify_load(first.get('loadSamples', []))
@@ -109,9 +123,7 @@ def verify_plugin_reports(first, second):
     if (first.get('phase') != 'done' or second.get('phase') != 'done'
             or batch.get('requested') != 506 or batch.get('succeeded') != 502 or batch.get('skipped') != 4
             or batch.get('failed') != 0 or batch.get('cancelled') != 0
-            or len(ids) != 502 or hashlib.sha256('\n'.join(sorted(ids)).encode()).hexdigest() != expected
             or first.get('active') != 0 or second.get('active') != 0
-            or len(first.get('native', [])) != 358 or len(first.get('blocked', [])) != 11
             or any(k not in first or first[k] != second.get(k) for k in ('ids', 'native', 'blocked'))
             or first.get('registeredAfterDisable') is not False or first.get('legacyAfterDisable') is not False
             or not all(first.get(k) is True for k in ('registered', 'modify', 'cancel', 'unload', 'settingsRestart'))):

@@ -1,9 +1,23 @@
+import hashlib
 import unittest
 
-from extera_simulator_smoke import feature_catalog, select_device, verify_composer, verify_features, verify_load
+from extera_simulator_smoke import feature_catalog, select_device, verify_composer, verify_features, verify_inventory, verify_load
 
 
 class FeatureProbeTests(unittest.TestCase):
+    def test_swapped_routes_with_unchanged_counts(self):
+        report = dict(ids=['beta', 'alpha'], native=['alpha'], blocked=['beta'])
+        expected = {key: (len(ids), hashlib.sha256('\n'.join(sorted(ids)).encode()).hexdigest())
+                    for key, ids in report.items()}
+        report['ids'].reverse()
+        verify_inventory(report, expected)
+        report['native'], report['blocked'] = report['blocked'], report['native']
+        with self.assertRaisesRegex(RuntimeError, 'native'):
+            verify_inventory(report, expected)
+        report['native'] = ['alpha']
+        with self.assertRaisesRegex(RuntimeError, 'blocked'):
+            verify_inventory(report, expected)
+
     def test_composer_requires_both_link_and_code_after_styling(self):
         checks = dict(shortcuts=True, link=True, code=True, quote=True, bold=True, disabled=True)
         verify_composer(checks)
