@@ -58,6 +58,24 @@ final class AyuPluginNativeHostTests: XCTestCase {
         XCTAssertEqual(AyuBridgeValue.integer(4).number, 4)
     }
 
+    func testQueuedSettingsWriteCannotCrossReactivation() async throws {
+        let host = self.host()
+        try await self.authorize(host)
+        let start = try await self.call(host, "plugin.activate", arguments: ["generation": .string("first")])
+        XCTAssertEqual(start["error"], .null)
+        let end = try await self.call(host, "plugin.deactivate", arguments: ["generation": .string("first")])
+        XCTAssertEqual(end["error"], .null)
+        try await self.authorize(host)
+        let restart = try await self.call(host, "plugin.activate", arguments: ["generation": .string("next")])
+        XCTAssertEqual(restart["error"], .null)
+        let saved = try await self.call(host, "settings.set", arguments: ["key": .string("name"), "value": .string("new"), "expected_generation": .string("next")])
+        XCTAssertEqual(saved["error"], .null)
+        let stale = try await self.call(host, "settings.set", arguments: ["key": .string("name"), "value": .string("old"), "expected_generation": .string("first")])
+        XCTAssertEqual(stale["error"]["code"], .string("callback_expired"))
+        let read = try await self.call(host, "settings.get", arguments: ["key": .string("name")])
+        XCTAssertEqual(read["result"], .string("new"))
+    }
+
     func testFloatsKeepTheirTypeThroughSettingsStateAndArrays() async throws {
         let host = self.host()
         try await self.authorize(host)

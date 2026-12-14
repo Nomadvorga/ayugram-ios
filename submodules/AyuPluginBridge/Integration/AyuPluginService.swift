@@ -36,6 +36,13 @@ public struct AyuInstalledPlugin: Codable, Sendable {
 public struct AyuPluginSetting: Sendable {
     public let descriptor: AyuBridgeValue
     public var value: AyuBridgeValue
+    // Bound by the host, including for rows with no callbacks.
+    let pythonGeneration: String?
+    init(descriptor: AyuBridgeValue, value: AyuBridgeValue, pythonGeneration: String? = nil) {
+        self.descriptor = descriptor
+        self.value = value
+        self.pythonGeneration = pythonGeneration
+    }
     public var type: String { self.descriptor["type"].string ?? "Unknown" }
     public var key: String? { self.descriptor["key"].string }
     public var text: String { String((self.descriptor["text"].string ?? self.type).prefix(256)) }
@@ -161,6 +168,7 @@ public struct AyuPluginImportPreview: Sendable {
             case .runtime: return "Python отклонил операцию. Проверьте зависимости и поддерживаемые API."
             case .protocolError: return "SDK вернул неподдерживаемый формат данных."
             case .unsupportedPlugin: return AyuPluginService.unsupportedBlocker
+            case .operation("STALE_SETTING"): return "Плагин перезапущен. Откройте настройки заново."
             case let .operation(code): return "Операция моста отклонена: \(code)."
             }
         }
@@ -939,10 +947,9 @@ public struct AyuPluginImportPreview: Sendable {
         guard self.plugins.contains(where: { $0.id == id && $0.isEnabled && !$0.isBusy }) else { throw Failure.inactive }
         if id == AyuAtmosphericPluginAdapter.pluginID, let adapter = self.atmosphericAdapter { return try adapter.settings() }
         if let adapter = self.nativeAdapters[id] { return try adapter.settings() }
+        guard let generation = self.pythonGenerations[id] else { throw Failure.inactive }
         let json = try await self.complete { self.runtime.settings(pluginID: id, completion: $0) }
-        guard let rows = try self.decode(json).array, rows.count <= 256 else { throw Failure.protocolError }
-        let values = try await self.command("settings.all", owner: id, arguments: [:])
-        return try Self.settings(rows: rows, values: values)
+        return try await self.settingsPage(json, owner: id, generation: generation)
     }
 
     /// Rows returned by a `create_sub_fragment` callback. The same bounded
@@ -950,17 +957,20 @@ public struct AyuPluginImportPreview: Sendable {
     public func subpage(pluginID: String, callbackID: String) async throws -> [AyuPluginSetting] {
         guard self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }) else { throw Failure.inactive }
         guard !callbackID.isEmpty, callbackID.utf8.count <= 128 else { throw Failure.protocolError }
+        guard let generation = self.pythonGenerations[pluginID], callbackID.hasPrefix(generation + ":") else { throw Failure.operation("STALE_SETTING") }
         let json = try await self.invokeCallback(pluginID, callbackID, [])
-        guard let rows = try self.decode(json).array, rows.count <= 256 else { throw Failure.protocolError }
-        let values = try await self.command("settings.all", owner: pluginID, arguments: [:])
-        return try Self.settings(rows: rows, values: values)
+        return try await self.settingsPage(json, owner: pluginID, generation: generation)
     }
 
-    private static func settings(rows: [AyuBridgeValue], values: AyuBridgeValue) throws -> [AyuPluginSetting] {
+    private func settingsPage(_ json: String, owner: String, generation: String) async throws -> [AyuPluginSetting] {
+        guard self.shouldReloadSettings(pluginID: owner, generation: generation) else { throw Failure.operation("STALE_SETTING") }
+        guard let rows = try self.decode(json).array, rows.count <= 256 else { throw Failure.protocolError }
+        let values = try await self.command("settings.all", owner: owner, arguments: [:])
+        guard self.shouldReloadSettings(pluginID: owner, generation: generation) else { throw Failure.operation("STALE_SETTING") }
         return try rows.map { row in
             let value = row["key"].string.flatMap { values.object?[$0] } ?? row["default"]
             guard (value.string?.utf8.count ?? 0) <= 8192 else { throw Failure.operation("SETTING_VALUE_TOO_LARGE") }
-            return AyuPluginSetting(descriptor: row, value: value)
+            return AyuPluginSetting(descriptor: row, value: value, pythonGeneration: generation)
         }
     }
 
@@ -1041,17 +1051,25 @@ public struct AyuPluginImportPreview: Sendable {
     public func set(_ row: AyuPluginSetting, value: AyuBridgeValue, pluginID: String) async throws {
         guard let key = row.key, key.utf8.count <= 256, (value.string?.utf8.count ?? 0) <= 8192 else { throw Failure.protocolError }
         guard self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }) else { throw Failure.inactive }
+        guard row.pythonGeneration == self.pythonGenerations[pluginID] else { throw Failure.operation("STALE_SETTING") }
         if pluginID == AyuAtmosphericPluginAdapter.pluginID, let adapter = self.atmosphericAdapter {
             try adapter.set(row, value: value); self.changed(); return
         }
         if let adapter = self.nativeAdapters[pluginID] {
             try adapter.set(row, value: value); self.changed(); return
         }
-        _ = try await self.command("settings.set", owner: pluginID, arguments: ["key": .string(key), "value": value, "reload_settings": .bool(true)])
+        guard let generation = row.pythonGeneration else { throw Failure.inactive }
+        do {
+            _ = try await self.command("settings.set", owner: pluginID, arguments: [
+                "key": .string(key), "value": value, "reload_settings": .bool(true), "expected_generation": .string(generation)
+            ])
+        } catch Failure.operation("callback_expired") { throw Failure.operation("STALE_SETTING") }
+        guard self.shouldReloadSettings(pluginID: pluginID, generation: generation) else { throw Failure.operation("STALE_SETTING") }
         if let callback = row.descriptor["on_change"]["$callback"].string { self.relay.deliver(pluginID, callback, [value]) }
     }
     public func activate(_ row: AyuPluginSetting, pluginID: String, presenter: UIViewController? = nil, completion: @escaping () -> Void = {}) {
-        guard self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }) else { return }
+        guard row.pythonGeneration == self.pythonGenerations[pluginID],
+              self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }) else { completion(); return }
         if pluginID == AyuAtmosphericPluginAdapter.pluginID, let adapter = self.atmosphericAdapter {
             do { try adapter.activate(row); self.changed() }
             catch { self.update(pluginID) { $0.error = self.message(error) } }
@@ -1069,7 +1087,8 @@ public struct AyuPluginImportPreview: Sendable {
     /// Android's long click on a settings row: runs the row's `on_long_click`. False when the row has
     /// none, so the caller can leave the gesture to the table.
     @discardableResult public func longPress(_ row: AyuPluginSetting, pluginID: String) -> Bool {
-        guard self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }),
+        guard row.pythonGeneration == self.pythonGenerations[pluginID],
+              self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }),
               let callback = row.descriptor["on_long_click"]["$callback"].string else { return false }
         self.relay.deliver(pluginID, callback, [.null])
         return true

@@ -10,7 +10,12 @@ import AyuPluginTelegramAdapter
     __name__ = 'Simulator hook probe'
     __version__ = '1.0'
     from base_plugin import BasePlugin, HookResult, HookStrategy
+    from ui.settings import Input, Text
     class Probe(BasePlugin):
+        def create_settings(self):
+            return [Text(text='Nested', create_sub_fragment=self.page)]
+        def page(self):
+            return [Input(key='label', text='Label', default='')]
         def on_plugin_load(self):
             self.add_on_send_message_hook(priority=10)
         def on_send_message_hook(self, account, params):
@@ -19,6 +24,36 @@ import AyuPluginTelegramAdapter
             params.message = params.message.upper()
             return HookResult(strategy=HookStrategy.MODIFY, params=params)
     """
+
+    private static func checkSettingsRestart(_ service: AyuPluginService) async throws -> Bool {
+        let id = "ayu_ci_probe"
+        func openPage() async throws -> (String, AyuPluginSetting) {
+            let root = try await service.settings(id)
+            guard let callback = root.first?.descriptor["create_sub_fragment"]["$callback"].string,
+                  let row = try await service.subpage(pluginID: id, callbackID: callback).first,
+                  row.key == "label" else { throw AyuPluginService.Failure.protocolError }
+            return (callback, row)
+        }
+        try await service.enable(id)
+        let (callback, old) = try await openPage()
+        try await service.set(old, value: .string("Привет 👋"), pluginID: id)
+        try await service.disable(id)
+        try await service.enable(id)
+        do {
+            try await service.set(old, value: .string("stale"), pluginID: id)
+            return false
+        } catch AyuPluginService.Failure.operation("STALE_SETTING") {}
+        do {
+            _ = try await service.subpage(pluginID: id, callbackID: callback)
+            return false
+        } catch AyuPluginService.Failure.operation("STALE_SETTING") {}
+        let (_, fresh) = try await openPage()
+        guard fresh.value == .string("Привет 👋") else { return false }
+        try await service.set(fresh, value: .string("updated"), pluginID: id)
+        let (_, checked) = try await openPage()
+        try await service.disable(id)
+        return checked.value == .string("updated")
+    }
 
     // Run before importing the corpus, on the fresh CI simulator only. Each owner
     // writes to the same key so lost isolation is visible at every checkpoint.
@@ -109,6 +144,8 @@ import AyuPluginTelegramAdapter
                     report["legacyAfterDisable"] = service.hasSendHooks
                     report["registeredAfterDisable"] = bridge.hasSendMessageHooks
                     report["unload"] = disabled.0 == "hello" && !disabled.1 && !service.hasSendHooks && !bridge.hasSendMessageHooks
+                    try save("settingsRestart")
+                    report["settingsRestart"] = try await checkSettingsRestart(service)
                 } catch { report["hookError"] = (error as? AyuPluginService.Failure)?.localizedDescription ?? "fixture failed" }
                 if service.plugins.contains(where: { $0.id == "ayu_ci_probe" }) { try await service.delete("ayu_ci_probe") }
                 try save("loadProbe")

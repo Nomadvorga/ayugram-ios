@@ -272,6 +272,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             if reload == .bool(true) { self.notifySettingsChanged(owner: owner) }
             return .null
         case "settings.set":
+            // UI writes can wait on the host queue across an unload and reload.
+            if let expected = arguments["expected_generation"] {
+                guard session.active, let generation = session.sdkGeneration, expected == .string(generation) else {
+                    throw AyuBridgeFailure("callback_expired", "Stale settings page")
+                }
+            }
             let key = try self.text(arguments, "key")
             guard key.utf8.count <= 256 else { throw AyuBridgeFailure("resource_limit", "Setting key is too long") }
             let setting = arguments["value"] ?? .null

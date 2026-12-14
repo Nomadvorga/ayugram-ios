@@ -107,7 +107,7 @@ def verify_plugin_reports(first, second):
             or len(first.get('native', [])) != 358 or len(first.get('blocked', [])) != 11
             or any(k not in first or first[k] != second.get(k) for k in ('ids', 'native', 'blocked'))
             or first.get('registeredAfterDisable') is not False or first.get('legacyAfterDisable') is not False
-            or not all(first.get(k) is True for k in ('registered', 'modify', 'cancel', 'unload'))):
+            or not all(first.get(k) is True for k in ('registered', 'modify', 'cancel', 'unload', 'settingsRestart'))):
         raise RuntimeError('Plugin verification failed, see import.json, restore.json and batch journal')
 
 

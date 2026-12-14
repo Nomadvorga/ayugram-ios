@@ -1346,6 +1346,7 @@ private enum AyuManagerSearch {
             let matches = self.rows.indices.filter { candidate in
                 let row = self.rows[candidate]
                 return row.key == key && row.type == expected.type
+                    && row.pythonGeneration == expected.pythonGeneration
                     && row.descriptor["native_generation"] == expected.descriptor["native_generation"]
                     && row.descriptor["items"] == expected.descriptor["items"]
                     && row.descriptor["max_length"] == expected.descriptor["max_length"]
