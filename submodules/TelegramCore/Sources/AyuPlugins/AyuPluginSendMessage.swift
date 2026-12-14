@@ -116,7 +116,11 @@ public func ayuPluginDialogId(peerId: PeerId) -> Int64? {
 /// first), so the wire carries the cut entity. An entity that starts outside the text is
 /// refused: Android sends it as it is and the answer is the server's.
 func ayuPluginMessageEntities(_ values: [Data], text: String) throws -> [MessageTextEntity] {
-    let textLength = (text as NSString).length
+    let units = text as NSString
+    let textLength = units.length
+    func isBoundary(_ index: Int) -> Bool {
+        return index == textLength || !(0xdc00 ... 0xdfff).contains(units.character(at: index))
+    }
     var result: [MessageTextEntity] = []
     for value in values {
         guard let entity = Api.parse(Buffer(data: value)) as? Api.MessageEntity else {
@@ -135,6 +139,9 @@ func ayuPluginMessageEntities(_ values: [Data], text: String) throws -> [Message
             throw AyuPluginCoreError.invalidArguments("an entity lies outside the text")
         }
         let range = Int(offset) ..< min(Int(offset) + Int(length), textLength)
+        guard isBoundary(range.lowerBound), isBoundary(range.upperBound) else {
+            throw AyuPluginCoreError.invalidArguments("an entity splits a UTF-16 surrogate pair")
+        }
         if case let .inputMessageEntityMentionName(data) = entity {
             guard case let .inputUser(user) = data.userId, user.userId > 0, user.userId <= (1 << 52) - 1 else {
                 throw AyuPluginCoreError.unsupported("a mention entity of a user without an id")

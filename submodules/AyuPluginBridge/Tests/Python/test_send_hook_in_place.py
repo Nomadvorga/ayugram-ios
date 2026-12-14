@@ -22,6 +22,64 @@ class SendHookCase(telegram.TelegramCase):
 
 
 class InPlaceSendHookTests(SendHookCase):
+    def test_rewrite_then_format_then_cancel_and_unload(self):
+        rewrite = self.hook('''
+            params.message = params.message.replace("/x", "😀 ok")
+        ''', 'rewrite', 9)
+        style = self.hook('''
+            from org.telegram.tgnet import TLRPC
+            bold = TLRPC.TL_messageEntityBold()
+            bold.offset, bold.length = params.entities[0].offset, params.entities[0].length
+            params.entities.add(bold)
+            params.message = "🔥" + params.message
+            bold.offset += 2
+            return HookResult(HookStrategy.MODIFY, params=params)
+        ''', 'style', 5)
+        stop = self.hook('return HookResult(HookStrategy.CANCEL)', 'stop')
+        link = quotes.entity('TL_messageEntityTextUrl', 3, 4, url='https://example.org')
+        fields = dict(message='/x site', entities=[link.to_bridge()])
+        fields.update(rewrite(**fields)['params'])
+        self.assertEqual(tl.from_bridge(fields['entities'][0]).offset, 6)
+        fields.update(style(**fields)['params'])
+        self.assertEqual(fields['message'], '🔥😀 ok site')
+        url, bold = map(tl.from_bridge, fields['entities'])
+        self.assertEqual((url.offset, url.length, url.url), (8, 4, link.url))
+        self.assertEqual((bold.offset, bold.length), (8, 4))
+        self.assertEqual(stop(**fields), {'strategy': 1, 'params': None})
+        for owner in ('stop', 'style', 'rewrite'):
+            bridge.unload_plugin(owner)
+            self.assertNotIn(owner, [item[0] for item in self.host.tokens.values()])
+
+    def test_styles_follow_replacement_and_normalization_between_hooks(self):
+        expand = self.hook('params.message = params.message.replace("/x", "😀é")', 'expand')
+        normalize = self.hook(r'params.message = params.message.replace("é", "e\u0301")', 'normalize')
+        bold = quotes.entity('TL_messageEntityBold', 0, 2)
+        link = quotes.entity('TL_messageEntityTextUrl', 3, 4, url='https://example.org')
+        fields = dict(message='/x site', entities=[bold.to_bridge(), link.to_bridge()])
+        for hook, length in ((expand, 3), (normalize, 4)):
+            fields.update(hook(**fields)['params'])
+            style, url = map(tl.from_bridge, fields['entities'])
+            self.assertEqual((style.offset, style.length), (0, length))
+            self.assertEqual((url.offset, url.length, url.url), (length + 1, 4, link.url))
+
+    def test_retained_ranges_and_explicit_edits_in_captions(self):
+        send = self.hook('''
+            params.caption = ['😀site!', '🔥 a site z', '😀gone', '😀site!', '', 'a site site z'][account]
+            if account == 3:
+                params.entities[0].offset = 0
+                params.entities[0].length = 2
+        ''')
+        link = quotes.entity('TL_messageEntityTextUrl', 2, 4, url='https://example.org')
+        for account, expected in enumerate(((2, 4), (5, 4), None, (0, 2), None, None)):
+            with self.subTest(account=account):
+                fields = dict(caption='😀site', entities=[link.to_bridge()])
+                fields.update(send(account, **fields)['params'])
+                if expected is None:
+                    self.assertIsNone(fields['entities'])
+                else:
+                    item = tl.from_bridge(fields['entities'][0])
+                    self.assertEqual((item.offset, item.length), expected)
+
     def test_the_original_object_survives_ordinary_failures_missing_and_bad_results(self):
         send = self.hook('''
             params.message += "!"

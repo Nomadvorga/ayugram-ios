@@ -64,17 +64,47 @@ def select_device(runtimes, devices, minimum):
     raise RuntimeError(f"No available iOS runtime / iPhone pair supports minimum iOS {minimum}")
 
 
+def feature_catalog():
+    catalog = Path(__file__).resolve().parents[1] / 'submodules/AyuPluginBridge/Integration/AyuFeatureCatalog.swift'
+    entries = re.findall(r'^\s*feature\("([\w-]+)", .*?, .*?, "([0-9a-f]{64})"', catalog.read_text(encoding='utf-8'), re.M)
+    if len(entries) < 359 or len({digest for _, digest in entries}) != len(entries):
+        raise RuntimeError('Incomplete or duplicate feature pins')
+    return set(entries)
+
+
+def verify_features(rows):
+    expected = feature_catalog()
+    if len(rows) != len(expected) or {(r.get('id'), r.get('sha256')) for r in rows} != expected:
+        raise RuntimeError('Missing or duplicate feature probe, check import.json')
+    failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
+    if failed:
+        raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
+    if sum(r['result'] == 'settings' for r in rows) < 106:
+        raise RuntimeError('Missing native settings coverage')
+
+
+def verify_load(samples):
+    if [(s.get('active'), s.get('verified')) for s in samples] != [(n, n) for n in (10, 50, 100, 192)]:
+        raise RuntimeError('Active plugin count or isolated settings check failed')
+    for sample in samples:
+        if any(type(sample.get(key)) is not int or sample[key] < 0 for key in ('addMs', 'readMs')):
+            raise RuntimeError('Missing load timings')
+
+
 def verify_plugin_reports(first, second):
     # Independent inventory of the 506 checked-in files. Four IDs occur twice.
     # The native descriptor stores PremiumDialogCards as premium_dialog_cards.
     expected = '02a2df411e7f8ce69d72f2de1d89a141105de015a31023da2c7605147ae47bd3'
     ids = first.get('ids', [])
     batch = first.get('batch', {})
+    verify_load(first.get('loadSamples', []))
+    verify_features(first.get('featureProbes', []))
     if (first.get('phase') != 'done' or second.get('phase') != 'done'
             or batch.get('requested') != 506 or batch.get('succeeded') != 502 or batch.get('skipped') != 4
             or batch.get('failed') != 0 or batch.get('cancelled') != 0
             or len(ids) != 502 or hashlib.sha256('\n'.join(sorted(ids)).encode()).hexdigest() != expected
             or first.get('active') != 0 or second.get('active') != 0
+            or len(first.get('native', [])) != 358 or len(first.get('blocked', [])) != 11
             or any(k not in first or first[k] != second.get(k) for k in ('ids', 'native', 'blocked'))
             or first.get('registeredAfterDisable') is not False or first.get('legacyAfterDisable') is not False
             or not all(first.get(k) is True for k in ('registered', 'modify', 'cancel', 'unload'))):
@@ -283,7 +313,7 @@ class Smoke:
             self.report["status"] = "passed"
 
     def plugin_probe(self, bundle):
-        self.report["scope"] = "onboarding, synthetic send hook, disabled corpus import, cold restore"
+        self.report["scope"] = "onboarding, synthetic send hook, 192 synthetic owners, disabled corpus import, isolated native adapters, cold restore"
         data = Path(self.simctl("get_app_container", self.device, bundle, "data").strip())
         corpus = data / "Documents/corpus"
         corpus.mkdir(parents=True)
@@ -308,7 +338,7 @@ class Smoke:
                     (self.output / (name + ".json")).write_bytes(payload)
                     report = json.loads(payload)
                     if report["phase"] in ("failed", "done"):
-                        print(name, {k:v for k,v in report.items() if k not in ("ids", "native")}, flush=True)
+                        print(name, {k:v for k,v in report.items() if k not in ("ids", "native", "featureProbes")}, flush=True)
                         return report
                 time.sleep(2)
             raise RuntimeError(f"Timeout during {name}")

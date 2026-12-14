@@ -6,6 +6,8 @@ on:
     paths:
       - 'submodules/AyuPluginBridge/**'
       - 'tools/plugin_inspector/**'
+      - 'tools/*extera_simulator_smoke.py'
+      - 'submodules/TelegramUI/Sources/AyuSimulatorProbe.swift'
       - 'third-party/ayu-python/**'
       - 'AyuGram/SGSettingsUI/Sources/AyuPluginManagerController.swift'
       - 'submodules/TelegramUI/Sources/OpenChatMessage.swift'
@@ -30,6 +32,8 @@ jobs:
         run: python3 -B -m unittest tools.plugin_inspector.tests tools.plugin_inspector.corpus_tests tools.plugin_inspector.audit_tests -v
       - name: Test SDK contract
         run: python3 -B -m unittest discover -s submodules/AyuPluginBridge/Tests/Python -v
+      - name: Test simulator evidence checks
+        run: python3 -B tools/test_extera_simulator_smoke.py
       - name: Test runtime packaging
         run: python3 -B -m unittest submodules.AyuPluginBridge.Build.prepare_test submodules.AyuPluginBridge.Build.verify_ipa_test -v
       - name: Inspect bundled smoke fixture without execution

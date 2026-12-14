@@ -1,8 +1,71 @@
 import UIKit
 import UniformTypeIdentifiers
 
+/// A source pin identifies the adapter. Neither it nor a successful load proves feature parity.
+struct AyuManagerCompatibility {
+    enum Level: String, CaseIterable {
+        // Reserved for a specific source and build with documented end-to-end verification.
+        case verified = "Полная совместимость проверена"
+        case partial = "Частичная совместимость"
+        case experimental = "Экспериментальная поддержка"
+        case unverified = "Совместимость не проверена"
+        case incompatible = "Несовместим с этой сборкой"
+
+        func matches(_ query: String) -> Bool {
+            let terms: String
+            switch self {
+            case .verified: terms = "полная проверена проверенная полностью verified"
+            case .partial: terms = "частичная частично partial"
+            case .experimental: terms = "экспериментальная experimental"
+            case .unverified: terms = "непроверенная непроверен unverified"
+            case .incompatible: terms = "несовместимый несовместимая incompatible"
+            }
+            return self.rawValue.lowercased().hasPrefix(query) || (self == .unverified && "не проверена".hasPrefix(query))
+                || terms.split(separator: " ").contains { $0.hasPrefix(query) }
+        }
+    }
+
+    let level: Level
+    let reason: String
+
+    init(_ plugin: AyuInstalledPlugin) {
+        if let blocker = plugin.blockers.first {
+            self.level = .incompatible
+            let text = String(blocker.prefix(240)).trimmingCharacters(in: .whitespacesAndNewlines)
+            self.reason = text.isEmpty ? "В этой сборке не выполнены требования плагина." : text
+            return
+        }
+        guard let adapter = plugin.nativeAdapter else {
+            self.level = .unverified
+            self.reason = "Работа функций Python-плагина на iOS не подтверждена."
+            return
+        }
+        switch adapter {
+        case "screenshot_privacy.native.ios.v1":
+            self.reason = "iOS может сохранить снимок в галерее. Плагин не может удалить системный снимок."
+        case "pull_next_chat.native.ios.v1":
+            self.reason = "Переход к следующему чату работает только одним пальцем у последнего сообщения."
+        case "ball.native.ios.v1":
+            self.reason = "Без датчика наклона мяч можно только перетаскивать и бросать пальцем."
+        case "whisper_transcribe.native.ios.v1":
+            self.reason = "Доступны только языки, которые Apple Speech распознаёт на этом устройстве без сети."
+        case "search_plus.native.ios.v1":
+            self.reason = "Поиск до восьми фраз без регулярных выражений."
+        case "quotify_plus.native.ios.v1":
+            self.reason = "Цитаты создаются из текста сообщения без вложений."
+        case "translatorplus.native.ios.v1":
+            self.reason = "Перевод отдельных сообщений. Перевод всего чата недоступен."
+        default:
+            self.level = .experimental
+            self.reason = "Полное соответствие адаптера iOS оригиналу не подтверждено."
+            return
+        }
+        self.level = .partial
+    }
+}
+
 /// The plugin list follows exteraGram's `PluginsActivity`: one card per plugin, pinned first and
-/// then by name, with a name search. The rows above the list (import, batch enable, report) and
+/// then by name, with a name and compatibility search. The rows above the list (import, batch enable, report) and
 /// the tap that opens a plugin's detail screen are iOS additions; Android's engine switch,
 /// catalog and info screen have no counterpart here.
 @MainActor public final class AyuPluginManagerViewController: UITableViewController, UIDocumentPickerDelegate, UISearchBarDelegate {
@@ -152,7 +215,7 @@ import UniformTypeIdentifiers
         self.tableView.register(AyuPluginCell.self, forCellReuseIdentifier: AyuPluginCell.reuseIdentifier)
         self.tableView.register(AyuPluginEmptyCell.self, forCellReuseIdentifier: AyuPluginEmptyCell.reuseIdentifier)
         self.searchBar.searchBarStyle = .minimal
-        self.searchBar.placeholder = "Поиск"
+        self.searchBar.placeholder = "Название или совместимость"
         self.searchBar.autocapitalizationType = .none
         self.searchBar.autocorrectionType = .no
         self.searchBar.delegate = self
@@ -354,15 +417,22 @@ import UniformTypeIdentifiers
         let enhanced = AyuManagerSearch.enabled("enable_enhanced_plugin_search")
         let search = self.searching && (enhanced || (enabled && UserDefaults.standard.bool(forKey: key + ".search_author")))
         let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        var all = AyuPluginListOrder.arrange(self.service.plugins, pinned: self.pins.ids, query: self.searching && !search ? self.query : nil,
-                                             searchIDs: self.searchIDs)
-        if search && !query.isEmpty {
-            all = all.filter { plugin in
+        var candidates = self.service.plugins
+        if self.searching && !query.isEmpty {
+            let needle = query.lowercased()
+            let levels = needle.count < 3 ? [] : AyuManagerCompatibility.Level.allCases.filter { $0.matches(needle) }
+            let searchIDs = self.searchIDs
+            candidates = candidates.filter { plugin in
+                if !levels.isEmpty && levels.contains(AyuManagerCompatibility(plugin).level) { return true }
+                if !search {
+                    return plugin.name.lowercased().contains(needle) || (searchIDs && AyuPluginListOrder.matchesID(plugin.id, query: needle))
+                }
                 var fields = [plugin.name, plugin.id, plugin.author ?? ""]
                 if enhanced { fields += [plugin.description ?? "", plugin.version] }
                 return fields.joined(separator: " ").localizedCaseInsensitiveContains(query)
             }
         }
+        var all = AyuPluginListOrder.arrange(candidates, pinned: self.pins.ids)
         switch self.statusFilter {
         case .all: break
         case .enabled: all.removeAll { !$0.isEnabled }

@@ -297,14 +297,14 @@ def _send_baseline(value):
     for name in ("replyToMsg", "replyToTopMsg"):
         if before[name] is not None:
             before[name] = before[name].getId()
-    entities = [(type(item), vars(item).copy()) for item in value.entities] if value.entities else ()
+    entities = {id(item): (item, index, vars(item).copy()) for index, item in enumerate(value.entities or ())}
     return before, entities
 
 
 def _same_entity(item, snapshot):
     """A shallow comparison is conclusive only for flat entities. Re-encode nested TL objects."""
-    cls, fields = snapshot
-    if type(item) is not cls or vars(item) != fields:
+    original, _, fields = snapshot
+    if item is not original or vars(item) != fields:
         return False
     for field in fields.values():
         if field is not None and type(field) not in (int, bool, str, float):
@@ -312,16 +312,80 @@ def _same_entity(item, snapshot):
     return True
 
 
+def _send_range_mapper(old, new):
+    """Compare scalars, but take and return Telegram UTF-16 ranges. Never split a surrogate pair."""
+    def boundaries(text):
+        units = [0]
+        for char in text:
+            units.append(units[-1] + (2 if ord(char) > 0xffff else 1))
+        return units
+
+    a, b = boundaries(old), boundaries(new)
+    indices = {unit: index for index, unit in enumerate(a)}
+    prefix = suffix = 0
+    limit = min(len(old), len(new))
+    while prefix < limit and old[prefix] == new[prefix]:
+        prefix += 1
+    while suffix < limit - prefix and old[-1 - suffix] == new[-1 - suffix]:
+        suffix += 1
+    end = len(old) - suffix
+    delta = b[-1] - a[-1]
+
+    def move(item):
+        start = indices.get(item.offset)
+        stop = indices.get(item.offset + item.length)
+        if start is None or stop is None or stop <= start:
+            return None
+        if stop <= prefix:
+            return item.offset, item.length
+        if start >= end:
+            return item.offset + delta, item.length
+        # Two edits can surround an intact label. Only relocate an unambiguous match.
+        label = old[start:stop]
+        position = new.find(label)
+        if position >= 0 and new.find(label, position + 1) < 0 and old.find(label) == old.rfind(label):
+            return b[position], item.length
+        # A style covering the entire edit follows the replacement. Never transfer a
+        # hidden URL, mention or custom emoji to unrelated replacement text.
+        if start <= prefix and stop >= end and item.length + delta > 0 and type(item).__name__ in (
+                'TL_messageEntityBold', 'TL_messageEntityItalic', 'TL_messageEntityUnderline',
+                'TL_messageEntityStrike', 'TL_messageEntitySpoiler', 'TL_messageEntityCode',
+                'TL_messageEntityPre', 'TL_messageEntityBlockquote'):
+            return item.offset, item.length + delta
+        return None
+
+    return move
+
+
 def _send_fields(value, snapshot, incoming):
     fields = value._ayu_to_wire()
     # The host replaces the whole vector. Reuse its TL bytes for each unchanged element, even if
     # another changed. _ayu_to_wire gave us a new list, separate from the plugin's ArrayList.
-    entities = fields["entities"]
-    for index, item in enumerate(entities or ()):
-        if index < len(snapshot) and _same_entity(item, snapshot[index]):
-            entities[index] = incoming["entities"][index]
-        elif isinstance(item, _tl().TLObject):
-            entities[index] = item.to_bridge()
+    key = 'message' if incoming.get('message') is not None else 'caption'
+    old, new = incoming.get(key), fields[key]
+    move = None
+    # Avoid building offset tables for an oversized answer the native bridge will reject.
+    if (snapshot and fields['entities'] and isinstance(new, str) and isinstance(old, str)
+            and max(len(old), len(new)) <= 65_536 and old != new):
+        move = _send_range_mapper(old, new)
+    entities = []
+    for item in fields['entities'] or ():
+        previous = snapshot.get(id(item))
+        if previous and _same_entity(item, previous):
+            encoded = incoming['entities'][previous[1]]
+        else:
+            encoded = item.to_bridge() if isinstance(item, _tl().TLObject) else item
+        if move and previous and encoded == incoming['entities'][previous[1]]:
+            span = move(item)
+            if span is None:
+                continue
+            if span != (item.offset, item.length):
+                # Do not mutate an object retained by the plugin after its callback.
+                copy = _tl().from_bridge(encoded)
+                copy.offset, copy.length = span
+                encoded = copy.to_bridge()
+        entities.append(encoded)
+    fields['entities'] = entities or None
     # Once an earlier hook changes a reply id, the host no longer has a TL message to show us for it.
     for name in ("replyToMsg", "replyToTopMsg"):
         if name not in incoming and fields[name] is None:

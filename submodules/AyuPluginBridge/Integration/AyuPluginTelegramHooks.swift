@@ -628,8 +628,8 @@ extension AyuPluginTelegramBridge {
         if chain.isCancelled { return .cancel }
         var next = state
         var changed: Set<String> = []
-        if chain.message != state.message.message { changed.insert("message") }
-        if chain.caption != state.message.caption { changed.insert("caption") }
+        if let text = chain.message, let previous = state.message.message, !text.utf8.elementsEqual(previous.utf8) { changed.insert("message") }
+        if let text = chain.caption, let previous = state.message.caption, !text.utf8.elementsEqual(previous.utf8) { changed.insert("caption") }
         if !changed.isEmpty, changed.isSubset(of: mutable) {
             next.message.message = chain.message
             next.message.caption = chain.caption
@@ -669,9 +669,13 @@ extension AyuPluginTelegramBridge {
                 if value == .null {
                     guard current[keyPath: path] == nil else { return nil }
                 } else {
-                    guard let text = value.string, current[keyPath: path] != nil, text.utf8.count <= AyuBridgeSendHookChain.maximumTextBytes,
+                    guard let text = value.string, let previous = current[keyPath: path], text.utf8.count <= AyuBridgeSendHookChain.maximumTextBytes,
                           key != "message" || !text.isEmpty else { return nil }
-                    note(key, path, text)
+                    // Swift String equality folds canonical equivalents with different UTF-16 offsets.
+                    if !previous.utf8.elementsEqual(text.utf8) {
+                        next[keyPath: path] = text
+                        changed.insert(key)
+                    }
                 }
             case "entities":
                 var entities: [Data]?

@@ -11,6 +11,7 @@ import ayu_bridge as bridge
 import _sdk_version
 import _ayu_policy
 from base_plugin import PluginsConstants
+from elyxcore.settings import SettingsController
 from extera_utils import lifecycle
 from ui import settings as rows
 from ui.settings import Custom, Divider, EditText, Header, Input, Selector, Switch, Text
@@ -147,6 +148,115 @@ class SettingsRowTests(Case):
         invoke("sample", newest[1]["on_click"]["$callback"], [None])
         # One opener, and one click callback per page that is still open.
         self.assertEqual(len(scope.callbacks), 1 + rows.MAX_OPEN_PAGES)
+
+    def test_nested_reload_back_and_reenable(self):
+        body = '''    def create_settings(self):
+        from ui.settings import Text
+        return [Text("Parent", create_sub_fragment=self.parent, link_alias="parent")]
+    def parent(self):
+        from ui.settings import Text
+        return [Text("Child", create_sub_fragment=self.child, link_alias="child")]
+    def child(self):
+        from ui.settings import Switch
+        return [Switch("flag", "Test", False, on_change=lambda v: self.set_setting("flag", v))]
+'''
+        scope = self.load(body=body)
+        parent = json.loads(bridge.serialize_settings("sample"))[0]["create_sub_fragment"]["$callback"]
+        child = json.loads(invoke("sample", parent))[0]["create_sub_fragment"]["$callback"]
+        bridge.serialize_settings("sample")
+        for _ in range(rows.MAX_OPEN_PAGES + 2):
+            change = json.loads(invoke("sample", child))[0]["on_change"]["$callback"]
+        invoke("sample", change, [True])
+        self.assertEqual(json.loads(invoke("sample", parent))[0]["link_alias"], "child")
+        self.assertFalse(scope.lifetimes.auto)
+        with bridge.runtime.context(scope):
+            old = SettingsController("sample")
+            stale_row = Text("Old")
+        bridge.unload_plugin("sample")
+        self.assertFalse(scope.callbacks)
+        self.assertNotIn("settings_pages", scope.java_stores)
+        fresh = self.load(body=body)
+        with bridge.runtime.context(fresh):
+            for operation in (old.get_settings, old.clear_settings, lambda: old.set("flag", False),
+                              lambda: old("flag"), lambda: rows.filter_rows([stale_row], "")):
+                with self.assertRaisesRegex(bridge.BridgeError, "OWNERSHIP"):
+                    operation()
+            self.assertTrue(SettingsController("sample")["flag"])
+        for identifier in (parent, child, change):
+            with self.assertRaisesRegex(bridge.BridgeError, "CALLBACK_EXPIRED"):
+                invoke("sample", identifier)
+        current = json.loads(bridge.serialize_settings("sample"))[0]["create_sub_fragment"]["$callback"]
+        self.assertEqual(json.loads(invoke("sample", current))[0]["text"], "Child")
+
+    def test_page_eviction_releases_old_openers_but_keeps_current_root(self):
+        scope = self.load(body='''    def create_settings(self):
+        from ui.settings import Text
+        return [Text("One", create_sub_fragment=lambda: []), Text("Two", create_sub_fragment=lambda: [])]
+''')
+        first, second = [row["create_sub_fragment"]["$callback"]
+                         for row in json.loads(bridge.serialize_settings("sample"))]
+        invoke("sample", first)
+        for _ in range(rows.MAX_OPEN_PAGES):
+            invoke("sample", second)
+        self.assertEqual(invoke("sample", first), "[]")
+        for _ in range(3 * rows.MAX_OPEN_PAGES):
+            page = json.loads(bridge.serialize_settings("sample"))
+            invoke("sample", page[0]["create_sub_fragment"]["$callback"])
+        self.assertEqual(len(scope.callbacks), rows.MAX_OPEN_PAGES + 1)
+        self.assertFalse(scope.lifetimes.auto)
+        for identifier in (first, second):
+            with self.assertRaisesRegex(bridge.BridgeError, "CALLBACK_EXPIRED"):
+                invoke("sample", identifier)
+
+    def test_failed_page_does_not_evict_rows_or_revoke_independent_callbacks(self):
+        scope = self.load()
+        independent = []
+
+        def page():
+            independent.append(bridge.runtime.callback(lambda: 42).callback_id)
+            yield Text("Tap", on_click=lambda view: object())
+            if 1 < len(independent) <= rows.MAX_OPEN_PAGES + 1:
+                yield Header("x" * bridge.MAX_RESULT_BYTES)
+
+        scope.instance.create_settings = lambda: [Text("More", create_sub_fragment=page)]
+        opener = json.loads(bridge.serialize_settings("sample"))[0]["create_sub_fragment"]["$callback"]
+        tap = json.loads(invoke("sample", opener))[0]["on_click"]["$callback"]
+        for _ in range(rows.MAX_OPEN_PAGES):
+            with self.assertRaisesRegex(bridge.BridgeError, "RESOURCE_LIMIT"):
+                invoke("sample", opener)
+        self.assertEqual(set(scope.callbacks), {opener, tap, *independent})
+        self.assertEqual(invoke("sample", tap, [None]), "null")
+        for _ in range(rows.MAX_OPEN_PAGES):
+            invoke("sample", opener)
+        with self.assertRaisesRegex(bridge.BridgeError, "CALLBACK_EXPIRED"):
+            invoke("sample", tap, [None])
+        for identifier in independent:
+            self.assertEqual(invoke("sample", identifier), "42")
+
+    def test_filter_preserves_row_identity_and_search_metadata_without_opening_pages(self):
+        scope = self.load()
+        clicked = []
+        with bridge.runtime.context(scope):
+            first = Text("Straße", create_sub_fragment=lambda: self.fail("eager page"))
+            second = EditText("note", "Café", "private default")
+            second.link_alias = "target"
+            second.subtext = "Описание"
+            second.on_long_click = lambda view: clicked.append(view)
+            first.enabled = False
+            source = [first, Text(None, on_click=1), second]
+            self.assertEqual(rows.filter_rows(source, " "), [first, second])
+            self.assertIs(rows.filter_rows(source, " STRASSE ")[0], first)
+            for query in ("cafe\u0301", "ОПИС", "NoTe", "TARGET"):
+                self.assertIs(rows.filter_rows(iter(source), query)[0], second)
+            self.assertEqual(rows.filter_rows(source, "target", include_aliases=False), [])
+            self.assertEqual(rows.filter_rows(source, "private"), [])
+            self.assertFalse(scope.callbacks)
+        scope.instance.create_settings = lambda: rows.filter_rows(source, "")
+        a, b = json.loads(bridge.serialize_settings("sample"))
+        self.assertFalse(a["enabled"])
+        self.assertEqual((b["link_alias"], b["subtext"]), ("target", "Описание"))
+        invoke("sample", b["on_long_click"]["$callback"], [None])
+        self.assertEqual(clicked, [None])
 
     def test_custom_rows_keep_android_validation_and_stay_unsupported(self):
         scope = self.load()

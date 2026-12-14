@@ -20,6 +20,52 @@ import AyuPluginTelegramAdapter
             return HookResult(strategy=HookStrategy.MODIFY, params=params)
     """
 
+    // Run before importing the corpus, on the fresh CI simulator only. Each owner
+    // writes to the same key so lost isolation is visible at every checkpoint.
+    private static func loadProbe(_ service: AyuPluginService, file: URL) async throws -> [[String: Int]] {
+        guard service.plugins.isEmpty else { throw AyuPluginService.Failure.busy }
+        var samples: [[String: Int]] = []
+        var owners: [String] = []
+        defer { try? FileManager.default.removeItem(at: file) }
+        for count in [10, 50, 100, 192] {
+            let start = ProcessInfo.processInfo.systemUptime
+            while owners.count < count {
+                let id = "ayu_ci_load_\(owners.count)"
+                let source = """
+                __id__ = '\(id)'
+                __name__ = 'Synthetic load test'
+                __version__ = '1.0'
+                from base_plugin import BasePlugin
+                from ui.settings import Input
+                class Probe(BasePlugin):
+                    def on_plugin_load(self):
+                        self.set_setting('owner', __id__)
+                    def create_settings(self):
+                        return [Input(key='owner', text='Owner', default='')]
+                """
+                try source.write(to: file, atomically: true, encoding: .utf8)
+                try await service.importPlugin(from: file)
+                try await service.enable(id)
+                owners.append(id)
+            }
+            let loaded = ProcessInfo.processInfo.systemUptime
+            let active = service.plugins.filter(\.isEnabled).map(\.id)
+            guard Set(active) == Set(owners) else { throw AyuPluginService.Failure.identity }
+            for id in owners {
+                let rows = try await service.settings(id)
+                guard rows.count == 1, rows[0].key == "owner", rows[0].value == .string(id) else {
+                    throw AyuPluginService.Failure.protocolError
+                }
+            }
+            let checked = ProcessInfo.processInfo.systemUptime
+            samples.append(["active": active.count, "verified": owners.count,
+                            "addMs": Int((loaded - start) * 1000), "readMs": Int((checked - loaded) * 1000)])
+        }
+        for id in owners.reversed() { try await service.delete(id) }
+        guard service.plugins.isEmpty else { throw AyuPluginService.Failure.busy }
+        return samples
+    }
+
     static func run() async {
         let manager = FileManager.default
         let dir = manager.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -65,10 +111,14 @@ import AyuPluginTelegramAdapter
                     report["unload"] = disabled.0 == "hello" && !disabled.1 && !service.hasSendHooks && !bridge.hasSendMessageHooks
                 } catch { report["hookError"] = (error as? AyuPluginService.Failure)?.localizedDescription ?? "fixture failed" }
                 if service.plugins.contains(where: { $0.id == "ayu_ci_probe" }) { try await service.delete("ayu_ci_probe") }
+                try save("loadProbe")
+                report["loadSamples"] = try await loadProbe(service, file: file)
                 try save("batch")
                 let urls = try manager.contentsOfDirectory(at: dir.appendingPathComponent("corpus"), includingPropertiesForKeys: nil).sorted { $0.lastPathComponent < $1.lastPathComponent }
                 let summary = try await service.importBatch(from: urls)
                 report["batch"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(summary))
+                try save("nativeSettings")
+                report["featureProbes"] = await AyuFeatureProbe.run()
             }
             report["ids"] = service.plugins.map(\.id).sorted()
             report["blocked"] = service.plugins.filter { !$0.blockers.isEmpty }.map(\.id).sorted()

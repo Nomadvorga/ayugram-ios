@@ -8,11 +8,13 @@ the native renderer's row types.
 """
 from __future__ import annotations
 
+import json
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, List
 
 import _ayu_javalib
-from ayu_bridge import RemoteObject, UnsupportedAPI, WireTarget, runtime, void
+from ayu_bridge import MAX_RESULT_BYTES, BridgeError, RemoteObject, UnsupportedAPI, WireTarget, runtime, void
 
 TYPE_SWITCH = "switch"
 TYPE_INPUT = "input"
@@ -38,11 +40,11 @@ class _Row:
         self._ayu_scope = runtime.require()
 
     def to_bridge(self):
-        runtime.require(getattr(self, "_ayu_scope", None))
+        scope = runtime.require(getattr(self, "_ayu_scope", None))
         descriptor = _descriptor(self)
         if descriptor is None:
             raise TypeError(f"{type(self).__name__} setting is incomplete and would be dropped by Android")
-        return descriptor
+        return _Descriptor(scope, descriptor).to_bridge()
 
 
 @dataclass
@@ -186,37 +188,80 @@ def _key(value):
     return key
 
 
-def _sub_fragment(function):
-    """Serialize a sub-fragment's rows, keeping only the newest pages' callbacks alive."""
+@dataclass
+class _Opener:
+    identifier: str
+    root: set | None = None
+
+
+@dataclass
+class _Page:
+    path: tuple[_Opener, ...]
+    callbacks: set
+
+
+def _remember_page(scope, path, callbacks):
+    # A pushed controller keeps its original opener even when the underlying
+    # controller reloads. Transfer that ID out of the root's replacement set
+    # while a recent page uses it. Other root listeners still expire normally.
+    pages = scope.java_stores.setdefault("settings_pages", [])
+    opener = path[-1]
+    if opener.identifier in scope.settings_callbacks:
+        opener.root = scope.settings_callbacks
+        opener.root.remove(opener.identifier)
+    pages.append(_Page(path, callbacks))
+    if len(pages) > MAX_OPEN_PAGES:
+        old = pages.pop(0)
+        pinned = {entry.identifier for page in pages for entry in page.path}
+        for identifier in old.callbacks - pinned:
+            scope.callbacks.pop(identifier, None)
+        for entry in old.path:
+            if entry.identifier in pinned:
+                continue
+            if entry.root is scope.settings_callbacks:
+                # Still reachable from the current root.
+                entry.root.add(entry.identifier)
+            elif not any(entry.identifier in page.callbacks for page in pages):
+                scope.callbacks.pop(entry.identifier, None)
+
+
+def _sub_fragment(function, ancestors):
+    """Register a reloadable page factory at encoding time."""
     def rows():
         scope = runtime.require()
-        pages = scope.__dict__.setdefault("_ayu_settings_pages", [])
-        before = set(scope.callbacks)
+        # Factory and iterator side effects (e.g. timers) belong to the plugin.
+        # Only references allocated for the returned descriptors belong to us.
+        settings = android_rows(function())
+        callbacks = set()
         try:
-            wire = runtime.encode(android_rows(function()))
-        except Exception:
-            for callback_id in set(scope.callbacks) - before:
-                scope.callbacks.pop(callback_id, None)
+            wire = [runtime.encode(row.register(callbacks, path)) for row in settings]
+            if len(json.dumps(wire, allow_nan=False, separators=(",", ":"))) > MAX_RESULT_BYTES:
+                raise BridgeError("RESOURCE_LIMIT", "Callback result is too large")
+        except BaseException:
+            for identifier in callbacks:
+                scope.callbacks.pop(identifier, None)
             raise
-        pages.append(set(scope.callbacks) - before)
-        while len(pages) > MAX_OPEN_PAGES:
-            for callback_id in pages.pop(0):
-                scope.callbacks.pop(callback_id, None)
+        _remember_page(scope, path, callbacks)
         return WireTarget(wire)
-    return rows
+
+    reference = runtime.callback(rows)
+    # Repeated reloads of a leaf should still allow a back navigation to its
+    # parent. Keep only IDs along a bounded path, never the parent rows.
+    path = (ancestors + (_Opener(reference.callback_id),))[-MAX_OPEN_PAGES:]
+    return reference
 
 
 def _descriptor(row):
     """The native row descriptor of one Android row object, or None when Android drops it."""
     def get(name, default=None):
-        return getattr(row, name, default)
+        value = getattr(row, name, default)
+        if name in _CALLBACKS and value is not None and not callable(value):
+            raise TypeError(f"{name} must be callable")
+        return value
 
     kind = _text(get("type"))
     if kind is None:
         return None
-    for name in _CALLBACKS:
-        if get(name) is not None and not callable(get(name)):
-            raise TypeError(f"{name} must be callable")
     key, text = _key(get("key")), _text(get("text"))
     default = get("default")
     result = None
@@ -258,13 +303,16 @@ def _descriptor(row):
             result = {"type": "Text", "text": text, "subtext": _text(get("subtext")),
                       "accent": _flag(get("accent", False)), "destructive": _flag(get("red", False)),
                       "on_click": void(get("on_click"))}
-            if get("create_sub_fragment") is not None:
-                result["create_sub_fragment"] = _sub_fragment(get("create_sub_fragment"))
+            result["create_sub_fragment"] = get("create_sub_fragment")
     elif kind == TYPE_CUSTOM:
         raise UnsupportedAPI("Custom Android settings require a native view adapter")
     if result is None:
         return None
-    if kind not in (TYPE_HEADER, TYPE_DIVIDER, TYPE_EDIT_TEXT):
+    if kind not in (TYPE_HEADER, TYPE_DIVIDER):
+        if not _flag(get("enabled", True)):
+            result["enabled"] = False
+        if kind in (TYPE_EDIT_TEXT, TYPE_SELECTOR):
+            result["subtext"] = _text(get("subtext"))
         result["icon"] = _text(get("icon"))
         result["on_long_click"] = void(get("on_long_click"))
         result["link_alias"] = _text(get("link_alias"))
@@ -278,11 +326,23 @@ class _Descriptor:
         self._scope, self._descriptor = scope, descriptor
 
     def to_bridge(self):
+        return self.register(set())
+
+    def register(self, callbacks, path=()):
+        # Settings listeners are owned by the page, not by objects.sync's
+        # Java listener collection. Register explicitly (auto=False).
         runtime.require(self._scope)
-        return self._descriptor
+        result = self._descriptor.copy()
+        for name in _CALLBACKS:
+            if name in result:
+                function = result[name]
+                ref = _sub_fragment(function, path) if name == "create_sub_fragment" else runtime.callback(function)
+                callbacks.add(ref.callback_id)
+                result[name] = ref
+        return result
 
 
-def android_rows(rows):
+def _descriptors(rows):
     """Rows of ``create_settings`` or a sub-fragment as Android's host reads them.
 
     ``None`` and an empty sequence mean no settings; a row Android would drop
@@ -291,16 +351,39 @@ def android_rows(rows):
     """
     scope = runtime.require()
     if rows is None:
-        return []
+        return
     if isinstance(rows, (str, bytes, dict)) or not hasattr(rows, "__iter__"):
         raise TypeError("Settings must be a list of setting rows")
-    result = []
+    count = 0
     for row in rows:
         owner = getattr(row, "_ayu_scope", scope)
         runtime.require(owner)
         descriptor = _descriptor(row)
         if descriptor is not None:
-            if len(result) >= MAX_ROWS:
+            if count >= MAX_ROWS:
                 raise ValueError("A settings page holds at most 256 rows")
-            result.append(_Descriptor(scope, descriptor))
-    return result
+            count += 1
+            yield row, descriptor
+
+
+def android_rows(rows):
+    """Prepare a root or nested settings page without registering listeners."""
+    scope = runtime.require()
+    return [_Descriptor(scope, descriptor) for _, descriptor in _descriptors(rows)]
+
+
+def filter_rows(rows, query, *, include_aliases=True):
+    """SDK helper for plugin-side search on one page. Return original rows in order.
+
+    Match the manager's fields, never stored values or defaults. A search does
+    not open sub-pages, allocate callback IDs or mutate the source rows.
+    """
+    def normalized(text):
+        return unicodedata.normalize("NFC", text.casefold())
+
+    needle = normalized(query.strip())
+    fields = ("text", "key", "subtext", "hint")
+    if include_aliases:
+        fields += ("link_alias",)
+    return [row for row, descriptor in _descriptors(rows)
+            if not needle or any(needle in normalized(descriptor[name]) for name in fields if name in descriptor)]

@@ -886,6 +886,15 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         XCTAssertTrue(asked.value.isEmpty, "An override never calls a plugin")
     }
 
+    func testSendHookPreservesExactUnicodeForEntityOffsets() throws {
+        var message = AyuPluginTelegramHookedMessage(peer: -77)
+        message.message = "é😀"
+        let (updated, changed) = try XCTUnwrap(AyuPluginTelegramBridge.modifiedMessage(
+            ["message": .string("e\u{301}😀")], current: message, limit: 1024))
+        XCTAssertEqual(changed, ["message"])
+        XCTAssertEqual(updated.message?.utf16.count, 4)
+    }
+
     func testTypedAndThreeFieldSendHooksShareOneOrderedChain() throws {
         let backend = FakeTelegramBackend()
         let bridge = self.makeBridge(backend)

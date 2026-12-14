@@ -107,6 +107,7 @@ final class AyuPluginCell: UITableViewCell {
     private let titles = UIStackView()
     private let nameLabel = UILabel()
     private let subtitleLabel = UILabel()
+    private let compatibilityLabel = UILabel()
     private let descriptionLabel = UILabel()
     private let statusLabel = UILabel()
     private let chips = AyuPluginChipsView()
@@ -154,6 +155,10 @@ final class AyuPluginCell: UITableViewCell {
         self.subtitleLabel.font = UIFontMetrics(forTextStyle: .subheadline).scaledFont(for: .systemFont(ofSize: 14))
         self.subtitleLabel.textColor = .secondaryLabel
         self.subtitleLabel.numberOfLines = 2
+        self.compatibilityLabel.font = .preferredFont(forTextStyle: .footnote)
+        self.compatibilityLabel.adjustsFontForContentSizeCategory = true
+        self.compatibilityLabel.numberOfLines = 0
+        self.compatibilityLabel.accessibilityIdentifier = "AyuPluginCompatibility"
         self.descriptionLabel.numberOfLines = 0
         self.descriptionLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.errorPressed)))
         self.statusLabel.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .systemFont(ofSize: 13))
@@ -201,7 +206,7 @@ final class AyuPluginCell: UITableViewCell {
         self.settingsButton.addTarget(self, action: #selector(self.settingsPressed), for: .touchUpInside)
         self.deleteButton.addTarget(self, action: #selector(self.deletePressed), for: .touchUpInside)
 
-        let content = UIStackView(arrangedSubviews: [self.lead, self.descriptionLabel, self.statusLabel, self.chips, self.separator, buttons])
+        let content = UIStackView(arrangedSubviews: [self.lead, self.compatibilityLabel, self.descriptionLabel, self.statusLabel, self.chips, self.separator, buttons])
         content.axis = .vertical; content.spacing = 12
         content.setCustomSpacing(8, after: self.separator)
 
@@ -267,6 +272,11 @@ final class AyuPluginCell: UITableViewCell {
         self.nameLabel.numberOfLines = compact ? 1 : 3
         self.subtitleLabel.text = Self.subtitle(for: plugin, compact: compact)
         self.subtitleLabel.numberOfLines = compact ? 1 : 2
+        let compatibility = AyuManagerCompatibility(plugin)
+        self.compatibilityLabel.textColor = compatibility.level == .incompatible ? .systemRed : .secondaryLabel
+        self.compatibilityLabel.text = compatibility.level == .partial || compatibility.level == .incompatible
+            ? "\(compatibility.level.rawValue) · \(compatibility.reason)" : compatibility.level.rawValue
+        self.compatibilityLabel.accessibilityHint = compatibility.reason
 
         if let error = plugin.error, !error.isEmpty {
             self.descriptionLabel.text = String(error.prefix(512))

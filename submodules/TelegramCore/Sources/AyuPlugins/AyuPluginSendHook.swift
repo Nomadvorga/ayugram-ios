@@ -281,9 +281,16 @@ private func ayuPluginRemappedEntities(_ entities: [MessageTextEntity], from old
     while prefix < maximum && a.character(at: prefix) == b.character(at: prefix) {
         prefix += 1
     }
+    // Two different emoji may share just the first or last UTF-16 unit.
+    if prefix < maximum, (0xdc00 ... 0xdfff).contains(a.character(at: prefix)) {
+        prefix -= 1
+    }
     var suffix = 0
     while suffix < maximum - prefix && a.character(at: a.length - 1 - suffix) == b.character(at: b.length - 1 - suffix) {
         suffix += 1
+    }
+    if suffix > 0, (0xdc00 ... 0xdfff).contains(a.character(at: a.length - suffix)) {
+        suffix -= 1
     }
     let oldEnd = a.length - suffix
     let delta = b.length - a.length
@@ -298,7 +305,9 @@ private func ayuPluginRemappedEntities(_ entities: [MessageTextEntity], from old
     }
     return entities.compactMap { entity -> MessageTextEntity? in
         let lower = max(0, min(map(entity.range.lowerBound), b.length))
-        let upper = max(lower, min(map(entity.range.upperBound), b.length))
+        // An insertion at the exclusive end belongs outside the preceding entity.
+        let end = entity.range.upperBound
+        let upper = max(lower, min(end <= prefix ? end : map(end), b.length))
         return upper > lower ? MessageTextEntity(range: lower ..< upper, type: entity.type) : nil
     }
 }
@@ -314,7 +323,8 @@ public func ayuPluginApplySendHook(peerId: PeerId, original: EnqueueMessage, des
     guard case let .message(text, originalAttributes, inlineStickers, mediaReference, threadId, replyToMessageId, replyToStoryId, localGroupingKey, correlationId, bubbleUpEmojiOrStickersets) = original else {
         return original
     }
-    if result == described {
+    let textChanged = !result.text.utf8.elementsEqual(text.utf8)
+    if !textChanged && result == described {
         return original
     }
     var attributes = originalAttributes
@@ -330,7 +340,7 @@ public func ayuPluginApplySendHook(peerId: PeerId, original: EnqueueMessage, des
             replace(TextEntitiesMessageAttribute.self, with: entities.isEmpty ? nil : TextEntitiesMessageAttribute(entities: entities))
         }
     }
-    if remapEntities && result.text != text {
+    if remapEntities && textChanged {
         moveEntities()
     } else if result.entities != described.entities {
         // The plugin's entities belong to the text it returned.
@@ -338,7 +348,7 @@ public func ayuPluginApplySendHook(peerId: PeerId, original: EnqueueMessage, des
             return nil
         }
         replace(TextEntitiesMessageAttribute.self, with: entities.isEmpty ? nil : TextEntitiesMessageAttribute(entities: entities))
-    } else if result.text != text, (try? ayuPluginMessageEntities(result.entities, text: result.text)) == nil {
+    } else if textChanged, (try? ayuPluginMessageEntities(result.entities, text: result.text)) == nil {
         // The hook returned the entities it was given with a text they no longer fit. They are
         // kept as given while they fit; here they are moved instead of sending ranges past the text.
         moveEntities()

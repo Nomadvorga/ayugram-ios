@@ -1,6 +1,34 @@
 import unittest
 
-from extera_simulator_smoke import select_device
+from extera_simulator_smoke import feature_catalog, select_device, verify_features, verify_load
+
+
+class FeatureProbeTests(unittest.TestCase):
+    def test_load_requires_settings_for_every_active_owner(self):
+        samples = [dict(active=n, verified=n, addMs=12, readMs=8) for n in (10, 50, 100, 192)]
+        verify_load(samples)
+        samples[-1]['verified'] -= 1
+        with self.assertRaisesRegex(RuntimeError, 'isolated settings'):
+            verify_load(samples)
+
+    def setUp(self):
+        self.rows = [dict(id=name, sha256=digest, result='settings') for name, digest in sorted(feature_catalog())]
+
+    def test_missing_version_cannot_be_covered_by_another_pin(self):
+        verify_features(self.rows)
+        first, second = [r for r in self.rows if r['id'] == 'custom_fab']
+        second['sha256'] = first['sha256']
+        with self.assertRaisesRegex(RuntimeError, 'duplicate'):
+            verify_features(self.rows)
+
+    def test_failed_stale_write_and_missing_settings_checks(self):
+        self.rows[0]['result'] = 'stale'
+        with self.assertRaisesRegex(RuntimeError, 'failed'):
+            verify_features(self.rows)
+        for row in self.rows:
+            row['result'] = 'lifecycle'
+        with self.assertRaisesRegex(RuntimeError, 'coverage'):
+            verify_features(self.rows)
 
 
 class SelectDeviceTests(unittest.TestCase):

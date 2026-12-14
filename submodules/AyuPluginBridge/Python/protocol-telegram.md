@@ -275,7 +275,11 @@ none), `replyToMsg`, `replyToTopMsg` (message id or `null`), `notify`, `schedule
 `searchLinks`, `invert_media`, `effect_id`, `hasMediaSpoilers`, and `mediaWebPage`, `replyQuote` and `path` only
 when the hook changed them (see *Link preview*, *Reply quote* and *Replaced file*). Omitted keys keep the current
 chain value. In particular, a reply id set by an earlier hook may have no TL message to deliver, so the SDK omits
-an absent reply even in an explicit result. The host applies text, caption and entities as given
+an absent reply even in an explicit result. When a typed hook rewrites text or a caption, the SDK moves
+unchanged inherited entity objects to UTF-16 offsets in the new text before the next hook sees them.
+New and explicitly edited entities already refer to the returned text. An unchanged label in the common
+prefix or suffix keeps its entity, as does a unique intact label between edits. Styles enclosing a replacement
+follow it. A lost or ambiguous interior label loses its link. The host applies text, caption and entities as given
 (it does not remap its own entities), and validates everything: an invalid result, or a changed `peer`, reply
 target or other field the host cannot honour, discards that plugin's modification as a whole (and cancels the
 message when the answer names `path`). Text can be rewritten
