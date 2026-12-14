@@ -184,10 +184,11 @@ jobs:
           retention-days: 14
 
       - name: Verify packaged Python dylibs before upload
+        id: verify_ipa
         run: python3 third-party/ayu-python/verify_ipa.py build/artifacts/AyuGram.ipa
 
       - name: Upload IPA
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: success() && steps.build.outcome == 'success' && steps.verify_ipa.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: AyuGram-iOS-${{ env.CONFIGURATION }}-${{ github.run_number }}
