@@ -331,6 +331,33 @@ class Smoke:
                 self.plugin_probe(bundle)
             self.report["status"] = "passed"
 
+    def wait_for_probe(self, name, result):
+        destination = self.output / (name + '.json')
+        def snapshot():
+            payload = result.read_bytes()
+            report = json.loads(payload)
+            destination.write_bytes(payload)
+            return report
+
+        deadline = time.monotonic() + 900
+        try:
+            while time.monotonic() < deadline:
+                self.verify_alive()
+                if result.exists():
+                    report = snapshot()
+                    if report['phase'] in ('failed', 'done'):
+                        print(name, {k: v for k, v in report.items() if k not in ('ids', 'native', 'featureProbes')}, flush=True)
+                        return report
+                time.sleep(2)
+            raise RuntimeError(f'Timeout during {name}')
+        except Exception:
+            # The app may have atomically saved a newer phase just before exiting.
+            try:
+                snapshot()
+            except (OSError, ValueError):
+                pass
+            raise
+
     def plugin_probe(self, bundle):
         self.report["scope"] = "onboarding, synthetic send hook, 192 synthetic owners, disabled corpus import, isolated native adapters, cold restore"
         data = Path(self.simctl("get_app_container", self.device, bundle, "data").strip())
@@ -349,18 +376,7 @@ class Smoke:
             result.unlink(missing_ok=True)
             text = self.simctl("launch", self.device, bundle, "--ayu-plugin-probe", *args)
             self.pid = int(text.strip().split(":")[-1])
-            deadline = time.monotonic() + 900
-            while time.monotonic() < deadline:
-                self.verify_alive()
-                if result.exists():
-                    payload = result.read_bytes()
-                    (self.output / (name + ".json")).write_bytes(payload)
-                    report = json.loads(payload)
-                    if report["phase"] in ("failed", "done"):
-                        print(name, {k:v for k,v in report.items() if k not in ("ids", "native", "featureProbes")}, flush=True)
-                        return report
-                time.sleep(2)
-            raise RuntimeError(f"Timeout during {name}")
+            return self.wait_for_probe(name, result)
 
         try:
             first = launch("import")

@@ -1,10 +1,29 @@
 import hashlib
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import Mock
 
-from extera_simulator_smoke import feature_catalog, select_device, verify_composer, verify_features, verify_inventory, verify_load
+from extera_simulator_smoke import Smoke, feature_catalog, select_device, verify_composer, verify_features, verify_inventory, verify_load
 
 
 class FeatureProbeTests(unittest.TestCase):
+    def test_exit_preserves_last_phase_and_original_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            smoke = Mock(output=Path(directory))
+            smoke.verify_alive.side_effect = RuntimeError('app exited')
+            source = smoke.output / 'probe.json'
+            saved = smoke.output / 'import.json'
+            saved.write_text('{"phase":"prepare"}')
+            for payload in ('{"phase":"loadProbe"}', '{', None):
+                if payload is None:
+                    source.unlink()
+                else:
+                    source.write_text(payload)
+                with self.assertRaisesRegex(RuntimeError, 'app exited'):
+                    Smoke.wait_for_probe(smoke, 'import', source)
+                self.assertEqual(saved.read_text(), '{"phase":"loadProbe"}')
+
     def test_swapped_routes_with_unchanged_counts(self):
         report = dict(ids=['beta', 'alpha'], native=['alpha'], blocked=['beta'])
         expected = {key: (len(ids), hashlib.sha256('\n'.join(sorted(ids)).encode()).hexdigest())
