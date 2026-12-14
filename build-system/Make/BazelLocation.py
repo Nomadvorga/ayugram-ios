@@ -61,7 +61,7 @@ def locate_bazel(base_path, cache_host_or_path, cache_dir):
     if not os.path.isdir(build_input_dir):
         os.mkdir(build_input_dir)
 
-    versions = BuildEnvironmentVersions(base_path=os.getcwd())
+    versions = BuildEnvironmentVersions(base_path=base_path)
     if is_apple_silicon():
         arch = 'darwin-arm64'
     else:
@@ -117,11 +117,10 @@ def locate_bazel(base_path, cache_host_or_path, cache_dir):
             bazel_path
         ])
 
-        if os.path.isfile(bazel_path) and bazel_sha256 is not None:
-            test_sha256 = calculate_sha256(bazel_path)
-            if test_sha256 != bazel_sha256:
-                print(f"Bazel at {bazel_path} does not match SHA256 {bazel_sha256}, removing")
-                os.remove(bazel_path)
+        test_sha256 = calculate_sha256(bazel_path)
+        if test_sha256 != bazel_sha256:
+            os.remove(bazel_path)
+            raise ValueError(f'{bazel_name}: expected SHA256 {bazel_sha256}, got {test_sha256}')
 
         if resolved_cache_host is not None and bazel_sha256 is not None:
             http_cache_host = transform_cache_host_into_http(resolved_cache_host)

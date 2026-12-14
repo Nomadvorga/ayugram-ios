@@ -1,6 +1,7 @@
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 
@@ -174,11 +175,10 @@ class BuildEnvironmentVersions:
                 self.macos_version = configuration_dict['macos']
 
     def bazel_sha256_for_arch(self, arch):
-        if not self.bazel_version_sha256_by_arch:
-            return self.bazel_version_sha256
-        if arch not in self.bazel_version_sha256_by_arch:
-            raise Exception('Missing Bazel SHA256 for {} in versions.json'.format(arch))
-        return self.bazel_version_sha256_by_arch[arch]
+        digest = self.bazel_version_sha256_by_arch.get(arch) if self.bazel_version_sha256_by_arch else self.bazel_version_sha256
+        if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+            raise ValueError(f'Missing or invalid Bazel SHA256 for {arch} in versions.json')
+        return digest
 
 class BuildEnvironment:
     def __init__(
