@@ -147,6 +147,7 @@ func ayuComposerProbe() -> [String: Bool] {
     let styled = AyuComposerStyle.apply(source, latin: false, ru: 0, en: 5, replacementMode: 1, formatMode: 8)
     let pieces = chatComposerTextMessages(effectiveInputText: styled).pieces
     var checks = ["shortcuts": shortcuts, "link": false, "code": false, "quote": false, "bold": false,
+                  "remap": ayuPluginProbeEntityRemapping(),
                   "disabled": AyuComposerStyle.apply(source, latin: false, ru: 0, en: 0, replacementMode: 0, formatMode: 0) === source]
     guard pieces.count == 1, let piece = pieces.first, piece.text.string == "𝐀 👋 Link\nlet x = 2" else { return checks }
     for entity in piece.entities {

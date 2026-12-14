@@ -13,6 +13,20 @@ public func ayuPluginProbeText(_ text: String) -> (PeerId, EnqueueMessage, AyuPl
         scheduleRepeatPeriod: 0, disablesLinkPreview: false, invertsMedia: false, effectId: 0, hasSpoiler: false, isComplete: true)
     return (peer, original, described)
 }
+
+public func ayuPluginProbeEntityRemapping() -> Bool {
+    let link = MessageTextEntityType.TextUrl(url: "https://example.org/test")
+    func moved(_ old: String, _ new: String, _ range: Range<Int>) -> [MessageTextEntity] {
+        ayuPluginRemappedEntities([MessageTextEntity(range: range, type: link)], from: old, to: new)
+    }
+    let bold = MessageTextEntity(range: 0..<4, type: .Bold)
+    return moved("Link", "Other", 0..<4).isEmpty
+        && moved("Link", "👋Link", 0..<4).map(\.range) == [2..<6]
+        && moved("Link", "Link👋", 0..<4).map(\.range) == [0..<4]
+        && moved("a Link b", "👋 Link c", 2..<6).map(\.range) == [3..<7]
+        && moved("a Link b", "x Link Link y", 2..<6).isEmpty
+        && ayuPluginRemappedEntities([bold], from: "Link", to: "Other").map(\.range) == [0..<5]
+}
 #endif
 
 /// An outgoing message as the plugin send hook sees it, before it is queued. Built from an
@@ -294,21 +308,34 @@ private func ayuPluginRemappedEntities(_ entities: [MessageTextEntity], from old
     }
     let oldEnd = a.length - suffix
     let delta = b.length - a.length
-    func map(_ offset: Int) -> Int {
-        if offset >= oldEnd {
-            return offset + delta
-        } else if offset > prefix {
-            return prefix
-        } else {
-            return offset
-        }
+    func isBoundary(_ offset: Int) -> Bool {
+        offset >= 0 && offset <= a.length && (offset == a.length || !(0xdc00 ... 0xdfff).contains(a.character(at: offset)))
+    }
+    func uniqueRange(_ label: String, in text: NSString) -> NSRange? {
+        let first = text.range(of: label, options: .literal)
+        guard first.location != NSNotFound, first == text.range(of: label, options: [.literal, .backwards]) else { return nil }
+        return first
     }
     return entities.compactMap { entity -> MessageTextEntity? in
-        let lower = max(0, min(map(entity.range.lowerBound), b.length))
-        // An insertion at the exclusive end belongs outside the preceding entity.
+        let start = entity.range.lowerBound
         let end = entity.range.upperBound
-        let upper = max(lower, min(end <= prefix ? end : map(end), b.length))
-        return upper > lower ? MessageTextEntity(range: lower ..< upper, type: entity.type) : nil
+        guard start < end, isBoundary(start), isBoundary(end) else { return nil }
+        if end <= prefix { return entity }
+        if start >= oldEnd { return MessageTextEntity(range: (start + delta)..<(end + delta), type: entity.type) }
+        // Edits on both sides can leave a label intact. Match exact UTF-16 text only.
+        let original = NSRange(location: start, length: end - start)
+        let label = a.substring(with: original)
+        if let match = uniqueRange(label, in: b), uniqueRange(label, in: a) == original {
+            return MessageTextEntity(range: match.location..<NSMaxRange(match), type: entity.type)
+        }
+        // Only formatting that covered the whole edit can follow a replacement.
+        guard start <= prefix, end >= oldEnd, end + delta > start else { return nil }
+        switch entity.type {
+        case .Bold, .Italic, .Underline, .Strikethrough, .Spoiler, .Code, .Pre, .BlockQuote:
+            return MessageTextEntity(range: start..<(end + delta), type: entity.type)
+        default:
+            return nil
+        }
     }
 }
 

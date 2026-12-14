@@ -19,7 +19,7 @@ class FeatureProbeTests(unittest.TestCase):
             verify_inventory(report, expected)
 
     def test_composer_requires_both_link_and_code_after_styling(self):
-        checks = dict(shortcuts=True, link=True, code=True, quote=True, bold=True, disabled=True)
+        checks = dict(shortcuts=True, link=True, code=True, quote=True, bold=True, disabled=True, remap=True)
         verify_composer(checks)
         del checks['code']
         checks['link'] = False

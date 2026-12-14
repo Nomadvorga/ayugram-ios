@@ -92,7 +92,7 @@ def verify_load(samples):
 
 
 def verify_composer(checks):
-    failed = [key for key in ('shortcuts', 'link', 'code', 'quote', 'bold', 'disabled') if checks.get(key) is not True]
+    failed = [key for key in ('shortcuts', 'link', 'code', 'quote', 'bold', 'disabled', 'remap') if checks.get(key) is not True]
     if failed:
         raise RuntimeError('Composer checks failed: ' + ', '.join(failed))
 
