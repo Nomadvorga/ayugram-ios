@@ -285,7 +285,8 @@ class Smoke:
             self.simctl("boot", self.device)
             self.simctl("bootstatus", self.device, "-b", timeout=240)
             self.simctl("install", self.device, app, timeout=720)
-            self.simctl("get_app_container", self.device, bundle, "app")
+            # On a cold hosted Mac, container lookup can take over a minute even after install succeeds.
+            self.simctl("get_app_container", self.device, bundle, "app", timeout=240)
             self.stream = self.start_process(
                 "simulator.log", "xcrun", "simctl", "spawn", self.device, "log", "stream",
                 "--style", "compact", "--level", "info", "--predicate",
@@ -369,7 +370,7 @@ class Smoke:
 
     def plugin_probe(self, bundle):
         self.report["scope"] = "onboarding, synthetic send hook, 192 synthetic owners, disabled corpus import, isolated native adapters, cold restore"
-        data = Path(self.simctl("get_app_container", self.device, bundle, "data").strip())
+        data = Path(self.simctl("get_app_container", self.device, bundle, "data", timeout=240).strip())
         corpus = data / "Documents/corpus"
         corpus.mkdir(parents=True)
         files = sorted(f for f in Path("plugins").iterdir() if f.suffix.lower() in (".plugin", ".elyx", ".eaf"))
