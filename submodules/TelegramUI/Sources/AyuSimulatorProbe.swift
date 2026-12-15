@@ -266,7 +266,7 @@ import AyuPluginTelegramAdapter
                     "commands": ayuCommandBehaviorProbe(),
                     "history": ayuHistoryBehaviorProbe(),
                     "messages": ayuMessageBehaviorProbe(),
-                    "media": ayuMediaBehaviorProbe(),
+                    "media": await ayuMediaBehaviorProbe(),
                     "appearance": ayuAppearanceBehaviorProbe()
                 ]
                 try save("specialAdapters")
@@ -383,6 +383,8 @@ import AyuPluginTelegramAdapter
                 report["todoEditor"] = try await ayuTodoPreview(window)
                 try save("resultGrid")
                 report["resultGrid"] = try await AyuResultGrid.preview(window)
+                try save("recordingProgress")
+                report["recordingProgress"] = try await AyuRecordingProgress.preview(window)
             }
             try save("done")
         } catch {

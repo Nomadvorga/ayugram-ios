@@ -129,6 +129,10 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     private var authorizationObserver: NSObjectProtocol?
     private weak var transcriptionAlert: UIAlertController?
     private var export: AVAssetExportSession?
+    private var recording = AyuRecordingOptions()
+    private var recordingProgress: AyuRecordingProgress?
+    private var generation = ""
+    private var importStillCurrent: (() -> Bool)?
     private var reader: AVAssetReader?
     private var files: [URL] = []
     private var picker: UIDocumentPickerViewController?
@@ -162,6 +166,10 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         self.network = nil
         self.export?.cancelExport()
         self.export = nil
+        self.recordingProgress?.finish()
+        self.recordingProgress = nil
+        self.recording = AyuRecordingOptions()
+        self.importStillCurrent = nil
         self.reader?.cancelReading()
         self.reader = nil
         self.clearMediaWork()
@@ -189,12 +197,13 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         self.chat = chat
         self.scope = chat.ayuScope
         self.plugin = id
+        self.generation = AyuChatOption.text(id + ".native_generation")
         return self
     }
 
     private func current(_ token: UUID) -> ChatControllerImpl? {
         guard token == self.token, let chat, chat.ayuScope == self.scope, chat.viewIfLoaded?.window != nil, AyuChatOption.enabled(self.plugin), UIApplication.shared.applicationState == .active else { return nil }
-        guard self.draftStillCurrent?() != false else { return nil }
+        guard self.generation == AyuChatOption.text(self.plugin + ".native_generation"), self.draftStillCurrent?() != false, self.importStillCurrent?() != false else { return nil }
         return chat
     }
 
@@ -421,6 +430,13 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     }
 
     func importRecording(video: Bool, split: Bool = false, mix: Bool = false) {
+        guard let chat = self.current(self.token) else { return }
+        let reply = chat.presentationInterfaceState.interfaceState.replyMessageSubject
+        self.importStillCurrent = { [weak chat] in
+            guard let chat else { return false }
+            return chat.presentationInterfaceState.interfaceState.replyMessageSubject == reply
+        }
+        self.recording = .read(self.plugin)
         self.pick([video ? "public.movie" : "public.audio"]) { [weak self, token] url in
             guard let self, let chat = self.current(token) else { return }
             let asset = AVURLAsset(url: url)
@@ -509,11 +525,12 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         return output
     }
 
-    static func roundTransform(size: CGSize, preferred: CGAffineTransform) -> CGAffineTransform? {
+    static func roundTransform(size: CGSize, preferred: CGAffineTransform, options: AyuRecordingOptions = AyuRecordingOptions()) -> CGAffineTransform? {
         let bounds = CGRect(origin: .zero, size: size).applying(preferred).standardized
         guard bounds.width.isFinite, bounds.height.isFinite, bounds.midX.isFinite, bounds.midY.isFinite, min(bounds.width, bounds.height) > 0 else { return nil }
-        let scale = 480 / min(bounds.width, bounds.height)
-        return preferred.concatenating(CGAffineTransform(translationX: -bounds.midX, y: -bounds.midY)).concatenating(CGAffineTransform(scaleX: scale, y: scale)).concatenating(CGAffineTransform(translationX: 240, y: 240))
+        let scale = options.size.width / min(bounds.width, bounds.height)
+        let origin = options.cropOrigin(bounds)
+        return preferred.concatenating(CGAffineTransform(translationX: -origin.x, y: -origin.y)).concatenating(CGAffineTransform(scaleX: scale, y: scale))
     }
 
     private func render(_ source: AVAsset, start: Double, split: Bool, sound: URL?, end: Double? = nil) {
@@ -529,7 +546,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
             if let video {
                 guard let track = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw CocoaError(.fileReadCorruptFile) }
                 try track.insertTimeRange(range, of: video, at: .zero)
-                guard let transform = Self.roundTransform(size: video.naturalSize, preferred: video.preferredTransform) else { throw CocoaError(.fileReadCorruptFile) }
+                guard let transform = Self.roundTransform(size: video.naturalSize, preferred: video.preferredTransform, options: self.recording) else { throw CocoaError(.fileReadCorruptFile) }
                 let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
                 layer.setTransform(transform, at: .zero)
                 let slice = AVMutableVideoCompositionInstruction()
@@ -537,7 +554,8 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
                 slice.layerInstructions = [layer]
                 let output = AVMutableVideoComposition()
                 output.instructions = [slice]
-                output.renderSize = CGSize(width: 480, height: 480)
+                output.renderSize = self.recording.size
+                self.recording.applyVignette(to: output)
                 output.frameDuration = CMTime(value: 1, timescale: 30)
                 instruction = output
             }
@@ -562,9 +580,18 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         writer.outputFileType = video == nil ? .m4a : .mp4
         writer.shouldOptimizeForNetworkUse = true
         self.export = writer
+        if video != nil, self.plugin == "media_transformer_ecubz", let window = chat.viewIfLoaded?.window {
+            self.recordingProgress = AyuRecordingProgress(host: window, options: self.recording, progressValue: { writer.progress }, onCancel: { [weak self, token] in
+                guard let self, self.token == token else { return }
+                self.stop()
+            })
+        }
         writer.exportAsynchronously { [weak self, token] in
             DispatchQueue.main.async {
-                guard let self, let chat = self.current(token) else { return }
+                guard let self, self.token == token else { return }
+                self.recordingProgress?.finish()
+                self.recordingProgress = nil
+                guard let chat = self.current(token) else { self.stop(); return }
                 self.export = nil
                 guard writer.status == .completed else { chat.ayuChoices("Ошибка конвертации"); return }
                 if video == nil { self.encodeVoice(output); return }
@@ -594,13 +621,14 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         reader.add(pcm)
         self.reader = reader
         let output = self.temp("ogg")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, token] in
-            let duration = Self.writeOpus(reader: reader, pcm: pcm, url: output)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, token, recording] in
+            let duration = Self.writeOpus(reader: reader, pcm: pcm, url: output, bitrate: recording.bitrate)
+            let waveform = duration != nil && recording.waveform ? AyuTelegramPluginApplicationBinding.pluginWaveform(path: output.path) : nil
             DispatchQueue.main.async {
                 guard let self, let chat = self.current(token) else { try? FileManager.default.removeItem(at: output); return }
                 self.reader = nil
                 guard let duration else { chat.ayuChoices("Не удалось создать голосовое"); return }
-                self.confirm(output, duration: duration, video: false, start: 0) { [weak self] in
+                self.confirm(output, duration: duration, video: false, start: 0, waveform: waveform) { [weak self] in
                     guard let self, self.current(token) != nil else { return }
                     self.stop()
                 }
@@ -608,10 +636,40 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         }
     }
 
-    private static func writeOpus(reader: AVAssetReader, pcm: AVAssetReaderTrackOutput, url: URL) -> Double? {
+    #if targetEnvironment(simulator)
+    static func probeRecordingCodec() -> Bool {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("ogg")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var previousSize = 0
+        for rate: Int32 in [64000, 96000, 128000, 160000] {
+            let writer = TGOggOpusWriter()
+            let item = TGDataItem()
+            guard writer.begin(with: item, bitrate: rate) else { return false }
+            var seed: UInt32 = 42
+            var packet = [UInt8](repeating: 0, count: 1920)
+            for frame in 0..<50 {
+                for i in packet.indices {
+                    seed = seed &* 1664525 &+ 1013904223
+                    packet[i] = frame < 10 ? 0 : UInt8(seed >> 24)
+                }
+                guard writer.writeFrame(&packet, frameByteCount: 1920) else { return false }
+            }
+            guard writer.writeFrame(nil, frameByteCount: 0), writer.encodedDuration() == 1,
+                  let data = item.data(), data.count > previousSize else { return false }
+            previousSize = data.count
+            do { try data.write(to: url, options: .atomic) } catch { return false }
+            guard let wave = AyuTelegramPluginApplicationBinding.pluginWaveform(path: url.path), wave.count == 63,
+                  wave.contains(where: { $0 != 0 }) else { return false }
+        }
+        return true
+    }
+    #endif
+
+    private static func writeOpus(reader: AVAssetReader, pcm: AVAssetReaderTrackOutput, url: URL, bitrate: Int32?) -> Double? {
         let writer = TGOggOpusWriter()
         let item = TGDataItem()
-        guard writer.begin(with: item), reader.startReading() else { return nil }
+        let started = bitrate.map { writer.begin(with: item, bitrate: $0) } ?? writer.begin(with: item)
+        guard started, reader.startReading() else { return nil }
         defer { if reader.status == .reading { reader.cancelReading() } }
         // Telegram's recorder feeds the Opus encoder 20 ms of 48 kHz mono PCM per packet.
         let packetSize = 960 * MemoryLayout<Int16>.size
@@ -647,7 +705,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         return max(1, writer.encodedDuration().rounded())
     }
 
-    private func confirm(_ url: URL, duration: Double, video: Bool, start: Double, completion: @escaping () -> Void) {
+    private func confirm(_ url: URL, duration: Double, video: Bool, start: Double, waveform: Data? = nil, completion: @escaping () -> Void) {
         guard let chat = self.current(self.token) else { return }
         let token = self.token
         var rows: [(String, () -> Void)] = []
@@ -674,9 +732,10 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
             let randomId = Int64.random(in: Int64.min...Int64.max)
             let resource = LocalFileMediaResource(fileId: randomId, size: Int64(data.count))
             chat.context.engine.resources.storeResourceData(id: EngineMediaResource.Id(resource.id), data: data)
-            let attributes: [TelegramMediaFileAttribute] = video ? [.FileName(fileName: "video.mp4"), .Video(duration: duration, size: PixelDimensions(width: 480, height: 480), flags: [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)] : [.Audio(isVoice: true, duration: Int(duration), title: nil, performer: nil, waveform: nil)]
+            let side = Int32(self.recording.side)
+            let attributes: [TelegramMediaFileAttribute] = video ? [.FileName(fileName: "video.mp4"), .Video(duration: duration, size: PixelDimensions(width: side, height: side), flags: [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil)] : [.Audio(isVoice: true, duration: Int(duration), title: nil, performer: nil, waveform: waveform)]
             let file = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: randomId), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: video ? "video/mp4" : "audio/ogg", size: Int64(data.count), attributes: attributes, alternativeRepresentations: [])
-            chat.sendMessages([.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: file), threadId: chat.chatLocation.threadId, replyToMessageId: chat.presentationInterfaceState.interfaceState.replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])])
+            chat.sendMessages([.message(text: "", attributes: self.recording.outgoingInfo(video: video), inlineStickers: [:], mediaReference: .standalone(media: file), threadId: chat.chatLocation.threadId, replyToMessageId: chat.presentationInterfaceState.interfaceState.replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])])
             completion()
         }
         rows.append(("Отправить", { [weak self] in
@@ -684,7 +743,14 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
             if !chat.ayuConfirmSending(video ? .round : .voice, send: send) { send() }
         }))
         // The asynchronous send hook can decline an enqueue. Keep the source draft available.
-        let note = self.draftStillCurrent == nil ? "" : "\nИсходная запись останется в черновике."
+        var note = self.draftStillCurrent == nil ? "" : "\nИсходная запись останется в черновике."
+        if self.recording.diagnostics {
+            let format = video ? "MP4 · \(self.recording.side) × \(self.recording.side)" : "Opus · 48 кГц · волна \(waveform?.count ?? 0) Б"
+            note += "\n" + format
+            if let bytes = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                note += " · " + ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+            }
+        }
         chat.ayuChoices(video ? "Кружок" : "Голосовое", message: "\(Int(start))–\(Int(start + duration)) с" + note, rows: rows)
     }
 
@@ -956,11 +1022,15 @@ extension ChatControllerImpl {
             rows.append(("google_photo_picker", "Фото из файлов и облака", "photo", { $0.ayuChatTools.extras.media.begin($0, "google_photo_picker").photo() }))
         }
         for (id, title) in [("circlet", "Отправить запись"), ("media_transformer_ecubz", "Преобразовать файл")] {
+            let scope = self.ayuScope
+            let generation = AyuChatOption.text(id + ".native_generation")
             rows.append((id, title, "mic.circle", { chat in
+                guard chat.ayuScope == scope, AyuChatOption.text(id + ".native_generation") == generation else { return }
                 var choices: [(String, () -> Void)] = []
                 for video in [false, true] where chat.ayuMediaAllowed(video: video) {
                     choices.append((video ? "Кружок" : "Голосовое", { [weak chat] in
-                        guard let chat, AyuChatOption.enabled(id), chat.ayuMediaAllowed(video: video) else { return }
+                        guard let chat, chat.viewIfLoaded?.window != nil, chat.ayuScope == scope, AyuChatOption.enabled(id),
+                              AyuChatOption.text(id + ".native_generation") == generation, chat.ayuMediaAllowed(video: video) else { return }
                         chat.ayuChatTools.extras.media.begin(chat, id).importRecording(video: video)
                     }))
                 }

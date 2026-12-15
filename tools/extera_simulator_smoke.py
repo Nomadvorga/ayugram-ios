@@ -74,7 +74,7 @@ def feature_catalog():
 
 
 # One sorted id:sha256:fields line per adapter, including those without a page.
-FEATURE_FIELDS_SHA256 = 'c7ac067dbe22fff749527168eeb0ced71d737d1b3129c8a8dbe9db73be660b9b'
+FEATURE_FIELDS_SHA256 = '178cc68ff72b5c83c6f787bc67c45fec55f4574ff528825e706c1aff5c534240'
 
 
 def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
@@ -84,7 +84,7 @@ def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 222:
+    if sum(r['result'] == 'settings' for r in rows) < 224:
         raise RuntimeError('Missing native settings coverage')
     lines = []
     for row in rows:
@@ -515,6 +515,8 @@ class Smoke:
             raise RuntimeError('Task list layout or status change failed')
         if second.get('resultGrid') is not True:
             raise RuntimeError('Result grid, list or large text layout failed')
+        if second.get('recordingProgress') is not True:
+            raise RuntimeError('Recording progress layout or cancellation failed')
         expected = json.loads(Path(__file__).with_name('extera_behavior.json').read_text(encoding='utf-8'))
         scenarios = verify_behavior(first, expected)
         self.report['behavior_scenarios'] = len(scenarios)

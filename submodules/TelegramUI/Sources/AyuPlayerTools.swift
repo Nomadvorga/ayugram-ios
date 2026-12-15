@@ -74,7 +74,7 @@ enum AyuTrackAdapter {
 }
 
 #if targetEnvironment(simulator)
-@MainActor func ayuMediaBehaviorProbe() -> [String: Bool] {
+@MainActor func ayuMediaBehaviorProbe() async -> [String: Bool] {
     let suite = "ayu.media.probe." + UUID().uuidString
     guard let defaults = UserDefaults(suiteName: suite) else { return [:] }
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -145,10 +145,37 @@ enum AyuTrackAdapter {
     let speech = AyuChatMedia.utterance("  Hello ", speed: 90)
     checks["edge_tts_voiceover"] = speech?.speechString == "Hello" && speech?.rate == 0.7 && AyuChatMedia.utterance(" ", speed: 50) == nil
     let size = CGSize(width: 1280, height: 720)
-    let transform = AyuChatMedia.roundTransform(size: size, preferred: .identity)
-    checks["circlet"] = transform.map { CGPoint(x: 640, y: 360).applying($0) == CGPoint(x: 240, y: 240) } ?? false
-    let rotated = AyuChatMedia.roundTransform(size: size, preferred: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 720, ty: 0))
-    checks["media_transformer_ecubz"] = rotated.map { CGRect(origin: .zero, size: size).applying($0).width == 480 } ?? false
+    let codec = await Task.detached { AyuChatMedia.probeRecordingCodec() }.value
+    let original = AyuRecordingOptions.read("circlet", defaults: defaults)
+    defaults.set(false, forKey: prefix + "circlet.round_upload_status")
+    let resolutions = [240, 384, 480, 640].enumerated().allSatisfy { index, side in
+        defaults.set(index, forKey: prefix + "circlet.round_resolution")
+        defaults.set(index, forKey: prefix + "circlet.bitrate")
+        let options = AyuRecordingOptions.read("circlet", defaults: defaults)
+        guard let transform = AyuChatMedia.roundTransform(size: size, preferred: .identity, options: options) else { return false }
+        let center = CGPoint(x: 640, y: 360).applying(transform)
+        return abs(center.x - CGFloat(side) / 2) < 0.001 && abs(center.y - CGFloat(side) / 2) < 0.001
+            && options.bitrate == Int32(64000 + 32000 * index) && options.outgoingInfo(video: false).isEmpty
+            && options.outgoingInfo(video: true).first?.flags.contains(.disableRoundUploadActivity) == true
+    }
+    checks["circlet"] = codec && resolutions && original.side == 640 && original.uploadStatus && original.bitrate == 64000
+    let transformer = prefix + "media_transformer_ecubz."
+    defaults.set(100, forKey: transformer + "crop_pct_v")
+    defaults.set(0, forKey: transformer + "crop_pct_h")
+    defaults.set("#8040a0", forKey: transformer + "vignette_color_hex")
+    let options = AyuRecordingOptions.read("media_transformer_ecubz", defaults: defaults)
+    let rotation = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 720, ty: 0)
+    let rotated = AyuChatMedia.roundTransform(size: size, preferred: rotation, options: options)
+    let edgeAligned = rotated.map { transform -> Bool in
+        let edge = CGPoint(x: 560, y: 720).applying(transform)
+        return abs(edge.x) < 0.001 && abs(edge.y) < 0.001
+    } ?? false
+    let roundComposition = AVMutableVideoComposition()
+    options.applyVignette(to: roundComposition)
+    let left = AyuChatMedia.roundTransform(size: size, preferred: .identity, options: options)?.tx
+    checks["media_transformer_ecubz"] = codec && edgeAligned && left == 0 && options.size.width == 480
+        && options.bitrate == nil && options.uploadStatus && options.color == 0x8040a0 && options.waveform
+        && roundComposition.animationTool != nil && AyuRecordingOptions.read("unlimited_rounds", defaults: defaults) == AyuRecordingOptions()
     defaults.set(true, forKey: prefix + "extera_rpc")
     defaults.set(" Alias ", forKey: prefix + "extera_rpc.title")
     defaults.set("Band", forKey: prefix + "extera_rpc.artist")

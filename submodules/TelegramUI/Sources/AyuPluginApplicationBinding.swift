@@ -203,7 +203,7 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
     /// recorded voice message carries. Nil for a file the reader does not open, one that fails to decode,
     /// or one longer than the bound. Blocking, never on main; the file is decoded twice, because the reader
     /// does not tell the total length that Android's `op_pcm_total` gives.
-    nonisolated private static func pluginWaveform(path: String) -> Data? {
+    nonisolated static func pluginWaveform(path: String) -> Data? {
         // The longest audio decoded: 30 minutes at Opus's 48 kHz. Android has no bound.
         let maximumSamples: Int64 = 30 * 60 * 48_000
         let capacity = 1024 * 64

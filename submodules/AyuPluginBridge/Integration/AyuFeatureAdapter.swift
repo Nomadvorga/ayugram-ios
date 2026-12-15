@@ -169,7 +169,23 @@ import Foundation
         case "voice_soundpad": return [("plugin_enabled", .gate("Накладывать звук на голосовые")), ("volume_pct", .numeric("Громкость наложения, %", 40, 1...100))]
         case "unlimited_rounds": return [("enabled", .gate("Длинные кружки"))]
         case "voice_video_split": return [("split_media", .toggle("Разделять фото и видео", true)), ("split_voice", .toggle("Разделять голосовые и кружки", true))]
-        case "circlet", "media_transformer_ecubz", "playlist_to_profile": return []
+        case "circlet": return [
+            ("round_resolution", .choice("Размер кружка", ["240 × 240", "384 × 384", "480 × 480", "640 × 640"], 3)),
+            ("round_upload_status", .toggle("Показывать собеседнику загрузку кружка", true)),
+            ("bitrate", .choice("Битрейт голосового", ["64 кбит/с", "96 кбит/с", "128 кбит/с", "160 кбит/с"]))
+        ]
+        case "media_transformer_ecubz": return [
+            ("round_blur_enabled", .toggle("Размывать фон при обработке", true)),
+            ("round_plane_enabled", .toggle("Анимация самолётика при обработке", true)),
+            ("round_text_enabled", .toggle("Подпись Media Transformer при обработке", true)),
+            ("voice_waveform_enabled", .toggle("Волна голосового сообщения", true)),
+            ("vignette_color_hex", .text("Цвет виньетки #RRGGBB", "#000000", 7)),
+            ("vignette_alpha_perc", .numeric("Непрозрачность виньетки, %", 25, 0...100)),
+            ("crop_pct_h", .numeric("Кадр по горизонтали, %", 50, 0...100)),
+            ("crop_pct_v", .numeric("Кадр по вертикали, %", 50, 0...100)),
+            ("debug_mode_enabled", .toggle("Сведения о конвертации перед отправкой", false))
+        ]
+        case "playlist_to_profile": return []
         case "send_sound_on_message": return [("enabled", .gate("Звук при отправке")), ("tone", .choice("Звук отправки", ["Письмо", "Щелчок", "Сигнал"]))]
         case "ayu_round_effects": return [("filter", .choice("Эффект кружка", ["Моно", "Хром", "Нуар", "Ретро"]))]
         case "AtmosFX": return [("custom_emoji", .text("Эмодзи осадков", "❄️", 16))]

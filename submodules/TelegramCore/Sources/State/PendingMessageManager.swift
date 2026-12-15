@@ -152,6 +152,9 @@ private func uploadActivityTypeForMessage(_ message: Message) -> PeerInputActivi
             return .uploadingPhoto(progress: 0)
         } else if let file = media as? TelegramMediaFile {
             if file.isInstantVideo {
+                if message.attributes.contains(where: { ($0 as? OutgoingContentInfoMessageAttribute)?.flags.contains(.disableRoundUploadActivity) == true }) {
+                    return nil
+                }
                 return .uploadingInstantVideo(progress: 0)
             } else if file.isVideo && !file.isAnimated && !file.isVideoEmoji && !file.isVideoSticker {
                 return .uploadingVideo(progress: 0)

@@ -163,6 +163,15 @@ static inline int writeOggPage(ogg_page *page, TGDataItem *fileItem)
     }
 }
 
+- (bool)beginWithDataItem:(TGDataItem *)dataItem bitrate:(int32_t)bitsPerSecond
+{
+    if (_encoder != NULL || bitsPerSecond < 6000 || bitsPerSecond > 256000) {
+        return false;
+    }
+    bitrate = bitsPerSecond;
+    return [self beginWithDataItem:dataItem];
+}
+
 - (bool)beginWithDataItem:(TGDataItem *)dataItem
 {
     if (dataItem == nil || _encoder != NULL) {
