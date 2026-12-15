@@ -186,7 +186,12 @@ private func ayuLocalCommandChecks() -> [String: Bool] {
     results["quick_stickers"] = AyuInputSuggestions.stickerFrame(5, columns: 4, height: 112) == CGRect(x: 56, y: 0, width: 56, height: 56)
     results["sticker_bar"] = AyuInputSuggestions.savedStickers([3, 3, 2, 1, 4, 5, 6], id: { $0 }) == [3, 2, 1, 4, 5]
     results["floating_attach_button"] = AyuInputSuggestions.canAttach(draftEmpty: false, forwarding: false, editing: false, recording: false) && !AyuInputSuggestions.canAttach(draftEmpty: false, forwarding: false, editing: false, recording: true) && !AyuInputSuggestions.canAttach(draftEmpty: true, forwarding: false, editing: false, recording: false)
-    results["send_file_text"] = AyuInputSuggestions.fileData("Я\n") == Data([0xd0, 0xaf, 10]) && AyuInputSuggestions.fileData("") == nil
+    let fileOptions = AyuTextFileOptions(generation: "probe", ext: ".md", pattern: "{dialog_name}-{date}-{time}-{chars}-{lines}", signature: "{date} {time} {dialog_name}")
+    let document = fileOptions.render(text: "Я👋\r\n", title: "A/B {time}", now: Date(timeIntervalSince1970: 3723), zone: TimeZone(secondsFromGMT: 0)!)
+    let longFile = AyuTextFileOptions(generation: "probe", ext: "../bad", pattern: "{dialog_name}", signature: "{dialog_name}").render(text: "a", title: String(repeating: "👋", count: 600))
+    results["send_file_text"] = AyuInputSuggestions.fileData("Я\n") == Data([0xd0, 0xaf, 10]) && AyuInputSuggestions.fileData("") == nil &&
+        document.name == "A_B {time}-19700101-010203-5-2.md" && document.caption == "1970-01-01 01:02:03 A/B {time}" &&
+        longFile.name == String(repeating: "👋", count: 57) + ".txt" && longFile.caption == String(repeating: "👋", count: 512)
     return results
 }
 #endif

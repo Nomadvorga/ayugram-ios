@@ -125,7 +125,7 @@ final class AyuNativeChatState: NSObject, UIGestureRecognizerDelegate {
 extension ChatControllerImpl {
     func refreshNativeChat() {
         let native = self.ayuChatTools.extras.native
-        let filter = AyuHistoryRules.plugins.filter(AyuChatOption.enabled).joined(separator: ",") + AyuChatOption.text("protect_filter.keywords") + AyuChatOption.text("antispam.count")
+        let filter = (AyuHistoryRules.plugins.filter(AyuChatOption.enabled) + AyuSystemNoticeFilter.selected).joined(separator: ",") + AyuChatOption.text("protect_filter.keywords") + AyuChatOption.text("antispam.count")
         if native.filter != filter {
             native.filter = filter
             self.chatDisplayNode.historyNode.refreshAyuFilteredHistory()

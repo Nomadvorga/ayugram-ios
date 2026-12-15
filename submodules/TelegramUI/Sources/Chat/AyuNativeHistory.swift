@@ -108,9 +108,11 @@ private enum AyuHistorySelection {
     let me = user(19)
     let peer = sender.id
     let base: Int32 = 1709208000
-    func item(_ id: Int32, _ text: String, outgoing: Bool = false, action: TelegramMediaActionType? = nil, chat: PeerId? = nil, album: Int64? = nil) -> Message {
+    func item(_ id: Int32, _ text: String, outgoing: Bool = false, action: TelegramMediaActionType? = nil, chat: PeerId? = nil, album: Int64? = nil, group: TelegramGroup? = nil) -> Message {
         let media: [Media] = action.map { [TelegramMediaAction(action: $0)] } ?? []
-        return Message(stableId: UInt32(id), stableVersion: 0, id: MessageId(peerId: chat ?? peer, namespace: Namespaces.Message.Cloud, id: id), globallyUniqueId: nil, groupingKey: album, groupInfo: nil, threadId: nil, timestamp: base + id, flags: outgoing ? [] : [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: outgoing ? me : sender, text: text, attributes: [], media: media, peers: SimpleDictionary<PeerId, Peer>(), associatedMessages: SimpleDictionary<MessageId, Message>(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
+        var peers = SimpleDictionary<PeerId, Peer>()
+        if let group { peers[group.id] = group }
+        return Message(stableId: UInt32(id), stableVersion: 0, id: MessageId(peerId: group?.id ?? chat ?? peer, namespace: Namespaces.Message.Cloud, id: id), globallyUniqueId: nil, groupingKey: album, groupInfo: nil, threadId: nil, timestamp: base + id, flags: outgoing ? [] : [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: outgoing ? me : sender, text: text, attributes: [], media: media, peers: peers, associatedMessages: SimpleDictionary<MessageId, Message>(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
     }
     let first = item(1, "alpha")
     let mine = item(2, "beta", outgoing: true)
@@ -168,7 +170,9 @@ private enum AyuHistorySelection {
         AyuChatOption.key("KWFilter.filter_own_messages"): false, AyuChatOption.key("protect_filter.keywords"): "BETA|GAMMA",
         AyuChatOption.key("antispam.count"): 3, AyuChatOption.key("spam_collapse.min_count"): 3
     ]
-    let keys = Array(settings.keys) + plugins.map(AyuChatOption.key)
+    let noticeOptions = AyuSystemNoticeFilter.scopes + AyuSystemNoticeFilter.events
+    func noticeKey(_ option: String) -> String { AyuChatOption.key("hide_system_notifications." + option) }
+    let keys = Array(settings.keys) + plugins.map(AyuChatOption.key) + noticeOptions.map(noticeKey)
     let saved = keys.map { ($0, defaults.object(forKey: $0)) }
     defer { for (key, value) in saved { defaults.set(value, forKey: key) } }
     for (key, value) in settings { defaults.set(value, forKey: key) }
@@ -182,7 +186,26 @@ private enum AyuHistorySelection {
     }
     check("KWFilter", entries, [last])
     check("protect_filter", entries, [last])
-    check("hide_system_notifications", [service, first, item(9, "", action: .historyScreenshot)], [service])
+    func groupNotice(_ id: Int32, role: TelegramGroupRole) -> Message {
+        let groupId = PeerId(namespace: Namespaces.Peer.CloudGroup, id: ._internalFromInt64Value(Int64(id)))
+        let group = TelegramGroup(id: groupId, title: "Probe", photo: [], participantCount: 2, role: role, membership: .Member, flags: [], defaultBannedRights: nil, migrationReference: nil, creationDate: base, version: 1)
+        return item(id, "", action: .joinedByRequest, group: group)
+    }
+    let inGroup = groupNotice(31, role: .member)
+    let asOwner = groupNotice(32, role: .creator(rank: nil))
+    let unknown = item(33, "", action: .joinedByRequest, chat: me.id)
+    let pin = item(34, "", action: .pinnedMessageUpdated)
+    let notices = [service, first, item(9, "", action: .historyScreenshot), inGroup, asOwner, unknown, pin]
+    func noticeCheck(_ options: Set<String>, _ expected: [Message]) -> Bool {
+        for key in noticeOptions { defaults.set(options.contains(key), forKey: noticeKey(key)) }
+        check("hide_system_notifications", notices, expected)
+        return checks["hide_system_notifications"] == true
+    }
+    let noticeChecks = [noticeCheck([], []), noticeCheck(["hide_join"], []), noticeCheck(["hide_in_private"], []),
+                        noticeCheck(["hide_in_private", "hide_join"], [service]), noticeCheck(["hide_in_private", "hide_pin"], [pin]),
+                        noticeCheck(["hide_in_admin_groups", "hide_join"], [asOwner]), noticeCheck(["hide_in_groups", "hide_join"], [inGroup, asOwner]),
+                        noticeCheck(["hide_in_unknown", "hide_join"], [unknown]), noticeCheck(Set(noticeOptions), [service, inGroup, asOwner, unknown, pin])]
+    checks["hide_system_notifications"] = !noticeChecks.contains(false)
     check("shadow_ban", [first, mine, other], [first, other])
     check("mute_ls", [first, mine, other], [first])
     check("local_chat_cleaner", entries, [mine, first])

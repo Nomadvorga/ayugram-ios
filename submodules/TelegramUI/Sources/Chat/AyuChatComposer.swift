@@ -306,14 +306,21 @@ extension ChatControllerImpl {
             ("quick_stickers", "Недавние стикеры", "face.smiling", { $0.ayuRecentStickerMenu() })
         ]
         let input = self.presentationInterfaceState.interfaceState
-        if self.presentationInterfaceState.subject == nil, !input.composeInputState.isEmpty, input.composeInputState.content.isEntityExpressible(options: []), input.forwardMessageIds == nil {
+        if AyuChatOption.enabled("send_file_text"), self.presentationInterfaceState.subject == nil, !input.composeInputState.isEmpty, input.composeInputState.content.isEntityExpressible(options: []), input.forwardMessageIds == nil, input.editMessage == nil, input.mediaDraftState == nil {
+            let options = AyuTextFileOptions.current
+            let scope = self.ayuScope
             actions.append(("send_file_text", "Отправить текст файлом", "doc.text", { chat in
-                let current = chat.presentationInterfaceState.interfaceState
-                guard chat.presentationInterfaceState.subject == nil, current.composeInputState == input.composeInputState, current.replyMessageSubject == input.replyMessageSubject,
-                      current.editMessage == nil, current.forwardMessageIds == nil, current.mediaDraftState == nil else { return }
-                let text = current.composeInputState.content.plainText
+                let text = input.composeInputState.content.plainText
                 guard let data = AyuInputSuggestions.fileData(text) else { return }
-                chat.ayuSendFile(data, name: "message.txt", mime: "text/plain", plugin: "send_file_text", confirm: true)
+                let title = chat.presentationInterfaceState.renderedPeer?.chatMainPeer.flatMap(EnginePeer.init)?.compactDisplayTitle ?? ""
+                let file = options.render(text: text, title: title)
+                chat.ayuSendFile(data, name: file.name, mime: "text/plain", plugin: "send_file_text", confirm: true, caption: file.caption) { controller in
+                    let current = controller.presentationInterfaceState.interfaceState
+                    return controller.ayuScope == scope && controller.viewIfLoaded?.window != nil && controller.presentationInterfaceState.subject == nil &&
+                        current.composeInputState == input.composeInputState && current.replyMessageSubject == input.replyMessageSubject &&
+                        current.editMessage == nil && current.forwardMessageIds == nil && current.mediaDraftState == nil &&
+                        !options.generation.isEmpty && options == AyuTextFileOptions.current
+                }
             }))
         }
         return actions

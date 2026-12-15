@@ -27,6 +27,50 @@ enum AyuDropRoute: Equatable {
     }
 }
 
+struct AyuTextFileOptions: Equatable {
+    let generation: String
+    let ext: String
+    let pattern: String
+    let signature: String
+
+    static var current: Self {
+        Self(generation: AyuChatOption.text("send_file_text.native_generation"),
+             ext: AyuChatOption.text("send_file_text.file_extension", "txt"),
+             pattern: AyuChatOption.text("send_file_text.file_name_format", "message-{date}-{time}-{chars}-{lines}"),
+             signature: AyuChatOption.text("send_file_text.file_signature"))
+    }
+
+    func render(text: String, title: String, now: Date = Date(), zone: TimeZone = .current) -> (name: String, caption: String) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: now)
+        let dateParts = [String(format: "%04d", parts.year ?? 0), String(format: "%02d", parts.month ?? 0), String(format: "%02d", parts.day ?? 0)]
+        let timeParts = [parts.hour, parts.minute, parts.second].map { String(format: "%02d", $0 ?? 0) }
+        var variables = ["{year}": dateParts[0], "{month}": dateParts[1], "{day}": dateParts[2],
+                         "{hour}": timeParts[0], "{minute}": timeParts[1], "{second}": timeParts[2],
+                         "{date}": dateParts.joined(), "{time}": timeParts.joined(), "{dialog_name}": title,
+                         "{chars}": String(text.utf16.count), "{lines}": String(1 + text.utf8.filter { $0 == 10 }.count)]
+        let proposed = AyuShortcuts.expand(pattern, variables: variables)
+        let invalid = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:*?\"<>|"))
+        let cleaned = proposed.components(separatedBy: invalid).joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        let suffix = ext.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "." })
+        let valid = !suffix.isEmpty && suffix.utf8.count <= 16 && suffix.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
+        var stem = ""
+        for character in cleaned {
+            guard stem.utf8.count + character.utf8.count <= 230 else { break }
+            stem.append(character)
+        }
+        variables["{date}"] = dateParts.joined(separator: "-")
+        variables["{time}"] = timeParts.joined(separator: ":")
+        var caption = ""
+        for character in AyuShortcuts.expand(signature, variables: variables) {
+            guard caption.utf16.count + character.utf16.count <= 1024 else { break }
+            caption.append(character)
+        }
+        return ((stem.isEmpty ? "message" : stem) + "." + (valid ? String(suffix) : "txt"), caption)
+    }
+}
+
 extension ChatControllerImpl {
     func ayuCanRepostFile(_ plugin: String) -> Bool {
         guard self.ayuCanSendFile else { return false }
@@ -50,24 +94,25 @@ extension ChatControllerImpl {
         return true
     }
 
-    func ayuSendFile(_ data: Data, name: String, mime: String, plugin: String, confirm: Bool) {
-        guard AyuChatOption.enabled(plugin), !data.isEmpty else { return }
+    func ayuSendFile(_ data: Data, name: String, mime: String, plugin: String, confirm: Bool, caption: String = "", isCurrent: @escaping (ChatControllerImpl) -> Bool = { _ in true }) {
+        guard AyuChatOption.enabled(plugin), !data.isEmpty, isCurrent(self) else { return }
         guard self.ayuCanSendFile else { self.ayuChoices("Отправка файлов сейчас недоступна"); return }
         let scope = self.ayuScope
         let send = { [weak self] in
-            guard let self, self.ayuScope == scope, AyuChatOption.enabled(plugin) else { return }
+            guard let self, self.ayuScope == scope, AyuChatOption.enabled(plugin), isCurrent(self) else { return }
             self.presentPaidMessageAlertIfNeeded(completion: { [weak self] postpone in
-                guard let self, self.ayuScope == scope, self.ayuCanRepostFile(plugin), AyuChatOption.enabled(plugin) else { return }
+                guard let self, self.ayuScope == scope, self.ayuCanRepostFile(plugin), AyuChatOption.enabled(plugin), isCurrent(self) else { return }
                 let id = Int64.random(in: Int64.min ... Int64.max)
                 let resource = LocalFileMediaResource(fileId: id)
                 self.context.engine.resources.storeResourceData(id: EngineMediaResource.Id(resource.id), data: data)
                 let file = TelegramMediaFile(fileId: MediaId(namespace: Namespaces.Media.LocalFile, id: id), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: mime, size: Int64(data.count), attributes: [.FileName(fileName: name)], alternativeRepresentations: [])
-                let message = EnqueueMessage.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: file), threadId: self.chatLocation.threadId, replyToMessageId: self.presentationInterfaceState.interfaceState.replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])
+                let message = EnqueueMessage.message(text: caption, attributes: [], inlineStickers: [:], mediaReference: .standalone(media: file), threadId: self.chatLocation.threadId, replyToMessageId: self.presentationInterfaceState.interfaceState.replyMessageSubject?.subjectModel, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])
                 self.sendMessages([message], media: true, postpone: postpone)
             })
         }
         if confirm {
-            self.ayuChoices(name, message: ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file), rows: [("Отправить", send)])
+            let size = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+            self.ayuChoices(name, message: caption.isEmpty ? size : size + "\n\n" + caption, rows: [("Отправить", send)])
         } else { send() }
     }
 

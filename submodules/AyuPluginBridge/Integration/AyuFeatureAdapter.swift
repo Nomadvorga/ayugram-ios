@@ -186,7 +186,28 @@ import Foundation
         case "edit_mode": return [("edit_mode_active", .gate("Настраивать кнопки прокрутки в чате", false))]
         case "favstickers": return []
         case "gifs_unlocker": return []
-        case "hide_system_notifications": return []
+        case "hide_system_notifications": return [
+            ("hide_in_channels", .toggle("Где скрывать · Каналы", false)),
+            ("hide_in_groups", .toggle("Все группы", false)),
+            ("hide_in_admin_groups", .toggle("Группы, где я администратор", false)),
+            ("hide_in_private", .toggle("Личные чаты", false)),
+            ("hide_in_bots", .toggle("Чаты с ботами", false)),
+            ("hide_in_secret", .toggle("Секретные чаты", false)),
+            ("hide_in_unknown", .toggle("Чаты неизвестного типа", false)),
+            ("hide_join", .toggle("Что скрывать · Вступление участников", false)),
+            ("hide_leave", .toggle("Выход и удаление участников", false)),
+            ("hide_photo", .toggle("Изменение фото", false)),
+            ("hide_title", .toggle("Изменение названия", false)),
+            ("hide_pin", .toggle("Закрепление сообщений", false)),
+            ("hide_create", .toggle("Создание группы или канала", false)),
+            ("hide_history", .toggle("Очистка истории", false)),
+            ("hide_topic", .toggle("Создание и изменение тем", false)),
+            ("hide_wallpaper", .toggle("Изменение обоев", false)),
+            ("hide_ttl", .toggle("Таймер автоудаления", false)),
+            ("hide_bot_allowed", .toggle("Боты и веб-приложения", false)),
+            ("hide_payments", .toggle("Платежи и возвраты", false)),
+            ("hide_misc_service", .toggle("Геолокация, запросы и конференции", false))
+        ]
         case "higal": return []
         case "ios_adaptive_header": return []
         case "itt": return [("proxy", .choice("Сервис превью", ["kktiktok.com", "tnktok.com", "tiktokfix.com"]))]
@@ -343,7 +364,12 @@ import Foundation
             ("max_plugins_count", .choice("Размер списка .plist", ["5", "10", "15", "20", "30", "40", "50"], 3)),
             ("plist_plugin_id", .toggle("Показывать ID", false)), ("plist_plugin_state", .toggle("Показывать состояние", false))
         ]
-        case "topic_reopen_menu", "draft_shelf", "send_file_text", "emoji_downloader", "save_emoji", "extended_message_details", "todo_list", "floating_attach_button", "direct_drop_send", "centered_header", "tbg": return []
+        case "send_file_text": return [
+            ("file_extension", .text("Расширение файла", "txt", 16)),
+            ("file_name_format", .text("Шаблон имени файла", "message-{date}-{time}-{chars}-{lines}", 256)),
+            ("file_signature", .text("Подпись к файлу", "", 1024))
+        ]
+        case "topic_reopen_menu", "draft_shelf", "emoji_downloader", "save_emoji", "extended_message_details", "todo_list", "floating_attach_button", "direct_drop_send", "centered_header", "tbg": return []
         case "animated_new_messages": return [
             ("enabled", .gate("Включить анимации")),
             ("anim_msgs", .gate("Анимировать новые сообщения")),
