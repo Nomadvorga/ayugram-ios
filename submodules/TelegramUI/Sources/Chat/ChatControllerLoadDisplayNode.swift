@@ -603,7 +603,7 @@ extension ChatControllerImpl {
         if let initialNavigationBadge = contentData.initialNavigationBadge {
             contentData.initialNavigationBadge = nil
             if self.showsUnreadChatsBackBadge {
-                self.navigationItem.badge = initialNavigationBadge
+                self.updateAyuUnreadBadge(initialNavigationBadge)
             }
         }
         
@@ -5071,11 +5071,7 @@ extension ChatControllerImpl {
                                 }
                             }
                             
-                            if globalRemainingUnreadChatCount > 0 {
-                                strongSelf.navigationItem.badge = "\(globalRemainingUnreadChatCount)"
-                            } else {
-                                strongSelf.navigationItem.badge = ""
-                            }
+                            strongSelf.updateAyuUnreadBadge(globalRemainingUnreadChatCount > 0 ? "\(globalRemainingUnreadChatCount)" : "")
                         })
                     }
                 

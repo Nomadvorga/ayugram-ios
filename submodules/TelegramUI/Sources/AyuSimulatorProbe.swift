@@ -6,6 +6,7 @@ import Display
 import NavigationBarNode
 import ChatAvatarNavigationNode
 import MoreHeaderButton
+import AccountContext
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
 
@@ -32,8 +33,10 @@ import AyuPluginTelegramAdapter
         item.titleView = title
         let avatarNode = ChatAvatarNavigationNode()
         avatarNode.contextActionIsEnabled = true
+        let diameter: CGFloat = width == 320 ? (dark ? 40 : 10) : (dark ? 30 : 38)
+        avatarNode.updateAvatarDiameter(diameter)
         avatarNode.avatarNode.backgroundColor = .systemBlue
-        avatarNode.avatarNode.cornerRadius = 19
+        avatarNode.avatarNode.cornerRadius = diameter / 2
         let moreNode = MoreHeaderButton(color: ink)
         moreNode.isUserInteractionEnabled = true
         moreNode.setContent(.more(MoreHeaderButton.optionsCircleImage(color: ink)))
@@ -48,6 +51,28 @@ import AyuPluginTelegramAdapter
         let size = CGSize(width: width, height: 64)
         bar.frame = CGRect(origin: CGPoint(x: floor((window.bounds.width - width) / 2), y: window.safeAreaInsets.top + 12), size: size)
         page.view.addSubview(bar.view)
+        // Show the message avatar in its fixed column, independently of navigation transitions.
+        let column = UIView(frame: CGRect(x: bar.frame.minX + 7, y: bar.frame.maxY + 30, width: 34, height: 34))
+        page.view.addSubview(column)
+        let messageAvatar = UIView()
+        messageAvatar.backgroundColor = .systemBlue
+        let marker = UIView()
+        marker.backgroundColor = .systemGreen
+        marker.layer.borderColor = page.view.backgroundColor?.resolvedColor(with: page.traitCollection).cgColor
+        marker.layer.borderWidth = 1
+        column.addSubview(messageAvatar)
+        messageAvatar.addSubview(marker)
+        let body = UILabel(frame: CGRect(x: column.frame.maxX + 10, y: column.frame.minY, width: width - 68, height: 34))
+        body.text = "Проверка мини-аватара"
+        body.textColor = ink
+        page.view.addSubview(body)
+        func updateMessageAvatar(_ offset: Int) {
+            messageAvatar.frame = AyuProfileTools.messageAvatarFrame(side: 34, size: 16, x: offset, y: -offset)
+            messageAvatar.layer.cornerRadius = messageAvatar.bounds.width / 2
+            marker.frame = AyuProfileTools.onlineMarkerFrame(diameter: messageAvatar.bounds.width)
+            marker.layer.cornerRadius = marker.bounds.width / 2
+        }
+        updateMessageAvatar(-48)
         bar.updateLayout(size: size, defaultHeight: 60, additionalTopHeight: 0, additionalContentHeight: 0,
             additionalBackgroundHeight: 0, leftInset: 0, rightInset: 0, appearsHidden: false, transition: .immediate)
 
@@ -67,15 +92,20 @@ import AyuPluginTelegramAdapter
             }
             let hidden = [avatar, more, cancel].filter { candidate in !items.contains(where: { $0 === candidate }) }
             let visible = !title.isHidden && title.window === window && title.intrinsicContentSize.width > title.bounds.width
+            let image = avatarNode.avatarNode.view
+            let picture = items.contains(where: { $0 === avatar }) ? rect(image.convert(image.bounds, to: bar.view)) : []
             return ["frames": frames, "hits": hits, "truncated": visible,
+                "avatar": picture,
                 "removed": hidden.allSatisfy { bar.rightButtonView(for: $0) == nil }]
         }
         try await Task.sleep(nanoseconds: 650_000_000)
         let before = snapshot([avatar, more])
+        updateMessageAvatar(48)
         item.setRightBarButtonItems(ayuChatHeaderItems([cancel], avatar: avatar, more: more, searching: false, selecting: true), animated: true)
         bar.view.layoutIfNeeded()
         try await Task.sleep(nanoseconds: 800_000_000)
         let selection = snapshot([cancel])
+        updateMessageAvatar(-48)
         item.setRightBarButtonItems(buttons, animated: true)
         bar.view.layoutIfNeeded()
         try await Task.sleep(nanoseconds: 800_000_000)

@@ -1170,6 +1170,7 @@ public final class ChatMessageAvatarHeaderNodeImpl: ListViewItemHeaderNode, Chat
     
     private var isAvatarHidden: Bool = false
     private let onlineMarkerLayer = CAShapeLayer()
+    private var miniAvatarObserver: NSObjectProtocol?
     private let onlinePresenceDisposable = MetaDisposable()
     private var onlinePresenceTimer: SwiftSignalKit.Timer?
     private var onlineSettingsObserver: NSObjectProtocol?
@@ -1230,6 +1231,9 @@ public final class ChatMessageAvatarHeaderNodeImpl: ListViewItemHeaderNode, Chat
         self.onlineSettingsObserver = NotificationCenter.default.addObserver(forName: ayuSettingsDidChangeNotification, object: nil, queue: .main, using: { [weak self] _ in
             self?.updateOnlinePresenceSubscription()
         })
+        self.miniAvatarObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
+            if event.object as? String == "mini_avatar" { self?.updateAvatarGeometry() }
+        }
 
         if let peer = peer {
             self.setPeer(context: context, theme: presentationData.theme.theme, synchronousLoad: synchronousLoad, peer: peer, authorOfMessage: messageReference, emptyColor: .black)
@@ -1258,6 +1262,7 @@ public final class ChatMessageAvatarHeaderNodeImpl: ListViewItemHeaderNode, Chat
     
     deinit {
         self.cachedDataDisposable.dispose()
+        if let observer = self.miniAvatarObserver { NotificationCenter.default.removeObserver(observer) }
         self.onlinePresenceDisposable.dispose()
         self.onlinePresenceTimer?.invalidate()
         if let observer = self.onlineSettingsObserver { NotificationCenter.default.removeObserver(observer) }
@@ -1562,7 +1567,7 @@ public final class ChatMessageAvatarHeaderNodeImpl: ListViewItemHeaderNode, Chat
     override public func didLoad() {
         super.didLoad()
 
-        self.avatarNode.view.addGestureRecognizer(ListViewTapGestureRecognizer(target: self, action: #selector(self.tapGesture(_:))))
+        self.containerNode.view.addGestureRecognizer(ListViewTapGestureRecognizer(target: self, action: #selector(self.tapGesture(_:))))
     }
 
     public func updatePresentationData(_ presentationData: ChatPresentationData, context: AccountContext) {
@@ -1580,15 +1585,30 @@ public final class ChatMessageAvatarHeaderNodeImpl: ListViewItemHeaderNode, Chat
         // belongs, level with the author's name and first line.
         let avatarOriginY: CGFloat = self.presentationData.chatBubbleCorners.bubbleMode ? -3.0 : 0.0
         transition.updateFrame(node: self.containerNode, frame: CGRect(origin: CGPoint(x: leftInset + chatMessageAvatarHeaderInset, y: avatarOriginY), size: CGSize(width: avatarHeaderSize(), height: avatarHeaderSize())))
-        let inset = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.mini_avatar") ? avatarHeaderSize() * 0.16 : 0.0
-        let avatarFrame = CGRect(origin: CGPoint(), size: CGSize(width: avatarHeaderSize(), height: avatarHeaderSize())).insetBy(dx: inset, dy: inset)
+        self.updateAvatarGeometry()
+    }
+
+    private func updateAvatarGeometry() {
+        let side = avatarHeaderSize()
+        let avatarFrame = AyuProfileTools.enabled("mini_avatar") ? AyuProfileTools.messageAvatarFrame(side: side,
+            size: AyuProfileTools.integer("mini_avatar", "size", 16), x: AyuProfileTools.integer("mini_avatar", "off_x"),
+            y: AyuProfileTools.integer("mini_avatar", "off_y")) : CGRect(x: 0, y: 0, width: side, height: side)
+        self.containerNode.isHidden = avatarFrame.isEmpty
+        guard !avatarFrame.isEmpty else { return }
+        if self.avatarNode.bounds.size != avatarFrame.size {
+            self.avatarNode.font = avatarFrame.width >= side ? avatarFont : avatarPlaceholderFont(size: max(1, floor(avatarFrame.width * 0.45)))
+        }
         self.avatarNode.position = avatarFrame.center
         self.avatarNode.bounds = CGRect(origin: CGPoint(), size: avatarFrame.size)
         self.avatarNode.updateSize(size: avatarFrame.size)
+        if self.avatarVideoNode != nil { self.updateVideoVisibility() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        self.onlineMarkerLayer.frame = CGRect(x: avatarFrame.maxX - 12.0, y: avatarFrame.maxY - 12.0, width: 12.0, height: 12.0)
-        self.onlineMarkerLayer.path = UIBezierPath(ovalIn: CGRect(x: 1.0, y: 1.0, width: 10.0, height: 10.0)).cgPath
+        let marker = AyuProfileTools.onlineMarkerFrame(diameter: avatarFrame.width)
+        self.onlineMarkerLayer.frame = marker
+        self.onlineMarkerLayer.lineWidth = min(2, marker.width / 4)
+        let inset = self.onlineMarkerLayer.lineWidth * 0.5
+        self.onlineMarkerLayer.path = UIBezierPath(ovalIn: self.onlineMarkerLayer.bounds.insetBy(dx: inset, dy: inset)).cgPath
         self.onlineMarkerLayer.fillColor = self.presentationData.theme.theme.chatList.onlineDotColor.cgColor
         self.onlineMarkerLayer.strokeColor = self.presentationData.theme.theme.chatList.backgroundColor.cgColor
         CATransaction.commit()
@@ -1653,6 +1673,7 @@ public final class ChatMessageAvatarHeaderNodeImpl: ListViewItemHeaderNode, Chat
 
     @objc private func tapGesture(_ recognizer: ListViewTapGestureRecognizer) {
         if case .ended = recognizer.state {
+            guard !self.isAvatarHidden, !self.containerNode.isHidden else { return }
             if self.peerId.namespace == Namespaces.Peer.Empty, case let .message(_, _, id, _, _, _, _) = self.messageReference?.content {
                 self.controllerInteraction?.displayMessageTooltip(id, self.presentationData.strings.Conversation_ForwardAuthorHiddenTooltip, false, self, self.avatarNode.frame)
             } else if let peer = self.peer?._asPeer() {

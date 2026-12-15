@@ -74,7 +74,7 @@ def feature_catalog():
 
 
 # One sorted id:sha256:fields line per adapter, including those without a page.
-FEATURE_FIELDS_SHA256 = 'e04a82b106fc193173cefc5c7de9b8f798c8bd887aab94522856c70ce8a74905'
+FEATURE_FIELDS_SHA256 = 'fea64e3b3f397c66f8f0117114b9ecae8eabd03669937fe9e76b19a344f505c0'
 
 
 def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
@@ -84,7 +84,7 @@ def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 212:
+    if sum(r['result'] == 'settings' for r in rows) < 216:
         raise RuntimeError('Missing native settings coverage')
     lines = []
     for row in rows:
@@ -195,6 +195,18 @@ def verify_chat_headers(rows):
                 if x < edge or y < 0 or x + w > width or y + h > 64 or min(w, h) < 44:
                     raise RuntimeError(f'{label}: overlapping, clipped or undersized frame {index} {frame}')
                 edge = x + w
+            image = state.get('avatar')
+            if phase == 'selection':
+                if image != []:
+                    raise RuntimeError(f'{label}: avatar in selection mode')
+            else:
+                diameter = (40 if dark else 10) if width == 320 else (30 if dark else 38)
+                x, y, w, h = frames[2]
+                expected = [x + (w - diameter) / 2, y + (h - diameter) / 2, diameter, diameter]
+                if (not isinstance(image, list) or len(image) != 4 or any(
+                        type(v) not in (int, float) or not math.isfinite(v) or abs(v - target) > 0.5
+                        for v, target in zip(image, expected))):
+                    raise RuntimeError(f'{label}: wrong avatar diameter or center')
         for before, after in zip(row['before']['frames'], row['after']['frames']):
             if any(abs(a - b) > 0.5 for a, b in zip(before, after)):
                 raise RuntimeError(f'Chat header {width} shifted after selection')

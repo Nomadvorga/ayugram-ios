@@ -127,6 +127,12 @@ private enum AyuHistorySelection {
     checks["local_pin"] = AyuHistorySelection.pin(4, peer: peer) == last.id && AyuHistorySelection.pin(0, peer: peer) == nil && AyuHistorySelection.pin(Int.max, peer: peer) == nil
     checks["auto_scroll"] = AyuChatTools.distance(elapsed: 1, speed: 30) == 45 && AyuChatTools.distance(elapsed: -1, speed: 3) == 0 && AyuChatTools.distance(elapsed: 0.025, speed: 4) == 3
     checks["quick_back"] = AyuChatTools.backIndex(mode: 1, depth: 4) == 1 && AyuChatTools.backIndex(mode: 1, depth: 3) == 0 && AyuChatTools.backIndex(mode: 0, depth: 5) == 0
+    let avatar = AyuProfileTools.messageAvatarFrame(side: 34, size: 16, x: 48, y: -48)
+    let marker = AyuProfileTools.onlineMarkerFrame(diameter: avatar.width)
+    checks["mini_avatar"] = avatar == CGRect(x: 18, y: 0, width: 16, height: 16)
+        && marker == CGRect(x: 10, y: 10, width: 6, height: 6)
+        && AyuProfileTools.messageAvatarFrame(side: 34, size: 50, x: -48, y: 48) == CGRect(x: 0, y: 0, width: 34, height: 34)
+        && AyuProfileTools.messageAvatarFrame(side: 34, size: 0, x: 0, y: 0).isEmpty
     let members = ayuUniqueSenders([.user(me), .user(sender), .user(sender)], excluding: [.user(me)])
     checks["advanced_chat_search"] = ayuSenderQuery("  @example \n") == "example" && members.map { $0.id } == [peer]
     let multi = AyuHistoryQuery(" alpha :: ::gamma::Alpha ", separator: "::", start: "", end: "")

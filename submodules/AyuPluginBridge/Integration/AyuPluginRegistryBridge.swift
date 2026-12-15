@@ -358,9 +358,10 @@ extension AyuPluginService {
         }
     }
 
-    func openSettings(pluginID: String, linkAlias: [String]) {
+    public func openSettings(pluginID: String, linkAlias: [String] = [], from source: UIViewController? = nil) {
         guard let plugin = self.plugins.first(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }),
-              let presenter = Self.settingsPresenter() else { return }
+              let presenter = source ?? Self.settingsPresenter(), presenter.viewIfLoaded?.window != nil,
+              presenter.presentedViewController == nil else { return }
         let controller = AyuPluginSettingsViewController(service: self, plugin: plugin, linkAlias: linkAlias)
         // Only a stack of plugin screens is a UIKit stack; the application's own navigation is not.
         if let navigation = presenter.navigationController, navigation.viewControllers.contains(where: {

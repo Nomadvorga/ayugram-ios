@@ -6,6 +6,7 @@ import SwiftSignalKit
 import TelegramCore
 import TelegramPresentationData
 import AccountContext
+import AyuPluginBridge
 import ChatPresentationInterfaceState
 import ChatInterfaceState
 import ChatControllerInteraction
@@ -132,6 +133,21 @@ extension ChatControllerImpl {
         let ru = self.presentationData.strings.baseLanguageCode.hasPrefix("ru")
         let defaults = UserDefaults.standard
         var items = self.ayuExtraHeaderItems()
+        if AyuChatOption.enabled("mini_avatar"), AyuChatOption.flag("mini_avatar.submenu", true) {
+            let scope = self.ayuScope
+            let generation = AyuChatOption.text("mini_avatar.native_generation")
+            items.append(.action(ContextMenuActionItem(text: ru ? "Настройки мини-аватара" : "Mini Avatar Settings", icon: { theme in
+                UIImage(systemName: "person.crop.circle")?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal)
+            }, action: { [weak self] controller, finish in
+                let open: () -> Void = { [weak self] in
+                    guard let self, self.ayuScope == scope, self.viewIfLoaded?.window != nil,
+                          !generation.isEmpty, generation == AyuChatOption.text("mini_avatar.native_generation"),
+                          AyuChatOption.enabled("mini_avatar"), AyuChatOption.flag("mini_avatar.submenu", true) else { return }
+                    AyuPluginService.shared.openSettings(pluginID: "mini_avatar", from: self)
+                }
+                if let controller { controller.dismiss(completion: open) } else { finish(.default); open() }
+            })))
+        }
         if defaults.bool(forKey: "ayu.plugin.runtime.auto_scroll") {
             let running = self.ayuChatTools.scrolling != nil
             let title = running ? (ru ? "Остановить прокрутку" : "Stop scrolling") : (ru ? "Автопрокрутка" : "Auto Scroll")

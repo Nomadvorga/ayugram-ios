@@ -188,7 +188,10 @@ import Foundation
         case "ayu_rofls": return []
         case "boykisser_meow": return [("enabled", .gate("Показывать персонажа"))]
         case "cactus_export": return []
-        case "centered_header_fork": return []
+        case "centered_header_fork": return [
+            ("avatar_size_dp", .numeric("Размер аватара в заголовке (10–40)", 30, 10...40)),
+            ("show_unread_badge", .toggle("Счётчик непрочитанных", true))
+        ]
         case "channel_autoread": return [("enabled", .gate("Автопрочтение выбранных каналов"))]
         case "chat_colors": return [("enabled", .gate("Оттенки чатов"))]
         case "chat_glide": return [("enabled", .gate("Недавние чаты"))]
@@ -221,7 +224,12 @@ import Foundation
             ("hide_misc_service", .toggle("Геолокация, запросы и конференции", false))
         ]
         case "higal": return []
-        case "ios_adaptive_header": return []
+        case "ios_adaptive_header": return [
+            ("bubble_enabled", .toggle("Подложка заголовка", true)),
+            ("ios_liquid_glass", .toggle("Стеклянный фон", true)),
+            ("ios_press", .toggle("Эффект нажатия", true)),
+            ("unread_badge", .toggle("Счётчик непрочитанных", true))
+        ]
         case "itt": return [("proxy", .choice("Сервис превью", ["kktiktok.com", "tnktok.com", "tiktokfix.com"]))]
         case "latex_plugin": return []
         case "live_wallpaper": return []
@@ -234,7 +242,12 @@ import Foundation
         case "meow_reply": return [("trigger", .text("Входящее слово", "мяу", 128)),("answer", .text("Ответ", "Мяу!", 500))]
         case "message_cleaner": return []
         case "mikoto_nikki": return []
-        case "mini_avatar": return []
+        case "mini_avatar": return [
+            ("size", .numeric("Размер аватара (0–34, 0 — скрыть)", 16, 0...34)),
+            ("off_x", .numeric("Смещение по горизонтали", 0, -48...48)),
+            ("off_y", .numeric("Смещение по вертикали", 0, -48...48)),
+            ("submenu", .toggle("Настройки в меню чата", true))
+        ]
         case "mute_ls": return [("enabled", .gate("Скрывать выбранные личные сообщения"))]
         case "mute_person": return [("enabled", .gate("Меню уведомлений собеседника"))]
         case "neural_typing": return [("enabled", .gate("Анимация набора текста"))]
@@ -261,7 +274,8 @@ import Foundation
         // End chat settings
         // profile compatibility settings
         case "okgram": return [("status", .gate("Зацикливать анимацию статусов в списке чатов"))]
-        case "AdBlock", "custom_emoji_nick", "delete_gifts", "litegram", "localPremium": return []
+        case "custom_emoji_nick": return [("enabled", .gate("Показывать эмодзи рядом с именем"))]
+        case "AdBlock", "delete_gifts", "litegram", "localPremium": return []
         case "pill_labels": return [("enabled", .gate("Обводка подписей профиля"))]
         case "Combined_Custom_Banner": return [("color", .text("Цвет баннера #RRGGBB", "#34578b", 7)), ("opacity", .numeric("Непрозрачность, %", 85, 0...100))]
         case "feel_rich": return [("balance", .numeric("Демо-баланс Stars", 100000, 0...999999999))]

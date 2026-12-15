@@ -80,7 +80,18 @@ public final class ChatAvatarNavigationNode: ASDisplayNode {
         }
         
         self.containerNode.frame = CGRect(origin: CGPoint(), size: CGSize(width: 44.0, height: 44.0))
-        self.avatarNode.frame = self.containerNode.bounds.insetBy(dx: 3.0, dy: 3.0)
+        self.updateAvatarDiameter(AyuProfileTools.ChatHeader().avatarSize)
+    }
+
+    public func updateAvatarDiameter(_ diameter: CGFloat) {
+        let inset = (44 - min(40, max(10, diameter))) * 0.5
+        let frame = self.containerNode.bounds.insetBy(dx: inset, dy: inset)
+        guard self.avatarNode.bounds.size != frame.size else { return }
+        self.avatarNode.font = frame.width >= 38 ? normalFont : avatarPlaceholderFont(size: floor(frame.width * 0.42))
+        self.avatarNode.position = CGPoint(x: 22, y: 22)
+        self.avatarNode.bounds = CGRect(origin: .zero, size: frame.size)
+        self.avatarNode.updateSize(size: frame.size)
+        if self.avatarVideoNode != nil { self.updateVideoVisibility() }
     }
     
     deinit {

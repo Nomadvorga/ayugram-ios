@@ -45,6 +45,8 @@ final class AyuChatExtras {
     let export = MetaDisposable()
     var filterSignature = ""
     var layoutSignature = ""
+    var header = AyuProfileTools.ChatHeader()
+    var unreadBadge: String?
     var generation = UUID()
     let native = AyuNativeChatState()
 
@@ -111,15 +113,26 @@ extension ChatControllerImpl {
         "\(self.context.account.id.int64).\(self.chatLocation.peerId?.toInt64() ?? 0).\(self.chatLocation.threadId ?? 0)"
     }
 
+    func updateAyuUnreadBadge(_ value: String) {
+        let extras = self.ayuChatTools.extras
+        extras.unreadBadge = value
+        self.navigationItem.badge = extras.header.showsUnread ? value : ""
+    }
+
     func refreshAyuExtras(_ id: String?) {
         let extras = self.ayuChatTools.extras
         if id == "translatorplus" { extras.inlineTranslation.cancel() }
         if let id, extras.media.plugin == id { extras.media.stop() }
         self.refreshNativeChat()
         let layout = ["topic_reopen_menu", "centered_header", "tbg", "centered_header_fork", "ios_adaptive_header"].map { AyuChatOption.enabled($0) ? "1" : "0" }.joined()
-        if layout != extras.layoutSignature {
+        let header = AyuProfileTools.ChatHeader()
+        if layout != extras.layoutSignature || header != extras.header {
             let changed = !extras.layoutSignature.isEmpty || layout.contains("1")
             extras.layoutSignature = layout
+            extras.header = header
+            if let value = extras.unreadBadge { self.updateAyuUnreadBadge(value) }
+            self.avatarNode?.updateAvatarDiameter(header.avatarSize)
+            self.avatarNode?.updateStoryView(transition: .immediate, theme: self.presentationData.theme)
             if changed {
                 self.updateChatPresentationInterfaceState(transition: .immediate, interactive: false, force: true, { $0 })
                 if let layout = self.validLayout { self.containerLayoutUpdated(layout, transition: .immediate) }

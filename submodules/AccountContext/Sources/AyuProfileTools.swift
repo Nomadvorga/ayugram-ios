@@ -3,6 +3,38 @@ import TelegramCore
 import SwiftSignalKit
 
 public enum AyuProfileTools {
+    public struct ChatHeader: Equatable {
+        public let avatarSize: CGFloat
+        public let showsUnread: Bool
+        public let adaptive: Bool
+        public let bubble: Bool
+        public let glass: Bool
+        public let press: Bool
+
+        public init() {
+            let fork = AyuProfileTools.enabled("centered_header_fork")
+            let adaptive = AyuProfileTools.enabled("ios_adaptive_header")
+            self.adaptive = adaptive
+            self.avatarSize = fork ? CGFloat(min(40, max(10, AyuProfileTools.integer("centered_header_fork", "avatar_size_dp", 30)))) : 38
+            self.showsUnread = (!fork || AyuProfileTools.flag("centered_header_fork", "show_unread_badge")) && (!adaptive || AyuProfileTools.flag("ios_adaptive_header", "unread_badge"))
+            self.bubble = !adaptive || AyuProfileTools.flag("ios_adaptive_header", "bubble_enabled")
+            self.glass = !adaptive || AyuProfileTools.flag("ios_adaptive_header", "ios_liquid_glass")
+            self.press = !adaptive || AyuProfileTools.flag("ios_adaptive_header", "ios_press")
+        }
+    }
+
+    public static func messageAvatarFrame(side: CGFloat, size: Int, x: Int, y: Int) -> CGRect {
+        let diameter = min(side, max(0, CGFloat(size)))
+        let room = side - diameter
+        let middle = floor(room * 0.5)
+        return CGRect(x: min(room, max(0, middle + CGFloat(x))), y: min(room, max(0, middle + CGFloat(y))), width: diameter, height: diameter)
+    }
+
+    public static func onlineMarkerFrame(diameter: CGFloat) -> CGRect {
+        let side = min(diameter, min(12, max(6, ceil(diameter * 0.35))))
+        return CGRect(x: diameter - side, y: diameter - side, width: side, height: side)
+    }
+
     public static func nicknameBadge(_ account: EnginePeer.Id, _ peer: EnginePeer.Id) -> PeerEmojiStatus? {
         guard let raw = value("custom_emoji_nick", account, peer), let file = Int64(raw), file > 0 else { return nil }
         return PeerEmojiStatus(content: .emoji(fileId: file), expirationDate: nil)

@@ -277,7 +277,8 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
         let transition = ComponentTransition(transition)
         
         if let contentData = self.contentData {
-            let adaptive = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ios_adaptive_header")
+            let header = AyuProfileTools.ChatHeader()
+            let adaptive = header.adaptive
             let compact = adaptive && availableSize.width < 220
             
             let titleSize = self.title.update(
@@ -289,10 +290,12 @@ public final class ChatNavigationBarTitleView: UIView, NavigationBarGlassPillTit
                     strings: contentData.strings,
                     dateTimeFormat: contentData.dateTimeFormat,
                     nameDisplayOrder: contentData.nameDisplayOrder,
-                    displayBackground: !compact,
+                    displayBackground: !compact && header.bubble,
                     content: contentData.content,
                     labelsWithoutGlass: compact || contentData.labelsWithoutGlass,
                     centerText: UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.centered_header") || UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.centered_header_fork") || (adaptive && !compact),
+                    glass: header.glass,
+                    press: header.press,
                     leadingIcon: contentData.leadingIcon,
                     activities: self.activities,
                     networkState: self.networkState,
@@ -372,6 +375,8 @@ public final class ChatTitleComponent: Component {
     /// button, so it stands without the glass a tappable title has.
     public let labelsWithoutGlass: Bool
     private let centerText: Bool
+    private let glass: Bool
+    private let press: Bool
     /// An icon before the title, as the chat side list's chats show it (the right avatar gives way to its button).
     public let leadingIcon: ChatTitleLeadingIcon?
     public let activities: Activities?
@@ -390,6 +395,8 @@ public final class ChatTitleComponent: Component {
         content: ChatTitleContent,
         labelsWithoutGlass: Bool = false,
         centerText: Bool = false,
+        glass: Bool = true,
+        press: Bool = true,
         leadingIcon: ChatTitleLeadingIcon? = nil,
         activities: Activities?,
         networkState: AccountNetworkState?,
@@ -406,6 +413,8 @@ public final class ChatTitleComponent: Component {
         self.content = content
         self.labelsWithoutGlass = labelsWithoutGlass
         self.centerText = centerText
+        self.glass = glass
+        self.press = press
         self.leadingIcon = leadingIcon
         self.activities = activities
         self.networkState = networkState
@@ -415,6 +424,7 @@ public final class ChatTitleComponent: Component {
     
     public static func ==(lhs: ChatTitleComponent, rhs: ChatTitleComponent) -> Bool {
         if lhs.centerText != rhs.centerText { return false }
+        if lhs.glass != rhs.glass || lhs.press != rhs.press { return false }
         if lhs.context !== rhs.context {
             return false
         }
@@ -1452,7 +1462,7 @@ public final class ChatTitleComponent: Component {
                     titleRightIconsWidth = inset
                 }
             }
-            let maxTitleWidth = availableSize.width - titleLeftIconsWidth - titleRightIconsWidth - containerSideInset * 2.0
+            let maxTitleWidth = max(0, availableSize.width - titleLeftIconsWidth - titleRightIconsWidth - containerSideInset * 2.0)
             
             let titleSize = self.title.update(
                 transition: transition,
@@ -1627,7 +1637,9 @@ public final class ChatTitleComponent: Component {
                     backgroundView.isHidden = self.isGlassPillDetached || self.lentExpansionLabels != nil
                 }
                 transition.setFrame(view: backgroundView, frame: containerFrame)
-                backgroundView.update(size: containerFrame.size, cornerRadius: containerFrame.height * 0.5, isDark: component.theme.overallDarkAppearance, tintColor: .init(kind: component.preferClearGlass ? .clear : .panel), isInteractive: isEnabled, isVisible: !hidesGlass, transition: transition)
+                backgroundView.update(size: containerFrame.size, cornerRadius: containerFrame.height * 0.5, isDark: component.theme.overallDarkAppearance, tintColor: .init(kind: component.preferClearGlass ? .clear : .panel), isInteractive: isEnabled && component.press, isVisible: !hidesGlass && component.glass, transition: transition)
+                backgroundView.backgroundColor = component.glass || hidesGlass ? .clear : component.theme.chat.inputPanel.panelBackgroundColor
+                backgroundView.layer.cornerRadius = containerFrame.height * 0.5
                 // Not while an expansion has it (`lendExpansionLabels`): the expansion places it. Lent to a navigation
                 // transition (`lendGlassPillContent`), whose wrapper the transition places and may resize (the wrapper
                 // keeps it on its centre), it takes the pill's new size about the wrapper's centre: a pill that changes

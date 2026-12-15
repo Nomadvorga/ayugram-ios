@@ -34,14 +34,16 @@ class FeatureProbeTests(unittest.TestCase):
         verify_manager(dict(report, managerCards=[1, 3, 3, 1]))
 
     def test_header_rejects_overlaps_wrong_hits_stale_buttons_and_shift(self):
-        def state(width, selected=False):
+        def state(width, dark, selected=False):
+            diameter = {(320, False): 10, (320, True): 40, (402, False): 38, (402, True): 30}[width, dark]
             buttons = [[width - 96, 10, 80, 44]] if selected else [[width - 104, 10, 44, 44], [width - 60, 10, 44, 44]]
             return dict(frames=[[16, 10, 44, 44], [70, 2, width - 184, 60], *buttons],
+                        avatar=[] if selected else [width - 82 - diameter / 2, 32 - diameter / 2, diameter, diameter],
                         hits=[True] * (3 * len(buttons)), removed=True, truncated=True)
-        rows = [dict(width=w, dark=d, before=state(w), selection=state(w, True), after=state(w))
+        rows = [dict(width=w, dark=d, before=state(w, d), selection=state(w, d, True), after=state(w, d))
                 for w in (320, 402) for d in (False, True)]
         verify_chat_headers(rows)
-        for change in ('overlap', 'hit', 'stale', 'shift', 'duplicate', 'clipped', 'title'):
+        for change in ('overlap', 'hit', 'stale', 'shift', 'duplicate', 'clipped', 'title', 'center', 'diameter'):
             bad = deepcopy(rows)
             if change == 'overlap':
                 bad[0]['before']['frames'][2][0] += 1
@@ -55,6 +57,10 @@ class FeatureProbeTests(unittest.TestCase):
                 bad[1] = rows[0]
             elif change == 'clipped':
                 bad[2]['selection']['frames'][-1][1] = 21
+            elif change == 'center':
+                bad[0]['after']['avatar'][0] += 1
+            elif change == 'diameter':
+                bad[1]['before']['avatar'][2] = 38
             else:
                 bad[0]['selection']['truncated'] = False
             with self.subTest(change=change), self.assertRaises(RuntimeError):
@@ -115,7 +121,7 @@ class FeatureProbeTests(unittest.TestCase):
 
     def setUp(self):
         self.rows = [dict(id=name, sha256=digest, result='settings', fields='mode') for name, digest in sorted(feature_catalog())]
-        for row in self.rows[212:]:
+        for row in self.rows[216:]:
             row.update(result='lifecycle', fields='')
         self.digest = hashlib.sha256('\n'.join(f"{r['id']}:{r['sha256']}:{r['fields']}" for r in self.rows).encode()).hexdigest()
 
@@ -132,7 +138,7 @@ class FeatureProbeTests(unittest.TestCase):
             verify_features(self.rows)
         self.rows[0]['result'] = 'settings'
         verify_features(self.rows, self.digest)
-        self.rows[211]['result'] = 'lifecycle'
+        self.rows[215]['result'] = 'lifecycle'
         with self.assertRaisesRegex(RuntimeError, 'coverage'):
             verify_features(self.rows)
 
