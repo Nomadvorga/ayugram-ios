@@ -19,6 +19,11 @@ import ComponentDisplayAdapters
 import ChatTitleView
 import EmojiStatusComponent
 
+func ayuChatHeaderItems(_ items: [UIBarButtonItem], avatar: UIBarButtonItem?, more: UIBarButtonItem?, searching: Bool, selecting: Bool) -> [UIBarButtonItem] {
+    guard !searching, !selecting, items.count == 1, let avatar, items.first === avatar, let more else { return items }
+    return [avatar, more]
+}
+
 extension ChatControllerImpl {
     func updateRightNavigationButtons(presentationInterfaceState: ChatPresentationInterfaceState, transition: ContainedViewLayoutTransition) {
         var buttonsAnimated = transition.isAnimated
@@ -56,14 +61,14 @@ extension ChatControllerImpl {
         } else {
             rightBarButtons = [self.rightNavigationButton, self.secondaryRightNavigationButton].compactMap { $0?.buttonItem }
         }
-        if case .standard(.default) = presentationInterfaceState.mode,
-           presentationInterfaceState.subject == nil, presentationInterfaceState.interfaceState.selectionState == nil,
-           case .peer = presentationInterfaceState.chatLocation,
-           let avatar = self.chatInfoNavigationButton?.buttonItem, self.rightNavigationButton?.buttonItem === avatar,
-           self.secondaryRightNavigationButton == nil, let more = self.moreInfoNavigationButton?.buttonItem {
-            more.accessibilityLabel = presentationInterfaceState.strings.Common_More
-            rightBarButtons.append(more)
-        } else if rightBarButtons.count == 1, self.ayuCanCall(presentationInterfaceState),
+        self.moreInfoNavigationButton?.buttonItem.accessibilityLabel = presentationInterfaceState.strings.Common_More
+        if case .standard(.default) = presentationInterfaceState.mode, presentationInterfaceState.subject == nil,
+           case .peer = presentationInterfaceState.chatLocation {
+            rightBarButtons = ayuChatHeaderItems(rightBarButtons, avatar: self.chatInfoNavigationButton?.buttonItem,
+                more: self.moreInfoNavigationButton?.buttonItem, searching: presentationInterfaceState.search != nil,
+                selecting: presentationInterfaceState.interfaceState.selectionState != nil)
+        }
+        if rightBarButtons.count == 1, self.ayuCanCall(presentationInterfaceState),
                   let avatar = self.chatInfoNavigationButton?.buttonItem, rightBarButtons.first === avatar {
             let call = self.ayuChatTools.callButton
             call.target = self

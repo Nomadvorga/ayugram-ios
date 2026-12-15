@@ -341,7 +341,7 @@ extension ChatControllerImpl {
         })
     }
     
-    func openBotForumMoreMenu(sourceView: UIView, gesture: ContextGesture?) {
+    func openThreadListMoreMenu(sourceView: UIView, gesture: ContextGesture?) {
         guard let peerId = self.chatLocation.peerId else {
             return
         }
@@ -466,7 +466,12 @@ extension ChatControllerImpl {
         let presentationData = self.presentationData
         
         let menu = AyuPluginContextMenuHandle()
-        let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: self, sourceView: sourceView)), items: AyuPluginContextMenu.header(items, accountKey: self.context.account.id.int64, peerId: peerId, menu: menu), gesture: gesture)
+        let threadId = self.chatLocation.threadId
+        let rows = AyuPluginContextMenu.header(items, accountKey: self.context.account.id.int64, peerId: peerId, menu: menu, isCurrent: { [weak self] in
+            guard let self else { return false }
+            return self.chatLocation.peerId == peerId && self.chatLocation.threadId == threadId && self.viewIfLoaded?.window != nil
+        })
+        let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: self, sourceView: sourceView)), items: rows, gesture: gesture)
         menu.controller = contextController
         self.presentInGlobalOverlay(contextController)
     }

@@ -6640,11 +6640,13 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         
         self.moreBarButton.setContent(.more(MoreHeaderButton.optionsCircleImage(color: self.presentationData.theme.rootController.navigationBar.buttonColor)))
         self.moreInfoNavigationButton = ChatNavigationButton(action: .toggleInfoPanel, buttonItem: UIBarButtonItem(customDisplayNode: self.moreBarButton)!)
+        self.moreInfoNavigationButton?.buttonItem.target = self
+        self.moreInfoNavigationButton?.buttonItem.action = #selector(self.moreButtonPressed)
         self.moreBarButton.contextAction = { [weak self] sourceNode, gesture in
             guard let self else {
                 return
             }
-            guard let peerId = self.chatLocation.peerId else {
+            guard let peerId = self.chatLocation.peerId, self.ayuMoreButtonIsActive else {
                 return
             }
             
@@ -6655,8 +6657,8 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
             }
             if peerId == self.context.account.peerId {
                 PeerInfoScreenImpl.openSavedMessagesMoreMenu(context: self.context, sourceController: self, isViewingAsTopics: false, sourceView: self.navigationBar?.navigationButtonContextContainer(sourceView: sourceNode.view) ?? sourceNode.view, gesture: gesture)
-            } else if peerId.namespace == Namespaces.Peer.CloudUser {
-                self.openBotForumMoreMenu(sourceView: self.navigationBar?.navigationButtonContextContainer(sourceView: sourceNode.view) ?? sourceNode.view, gesture: gesture)
+            } else if peerId.namespace == Namespaces.Peer.CloudUser || (self.presentationInterfaceState.renderedPeer?.peer as? TelegramChannel)?.isMonoForum == true {
+                self.openThreadListMoreMenu(sourceView: self.navigationBar?.navigationButtonContextContainer(sourceView: sourceNode.view) ?? sourceNode.view, gesture: gesture)
             } else {
                 let sourceView = self.navigationBar?.navigationButtonContextContainer(sourceView: sourceNode.view) ?? sourceNode.view
                 if self.exteraOpenAdminHeaderMoreMenu(peerId: peerId, sourceView: sourceView, gesture: gesture, originalMenu: { [weak self] in
@@ -9017,7 +9019,13 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         }, onCreate: { controller in menu.controller = controller })
     }
 
+    private var ayuMoreButtonIsActive: Bool {
+        return self.presentationInterfaceState.search == nil && self.presentationInterfaceState.interfaceState.selectionState == nil
+            && self.navigationItem.rightBarButtonItems?.contains(where: { $0 === self.moreInfoNavigationButton?.buttonItem }) == true
+    }
+
     @objc func moreButtonPressed() {
+        guard self.ayuMoreButtonIsActive else { return }
         self.moreBarButton.play()
         self.moreBarButton.contextAction?(self.moreBarButton.containerNode, nil)
     }

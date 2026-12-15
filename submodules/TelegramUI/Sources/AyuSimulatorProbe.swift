@@ -1,10 +1,87 @@
 #if targetEnvironment(simulator)
 import Foundation
 import UIKit
+import AsyncDisplayKit
+import Display
+import NavigationBarNode
+import ChatAvatarNavigationNode
+import MoreHeaderButton
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
 
 @MainActor enum AyuSimulatorProbe {
+    private static func chatHeader(window: UIWindow, width: CGFloat, dark: Bool) async throws -> [String: Any] {
+        let page = UIViewController()
+        window.overrideUserInterfaceStyle = dark ? .dark : .light
+        window.rootViewController = page
+        page.view.backgroundColor = .systemGroupedBackground
+        window.layoutIfNeeded()
+        let ink: UIColor = dark ? .white : .black
+        let theme = NavigationBarTheme(overallDarkAppearance: dark, buttonColor: ink, disabledButtonColor: .gray,
+            primaryTextColor: ink, badgeBackgroundColor: .systemBlue, badgeTextColor: .white,
+            accentButtonColor: .systemBlue, accentDisabledButtonColor: .gray, accentForegroundColor: .white)
+        let bar = NavigationBarNode(presentationData: NavigationBarPresentationData(theme: theme,
+            strings: NavigationBarStrings(back: "Назад", close: "Закрыть", more: "Ещё")))
+        let title = UILabel()
+        title.text = "Обсуждение обновлений и настроек приложения"
+        title.textColor = ink
+        title.font = .boldSystemFont(ofSize: 17)
+        title.textAlignment = .center
+        title.lineBreakMode = .byTruncatingTail
+        let item = UINavigationItem()
+        item.titleView = title
+        let avatarNode = ChatAvatarNavigationNode()
+        avatarNode.contextActionIsEnabled = true
+        avatarNode.avatarNode.backgroundColor = .systemBlue
+        avatarNode.avatarNode.cornerRadius = 19
+        let moreNode = MoreHeaderButton(color: ink)
+        moreNode.isUserInteractionEnabled = true
+        moreNode.setContent(.more(MoreHeaderButton.optionsCircleImage(color: ink)))
+        let avatar = UIBarButtonItem(customDisplayNode: avatarNode)!
+        let more = UIBarButtonItem(customDisplayNode: moreNode)!
+        more.accessibilityLabel = "Ещё"
+        let cancel = UIBarButtonItem(title: "Отмена", style: .plain, target: nil, action: nil)
+        let buttons = ayuChatHeaderItems([avatar], avatar: avatar, more: more, searching: false, selecting: false)
+        item.setRightBarButtonItems(buttons, animated: false)
+        bar.previousItem = .item(UINavigationItem(title: "Чаты"))
+        bar.item = item
+        let size = CGSize(width: width, height: 64)
+        bar.frame = CGRect(origin: CGPoint(x: floor((window.bounds.width - width) / 2), y: window.safeAreaInsets.top + 12), size: size)
+        page.view.addSubview(bar.view)
+        bar.updateLayout(size: size, defaultHeight: 60, additionalTopHeight: 0, additionalContentHeight: 0,
+            additionalBackgroundHeight: 0, leftInset: 0, rightInset: 0, appearsHidden: false, transition: .immediate)
+
+        func snapshot(_ items: [UIBarButtonItem]) -> [String: Any] {
+            bar.view.layoutIfNeeded()
+            func rect(_ frame: CGRect) -> [CGFloat] { [frame.minX, frame.minY, frame.width, frame.height] }
+            var frames = [rect(bar.backButtonFrame(in: bar.view) ?? .zero), rect(title.convert(title.bounds, to: bar.view))]
+            var hits = [Bool]()
+            for button in items {
+                guard let view = bar.rightButtonView(for: button) else { continue }
+                let frame = view.convert(view.bounds, to: bar.view)
+                frames.append(rect(frame))
+                for x in [frame.minX + 1, frame.midX, frame.maxX - 1] {
+                    let hit = bar.view.hitTest(CGPoint(x: x, y: frame.midY), with: nil)
+                    hits.append(hit?.isDescendant(of: view) == true)
+                }
+            }
+            let hidden = [avatar, more, cancel].filter { candidate in !items.contains(where: { $0 === candidate }) }
+            let visible = !title.isHidden && title.window === window && title.intrinsicContentSize.width > title.bounds.width
+            return ["frames": frames, "hits": hits, "truncated": visible,
+                "removed": hidden.allSatisfy { bar.rightButtonView(for: $0) == nil }]
+        }
+        try await Task.sleep(nanoseconds: 650_000_000)
+        let before = snapshot([avatar, more])
+        item.setRightBarButtonItems(ayuChatHeaderItems([cancel], avatar: avatar, more: more, searching: false, selecting: true), animated: true)
+        bar.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let selection = snapshot([cancel])
+        item.setRightBarButtonItems(buttons, animated: true)
+        bar.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 800_000_000)
+        return ["width": width, "dark": dark, "before": before, "selection": selection, "after": snapshot([avatar, more])]
+    }
+
     private static let fixture = """
     __id__ = 'ayu_ci_probe'
     __name__ = 'Simulator hook probe'
@@ -263,6 +340,15 @@ import AyuPluginTelegramAdapter
                 let restored = try cards()
                 report["returned"] = abs(table.contentOffset.y - start.y) < 2 && restored == initial
                 report["managerCards"] = [initial.count, down.count, dark.count, restored.count]
+                try save("chatHeader")
+                var headers = [[String: Any]]()
+                for width in [CGFloat(320), window.bounds.width] {
+                    for isDark in [false, true] {
+                        headers.append(try await chatHeader(window: window, width: width, dark: isDark))
+                        report["chatHeaders"] = headers
+                        try save("chatHeader")
+                    }
+                }
             }
             try save("done")
         } catch {

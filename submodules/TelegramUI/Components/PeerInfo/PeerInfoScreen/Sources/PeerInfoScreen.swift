@@ -7715,10 +7715,10 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
         self.controllerNode.deactivateSearch()
     }
     
-    public static func openSavedMessagesMoreMenu(context: AccountContext, sourceController: ViewController, isViewingAsTopics: Bool, sourceView: UIView, gesture: ContextGesture?) {
+    public static func openSavedMessagesMoreMenu(context: AccountContext, sourceController: ViewController, isViewingAsTopics: Bool, sourceView: UIView, gesture: ContextGesture?, isCurrent: @escaping () -> Bool = { true }) {
         let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
         |> deliverOnMainQueue).startStandalone(next: { [sourceController] peer in
-            guard let peer else {
+            guard let peer, isCurrent(), sourceView.window != nil, sourceController.viewIfLoaded?.window != nil else {
                 return
             }
             
@@ -7783,7 +7783,7 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
             
             let presentationData = context.sharedContext.currentPresentationData.with { $0 }
             let menu = AyuPluginContextMenuHandle()
-            let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: sourceController, sourceView: sourceView)), items: AyuPluginContextMenu.header(items, accountKey: context.account.id.int64, peerId: context.account.peerId, profile: isViewingAsTopics, menu: menu), gesture: gesture)
+            let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: sourceController, sourceView: sourceView)), items: AyuPluginContextMenu.header(items, accountKey: context.account.id.int64, peerId: context.account.peerId, profile: isViewingAsTopics, menu: menu, isCurrent: isCurrent), gesture: gesture)
             menu.controller = contextController
             sourceController.presentInGlobalOverlay(contextController)
         })

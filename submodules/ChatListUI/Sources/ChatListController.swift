@@ -7749,7 +7749,7 @@ private final class ChatListLocationContext {
                 if let mainPeer {
                     self.updateSideListAvatarButton(peer: mainPeer, isSavedMessages: isSavedMessages, theme: presentationData.theme)
                 }
-                if !isSavedMessages {
+                if self.parentController?.isSideList == true {
                     self.leftButton = self.sideListMoreButton()
                 }
                 let customTitle: String? = isSavedMessages ? presentationData.strings.Conversation_SavedMessages : (mainPeer?.id != peerId ? mainPeer?.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder) : nil)

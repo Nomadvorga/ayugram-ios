@@ -22,10 +22,10 @@ public final class AyuPluginContextMenuHandle {
 
 /// Rows that plugins registered with `add_menu_item`, for the app's context menus.
 public enum AyuPluginContextMenu {
-    public static func header(_ items: [ContextMenuItem], accountKey: Int64, peerId: EnginePeer.Id, profile: Bool = false, menu: AyuPluginContextMenuHandle) -> Signal<ContextController.Items, NoError> {
+    public static func header(_ items: [ContextMenuItem], accountKey: Int64, peerId: EnginePeer.Id, profile: Bool = false, menu: AyuPluginContextMenuHandle, isCurrent: @escaping () -> Bool = { true }) -> Signal<ContextController.Items, NoError> {
         let request = AyuPluginMenuRequest(kind: profile ? .profileActionMenu : .chatActionMenu, accountKey: accountKey,
             peer: .init(namespace: peerId.namespace._internalGetInt32Value(), id: peerId.id._internalGetInt64Value()))
-        return self.appending(to: .single(ContextController.Items(content: .list(items))), request: request, menu: menu)
+        return self.appending(to: .single(ContextController.Items(content: .list(items))), request: request, waitForWindow: true, isPresented: { menu.isPresented && isCurrent() })
     }
     /// The native rows are published at once and unchanged. Plugin rows follow
     /// as a second value when the bridge has them: Telegram's cache and Python

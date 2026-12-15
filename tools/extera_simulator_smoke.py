@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -168,6 +169,38 @@ def verify_manager(report):
     if (not isinstance(counts, list) or len(counts) != 4 or any(type(n) is not int or n <= 0 for n in counts)
             or counts[0] != counts[-1] or report.get('scrolled') is not True or report.get('returned') is not True):
         raise RuntimeError('Manager cards or scroll endpoints failed verification')
+
+
+def verify_chat_headers(rows):
+    if not isinstance(rows, list) or len(rows) != 4:
+        raise RuntimeError('Missing chat header previews')
+    cases = set()
+    for row in rows:
+        width, dark = row.get('width'), row.get('dark')
+        if type(width) not in (float, int) or not 320 <= width <= 1024 or type(dark) is not bool:
+            raise RuntimeError('Invalid chat header preview')
+        cases.add((width, dark))
+        for phase, count in [('before', 2), ('selection', 1), ('after', 2)]:
+            label = f'Chat header {width} dark={dark} {phase}'
+            state = row.get(phase, {})
+            frames, hits = state.get('frames', []), state.get('hits', [])
+            if (len(frames) != count + 2 or len(hits) != count * 3 or not all(hit is True for hit in hits)
+                    or state.get('removed') is not True or state.get('truncated') is not True):
+                raise RuntimeError(f'{label}: missing views, stale buttons, failed hits or title truncation')
+            edge = 0
+            for index, frame in enumerate(frames):
+                if len(frame) != 4 or not all(type(v) in (int, float) and math.isfinite(v) for v in frame):
+                    raise RuntimeError(f'{label}: invalid frame')
+                x, y, w, h = frame
+                if x < edge or y < 0 or x + w > width or y + h > 64 or min(w, h) < 44:
+                    raise RuntimeError(f'{label}: overlapping, clipped or undersized frame {index} {frame}')
+                edge = x + w
+        for before, after in zip(row['before']['frames'], row['after']['frames']):
+            if any(abs(a - b) > 0.5 for a, b in zip(before, after)):
+                raise RuntimeError(f'Chat header {width} shifted after selection')
+    widths = {width for width, _ in cases}
+    if len(cases) != 4 or len(widths) != 2 or 320 not in widths:
+        raise RuntimeError('Expected narrow and full-width chat headers in both themes')
 
 
 def verify_action_menus(checks):
@@ -465,6 +498,7 @@ class Smoke:
                 shutil.copyfile(log, self.output / log.name)
         verify_plugin_reports(first, second)
         verify_manager(second)
+        verify_chat_headers(second.get('chatHeaders'))
         expected = json.loads(Path(__file__).with_name('extera_behavior.json').read_text(encoding='utf-8'))
         scenarios = verify_behavior(first, expected)
         self.report['behavior_scenarios'] = len(scenarios)
@@ -476,6 +510,7 @@ class Smoke:
         if os.environ.get('GITHUB_STEP_SUMMARY'):
             with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
                 print('### Plugin scenarios on iOS Simulator\n', file=summary)
+                print('Chat header: measured button targets and title bounds before, during and after selection in both themes at two widths.\n', file=summary)
                 print(f"Checked {self.report['settings_fields']} native fields across {len(pages)} adapter versions for writes, restoration and stale edits.\n", file=summary)
                 print('Each check covers one adapter scenario. Full plugin parity is not assessed.\n', file=summary)
                 print('| Group | Plugin | SHA-256 prefix | Scenario |\n|---|---|---|---|', file=summary)

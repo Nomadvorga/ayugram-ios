@@ -1,10 +1,11 @@
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock
 
-from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_composer, verify_features, verify_inventory, verify_load, verify_manager
+from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_chat_headers, verify_composer, verify_features, verify_inventory, verify_load, verify_manager
 
 
 class FeatureProbeTests(unittest.TestCase):
@@ -31,6 +32,33 @@ class FeatureProbeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 verify_manager(dict(report, managerCards=counts))
         verify_manager(dict(report, managerCards=[1, 3, 3, 1]))
+
+    def test_header_rejects_overlaps_wrong_hits_stale_buttons_and_shift(self):
+        def state(width, selected=False):
+            buttons = [[width - 96, 10, 80, 44]] if selected else [[width - 104, 10, 44, 44], [width - 60, 10, 44, 44]]
+            return dict(frames=[[16, 10, 44, 44], [70, 2, width - 184, 60], *buttons],
+                        hits=[True] * (3 * len(buttons)), removed=True, truncated=True)
+        rows = [dict(width=w, dark=d, before=state(w), selection=state(w, True), after=state(w))
+                for w in (320, 402) for d in (False, True)]
+        verify_chat_headers(rows)
+        for change in ('overlap', 'hit', 'stale', 'shift', 'duplicate', 'clipped', 'title'):
+            bad = deepcopy(rows)
+            if change == 'overlap':
+                bad[0]['before']['frames'][2][0] += 1
+            elif change == 'hit':
+                bad[1]['after']['hits'][3] = False
+            elif change == 'stale':
+                bad[2]['selection']['removed'] = False
+            elif change == 'shift':
+                bad[3]['after']['frames'][1][0] += 1
+            elif change == 'duplicate':
+                bad[1] = rows[0]
+            elif change == 'clipped':
+                bad[2]['selection']['frames'][-1][1] = 21
+            else:
+                bad[0]['selection']['truncated'] = False
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                verify_chat_headers(bad)
 
     def test_exit_preserves_last_phase_and_original_error(self):
         with tempfile.TemporaryDirectory() as directory:

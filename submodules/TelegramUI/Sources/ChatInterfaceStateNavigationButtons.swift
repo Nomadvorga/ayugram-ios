@@ -123,26 +123,8 @@ func rightNavigationButtonForChatInterfaceState(context: AccountContext, present
         }
     }
     
-    if let channel = presentationInterfaceState.renderedPeer?.peer as? TelegramChannel, channel.isMonoForum, case .peer = presentationInterfaceState.chatLocation {
-        let displaySearch = hasMessages
-        
-        if displaySearch {
-            if case .search(false) = currentButton?.action {
-                return currentButton
-            } else {
-                let buttonItem = UIBarButtonItem(image: PresentationResourcesRootController.navigationCompactSearchIcon(presentationInterfaceState.theme), style: .plain, target: target, action: selector)
-                buttonItem.accessibilityLabel = strings.Conversation_Search
-                return ChatNavigationButton(action: .search(hasTags: false), buttonItem: buttonItem)
-            }
-        } else {
-            return nil
-        }
-    }
-    
-    if let user = presentationInterfaceState.renderedPeer?.peer as? TelegramUser, user.isForum, case .peer = presentationInterfaceState.chatLocation {
-        let displaySearch = hasMessages
-        
-        if displaySearch {
+    if hasThreadListSearch(presentationInterfaceState) {
+        if hasMessages {
             if case .search(false) = currentButton?.action {
                 return currentButton
             } else {
@@ -285,6 +267,12 @@ func rightNavigationButtonForChatInterfaceState(context: AccountContext, present
     return chatInfoNavigationButton
 }
 
+private func hasThreadListSearch(_ state: ChatPresentationInterfaceState) -> Bool {
+    guard case .peer = state.chatLocation else { return false }
+    let peer = state.renderedPeer?.peer
+    return (peer as? TelegramChannel)?.isMonoForum == true || (peer as? TelegramUser)?.isForum == true
+}
+
 func secondaryRightNavigationButtonForChatInterfaceState(context: AccountContext, presentationInterfaceState: ChatPresentationInterfaceState, strings: PresentationStrings, currentButton: ChatNavigationButton?, target: Any?, selector: Selector?, chatInfoNavigationButton: ChatNavigationButton?, moreInfoNavigationButton: ChatNavigationButton?, sideListKind: ChatSideListKind?) -> ChatNavigationButton? {
     if presentationInterfaceState.interfaceState.selectionState != nil {
         return nil
@@ -303,8 +291,11 @@ func secondaryRightNavigationButtonForChatInterfaceState(context: AccountContext
         }
         return nil
     }
-    if case .standard(.default) = presentationInterfaceState.mode {
-        if case .peer(context.account.peerId) = presentationInterfaceState.chatLocation, presentationInterfaceState.subject != .scheduledMessages, presentationInterfaceState.hasSavedChats {
+    if case .standard(.default) = presentationInterfaceState.mode, presentationInterfaceState.subject == nil, presentationInterfaceState.search == nil {
+        if case .peer(context.account.peerId) = presentationInterfaceState.chatLocation {
+            return moreInfoNavigationButton
+        }
+        if hasThreadListSearch(presentationInterfaceState) {
             return moreInfoNavigationButton
         }
     }

@@ -11,6 +11,8 @@ import SwiftSignalKit
 import ContextUI
 import ForumCreateTopicScreen
 import NavigationBarNode
+import PeerInfoScreen
+import AyuPluginBridge
 
 extension ChatControllerImpl {
     func currentSideListKind(presentationInterfaceState: ChatPresentationInterfaceState) -> ChatSideListKind? {
@@ -113,6 +115,10 @@ extension ChatControllerImpl {
             panel = current
         } else {
             let listController = ChatListControllerImpl(context: self.context, location: kind.listLocation, controlsHistoryPreload: false, hideNetworkActivityStatus: true, previewing: false, enableDebugActions: false, isSideList: true)
+            listController.sideListMoreAction = { [weak self, weak listController] sourceView, gesture in
+                guard let self, let listController, self.sideListPanel?.listController === listController, self.sideListAppeared else { return }
+                self.openSideListMoreMenu(sourceView: sourceView, gesture: gesture)
+            }
             self.addChild(listController)
             var showsNewTopicButton = kind.showsNewTopicButton
             if case .forum = kind {
@@ -136,12 +142,6 @@ extension ChatControllerImpl {
                     self.setSideListOpenFraction(1.0, transition: ChatControllerImpl.sideListTransition(initialVelocity: self.sideListInitialVelocity(velocity, targetFraction: 1.0)))
                 } else {
                     self.closeSideList(animated: true, velocity: velocity)
-                }
-            }
-            if case .savedMessages = kind {
-            } else {
-                listController.sideListMoreAction = { [weak self] sourceView, gesture in
-                    self?.openSideListMoreMenu(sourceView: sourceView, gesture: gesture)
                 }
             }
             listController.interceptPeerSelection = { [weak self] peerId, threadId, messageId in
@@ -329,12 +329,20 @@ extension ChatControllerImpl {
         let kind = panel.kind
         let peerId = kind.parentPeerId
         let context = self.context
+        if case .savedMessages = kind {
+            PeerInfoScreenImpl.openSavedMessagesMoreMenu(context: context, sourceController: self, isViewingAsTopics: false, sourceView: sourceView, gesture: gesture, isCurrent: { [weak self, weak panel] in
+                guard let self, let panel else { return false }
+                return self.sideListPanel === panel && self.sideListAppeared && self.chatLocation.peerId == peerId
+            })
+            return
+        }
         let _ = (context.engine.data.get(
             TelegramEngine.EngineData.Item.Peer.Peer(id: peerId),
             TelegramEngine.EngineData.Item.Peer.NotificationSettings(id: peerId)
         )
         |> deliverOnMainQueue).startStandalone(next: { [weak self, weak panel] peer, notificationSettings in
-            guard let self, let panel, let peer else {
+            guard let self, let panel, let peer, self.sideListPanel === panel, self.sideListAppeared,
+                  self.chatLocation.peerId == peerId, sourceView.window != nil else {
                 return
             }
             let strings = self.presentationData.strings
@@ -404,7 +412,16 @@ extension ChatControllerImpl {
                 items.append(selectItem)
             }
 
-            let contextController = makeContextController(presentationData: self.presentationData, source: .reference(ChatControllerContextReferenceContentSource(controller: self, sourceView: sourceView, insets: .zero)), items: self.exteraAdminHeaderMenuItems(addingTo: .single(items), peerId: peerId) |> map { ContextController.Items(content: .list($0)) }, gesture: gesture)
+            let menu = AyuPluginContextMenuHandle()
+            let request = AyuPluginMenuRequest(kind: .chatActionMenu, accountKey: context.account.id.int64,
+                peer: .init(namespace: peerId.namespace._internalGetInt32Value(), id: peerId.id._internalGetInt64Value()))
+            let native = self.exteraAdminHeaderMenuItems(addingTo: .single(items), peerId: peerId) |> map { ContextController.Items(content: .list($0)) }
+            let rows = AyuPluginContextMenu.appending(to: native, request: request, waitForWindow: true, isPresented: { [weak self, weak panel] in
+                guard let self, let panel else { return false }
+                return menu.isPresented && self.sideListPanel === panel && self.sideListAppeared && self.chatLocation.peerId == peerId
+            })
+            let contextController = makeContextController(presentationData: self.presentationData, source: .reference(ChatControllerContextReferenceContentSource(controller: self, sourceView: sourceView, insets: .zero)), items: rows, gesture: gesture)
+            menu.controller = contextController
             self.presentInGlobalOverlay(contextController)
         })
     }
