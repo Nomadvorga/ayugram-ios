@@ -247,6 +247,16 @@ public final class ChatListNavigationBar: Component {
         
         private var headerBackgroundContainer: UIView
         public let headerContent = ComponentView<Empty>()
+        // Keep the widget in the content lifted by navigation transitions. The last
+        // subview receives touches before the stories' full-width collapsed button.
+        public var ayuWidgetHost: UIView { self.contentView }
+
+        #if targetEnvironment(simulator)
+        public func ayuPrepareWidgetPreview() {
+            self.currentHeight = self.bounds.height
+            self.contentView.frame = self.bounds
+        }
+        #endif
         
         public private(set) var searchContentNode: NavigationBarSearchContentNode?
         /// A screen is expanding out of this header: see `updateExpansionContentStaysInScreen`.

@@ -74,7 +74,7 @@ def feature_catalog():
 
 
 # One sorted id:sha256:fields line per adapter, including those without a page.
-FEATURE_FIELDS_SHA256 = '4cc25cd530cf1bf0972fafd3be313825e9bda0631cdd679a5eee97dfedd53f0e'
+FEATURE_FIELDS_SHA256 = '8bf7dc713697e78395cdfb81a71e1df8324d8d0a6aee984478238fde210240ce'
 
 
 def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
@@ -84,7 +84,7 @@ def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 229:
+    if sum(r['result'] == 'settings' for r in rows) < 230:
         raise RuntimeError('Missing native settings coverage')
     lines = []
     for row in rows:
@@ -523,6 +523,8 @@ class Smoke:
             raise RuntimeError('Attachment preview release, dismissal or hit testing failed')
         if second.get('inviteReport') is not True:
             raise RuntimeError('Invitation report layout, hit testing or disable failed')
+        if second.get('pillHeader') is not True:
+            raise RuntimeError('Chat list widget placement, title restoration or hit testing failed')
         expected = json.loads(Path(__file__).with_name('extera_behavior.json').read_text(encoding='utf-8'))
         scenarios = verify_behavior(first, expected)
         self.report['behavior_scenarios'] = len(scenarios)

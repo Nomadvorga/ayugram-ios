@@ -481,7 +481,7 @@ public final class StoryPeerListComponent: Component {
             
             self.titleView.isAccessibilityElement = !titleShowsStories && !component.titleHasLock
             // Hidden outright while the button above speaks for it: a labelled header image is otherwise still listed.
-            self.titleView.accessibilityElementsHidden = titleShowsStories || component.titleHasLock
+            self.titleView.accessibilityElementsHidden = self.titleView.isHidden || titleShowsStories || component.titleHasLock
             self.titleView.accessibilityLabel = component.title
             self.titleView.accessibilityTraits = .header
             
@@ -589,6 +589,26 @@ public final class StoryPeerListComponent: Component {
         
         public func titleFrame() -> CGRect {
             return self.titleView.frame
+        }
+
+        public func ayuHideHeaderTitle(_ hidden: Bool) {
+            guard self.titleView.isHidden != hidden else { return }
+            self.titleView.isHidden = hidden
+            for title in self.disappearingTitleViews { title.imageView.isHidden = hidden }
+            if let component = self.component { self.updateTitleAccessibility(component: component) }
+        }
+
+        public var ayuHeaderTitleObstacles: [CGRect] {
+            var result: [CGRect] = []
+            for view in [self.titleLockButton, self.titleIconView?.view, self.titleIndicatorView?.view] as [UIView?] {
+                if let view, !view.isHidden, view.alpha > 0.01 { result.append(self.convert(view.bounds, from: view)) }
+            }
+            for item in self.visibleItems.values {
+                if let view = item.view.view, !view.isHidden, view.alpha > 0.01 {
+                    result.append(self.convert(view.bounds, from: view))
+                }
+            }
+            return result
         }
         
         public func lockViewFrame() -> CGRect? {
@@ -1757,6 +1777,7 @@ public final class StoryPeerListComponent: Component {
                     
                     if let previousImage = self.titleView.image {
                         let previousImageView = UIImageView(image: previousImage)
+                        previousImageView.isHidden = self.titleView.isHidden
                         previousImageView.layer.anchorPoint = self.titleView.layer.anchorPoint
                         self.disappearingTitleViews.append(TitleAnimationState(
                             duration: duration,

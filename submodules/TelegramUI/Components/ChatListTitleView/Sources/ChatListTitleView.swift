@@ -61,11 +61,28 @@ public final class ChatListTitleView: UIView, NavigationBarTitleView, Navigation
         NotificationCenter.default.post(name: Notification.Name("AyuPluginTitlePressed"), object: nil)
     }
     @objc private func updatePluginTitle() {
-        self.pluginTitleButton.isHidden = !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugins_menu")
+        self.pluginTitleButton.isHidden = self.titleNode.isHidden || !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.plugins_menu")
     }
     private let context: AccountContext
     public let titleNode: ImmediateTextNode
     private var telegramLogoNode: ASImageNode?
+
+    public func ayuHideHeaderTitle(_ hidden: Bool) {
+        guard self.titleNode.isHidden != hidden else { return }
+        self.titleNode.isHidden = hidden
+        self.titleNode.accessibilityElementsHidden = hidden
+        self.updatePluginTitle()
+    }
+
+    public func ayuHeaderTitleObstacles(keepingTitle: Bool) -> [CGRect] {
+        var result: [CGRect] = []
+        if !self.buttonView.isHidden { result.append(self.buttonView.frame) }
+        if !self.proxyButton.isHidden { result.append(self.proxyButton.frame) }
+        if !self.activityIndicator.isHidden { result.append(self.activityIndicator.frame) }
+        if keepingTitle && !self.pluginTitleButton.isHidden { result.append(self.pluginTitleButton.frame) }
+        if let status = self.titleCredibilityIconView, status.alpha > 0.01 { result.append(status.frame.insetBy(dx: -8, dy: -8)) }
+        return result
+    }
 
     private func updateTitleContent() {
         var text = self.title.text

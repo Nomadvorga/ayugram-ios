@@ -7,6 +7,7 @@ import NavigationBarNode
 import ChatAvatarNavigationNode
 import MoreHeaderButton
 import MediaPickerUI
+import ChatListUI
 import AccountContext
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
@@ -393,6 +394,8 @@ import AyuPluginTelegramAdapter
                 report["pickerPeek"] = try await ayuPickerPeekPreview(window)
                 try save("inviteReport")
                 report["inviteReport"] = try await AyuInviteInfoButton.preview(window)
+                try save("pillHeader")
+                report["pillHeader"] = try await ayuPillHeaderPreview(window)
             }
             try save("done")
         } catch {

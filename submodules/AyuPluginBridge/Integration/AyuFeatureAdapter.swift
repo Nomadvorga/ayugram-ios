@@ -367,7 +367,15 @@ import Foundation
         case "rescue_call": return [("name", .text("Имя для имитации вызова", "Контакт", 64))]
         case "stars_unlock_rub": return [("kopecks", .numeric("Копеек за Star, 0 — без пересчёта", 0, 0...100000))]
         case "shareui_bettersearch": return [("debug_logs", .toggle("Диагностика поиска без текста запроса", false))]
-        case "pill_stack_to_header", "sorter_plus", "wp", "zwyBirthdaysPill": return []
+        case "pill_stack_to_header": return [
+            ("hide_title", .toggle("Скрывать заголовок, когда виджет помещается", true)),
+            ("expanded_only", .toggle("Только при раскрытых историях", true)),
+            ("align_right", .toggle("Прижать к правому краю", false)),
+            ("offset_dp", .numeric("Отступ слева, пт", 16, 0...512)),
+            ("offset_right_dp", .numeric("Отступ справа, пт", 16, 0...512)),
+            ("offset_top_dp", .numeric("Сдвиг по вертикали, пт", 1, -8...8))
+        ]
+        case "sorter_plus", "wp", "zwyBirthdaysPill": return []
         case "QPS": return [("show_disabled_plugins", .toggle("Показывать выключенные плагины", false))]
         case "settings_wallpaper": return [("opacity", .numeric("Непрозрачность фото, %", 12, 1...30))]
         case "GWS": return [("send_as_gif", .gate("Автоматически зацикливать короткие видео со звуком"))]

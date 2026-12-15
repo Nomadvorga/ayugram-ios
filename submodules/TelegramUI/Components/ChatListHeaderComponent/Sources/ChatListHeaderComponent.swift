@@ -227,6 +227,31 @@ public final class ChatListHeaderComponent: Component {
         public var navigationBarComponentView: NavigationBarComponent.View? {
             return self.navigationBarView
         }
+
+        public func ayuSetHeaderTitleHidden(_ hidden: Bool) {
+            self.findTitleView()?.ayuHideHeaderTitle(hidden && self.component?.storySubscriptions == nil)
+            self.storyPeerListView()?.ayuHideHeaderTitle(hidden && self.component?.storySubscriptions != nil)
+        }
+
+        public func ayuPillHeaderGeometry(in host: UIView, keepingTitle: Bool) -> (row: CGRect, band: CGRect, expanded: Bool, title: CGRect, occupied: [CGRect])? {
+            guard let bar = self.navigationBarView, let component = self.component, component.secondaryTransition == 0,
+                  !self.accessibilityElementsHidden, self.alpha > 0.01 else { return nil }
+            let row = host.convert(bar.bounds, from: bar)
+            let content = bar.centeredContentFrame
+            let insets = bar.primaryCenterContentInsets
+            let band = CGRect(x: content.minX + insets.left, y: content.minY,
+                              width: max(0, content.width - insets.left - insets.right), height: content.height)
+            let destinationBand = host.convert(band, from: bar)
+            if component.storySubscriptions != nil, let stories = self.storyPeerListView() {
+                // Don't move the widget from gap to gap as story avatars fan out into their own row.
+                guard component.storiesFraction <= 0.001 || (component.storiesUnlocked && component.storiesFraction >= 1) else { return nil }
+                return (row, destinationBand, component.storiesUnlocked, host.convert(stories.titleFrame(), from: stories),
+                        stories.ayuHeaderTitleObstacles.map { host.convert($0, from: stories) })
+            }
+            guard let title = self.findTitleView() else { return nil }
+            return (row, destinationBand, false, host.convert(title.titleNode.frame, from: title),
+                    title.ayuHeaderTitleObstacles(keepingTitle: keepingTitle).map { host.convert($0, from: title) })
+        }
         /// The content the row shows, for a navigation transition's capsules: the inline forum's from halfway in.
         public private(set) var transitionContent: NavigationBarComponent.Content?
         public private(set) var navigationBarThemeValue: NavigationBarTheme?

@@ -702,6 +702,7 @@ enum AyuDialogTools {
         "side_panel": filtered && AyuDialogTools.panelHidden(id: 1, name: "Name", hidden: ["name"], local: false) && !AyuDialogTools.panelHidden(id: 2, name: nil, hidden: ["1"], local: false),
         "premium_dialog_cards": AyuDialogCardOverlayView.behaviorProbe(),
         "custom_fab": AyuListMediaOverlay.layoutProbe(),
+        "pill_stack_to_header": AyuPillHeaderLayout.behaviorProbe(),
         "wave": wave.maxX == 314 && wave.maxY == 160,
         "volume_scroll": AyuListMediaOverlay.volumeDelta(increased: false, step: 15) == -40 && AyuListMediaOverlay.volumeDelta(increased: true, step: 999) == 800,
         "AtmosFX": AyuListMediaOverlay.particleGlyph("  👩‍🚀🪐") == "👩‍🚀" && AyuListMediaOverlay.particleGlyph("") == "❄️",

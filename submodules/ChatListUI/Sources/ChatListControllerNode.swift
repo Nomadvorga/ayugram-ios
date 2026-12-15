@@ -1359,16 +1359,34 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         return false
     }
     private func updateExteraPillVisibility(transition: ContainedViewLayoutTransition = .immediate) {
-        let search = (self.navigationBarView.view as? ChatListNavigationBar.View)?.searchContentNode
+        let navigation = self.navigationBarView.view as? ChatListNavigationBar.View
+        let search = navigation?.searchContentNode
         let stack = self.exteraPillStack
+        let header = navigation?.headerContent.view as? ChatListHeaderComponent.View
         if self.ayuHeaderPill {
+            let id = "pill_stack_to_header"
+            let settings = AyuPillHeaderLayout(hideTitle: AyuProfileTools.flag(id, "hide_title", true),
+                expandedOnly: AyuProfileTools.flag(id, "expanded_only", true), alignRight: AyuProfileTools.flag(id, "align_right", false),
+                left: CGFloat(AyuProfileTools.integer(id, "offset_dp", 16)), right: CGFloat(AyuProfileTools.integer(id, "offset_right_dp", 16)),
+                top: CGFloat(AyuProfileTools.integer(id, "offset_top_dp", 1)))
+            var frame: CGRect?
+            if let host = navigation?.ayuWidgetHost, stack.superview === host, self.isSearchDisplayControllerActive == nil,
+               self.searchDisplayController == nil, self.inlineStackContainerNode == nil, self.controller?.isSideList != true,
+               !self.isEditing, !self.isReorderingFilters, !self.mainContainerNode.currentItemNode.currentState.editing,
+               let g = header?.ayuPillHeaderGeometry(in: host, keepingTitle: !settings.hideTitle) {
+                frame = settings.frame(row: g.row, band: g.band, expanded: g.expanded, title: g.title, occupied: g.occupied)
+                if frame != nil && host.subviews.last !== stack { host.bringSubviewToFront(stack) }
+            }
+            header?.ayuSetHeaderTitleHidden(frame != nil && settings.hideTitle)
+            if let frame { stack.frame = frame }
             stack.alpha = 1
-            stack.isHidden = self.isSearchDisplayControllerActive != nil
+            stack.isHidden = frame == nil
             stack.accessibilityElementsHidden = stack.isHidden
             stack.isUserInteractionEnabled = !stack.isHidden
             stack.hostVisible = self.exteraPillHostVisible && !stack.isHidden
             return
         }
+        header?.ayuSetHeaderTitleHidden(false)
         // Match the existing placeholder's fade while the header collapses. The parent owns
         // the widget frame, including every scroll update; the widget lays out only its label.
         let fieldHeight = max(1, search?.placeholderNode.bounds.height ?? 44)
@@ -2124,8 +2142,6 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 placeholder.isAccessibilityElement = false
                 placeholder.view.accessibilityElements = [accessibility, stack]
             } else {
-                self.exteraPillStack.hostVisible = false
-                self.exteraPillStack.removeFromSuperview()
                 if let placeholder = navigationBarComponentView.searchContentNode?.placeholderNode {
                     placeholder.maximumPlaceholderWidth = nil
                     placeholder.isAccessibilityElement = true
@@ -2134,12 +2150,16 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 self.exteraPillSearchAccessibility = nil
                 if self.ayuHeaderPill {
                     let stack = self.exteraPillStack
-                    let width = max(72, min(132, layout.size.width - 236))
-                    navigationBarComponentView.addSubview(stack)
-                    stack.frame = CGRect(x: (layout.size.width - width) / 2, y: (layout.navigationBarStatusBarHeight ?? 0) + 8, width: width, height: 28)
+                    let host = navigationBarComponentView.ayuWidgetHost
+                    if stack.superview !== host {
+                        host.addSubview(stack)
+                    }
                     stack.apply(theme: self.presentationData.theme, language: self.presentationData.strings.baseLanguageCode)
-                    stack.backgroundColor = self.presentationData.theme.rootController.navigationBar.opaqueBackgroundColor
                     self.updateExteraPillVisibility()
+                } else {
+                    self.exteraPillStack.hostVisible = false
+                    self.exteraPillStack.removeFromSuperview()
+                    (navigationBarComponentView.headerContent.view as? ChatListHeaderComponent.View)?.ayuSetHeaderTitleHidden(false)
                 }
             }
             if deferScrollApplication {
