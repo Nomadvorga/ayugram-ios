@@ -6258,9 +6258,9 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                         if strongSelf.ayuCanCall(strongSelf.presentationInterfaceState) {
                             items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.Chat_Context_Phone_TelegramVoiceCall, icon: { theme in
                                 UIImage(systemName: "phone")?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal)
-                            }, action: { [weak strongSelf] _, dismiss in
+                            }, action: { _, dismiss in
                                 dismiss(.dismissWithoutContent)
-                                guard let strongSelf, strongSelf.chatLocation.peerId == peer.id else { return }
+                                guard let strongSelf = self, strongSelf.chatLocation.peerId == peer.id, strongSelf.viewIfLoaded?.window != nil else { return }
                                 strongSelf.ayuCallPressed()
                             })))
                         }
