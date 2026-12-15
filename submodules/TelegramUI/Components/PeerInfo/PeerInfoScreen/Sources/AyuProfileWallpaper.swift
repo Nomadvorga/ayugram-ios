@@ -65,8 +65,19 @@ final class AyuProfileWallpaper: NSObject, UIImagePickerControllerDelegate, UINa
     }
 
     func invalidate() {
+        self.revision &+= 1
         self.renderedKey = nil
     }
+
+    private static func fraction(_ value: Int) -> CGFloat {
+        CGFloat(max(0, min(20, value))) / 20
+    }
+
+    #if targetEnvironment(simulator)
+    static func behaviorProbe() -> Bool {
+        fraction(6) == 0.3 && fraction(10) == 0.5 && fraction(-1) == 0 && fraction(21) == 1
+    }
+    #endif
 
     func update(size: CGSize) {
         self.view.frame = CGRect(origin: .zero, size: size)
@@ -75,7 +86,7 @@ final class AyuProfileWallpaper: NSObject, UIImagePickerControllerDelegate, UINa
         func fraction(_ key: String, _ fallback: Int) -> CGFloat {
             let name = Self.prefix + key
             let value = defaults.object(forKey: name) == nil ? fallback : defaults.integer(forKey: name)
-            return CGFloat(max(0, min(20, value))) / 20
+            return Self.fraction(value)
         }
         self.shade.backgroundColor = UIColor.black.withAlphaComponent(fraction("dim_pct", 6))
         self.opacity = fraction("opacity_pct", 10)

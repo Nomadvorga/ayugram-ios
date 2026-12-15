@@ -21,6 +21,14 @@ final class AyuChatTools {
     var speed = 3
     let wallpaper = MetaDisposable()
 
+    static func distance(elapsed: Double, speed: Int) -> CGFloat {
+        CGFloat(max(0, min(0.05, elapsed)) * Double(min(30, max(1, speed))) * 30.0)
+    }
+
+    static func backIndex(mode: Int, depth: Int) -> Int {
+        mode == 1 && depth > 3 ? 1 : 0
+    }
+
     func stopScrolling() {
         self.scrolling?.invalidate()
         self.scrolling = nil
@@ -46,6 +54,7 @@ extension ChatControllerImpl {
     func observeAyuChatTools() {
         if self.ayuChatTools.observer == nil {
             self.ayuChatTools.observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
+                self?.ayuChatTools.extras.native.cancelHistorySearch()
                 self?.refreshAyuChatTools()
                 self?.refreshAyuExtras(event.object as? String)
             }
@@ -77,8 +86,9 @@ extension ChatControllerImpl {
                     if level > 0 {
                         UIImpactFeedbackGenerator(style: level == 1 ? .light : (level == 2 ? .medium : .heavy)).impactOccurred()
                     }
-                    if defaults.integer(forKey: "ayu.plugin.runtime.quick_back.target_mode") == 1, navigation.viewControllers.count > 3 {
-                        let _ = navigation.popToViewController(navigation.viewControllers[1], animated: true)
+                    let index = AyuChatTools.backIndex(mode: defaults.integer(forKey: "ayu.plugin.runtime.quick_back.target_mode"), depth: navigation.viewControllers.count)
+                    if index > 0 {
+                        let _ = navigation.popToViewController(navigation.viewControllers[index], animated: true)
                     } else {
                         navigation.popToRoot(animated: true)
                     }
@@ -231,7 +241,7 @@ extension ChatControllerImpl {
         self.ayuChatTools.scrolling = ConstantDisplayLinkAnimator(update: { [weak self] in
             guard let self else { return }
             let now = CACurrentMediaTime()
-            let distance = CGFloat(min(0.05, now - last) * Double(speed) * 30.0)
+            let distance = AyuChatTools.distance(elapsed: now - last, speed: speed)
             last = now
             guard self.view.window != nil, UIApplication.shared.applicationState == .active,
                   self.presentationInterfaceState.interfaceState.selectionState == nil,

@@ -56,8 +56,15 @@ extension ChatControllerImpl {
         } else {
             rightBarButtons = [self.rightNavigationButton, self.secondaryRightNavigationButton].compactMap { $0?.buttonItem }
         }
-        if self.ayuCanCall(presentationInterfaceState), let avatar = self.chatInfoNavigationButton?.buttonItem,
-           rightBarButtons.contains(where: { $0 === avatar }) {
+        if case .standard(.default) = presentationInterfaceState.mode,
+           presentationInterfaceState.subject == nil, presentationInterfaceState.interfaceState.selectionState == nil,
+           case .peer = presentationInterfaceState.chatLocation,
+           let avatar = self.chatInfoNavigationButton?.buttonItem, self.rightNavigationButton?.buttonItem === avatar,
+           self.secondaryRightNavigationButton == nil, let more = self.moreInfoNavigationButton?.buttonItem {
+            more.accessibilityLabel = presentationInterfaceState.strings.Common_More
+            rightBarButtons.append(more)
+        } else if rightBarButtons.count == 1, self.ayuCanCall(presentationInterfaceState),
+                  let avatar = self.chatInfoNavigationButton?.buttonItem, rightBarButtons.first === avatar {
             let call = self.ayuChatTools.callButton
             call.target = self
             call.action = #selector(self.ayuCallPressed)

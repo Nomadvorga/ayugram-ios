@@ -99,6 +99,16 @@ final class AyuScreenshotPrivacyAdapter: AyuNativePluginAdapter {
         self.refresh()
     }
 
+    #if targetEnvironment(simulator)
+    func probeCaptureMode() throws -> Bool {
+        guard self.automatic, let row = try self.settings().first(where: { $0.key == "capture_mode" }) else { return false }
+        try self.set(row, value: .integer(1))
+        guard !self.automatic else { return false }
+        try self.set(row, value: .integer(0))
+        return self.automatic
+    }
+    #endif
+
     func refresh() {
         guard self.isEnabled else { self.removeShield(); return }
         let captureActive = self.automatic && UIScreen.screens.contains(where: { $0.isCaptured })

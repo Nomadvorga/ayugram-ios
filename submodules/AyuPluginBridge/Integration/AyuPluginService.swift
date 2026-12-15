@@ -38,10 +38,12 @@ public struct AyuPluginSetting: Sendable {
     public var value: AyuBridgeValue
     // Bound by the host, including for rows with no callbacks.
     let pythonGeneration: String?
-    init(descriptor: AyuBridgeValue, value: AyuBridgeValue, pythonGeneration: String? = nil) {
+    let adapterInstance: UUID?
+    init(descriptor: AyuBridgeValue, value: AyuBridgeValue, pythonGeneration: String? = nil, adapterInstance: UUID? = nil) {
         self.descriptor = descriptor
         self.value = value
         self.pythonGeneration = pythonGeneration
+        self.adapterInstance = adapterInstance
     }
     public var type: String { self.descriptor["type"].string ?? "Unknown" }
     public var key: String? { self.descriptor["key"].string }
@@ -946,7 +948,7 @@ public struct AyuPluginImportPreview: Sendable {
     public func settings(_ id: String) async throws -> [AyuPluginSetting] {
         guard self.plugins.contains(where: { $0.id == id && $0.isEnabled && !$0.isBusy }) else { throw Failure.inactive }
         if id == AyuAtmosphericPluginAdapter.pluginID, let adapter = self.atmosphericAdapter { return try adapter.settings() }
-        if let adapter = self.nativeAdapters[id] { return try adapter.settings() }
+        if let adapter = self.nativeAdapters[id] { return try adapter.boundSettings() }
         guard let generation = self.pythonGenerations[id] else { throw Failure.inactive }
         let json = try await self.complete { self.runtime.settings(pluginID: id, completion: $0) }
         return try await self.settingsPage(json, owner: id, generation: generation)
@@ -1056,6 +1058,7 @@ public struct AyuPluginImportPreview: Sendable {
             try adapter.set(row, value: value); self.changed(); return
         }
         if let adapter = self.nativeAdapters[pluginID] {
+            guard adapter.owns(row) else { throw Failure.operation("STALE_SETTING") }
             try adapter.set(row, value: value); self.changed(); return
         }
         guard let generation = row.pythonGeneration else { throw Failure.inactive }
@@ -1077,6 +1080,7 @@ public struct AyuPluginImportPreview: Sendable {
             return
         }
         if let adapter = self.nativeAdapters[pluginID] {
+            guard adapter.owns(row) else { completion(); return }
             do { try adapter.activate(row, presenter: presenter, completion: { [weak self] in self?.changed(); completion() }) }
             catch { self.update(pluginID) { $0.error = self.message(error) }; completion() }
             return

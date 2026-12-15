@@ -6255,6 +6255,15 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                             self?.navigationButtonAction(.openChatInfo(expandAvatar: true, section: nil))
                         })))
                         
+                        if strongSelf.ayuCanCall(strongSelf.presentationInterfaceState) {
+                            items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.Chat_Context_Phone_TelegramVoiceCall, icon: { theme in
+                                UIImage(systemName: "phone")?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal)
+                            }, action: { [weak strongSelf] _, dismiss in
+                                dismiss(.dismissWithoutContent)
+                                guard let strongSelf, strongSelf.chatLocation.peerId == peer.id else { return }
+                                strongSelf.ayuCallPressed()
+                            })))
+                        }
                         if canViewStats {
                             items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.ChannelInfo_Stats, icon: { theme in
                                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Statistics"), color: theme.actionSheet.primaryTextColor)
@@ -6560,7 +6569,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 strongSelf.canReadHistory.set(false)
                 
                 let source: ContextContentSource
-                if let peer = strongSelf.presentationInterfaceState.renderedPeer?.chatMainPeer, peer.smallProfileImage != nil {
+                if node !== strongSelf.moreBarButton.containerNode, let peer = strongSelf.presentationInterfaceState.renderedPeer?.chatMainPeer, peer.smallProfileImage != nil {
                     let galleryController = AvatarGalleryController(context: strongSelf.context, peer: EnginePeer(peer), remoteEntries: nil, replaceRootController: { controller, ready in
                     }, synchronousLoad: true)
                     galleryController.setHintWillBePresentedInPreviewingContext(true)
@@ -6639,6 +6648,11 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 return
             }
             
+            if self.rightNavigationButton?.buttonItem === self.chatInfoNavigationButton?.buttonItem,
+               self.secondaryRightNavigationButton == nil, let action = self.avatarNode?.contextAction {
+                action(sourceNode, gesture)
+                return
+            }
             if peerId == self.context.account.peerId {
                 PeerInfoScreenImpl.openSavedMessagesMoreMenu(context: self.context, sourceController: self, isViewingAsTopics: false, sourceView: self.navigationBar?.navigationButtonContextContainer(sourceView: sourceNode.view) ?? sourceNode.view, gesture: gesture)
             } else if peerId.namespace == Namespaces.Peer.CloudUser {
@@ -6649,11 +6663,11 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                     guard let self, self.chatLocation.peerId == peerId else {
                         return
                     }
-                    ChatListControllerImpl.openMoreMenu(context: self.context, peerId: peerId, sourceController: self, isViewingAsTopics: false, sourceView: sourceView, gesture: nil)
+                    self.ayuOpenForumMenu(peerId: peerId, sourceView: sourceView, gesture: nil)
                 }) {
                     return
                 }
-                ChatListControllerImpl.openMoreMenu(context: self.context, peerId: peerId, sourceController: self, isViewingAsTopics: false, sourceView: sourceView, gesture: gesture)
+                self.ayuOpenForumMenu(peerId: peerId, sourceView: sourceView, gesture: gesture)
             }
         }
         self.moreBarButton.addTarget(self, action: #selector(self.moreButtonPressed), forControlEvents: .touchUpInside)
@@ -8994,6 +9008,15 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
         }
     }
     
+    func ayuOpenForumMenu(peerId: EnginePeer.Id, sourceView: UIView, gesture: ContextGesture?) {
+        let menu = AyuPluginContextMenuHandle()
+        let request = AyuPluginMenuRequest(kind: .chatActionMenu, accountKey: self.context.account.id.int64,
+            peer: .init(namespace: peerId.namespace._internalGetInt32Value(), id: peerId.id._internalGetInt64Value()))
+        ChatListControllerImpl.openMoreMenu(context: self.context, peerId: peerId, sourceController: self, isViewingAsTopics: false, sourceView: sourceView, gesture: gesture, transformItems: { items in
+            AyuPluginContextMenu.appending(to: items, request: request, menu: menu)
+        }, onCreate: { controller in menu.controller = controller })
+    }
+
     @objc func moreButtonPressed() {
         self.moreBarButton.play()
         self.moreBarButton.contextAction?(self.moreBarButton.containerNode, nil)

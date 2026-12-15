@@ -15,6 +15,55 @@ import TelegramPresentationData
 
 private struct AyuDraftShelf: Codable {
     var drafts: [ChatTextInputState]
+
+    mutating func swap(current: ChatTextInputState, index: Int?) -> ChatTextInputState? {
+        if let index, !drafts.indices.contains(index) { return nil }
+        let selected = index.map { drafts.remove(at: $0) } ?? ChatTextInputState()
+        if !current.isEmpty { drafts.insert(current, at: 0) }
+        return selected
+    }
+}
+
+enum AyuInputSuggestions {
+    static func savedStickers<Item, ID: Hashable>(_ items: [Item], id: (Item) -> ID) -> [Item] {
+        var seen = Set<ID>()
+        var result: [Item] = []
+        for item in items where seen.insert(id(item)).inserted {
+            result.append(item)
+            if result.count == 5 { break }
+        }
+        return result
+    }
+
+    static func canAttach(draftEmpty: Bool, forwarding: Bool, editing: Bool, recording: Bool) -> Bool {
+        !draftEmpty && !forwarding && !editing && !recording
+    }
+
+    static func answers(_ entries: [String], text: String, contains: Bool, minimum: Int) -> [String] {
+        guard text.count >= minimum, text.count <= 256 else { return [] }
+        var seen: Set<String> = [text]
+        var result: [String] = []
+        let prefix = text.lowercased()
+        for entry in entries where seen.insert(entry).inserted {
+            if contains ? entry.localizedCaseInsensitiveContains(text) : entry.lowercased().hasPrefix(prefix) {
+                result.append(entry)
+                if result.count == 6 { break }
+            }
+        }
+        return result
+    }
+
+    static func matchesSticker(_ word: String, text: String, sensitive: Bool) -> Bool {
+        !text.isEmpty && (sensitive ? word == text : word.lowercased() == text.lowercased())
+    }
+
+    static func stickerFrame(_ index: Int, columns: Int, height: CGFloat) -> CGRect {
+        CGRect(x: CGFloat(index % columns) * 56, y: height - CGFloat(index / columns + 1) * 56, width: 56, height: 56)
+    }
+
+    static func fileData(_ text: String) -> Data? {
+        text.isEmpty ? nil : Data(text.utf8)
+    }
 }
 
 extension ChatInputContent {
@@ -135,6 +184,27 @@ private enum AyuComposerStyle {
 }
 
 #if targetEnvironment(simulator)
+func ayuEditorBehaviorProbe() -> [String: Bool] {
+    let source = NSAttributedString(string: "Щука ёж @Юля #тег https://x.org/я")
+    let latin = AyuComposerStyle.apply(source, latin: true, ru: 0, en: 0, replacementMode: 0, formatMode: 0)
+    let replaced = AyuComposerStyle.apply(NSAttributedString(string: "A1 @name"), latin: false, ru: 0, en: 5, replacementMode: 1, formatMode: 0)
+    let formatted = AyuComposerStyle.apply(source, latin: false, ru: 0, en: 0, replacementMode: 0, formatMode: 4)
+    let first = ChatTextInputState(inputText: source, selectionRange: 0..<0)
+    let other = ChatTextInputState(inputText: formatted, selectionRange: 1..<1)
+    var shelf = AyuDraftShelf(drafts: [first])
+    let selected = shelf.swap(current: other, index: 0)
+    let token = ayuShortcutToken("👋 !hi next", caret: 6)
+    let variables = AyuShortcuts.variables(title: "A {peer}", id: "42")
+    let rule = AyuShortcuts.rules("!hi=one;!hi={chat} {cid}")[token?.0 ?? ""]
+    var results: [String: Bool] = [:]
+    results["LatRussLang"] = latin.string == "ẞuka öž @Юля #тег https://x.org/я" && ayuCyrillicText("ẞuka öž") == "Щука ёж"
+    results["TextReplacement"] = replaced.string == "𝐀𝟏 @name" && replaced.attribute(ChatTextInputAttributes.bold, at: 0, effectiveRange: nil) != nil
+    results["formatsend"] = formatted.string == source.string && formatted.attribute(ChatTextInputAttributes.bold, at: 0, effectiveRange: nil) != nil && formatted.attribute(ChatTextInputAttributes.italic, at: 0, effectiveRange: nil) != nil
+    results["draft_shelf"] = selected == first && shelf.drafts == [other] && shelf.swap(current: first, index: 1) == nil && shelf.drafts == [other]
+    results["EasyShortcuts"] = token?.1 == NSRange(location: 3, length: 3) && ayuShortcutToken("👋 !hi next", caret: 5) == nil && AyuShortcuts.expand(rule ?? "", variables: variables) == "A {peer} 42"
+    return results
+}
+
 func ayuComposerProbe() -> [String: Bool] {
     let rules = AyuShortcuts.rules("!hi=old;!hi={chat} = {time} 👋\r\n!key={peer}=1;=no;!hi=")
     let values = ["{chat}": "Team {time}", "{time}": "10:59", "{peer}": "42"]
@@ -196,8 +266,8 @@ extension ChatControllerImpl {
                 guard chat.presentationInterfaceState.subject == nil, current.composeInputState == input.composeInputState, current.replyMessageSubject == input.replyMessageSubject,
                       current.editMessage == nil, current.forwardMessageIds == nil, current.mediaDraftState == nil else { return }
                 let text = current.composeInputState.content.plainText
-                guard !text.isEmpty else { return }
-                chat.ayuSendFile(Data(text.utf8), name: "message.txt", mime: "text/plain", plugin: "send_file_text", confirm: true)
+                guard let data = AyuInputSuggestions.fileData(text) else { return }
+                chat.ayuSendFile(data, name: "message.txt", mime: "text/plain", plugin: "send_file_text", confirm: true)
             }))
         }
         return actions
@@ -227,9 +297,9 @@ extension ChatControllerImpl {
         let draft = self.presentationInterfaceState.interfaceState.composeInputState
         let choose: (Int?) -> Void = { [weak self] index in
             guard let self, self.ayuScope == scope, AyuChatOption.enabled("draft_shelf"), self.presentationInterfaceState.interfaceState.editMessage == nil, self.presentationInterfaceState.interfaceState.composeInputState == draft else { return }
-            var updated = drafts
-            let selected = index.map { updated.remove(at: $0) } ?? ChatTextInputState()
-            if !draft.isEmpty { updated.insert(draft, at: 0) }
+            var shelf = AyuDraftShelf(drafts: drafts)
+            guard let selected = shelf.swap(current: draft, index: index) else { return }
+            let updated = shelf.drafts
             guard let key else {
                 self.ayuChatTools.extras.secretShelf[scope] = updated
                 self.updateTextInputState(selected)
@@ -287,8 +357,8 @@ extension ChatControllerImpl {
         extras.stickerLoad.set((self.context.account.postbox.combinedView(keys: [recentKey, savedKey])
         |> map { view -> ([TelegramMediaFile], [TelegramMediaFile]) in
             let recent = (view.views[recentKey] as? OrderedItemListView)?.items.prefix(limit).compactMap { $0.contents.get(RecentMediaItem.self)?.media._parse() } ?? []
-            let saved = (view.views[savedKey] as? OrderedItemListView)?.items.prefix(5).compactMap { $0.contents.get(SavedStickerItem.self)?.file._parse() } ?? []
-            return (recent, saved)
+            let saved = (view.views[savedKey] as? OrderedItemListView)?.items.prefix(10).compactMap { $0.contents.get(SavedStickerItem.self)?.file._parse() } ?? []
+            return (recent, AyuInputSuggestions.savedStickers(saved, id: { $0.fileId }))
         } |> deliverOnMainQueue).start(next: { [weak self] recent, saved in
             guard let self else { return }
             self.ayuChatTools.extras.recent = recent
@@ -385,7 +455,7 @@ extension ChatControllerImpl {
         grid.backgroundColor = self.presentationInterfaceState.theme.chat.inputPanel.panelBackgroundColor
         grid.layer.cornerRadius = 14
         let cells = files.enumerated().map { index, file -> AyuComposerButton in
-            let cell = AyuComposerButton(frame: CGRect(x: CGFloat(index % columns) * 56, y: height - CGFloat(index / columns + 1) * 56, width: 56, height: 56))
+            let cell = AyuComposerButton(frame: AyuInputSuggestions.stickerFrame(index, columns: columns, height: height))
             cell.layer.cornerRadius = 14
             cell.showSticker(file, context: self.context, size: 46)
             grid.addSubview(cell)
@@ -493,17 +563,20 @@ extension ChatControllerImpl {
                     self.updateTextInputState(draft.replacingFlatRange(range, with: expansion))
                 }
             }
-            if !draft.isEmpty, AyuChatOption.enabled("floating_attach_button") {
+            if AyuChatOption.enabled("floating_attach_button"), AyuInputSuggestions.canAttach(draftEmpty: draft.isEmpty, forwarding: state.interfaceState.forwardMessageIds != nil, editing: false, recording: false) {
                 button("＋ Вложение") { [weak self] in
                     guard let self, self.ayuScope == scope, self.chatDisplayNode.canShowAyuInputAccessories,
-                          AyuChatOption.enabled("floating_attach_button"), self.presentationInterfaceState.interfaceState.editMessage == nil else { return }
+                          AyuChatOption.enabled("floating_attach_button") else { return }
+                    let current = self.presentationInterfaceState
+                    guard current.interfaceState.composeInputState == draft,
+                          AyuInputSuggestions.canAttach(draftEmpty: draft.isEmpty, forwarding: current.interfaceState.forwardMessageIds != nil, editing: current.interfaceState.editMessage != nil, recording: current.inputTextPanelState.mediaRecordingState != nil || current.interfaceState.mediaDraftState != nil) else { return }
                     self.presentAttachmentMenu(subject: .default)
                 }
             }
-            if plain, AyuChatOption.enabled("fast_answers"), text.count >= AyuChatOption.int("fast_answers.min_len", 2, 1...20), text.count <= 256 {
+            if plain, AyuChatOption.enabled("fast_answers"), !text.isEmpty {
                 let contains = AyuChatOption.enabled("fast_answers.text_search")
                 let answers = AyuChatOption.lines("fast_answers.entries", "Привет!|Спасибо!|Хорошо|Напишу позже")
-                for answer in answers.filter({ contains ? $0.localizedCaseInsensitiveContains(text) : $0.lowercased().hasPrefix(text.lowercased()) }).prefix(6) where answer != text {
+                for answer in AyuInputSuggestions.answers(answers, text: text, contains: contains, minimum: AyuChatOption.int("fast_answers.min_len", 2, 1...20)) {
                     button(answer) { [weak self] in
                         guard let self, self.ayuScope == scope, AyuChatOption.enabled("fast_answers"), self.presentationInterfaceState.interfaceState.editMessage == nil else { return }
                         let current = self.presentationInterfaceState.interfaceState.composeInputState
@@ -514,7 +587,7 @@ extension ChatControllerImpl {
             }
             if plain, AyuChatOption.enabled("sticker_hints_ecubz"), !text.isEmpty {
                 let sensitive = AyuChatOption.enabled("sticker_hints_ecubz.case_sensitive")
-                for (word, file) in extras.bindings where sensitive ? word == text : word.lowercased() == text.lowercased() {
+                for (word, file) in extras.bindings where AyuInputSuggestions.matchesSticker(word, text: text, sensitive: sensitive) {
                     button("", sticker: file) { [weak self] in
                         guard let self, self.ayuScope == scope, self.presentationInterfaceState.interfaceState.composeInputState == draft,
                               self.ayuChatTools.extras.bindings[word]?.fileId == file.fileId else { return }

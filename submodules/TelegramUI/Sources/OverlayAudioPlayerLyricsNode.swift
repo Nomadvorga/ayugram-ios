@@ -8,6 +8,25 @@ import TelegramPresentationData
 import SGStrings
 import SGSimpleSettings
 
+enum AyuLyricsAdapter {
+    static func source(provider: Int?, lyrics: Bool) -> ExteraPlayerSettings.LyricsSource {
+        switch provider ?? (lyrics ? 1 : 0) {
+        case 1: return .lrclib
+        case 2: return .lrcmux
+        case 3: return .betterLyrics
+        case 4: return .embeddedOnly
+        default: return .automatic
+        }
+    }
+
+    static func seek(_ timestamp: Double, offset: Int, duration: Double?) -> Double? {
+        guard timestamp.isFinite else { return nil }
+        let target = max(0, timestamp + Double(offset) / 1000)
+        if let duration, duration.isFinite, duration > 0 { return min(target, duration) }
+        return target
+    }
+}
+
 final class OverlayAudioPlayerLyricsNode: ASDisplayNode {
     static var pluginEnabled: Bool {
         ["lyrics", "ayu_lyrics_sources", "femboy_lyricsPP_plugin", "whyfantiq_lyricsplus_plugin", "aj_music_plus"].contains { UserDefaults.standard.bool(forKey: "ayu.plugin.runtime." + $0) }
@@ -39,11 +58,11 @@ final class OverlayAudioPlayerLyricsNode: ASDisplayNode {
             let defaults = UserDefaults.standard
             let prefix = "ayu.plugin.runtime."
             if OverlayAudioPlayerLyricsNode.pluginEnabled {
-                let sources: [ExteraPlayerSettings.LyricsSource] = [.automatic, .lrclib, .lrcmux, .betterLyrics, .embeddedOnly]
-                let index = defaults.bool(forKey: prefix + "ayu_lyrics_sources") ? defaults.integer(forKey: prefix + "ayu_lyrics_sources.provider") : (defaults.bool(forKey: prefix + "lyrics") ? 1 : 0)
+                let provider = defaults.bool(forKey: prefix + "ayu_lyrics_sources") ? defaults.integer(forKey: prefix + "ayu_lyrics_sources.provider") : nil
+                let source = AyuLyricsAdapter.source(provider: provider, lyrics: defaults.bool(forKey: prefix + "lyrics"))
                 let words = defaults.bool(forKey: prefix + "femboy_lyricsPP_plugin")
                 let seek = defaults.bool(forKey: prefix + "whyfantiq_lyricsplus_plugin")
-                return Configuration(source: sources[min(sources.count - 1, max(0, index))], mode: words || settings.lyricsDisplayMode == .plain ? .words : settings.lyricsDisplayMode, preferEmbedded: index == 0 && settings.preferEmbeddedLyrics, autoScroll: true, tapToSeek: seek || settings.lyricsTapToSeek, offset: words ? defaults.integer(forKey: prefix + "femboy_lyricsPP_plugin.offset") : settings.lyricsOffsetMilliseconds)
+                return Configuration(source: source, mode: words || settings.lyricsDisplayMode == .plain ? .words : settings.lyricsDisplayMode, preferEmbedded: source == .automatic && settings.preferEmbeddedLyrics, autoScroll: true, tapToSeek: seek || settings.lyricsTapToSeek, offset: words ? defaults.integer(forKey: prefix + "femboy_lyricsPP_plugin.offset") : settings.lyricsOffsetMilliseconds)
             }
             return Configuration(source: settings.lyricsSource, mode: settings.lyricsDisplayMode, preferEmbedded: settings.preferEmbeddedLyrics, autoScroll: settings.lyricsAutoScroll, tapToSeek: settings.lyricsTapToSeek, offset: settings.lyricsOffsetMilliseconds)
         }
@@ -409,8 +428,8 @@ final class OverlayAudioPlayerLyricsNode: ASDisplayNode {
             guard let textNode = line.textNode, !textNode.isHidden else { continue }
             let lineFrame = CGRect(x: 0.0, y: textNode.frame.minY, width: self.validSize.width, height: line.size.height)
             if lineFrame.contains(location) {
-                if let timestamp = line.timestamp {
-                    self.requestSeek?(max(0, timestamp + Double(self.configuration.offset) / 1000))
+                if let timestamp = line.timestamp, let target = AyuLyricsAdapter.seek(timestamp, offset: self.configuration.offset, duration: self.playbackStatus?.duration) {
+                    self.requestSeek?(target)
                 }
                 return
             }

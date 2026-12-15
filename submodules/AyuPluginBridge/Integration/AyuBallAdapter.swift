@@ -250,6 +250,18 @@ final class AyuBallViewController: UIViewController {
         self.tiltY = max(-1.5, min(self.filteredTiltY, 1.5))
     }
 
+    #if targetEnvironment(simulator)
+    static func probeTilt() -> Bool {
+        let game = AyuBallViewController(gravity: 800, diameter: 50, restitution: 0.7, showsCounter: true, usesTilt: true)
+        game.applyTilt(x: 0.1, y: -1)
+        guard game.tiltX == 0, game.tiltY == 1 else { return false }
+        game.applyTilt(x: -1, y: 1)
+        guard abs(game.tiltX + 0.134) < 0.0001, abs(game.tiltY - 0.6) < 0.0001 else { return false }
+        game.applyTilt(x: 10, y: 10)
+        return game.tiltX == 1.5 && game.tiltY == -1.5
+    }
+    #endif
+
     @objc private func tick() {
         let now = CACurrentMediaTime()
         let delta = min(0.05, max(0.001, now - self.lastStamp))

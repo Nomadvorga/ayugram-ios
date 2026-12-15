@@ -46,6 +46,26 @@ final class AyuListMediaOverlay: NSObject {
         self.context?.sharedContext.mediaManager.playlistControl(.playback(.togglePlayPause), type: .music)
     }
 
+    static func waveFrame(size: CGSize, top: CGFloat, bottom: CGFloat, left: Bool) -> CGRect {
+        let y = max(top, min(size.height * 0.52, size.height - bottom - 58))
+        return CGRect(x: left ? 6 : max(6, size.width - 42), y: y, width: 36, height: 58)
+    }
+
+    static func volumeDelta(increased: Bool, step: Int) -> CGFloat {
+        let distance = CGFloat(min(800, max(40, step)))
+        return increased ? distance : -distance
+    }
+
+    static func particleGlyph(_ text: String?) -> String {
+        guard let glyph = text?.first(where: { !$0.isWhitespace }) else { return "❄️" }
+        return String(glyph)
+    }
+
+    static func playerText(title: String?, artist: String?, playing: Bool) -> String {
+        let parts = [title, artist].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return "  " + (playing ? "Ⅱ" : "▶") + "   " + parts.joined(separator: " — ") + "  "
+    }
+
     func update(host: UIView, context: AccountContext, size: CGSize, top: CGFloat, bottom: CGFloat, scroll: @escaping (CGFloat) -> Void) {
         self.host = host
         self.context = context
@@ -53,7 +73,7 @@ final class AyuListMediaOverlay: NSObject {
         let defaults = UserDefaults.standard
         let prefix = "ayu.plugin.runtime."
         if defaults.bool(forKey: prefix + "wave") {
-            self.handle.frame = CGRect(x: defaults.bool(forKey: prefix + "wave.left") ? 6 : size.width - 42, y: max(top, size.height * 0.52), width: 36, height: 58)
+            self.handle.frame = Self.waveFrame(size: size, top: top, bottom: bottom, left: defaults.bool(forKey: prefix + "wave.left"))
             host.addSubview(self.handle)
         } else { self.handle.removeFromSuperview() }
         if defaults.bool(forKey: prefix + "volume_scroll") {
@@ -62,8 +82,7 @@ final class AyuListMediaOverlay: NSObject {
                     guard let old = change.oldValue, let new = change.newValue, new != old else { return }
                     DispatchQueue.main.async {
                         guard let self, let host = self.host, host.window?.isKeyWindow == true, host.window?.rootViewController?.presentedViewController == nil, UIApplication.shared.applicationState == .active, self.volume != nil, let hit = host.window?.hitTest(host.convert(CGPoint(x: host.bounds.midX, y: host.bounds.midY), to: host.window), with: nil), hit.isDescendant(of: host) else { return }
-                        let step = CGFloat(min(800, max(40, defaults.integer(forKey: prefix + "volume_scroll.step"))))
-                        self.scroll?(new > old ? step : -step)
+                        self.scroll?(Self.volumeDelta(increased: new > old, step: defaults.integer(forKey: prefix + "volume_scroll.step")))
                     }
                 }
             }
@@ -75,15 +94,15 @@ final class AyuListMediaOverlay: NSObject {
                 self.playback = (context.sharedContext.mediaManager.musicMediaPlayerState |> deliverOnMainQueue).start(next: { [weak self] value in
                     guard let self else { return }
                     guard let value, value.0.id == self.context?.account.id, case let .state(state) = value.1, case let .music(title, artist, _, _, _) = state.item.displayData else { self.player.isHidden = true; return }
-                    let symbol: String
-                    if case .playing = state.status.status { symbol = "Ⅱ" } else { symbol = "▶" }
-                    self.player.setTitle("  " + symbol + "   " + [title, artist].compactMap { $0 }.joined(separator: " — ") + "  ", for: .normal)
+                    let playing: Bool
+                    if case .playing = state.status.status { playing = true } else { playing = false }
+                    self.player.setTitle(Self.playerText(title: title, artist: artist, playing: playing), for: .normal)
                     self.player.isHidden = false
                 })
             }
         } else { self.playback?.dispose(); self.playback = nil; self.player.removeFromSuperview(); self.player.isHidden = true }
         if defaults.bool(forKey: prefix + "AtmosFX"), !UIAccessibility.isReduceMotionEnabled {
-            let glyph = String((defaults.string(forKey: prefix + "AtmosFX.emoji") ?? "❄️").prefix(1))
+            let glyph = Self.particleGlyph(defaults.string(forKey: prefix + "AtmosFX.emoji"))
             if self.glyph != glyph || self.particles.emitterCells == nil {
                 self.glyph = glyph
                 let cell = CAEmitterCell()

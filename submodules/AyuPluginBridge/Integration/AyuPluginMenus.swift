@@ -455,7 +455,22 @@ public extension AyuPluginMenuBridge {
     @MainActor internal func typedEntries(_ location: AyuPluginMenuLocation, isCurrent: @escaping @MainActor () -> Bool) async -> [AyuPluginMenuEntry] {
         let typed = self.typed
         guard isCurrent(), let invoke = self.invokeCallback, typed.pendingQueries < 4 else { return [] }
-        let candidates = Array(typed.entries(shownIn: location.kind).prefix(typed.limits.entriesPerMenu))
+        // Hidden rows should not consume visible slots. Bound Python work separately
+        // and keep unconditional rows in priority order to fill any vacancies.
+        let limit = typed.limits.entriesPerMenu
+        var candidates: [AyuPluginTypedMenus.Entry] = []
+        var unconditionalCount = 0
+        var conditionalCount = 0
+        for entry in typed.entries(shownIn: location.kind) {
+            if unconditionalCount >= limit { break }
+            if entry.condition == nil {
+                unconditionalCount += 1
+            } else {
+                guard conditionalCount < limit else { continue }
+                conditionalCount += 1
+            }
+            candidates.append(entry)
+        }
         guard !candidates.isEmpty, let source = typed.tlSource() else { return [] }
         typed.pendingQueries += 1
         defer { typed.pendingQueries -= 1 }
@@ -482,12 +497,15 @@ public extension AyuPluginMenuBridge {
             allowed = await gate.wait()
             guard !Task.isCancelled, isCurrent() else { return [] }
         }
-        return candidates.compactMap { entry in
+        var result: [AyuPluginMenuEntry] = []
+        for entry in candidates {
             // Removed while Python was answering.
-            guard typed.entry(entry.token) != nil, entry.condition == nil || allowed.contains(entry.token) else { return nil }
-            return AyuPluginMenuEntry(identifier: entry.owner + ":" + entry.itemID, text: entry.text, subtext: entry.subtext, icon: entry.icon,
-                                      hasLongClick: entry.longClick != nil, token: entry.token, arguments: arguments)
+            guard typed.entry(entry.token) != nil, entry.condition == nil || allowed.contains(entry.token) else { continue }
+            result.append(AyuPluginMenuEntry(identifier: entry.owner + ":" + entry.itemID, text: entry.text, subtext: entry.subtext,
+                                             icon: entry.icon, hasLongClick: entry.longClick != nil, token: entry.token, arguments: arguments))
+            if result.count == limit { break }
         }
+        return result
     }
 
     /// Delivers a click with the context the menu was opened with. The service's

@@ -2,6 +2,154 @@ import UniformTypeIdentifiers
 import UIKit
 import AVFoundation
 import TelegramCore
+#if targetEnvironment(simulator)
+import MediaPlayer
+import UniversalMediaPlayer
+import PeerMessagesMediaPlaylist
+#endif
+
+enum AyuTrackAdapter {
+    static func clock(position: Double, duration: Double) -> String? {
+        guard position.isFinite, duration.isFinite, duration > 0, duration <= Double(Int32.max) else { return nil }
+        let current = Int(min(duration, max(0, position)))
+        let total = Int(duration)
+        return String(format: "%d:%02d / %d:%02d", current / 60, current % 60, total / 60, total % 60)
+    }
+
+    static func genius(_ song: String) -> URL? {
+        var url = URLComponents(string: "https://genius.com/search")
+        url?.queryItems = [URLQueryItem(name: "q", value: song)]
+        let query = url?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        url?.percentEncodedQuery = query
+        return url?.url
+    }
+
+    static func clipPosition(position: Double, elapsed: Double, rate: Double, duration: Double) -> Double? {
+        guard position.isFinite, elapsed.isFinite, rate.isFinite, duration.isFinite, duration > 0 else { return nil }
+        let time = max(0, position) + max(0, elapsed) * max(0, rate)
+        return time.isFinite ? time.truncatingRemainder(dividingBy: duration) : nil
+    }
+
+    static func trimRange(start: Double, end: Double) -> CMTimeRange? {
+        guard start.isFinite, end.isFinite, start >= 0, end - start >= 0.25, end <= Double(Int32.max) else { return nil }
+        return CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600), end: CMTime(seconds: end, preferredTimescale: 600))
+    }
+}
+
+#if targetEnvironment(simulator)
+@MainActor func ayuMediaBehaviorProbe() -> [String: Bool] {
+    let suite = "ayu.media.probe." + UUID().uuidString
+    guard let defaults = UserDefaults(suiteName: suite) else { return [:] }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    var checks = ayuPlaybackDSPProbe(defaults: defaults)
+    checks["aj_music_plus"] = ayuMusicQueueProbe()
+    let prefix = "ayu.plugin.runtime."
+    let library = prefix + "voice_collector.library.local"
+    defaults.set(true, forKey: prefix + "voice_collector")
+    AyuPlaybackAdapter.updateLibrary(Int.self, defaults: defaults, key: library) { $0 = Array(0...100) }
+    AyuPlaybackAdapter.updateLibrary(Int.self, defaults: defaults, key: library) { $0.removeAll { $0 == 10 } }
+    defaults.set(false, forKey: prefix + "voice_collector")
+    AyuPlaybackAdapter.updateLibrary(Int.self, defaults: defaults, key: library) { $0.removeAll() }
+    let saved = defaults.data(forKey: library).flatMap { try? JSONDecoder().decode([Int].self, from: $0) }
+    checks["voice_collector"] = saved == Array(0..<100).filter { $0 != 10 }
+    checks["ok_playlists"] = AyuPlaybackAdapter.startTime(requested: 47, switching: true, reset: true) == 0 && AyuPlaybackAdapter.startTime(requested: 47, switching: false, reset: true) == 47
+    var session = AyuListenCounts.Session(defaults: defaults)
+    func tick(_ position: Double, _ time: Double, _ seek: Int) {
+        session.update(account: "local", position: position, duration: 180, clock: time, rate: 2, seek: seek, stats: true)
+    }
+    tick(0, 0, 0)
+    tick(40, 20, 0)
+    tick(0, 21, 1)
+    tick(20, 31, 1)
+    session.skip(account: "local")
+    session.finish(account: "local")
+    checks["femboys_music_stats"] = AyuListenCounts.summary(account: "local", russian: false, defaults: defaults) == "Starts: 1\nPlays: 1\nTime: 0:00:30\nEarly skips: 0"
+    checks["my_wave"] = AyuPlaybackAdapter.earlySkip(position: 5, duration: 180, listened: 5) && !AyuPlaybackAdapter.earlySkip(position: 5, duration: 180, listened: 35)
+    checks["no_auto_play"] = AyuPlaybackAdapter.adjacent(current: 9, next: 8, sameChat: true) && !AyuPlaybackAdapter.adjacent(current: 9, next: 11, sameChat: true) && !AyuPlaybackAdapter.adjacent(current: 9, next: 10, sameChat: false)
+    checks["music_player_actions_cactus"] = AyuPlaybackAdapter.seek(position: 4, delta: -15, duration: 60) == 0 && AyuPlaybackAdapter.seek(position: 57, delta: 15, duration: 60) == 60
+    let marks = AyuPlaybackAdapter.chapters([10, 2, 2, -1], adding: 5)
+    checks["voice_chapters"] = marks == [2, 5, 10] && AyuPlaybackAdapter.chapters(marks, removing: 5) == [2, 10]
+    checks["audio_quality_chip"] = AyuAudioQuality.label(name: "a.flac", mime: "audio/flac", bytes: 320000, duration: 10, streamRate: .nan) == "FLAC • 256 kbps"
+    checks["femboyaudioscope"] = AyuAudioQuality.label(name: nil, mime: "audio/aac; codecs=mp4a", bytes: 240000, duration: 10, streamRate: nil) == "AAC • 192 kbps"
+    checks["nowMediaRn"] = AyuTrackAdapter.clock(position: 67.9, duration: 182) == "1:07 / 3:02" && AyuTrackAdapter.clock(position: .infinity, duration: 20) == nil
+    let genius = AyuTrackAdapter.genius("A+B & C")
+    checks["lyrics_genius"] = genius?.host == "genius.com" && genius?.absoluteString.contains("A%2BB%20%26%20C") == true
+    checks["player_clip"] = AyuTrackAdapter.clipPosition(position: 9, elapsed: 2, rate: 1.5, duration: 10) == 2 && AyuTrackAdapter.clipPosition(position: 9, elapsed: 2, rate: 0, duration: 10) == 9
+    let lyrics = ExteraLyricsParser.parse("[00:01.00]<00:01.00>One <00:02.00>two\n[00:04.00]End", provider: "LRCLIB")
+    checks["lyrics"] = AyuLyricsAdapter.source(provider: nil, lyrics: true) == .lrclib && lyrics?.activeLine(at: 0) == nil && lyrics?.activeLine(at: 4) == 1
+    checks["ayu_lyrics_sources"] = AyuLyricsAdapter.source(provider: 2, lyrics: true) == .lrcmux && AyuLyricsAdapter.source(provider: 4, lyrics: true) == .embeddedOnly
+    checks["femboy_lyricsPP_plugin"] = lyrics?.lines.first?.words.count == 2 && lyrics?.lines.first?.words.last?.start == 2
+    checks["whyfantiq_lyricsplus_plugin"] = AyuLyricsAdapter.seek(2, offset: -500, duration: 10) == 1.5 && AyuLyricsAdapter.seek(10, offset: 500, duration: 10) == 10
+    let entry = AyuMusicEntry(title: " ", artist: " Café ", filename: "Track 2.mp3")
+    checks["music_tab"] = entry.label == "Café — Track 2.mp3"
+    checks["music_dl"] = entry.matches("track cafe", performer: nil) && !entry.matches("track 3", performer: nil)
+    checks["soundgram"] = AyuMusicEntry.artists([entry, AyuMusicEntry(title: "Other", artist: "CAFÉ", filename: nil)]) == ["Café"] && entry.matches("", performer: "café")
+    checks["telegram_jam"] = AyuChatMedia.jamInvite("♫ Jam 12 130", sent: 100)?.id == 12 && AyuChatMedia.jamInvite("♫ Jam 12 161", sent: 100) == nil
+    checks["unlimited_rounds"] = AyuChatMedia.segmentLength(remaining: 60.25) == 59.25 && AyuChatMedia.segmentLength(remaining: 121) == 60
+    checks["voicer"] = AyuChatMedia.transcriptHits([("Go", 62), ("Home", 63)], query: "go home") == ["01:02  Go Home"]
+    checks["downloader"] = AyuChatMedia.downloadURL(" https://example.org/a.mp4 ")?.pathExtension == "mp4" && AyuChatMedia.downloadURL("file:///a.mp4") == nil
+    let stats = Data(#"{"item":{"track":{"name":" A ","artists":[{"name":"B"}]}}}"#.utf8)
+    checks["pill_stats_fm"] = AyuChatMedia.currentSong(stats) == "A — B" && AyuChatMedia.currentSong(Data()) == nil
+    checks["direct_drop_send"] = AyuDropRoute.filename("../audio", fallback: "file", ext: "m4a") == "audio.m4a" && AyuDropRoute.resolve(plainText: false, named: true, fork: false, textEnabled: false, preview: true, canSendFile: false) == nil
+    checks["direct_drop_send_fork"] = AyuDropRoute.resolve(plainText: true, named: false, fork: true, textEnabled: true, preview: true, canSendFile: false) == .draft && AyuDropRoute.resolve(plainText: true, named: true, fork: true, textEnabled: true, preview: true, canSendFile: true) == .file(confirm: true)
+
+    let speech = AyuChatMedia.utterance("  Hello ", speed: 90)
+    checks["edge_tts_voiceover"] = speech?.speechString == "Hello" && speech?.rate == 0.7 && AyuChatMedia.utterance(" ", speed: 50) == nil
+    let size = CGSize(width: 1280, height: 720)
+    let transform = AyuChatMedia.roundTransform(size: size, preferred: .identity)
+    checks["circlet"] = transform.map { CGPoint(x: 640, y: 360).applying($0) == CGPoint(x: 240, y: 240) } ?? false
+    let rotated = AyuChatMedia.roundTransform(size: size, preferred: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 720, ty: 0))
+    checks["media_transformer_ecubz"] = rotated.map { CGRect(origin: .zero, size: size).applying($0).width == 480 } ?? false
+    defaults.set(true, forKey: prefix + "extera_rpc")
+    defaults.set(" Alias ", forKey: prefix + "extera_rpc.title")
+    defaults.set("Band", forKey: prefix + "extera_rpc.artist")
+    let labels = AyuExteraNowPlaying.Labels(defaults: defaults)
+    let music = AyuExteraNowPlaying.metadata([MPMediaItemPropertyArtist: "Original", MPMediaItemPropertyAlbumTitle: "Album"], labels: labels)
+    let voice = AyuExteraNowPlaying.metadata([MPMediaItemPropertyTitle: "Voice"], labels: labels)
+    checks["extera_rpc"] = music?[MPMediaItemPropertyTitle] as? String == "Alias" && music?[MPMediaItemPropertyAlbumTitle] == nil && voice?[MPMediaItemPropertyTitle] as? String == "Voice"
+    checks["music_editor"] = AyuTrackAdapter.trimRange(start: 1.25, end: 3.75)?.duration.seconds == 2.5 && AyuTrackAdapter.trimRange(start: 1, end: 0) == nil
+    let composition = AVMutableComposition()
+    func ramp(_ percent: Int, at time: Double, start: Float, end: Float) -> Bool {
+        guard let track = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { return false }
+        let mix = AyuChatMedia.overlayMix(track: track, duration: CMTime(value: 600, timescale: 600), percent: percent)
+        var a: Float = 0, b: Float = 0
+        var range = CMTimeRange.zero
+        guard let parameters = mix.inputParameters.first, parameters.getVolumeRamp(for: CMTime(seconds: time, preferredTimescale: 600), startVolume: &a, endVolume: &b, timeRange: &range) else { return false }
+        return a == start && b == end && parameters.trackID == track.trackID
+    }
+    checks["voice_soundpad"] = ramp(40, at: 0.005, start: 0, end: 0.4)
+    checks["ayu_soundpad"] = ramp(75, at: 0.995, start: 0.75, end: 0)
+    let card = AyuListenCounts.card(song: "Track", time: "0:30", fraction: 0.5)
+    checks["nowfy"] = card.size == CGSize(width: 420, height: 220) && card.pngData() != AyuListenCounts.card(song: "Track", time: "0:30", fraction: 0).pngData()
+    let stage = AyuPlayerStage(frame: .zero)
+    defaults.set(true, forKey: prefix + "fullscreen_music_player")
+    stage.artwork.image = card
+    stage.refresh(defaults: defaults)
+    let visible = !stage.isHidden
+    stage.artwork.image = nil
+    stage.refresh(defaults: defaults)
+    checks["fullscreen_music_player"] = visible && stage.isHidden
+    let appearance = AyuPlayerAppearance()
+    defaults.set(true, forKey: prefix + "player_skins")
+    defaults.set(2, forKey: prefix + "player_skins.theme")
+    appearance.update(image: card, active: true, dark: false, defaults: defaults)
+    checks["player_skins"] = appearance.accent == UIColor.systemOrange.withAlphaComponent(0.72) && !appearance.gradient.isHidden
+    defaults.set(true, forKey: prefix + "gradient_mini_player")
+    defaults.set(35, forKey: prefix + "gradient_mini_player.opacity")
+    defaults.set(true, forKey: prefix + "audiovizualizer_plugin")
+    defaults.set(32, forKey: prefix + "audiovizualizer_plugin.max_height_dp")
+    appearance.update(image: card, active: true, dark: true, defaults: defaults)
+    appearance.layout(width: 200, height: 80, left: 20, right: 20)
+    let colors = appearance.gradient.colors as? [CGColor]
+    checks["gradient_mini_player"] = colors?.count == 2 && abs((colors?.first?.alpha ?? 0) - 0.35) < 0.001
+    appearance.level(Notification(name: Notification.Name("AyuMusicLevel"), object: NSNumber(value: 0.5)))
+    let trace = appearance.meter.mask as? CAShapeLayer
+    let drawn = (trace?.path?.boundingBox.height ?? 0) > 10
+    appearance.update(image: nil, active: false, dark: false, defaults: defaults)
+    checks["audiovizualizer_plugin"] = drawn && appearance.meter.isHidden && trace?.path == nil
+    return checks
+}
+#endif
 
 final class AyuPlayerAppearance: NSObject {
     let gradient = CAGradientLayer()
@@ -44,8 +192,7 @@ final class AyuPlayerAppearance: NSObject {
         }
     }
 
-    func update(image: UIImage?, active: Bool, dark: Bool) {
-        let defaults = UserDefaults.standard
+    func update(image: UIImage?, active: Bool, dark: Bool, defaults: UserDefaults = .standard) {
         let skin = active && defaults.bool(forKey: "ayu.plugin.runtime.player_skins")
         let dynamic = active && defaults.bool(forKey: "ayu.plugin.runtime.gradient_mini_player") && (defaults.object(forKey: "ayu.plugin.runtime.gradient_mini_player.full_player") as? Bool ?? true)
         let palette: [[UIColor]] = [[.systemGreen, .systemTeal], [.systemYellow, .systemRed], [.systemOrange, .systemPink]]
@@ -117,7 +264,7 @@ final class AyuPlayerAppearance: NSObject {
         self.peaks.frame = self.trace.bounds
     }
 
-    @objc private func level(_ notification: Notification) {
+    @objc fileprivate func level(_ notification: Notification) {
         guard !self.meter.isHidden, !self.levels.isEmpty, let value = notification.object as? NSNumber, value.doubleValue.isFinite else { return }
         let level = min(1, max(0, CGFloat(value.doubleValue) * self.sensitivity))
         self.levels.removeFirst()
@@ -230,8 +377,7 @@ final class AyuPlayerStage: UIView {
         self.refresh()
     }
 
-    func refresh() {
-        let defaults = UserDefaults.standard
+    func refresh(defaults: UserDefaults = .standard) {
         let full = defaults.bool(forKey: "ayu.plugin.runtime.fullscreen_music_player") && self.artwork.image != nil
         self.isHidden = self.showingList || (!full && self.url == nil)
         self.video.opacity = [0.85, 0.65, 0.45][min(2, max(0, defaults.object(forKey: "ayu.plugin.runtime.player_clip.dimming") as? Int ?? 1))]
@@ -246,9 +392,8 @@ final class AyuPlayerStage: UIView {
     private func synchronize() {
         guard let item = self.queue.currentItem, item.status == .readyToPlay else { return }
         let duration = item.duration.seconds
-        if duration.isFinite && duration > 0 {
-            let elapsed = self.clock.time > 0 ? max(0, CACurrentMediaTime() - self.clock.time) : 0
-            let target = (self.clock.position + elapsed * self.clock.rate).truncatingRemainder(dividingBy: duration)
+        let elapsed = self.clock.time > 0 ? CACurrentMediaTime() - self.clock.time : 0
+        if let target = AyuTrackAdapter.clipPosition(position: self.clock.position, elapsed: elapsed, rate: self.clock.rate, duration: duration) {
             if abs(item.currentTime().seconds - target) > (self.clock.rate == 0 ? 0.04 : 0.35) {
                 let tolerance = CMTime(seconds: 0.03, preferredTimescale: 600)
                 self.queue.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
@@ -350,20 +495,17 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
                 tools.parent?.present(alert, animated: true)
             }
         }
-        let song = [artist, title].compactMap { $0 }.joined(separator: " — ")
+        let song = [artist, title].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " — ")
         if self.canExport, !song.isEmpty {
             if defaults.bool(forKey: "ayu.plugin.runtime.lyrics_genius") {
                 add("Текст на Genius") { tools in
                     guard tools.canExport, defaults.bool(forKey: "ayu.plugin.runtime.lyrics_genius") else { return }
-                    var url = URLComponents(string: "https://genius.com/search")
-                    url?.queryItems = [URLQueryItem(name: "q", value: song)]
-                    if let url = url?.url { UIApplication.shared.open(url) }
+                    if let url = AyuTrackAdapter.genius(song) { UIApplication.shared.open(url) }
                 }
             }
             for (id, label) in [("nowMediaRn", "Поделиться названием и временем"), ("nowfy", "Поделиться карточкой") ] where defaults.bool(forKey: "ayu.plugin.runtime." + id) {
                 add(label) { [weak source] tools in
-                    guard tools.canExport, let source, defaults.bool(forKey: "ayu.plugin.runtime." + id), position.isFinite, duration.isFinite else { return }
-                    let clock = String(format: "%d:%02d / %d:%02d", Int(position)/60, Int(position)%60, Int(duration)/60, Int(duration)%60)
+                    guard tools.canExport, let source, defaults.bool(forKey: "ayu.plugin.runtime." + id), let clock = AyuTrackAdapter.clock(position: position, duration: duration) else { return }
                     let content: Any = id == "nowfy" ? AyuListenCounts.card(song: song, time: clock, fraction: position / max(duration, 1)) as Any : "♫ \(song) · \(clock)" as Any
                     let sheet = UIActivityViewController(activityItems: [content], applicationActivities: nil)
                     sheet.popoverPresentationController?.sourceView = source
@@ -456,7 +598,7 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
         var fields = [file.fileName ?? "", file.mimeType]
         if let size = file.size { fields.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
         if duration.isFinite && duration > 0 { fields.append(String(format: "%.1f s", duration)) }
-        if let bytes = file.size, duration > 0 { fields.append(String(format: "%.0f kb/s", Double(bytes) * 0.008 / duration)) }
+        fields.append(AyuAudioQuality.label(name: file.fileName, mime: file.mimeType, bytes: file.size, duration: duration, streamRate: nil))
         guard let path else { self.message(fields.joined(separator: "\n")); return }
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         asset.loadValuesAsynchronously(forKeys: ["tracks", "commonMetadata"]) { [weak self] in
@@ -482,7 +624,7 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
     }
 
     private func trim(path: String, end: Double) {
-        guard self.canExport, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.music_editor"), self.export == nil, end > self.start else { return }
+        guard self.canExport, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.music_editor"), self.export == nil, let range = AyuTrackAdapter.trimRange(start: self.start, end: end) else { return }
         guard let exporter = AVAssetExportSession(asset: AVURLAsset(url: URL(fileURLWithPath: path)), presetName: AVAssetExportPresetAppleM4A) else {
             self.message(self.russian ? "Формат не поддерживается" : "Unsupported format")
             return
@@ -499,7 +641,7 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
         exporter.outputURL = url
         exporter.outputFileType = .m4a
-        exporter.timeRange = CMTimeRange(start: CMTime(seconds: self.start, preferredTimescale: 600), end: CMTime(seconds: end, preferredTimescale: 600))
+        exporter.timeRange = range
         self.export = exporter
         exporter.exportAsynchronously { [weak self] in
             DispatchQueue.main.async {

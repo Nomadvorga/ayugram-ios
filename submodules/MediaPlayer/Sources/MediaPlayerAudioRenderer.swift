@@ -230,6 +230,11 @@ private struct RequestingFramesContext {
     let takeFrame: () -> MediaTrackFrameResult
 }
 
+func ayuCrossfadeGain(step: Int, incoming: Bool) -> Double {
+    let phase = Double(max(0, min(10, step))) / 10
+    return incoming ? phase : 1 - phase
+}
+
 // Interleaved 44.1 kHz stereo. Only touched from the renderer producer queue.
 private final class AyuPlaybackDSP {
     private var bass = [Float](repeating: 0, count: 2)
@@ -269,6 +274,7 @@ private final class AyuPlaybackDSP {
         output.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
             guard let base = raw.baseAddress, Int(bitPattern: base) & 1 == 0 else { return }
             let samples = raw.bindMemory(to: Int16.self)
+            let initialGain = gain
             if normalize {
                 var sum: Float = 0
                 for sample in samples { sum += Float(sample) * Float(sample) }
@@ -285,12 +291,41 @@ private final class AyuPlaybackDSP {
                     mid[c] += 0.39 * (x - mid[c])
                     x = bass[c] * lowGain + (mid[c] - bass[c]) * midGain + (x - mid[c]) * highGain
                 }
-                if normalize { x *= gain }
+                // Both channels of a frame get the same ramp. A block boundary must
+                // not introduce a step when the RMS detector changes gain.
+                if normalize { x *= initialGain + (gain - initialGain) * Float(i / 2 + 1) / Float(samples.count / 2) }
                 samples[i] = Int16(clamping: Int(x))
             }
         }
     }
 }
+
+#if targetEnvironment(simulator)
+public func ayuPlaybackDSPProbe(defaults: UserDefaults) -> [String: Bool] {
+    func rendered(_ amplitude: Int16) -> [Int16] {
+        let frames = Array(repeating: [amplitude, Int16(0)], count: 4096).flatMap { $0 }
+        var data = frames.withUnsafeBytes { Data($0) }
+        AyuPlaybackDSP().render(&data, defaults: defaults)
+        return data.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+    }
+    let eq = "ayu.plugin.runtime.equalizer"
+    let normalizer = "ayu.plugin.runtime.zwyVolumeNormalizer"
+    defaults.set(true, forKey: eq)
+    defaults.set(6, forKey: eq + ".bass")
+    let boosted = rendered(1000)
+    defaults.set(false, forKey: eq)
+    let dry = rendered(1000)
+    defaults.set(true, forKey: normalizer)
+    defaults.set(15, forKey: normalizer + ".target")
+    let loud = rendered(24000)
+    let quiet = rendered(60)
+    return [
+        "zwyCrossfade": ayuCrossfadeGain(step: 0, incoming: true) == 0 && ayuCrossfadeGain(step: 5, incoming: true) == 0.5 && ayuCrossfadeGain(step: 10, incoming: true) == 1 && ayuCrossfadeGain(step: 10, incoming: false) == 0,
+        "equalizer": boosted[8190] > 1900 && boosted[8190] < 2100 && boosted[8191] == 0 && dry[8190] == 1000,
+        "zwyVolumeNormalizer": loud[0] > 23990 && loud[8190] < 8000 && loud[8190] > 6500 && loud[8191] == 0 && quiet[8190] == 60
+    ]
+}
+#endif
 
 private final class AudioPlayerRendererContext {
     private var playbackDSP = AyuPlaybackDSP()

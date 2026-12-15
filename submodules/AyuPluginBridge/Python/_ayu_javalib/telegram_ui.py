@@ -245,6 +245,18 @@ class BaseFragment(_Java):
     def getArguments(self):
         return self.arguments
 
+    @requires("ui.present")
+    def showDialog(self, dialog):
+        """Present an SDK dialog through its existing host adapter and preserve its listeners."""
+        from .telegram_sheets import BottomSheet
+        from ui.alert import _AlertDialog
+        if not isinstance(dialog, (AlertDialog, PlatformAlertDialog, ProgressDialog, BottomSheet, _AlertDialog)):
+            raise _unsupported("showDialog requires an SDK alert, progress dialog or bottom sheet")
+        if self._host is None or self._host.getParentActivity() is None:
+            raise _unsupported("showDialog requires a visible fragment")
+        dialog.show()
+        return dialog
+
     def getResourceProvider(self):
         """Android's base fragment has none; a chat's own theme (``ChatActivity.themeDelegate``) is not modelled."""
         return None

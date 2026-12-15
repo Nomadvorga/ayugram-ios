@@ -79,8 +79,45 @@ def verify_features(rows):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 106:
+    if sum(r['result'] == 'settings' for r in rows) < 158:
         raise RuntimeError('Missing native settings coverage')
+
+
+def special_catalog():
+    base = Path(__file__).resolve().parents[1] / 'submodules/AyuPluginBridge/Integration'
+    native = (base / 'AyuNativePluginAdapter.swift').read_text(encoding='utf-8')
+    snow = (base / 'AyuAtmosphericPluginAdapter.swift').read_text(encoding='utf-8')
+    pins = re.findall(r'AyuNativePluginDescriptor\(id: "([\w-]+)",[^\n]*\s+sha256: "([0-9a-f]{64})"', native)
+    pins.extend(('atmospheric_snow', digest) for digest in re.findall(r'let sourceSHA256 = "([0-9a-f]{64})"', snow))
+    if len(pins) != 6 or len(set(dict(pins).values())) != 6:
+        raise RuntimeError('Missing specialized adapter pins')
+    return set(pins)
+
+
+def verify_behavior(report, expected):
+    special = report.get('specialAdapters', [])
+    if (len(special) != 6 or {(r.get('id'), r.get('sha256')) for r in special} != special_catalog()
+            or any(r.get('result') != 'passed' for r in special)):
+        raise RuntimeError('Specialized adapter scenario failed, see import.json')
+    groups = report.get('behavior', {})
+    if set(groups) != set(expected):
+        raise RuntimeError('Missing or unexpected behavior groups')
+    catalog = feature_catalog() | special_catalog()
+    results = []
+    for group, pins in expected.items():
+        checks = groups[group]
+        if not pins or not isinstance(checks, dict) or set(checks) != set(pins):
+            raise RuntimeError(f'Unexpected behavior coverage for {group}')
+        for name, digest in pins.items():
+            if checks[name] is not True:
+                raise RuntimeError(f'Failed behavior for {group}/{name}')
+            if digest is None and group == 'history' and name in report.get('ids', []) and name not in report.get('blocked', []):
+                results.append(dict(group='history (local only)', id=name, sha256=None, result='passed'))
+                continue
+            if (name, digest) not in catalog:
+                raise RuntimeError(f'Failed behavior or changed pin for {group}/{name}')
+            results.append(dict(group=group, id=name, sha256=digest, result='passed'))
+    return results + [dict(row, group='special') for row in special]
 
 
 def verify_load(samples):
@@ -408,6 +445,19 @@ class Smoke:
                 shutil.copyfile(log, self.output / log.name)
         verify_plugin_reports(first, second)
         verify_manager(second)
+        expected = json.loads(Path(__file__).with_name('extera_behavior.json').read_text(encoding='utf-8'))
+        scenarios = verify_behavior(first, expected)
+        self.report['behavior_scenarios'] = len(scenarios)
+        self.report['behavior_versions'] = len({row['sha256'] for row in scenarios if row['sha256']})
+        (self.output / 'behavior.json').write_text(json.dumps(scenarios, sort_keys=True, indent=2))
+        if os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                print('### Plugin scenarios on iOS Simulator\n', file=summary)
+                print('Each check covers one adapter scenario. Full plugin parity is not assessed.\n', file=summary)
+                print('| Group | Plugin | SHA-256 prefix | Scenario |\n|---|---|---|---|', file=summary)
+                for row in scenarios:
+                    digest = (row['sha256'] or 'unversioned')[:12]
+                    print(f"| {row['group']} | `{row['id']}` | `{digest}` | ✅ |", file=summary)
 
     def finish(self):
         errors = []

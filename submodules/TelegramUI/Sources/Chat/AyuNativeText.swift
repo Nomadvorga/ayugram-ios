@@ -86,7 +86,7 @@ extension ChatControllerImpl {
                     let search = chat.context.engine.messages.searchMessages(location: location, query: query, state: nil, limit: 20)
                     chat.ayuChatTools.extras.native.request.set((search |> deliverOnMainQueue).start(next: { [weak chat] hits, _ in
                         guard let chat, chat.ayuScope == scope, AyuChatOption.enabled("scam_base_writer") else { return }
-                        let matches = hits.messages.filter { $0.text.split(whereSeparator: { !$0.isNumber }).contains(Substring(query)) }
+                        let matches = hits.messages.filter { AyuTextTools.matchesID(query, in: $0.text) }
                         chat.ayuChoices("Упоминаний ID \(query) в выдаче: \(matches.count)", message: "Проверьте контекст в @GID_ScamBase. Совпадение не доказывает мошенничество.", rows: [("Открыть канал", { [weak chat] in chat?.interfaceInteraction?.navigateToChat(peer.id) })])
                     }))
                 }))
@@ -103,10 +103,9 @@ extension ChatControllerImpl {
         }))
         if text.contains("|") { actions.append(("BarcodeLang", "Расшифровать штрихкод", "barcode", { $0.ayuShowText("Barcode", AyuTextTools.barcode(text, decode: true)) })) }
         if text.contains("$$") { actions.append(("latex_plugin", "Показать формулы", "function", { $0.ayuShowText("LaTeX", AyuTextTools.formula(text)) })) }
-        if let start = text.range(of: "<svg"), let end = text.range(of: "</svg>", range: start.upperBound..<text.endIndex) {
-            let svg = String(text[start.lowerBound..<end.upperBound])
+        if AyuChatOption.enabled("svg_inline"), let svg = AyuTextTools.svg(text) {
             actions.append(("svg_inline", "Посмотреть SVG", "photo", { chat in
-                guard svg.utf8.count <= 16384, !svg.lowercased().contains("href"), !svg.contains("<!"), let image = drawSvgImage(data: Data(svg.utf8), size: CGSize(width: 320, height: 320), backgroundColor: nil, foregroundColor: nil, scale: 2, opaque: false) else { chat.ayuChoices("SVG не поддерживается"); return }
+                guard let image = drawSvgImage(data: Data(svg.utf8), size: CGSize(width: 320, height: 320), backgroundColor: nil, foregroundColor: nil, scale: 2, opaque: false) else { chat.ayuChoices("SVG не поддерживается"); return }
                 chat.ayuShowText("SVG", svg, image: image)
             }))
         }
@@ -117,8 +116,7 @@ extension ChatControllerImpl {
                 case let .TextMention(id): people[id] = message.peers[id]
                 case .Mention:
                     let range = NSRange(location: entity.range.lowerBound, length: entity.range.count)
-                    guard let r = Range(range, in: text) else { continue }
-                    let name = text[r].dropFirst().lowercased()
+                    guard let name = AyuTextTools.mention(text, range: range) else { continue }
                     for m in self.ayuCloudWindow {
                         if let user = m.author as? TelegramUser, user.addressName?.lowercased() == name { people[user.id] = user }
                     }
@@ -127,7 +125,7 @@ extension ChatControllerImpl {
             }
             if !people.isEmpty { actions.append(("mention_avatars", "Аватары упоминаний", "person.2", { $0.ayuShowText("Упоминания", text, peers: Array(people.values)) })) }
         }
-        if let route = ["augh", "komaru", "lobster", "pipe", "relax", "saul", "xiaomi"].first(where: { text.lowercased().contains("/" + $0) }) {
+        if AyuChatOption.enabled("ayu_rofls"), let route = AyuTextTools.effect(text) {
             actions.append(("ayu_rofls", "Эффект /\(route)", "sparkles", { chat in
                 let symbol = UILabel()
                 symbol.font = .systemFont(ofSize: 80)

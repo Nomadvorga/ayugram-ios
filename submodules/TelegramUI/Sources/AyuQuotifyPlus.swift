@@ -14,7 +14,37 @@ enum AyuQuotifyPlus {
                 input[split.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    static func handle(_ command: String, argument: String, parent: ChatControllerImpl, selectedMessage: EngineMessage? = nil) -> Bool {
+    private static func fragments(_ text: String) -> [String] {
+        var seen = Set<String>()
+        var lines: [String] = []
+        for part in text.split(whereSeparator: { $0.isNewline }) {
+            let line = part.trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty, seen.insert(line).inserted { lines.append(line) }
+            if lines.count == 12 { break }
+        }
+        return lines
+    }
+
+    static func fromMenu(_ message: EngineMessage, parent: ChatControllerImpl) {
+        let scope = parent.ayuScope
+        let select: (String?) -> Void = { [weak parent] fragment in
+            guard let parent, parent.ayuScope == scope, parent.viewIfLoaded?.window != nil,
+                  AyuChatOption.flag(id + ".show_quote_context_menu", true),
+                  let current = parent.chatDisplayNode.historyNode.messageInCurrentHistoryView(message.id),
+                  current.text == message.text else { return }
+            _ = handle(".q", argument: "", parent: parent, selectedMessage: current, fragment: fragment)
+        }
+        guard parent.ayuMayCopy(message._asMessage()) else { return }
+        let lines = fragments(message.text)
+        guard lines.count > 1 else { select(nil); return }
+        var rows: [(String, () -> Void)] = [("Всё сообщение", { select(nil) })]
+        for (index, line) in lines.enumerated() {
+            rows.append(("\(index + 1). " + String(line.prefix(64)), { select(line) }))
+        }
+        parent.ayuChoices("Создать цитату", rows: rows)
+    }
+
+    static func handle(_ command: String, argument: String, parent: ChatControllerImpl, selectedMessage: EngineMessage? = nil, fragment: String? = nil) -> Bool {
         guard command == ".q" || command == ".fq", AyuChatOption.enabled(id) else { return false }
         func explain(_ message: String) -> Bool {
             let alert = UIAlertController(title: "Quotify+", message: message, preferredStyle: .alert)
@@ -33,7 +63,10 @@ enum AyuQuotifyPlus {
             guard let reply else { return explain("Ответьте на сообщение командой .q или .q Имя автора.") }
             guard parent.ayuMayCopy(reply._asMessage()) else { return explain("Копирование этого сообщения недоступно.") }
             source = reply
-            if selectedMessage == nil, let quote = subject?.quote {
+            if let fragment, selectedMessage != nil {
+                guard fragments(reply.text).contains(fragment) else { return explain("Выбранная строка недоступна.") }
+                text = fragment
+            } else if selectedMessage == nil, let quote = subject?.quote {
                 guard quote.richText == nil, !quote.text.isEmpty, reply.text.contains(quote.text) else {
                     return explain("Выбранный фрагмент недоступен. Выберите текст заново или ответьте на всё сообщение.")
                 }
@@ -65,7 +98,13 @@ enum AyuQuotifyPlus {
         let scope = parent.ayuScope
         preview.canShare = { [weak parent, source] in
             guard let parent, parent.ayuScope == scope else { return false }
-            return source.map { parent.ayuMayCopy($0._asMessage()) } ?? true
+            guard let source else { return true }
+            if selectedMessage != nil {
+                guard let current = parent.chatDisplayNode.historyNode.messageInCurrentHistoryView(source.id),
+                      current.text == source.text else { return false }
+                return parent.ayuMayCopy(current._asMessage())
+            }
+            return parent.ayuMayCopy(source._asMessage())
         }
         preview.imageView.image = image
         preview.imageView.accessibilityLabel = [text, author].filter { !$0.isEmpty }.joined(separator: ", ")
@@ -74,9 +113,19 @@ enum AyuQuotifyPlus {
         return true
     }
 
-    private static func render(text: String, author: String) -> UIImage? {
+    #if targetEnvironment(simulator)
+    @MainActor static func behaviorProbe() -> Bool {
+        let (body, author) = splitInput(" a :: b :: Iris ", separator: "::")
+        guard body == "a :: b", author == "Iris", fragments(" a \n\nb\na") == ["a", "b"],
+              render(text: String(repeating: "🙂", count: 2049), author: author) == nil,
+              let portrait = render(text: body, author: author, vertical: true),
+              let landscape = render(text: body, author: author, vertical: false) else { return false }
+        return portrait.cgImage?.width == 800 && portrait.size.height >= 960 && landscape.cgImage?.width == 1080 && landscape.size.height >= 480
+    }
+    #endif
+
+    private static func render(text: String, author: String, vertical: Bool = AyuChatOption.int("quotify_plus.layout", 1, 0...1) == 1) -> UIImage? {
         guard text.utf16.count <= 4096, author.utf16.count <= 256 else { return nil }
-        let vertical = AyuChatOption.int(id + ".layout", 1, 0...1) == 1
         let size = CGFloat(AyuChatOption.int(id + ".quote_font_size", 40, 28...64))
         let font: UIFont
         switch AyuChatOption.int(id + ".font", 1, 0...2) {

@@ -11,12 +11,79 @@ import UIKit
 private typealias Tools = AyuProfileTools
 
 func ayuProfileColor(_ key: String, fallback: UInt32) -> UIColor {
-    let hex = Tools.text("ProfileForge", key).trimmingCharacters(in: CharacterSet(charactersIn: "# "))
-    return UIColor(rgb: hex.count == 6 ? UInt32(hex, radix: 16) ?? fallback : fallback)
+    ayuResolvedProfileColor(Tools.text("ProfileForge", key), fallback: fallback)
+}
+
+private func ayuResolvedProfileColor(_ text: String, fallback: UInt32) -> UIColor {
+    AyuColorInspector.parse(text) ?? UIColor(rgb: fallback)
+}
+
+private func ayuContactClock(zone: String, now: Date, lastSeen: Date?) -> String? {
+    guard let timeZone = TimeZone(identifier: zone) else { return nil }
+    let formatter = DateFormatter()
+    formatter.timeZone = timeZone
+    formatter.dateFormat = "HH:mm · EEE · VV"
+    var label = formatter.string(from: now)
+    if let lastSeen {
+        formatter.dateFormat = "dd.MM HH:mm"
+        label += " · Последний визит: " + formatter.string(from: lastSeen)
+    }
+    return label
+}
+
+private func ayuPublicTitle(_ html: String) -> String? {
+    guard let match = html.range(of: #"<meta\s+property="og:title"\s+content="[^"]+""#, options: [.regularExpression, .caseInsensitive]),
+          let value = html[match].split(separator: "\"").last else { return nil }
+    let title = String(value).replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
+    return title.isEmpty || title.hasPrefix("Telegram:") ? nil : title
+}
+
+private func ayuProfileName(_ value: String) -> String {
+    String(value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(96))
+}
+
+private func ayuEmojiFileId(_ text: String) -> Int64? {
+    guard let id = Int64(text.trimmingCharacters(in: .whitespacesAndNewlines)), id > 0 else { return nil }
+    return id
+}
+
+private func ayuProfileQuery(_ text: String) -> String? {
+    var name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] where name.lowercased().hasPrefix(prefix) {
+        name.removeFirst(prefix.count)
+        break
+    }
+    if name.hasSuffix("/") { name.removeLast() }
+    guard !name.isEmpty, name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) else { return nil }
+    return name
+}
+
+private func ayuStatusName(_ original: String, status: String, format: String) -> String {
+    if status.isEmpty { return original }
+    return format.components(separatedBy: "{name}").map { $0.replacingOccurrences(of: "{status}", with: status) }.joined(separator: original)
 }
 
 private func ayuProfileDate(_ value: Int32) -> String {
     DateFormatter.localizedString(from: Date(timeIntervalSince1970: TimeInterval(value)), dateStyle: .medium, timeStyle: .short)
+}
+
+private func ayuSavedFields(_ previous: [String: String], country: String?, registration: String?, nameChanged: Int32?, photoChanged: Int32?) -> [String: String] {
+    var result = previous
+    for (key, value) in [("Страна номера", country), ("Регистрация", registration)] {
+        if let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { result[key] = text }
+    }
+    if let nameChanged { result["Смена имени"] = ayuProfileDate(nameChanged) }
+    if let photoChanged { result["Смена фото"] = ayuProfileDate(photoChanged) }
+    return result
+}
+
+private func ayuSubscriptionDeadline(_ text: String, now: Int) -> Int? {
+    guard let minutes = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)), (1...525600).contains(minutes) else { return nil }
+    return now + minutes * 60
+}
+
+private func ayuOwnCloudMessage(author: EnginePeer.Id?, account: EnginePeer.Id, chat: EnginePeer.Id, id: EngineMessage.Id, incoming: Bool) -> Bool {
+    author == account && id.peerId == chat && !incoming && id.namespace == Namespaces.Message.Cloud
 }
 
 func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: EnginePeer, isMyProfile: Bool, interaction: PeerInfoInteraction) -> [PeerInfoScreenItem] {
@@ -46,15 +113,11 @@ func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: 
             }
             if Tools.enabled("contact_time") {
                 let zone = Tools.value("contact_time", account, user.id) ?? (data.cachedData as? CachedUserData)?.businessHours?.timezoneId
-                if let zone, let timeZone = TimeZone(identifier: zone) {
-                    let formatter = DateFormatter()
-                    formatter.timeZone = timeZone
-                    formatter.dateFormat = "HH:mm · EEE · VV"
-                    var label = formatter.string(from: Date())
-                    if let status = data.status, !status.isHiddenStatus, !status.isActivity, let timestamp = status.exactLastSeen {
-                        formatter.dateFormat = "dd.MM HH:mm"
-                        label += " · Последний визит: " + formatter.string(from: Date(timeIntervalSince1970: TimeInterval(timestamp)))
-                    }
+                var lastSeen: Date?
+                if let status = data.status, !status.isHiddenStatus, !status.isActivity, let timestamp = status.exactLastSeen {
+                    lastSeen = Date(timeIntervalSince1970: TimeInterval(timestamp))
+                }
+                if let zone, let label = ayuContactClock(zone: zone, now: Date(), lastSeen: lastSeen) {
                     add("contact_time", label)
                 } else { add("contact_time", "Местное время · выбрать часовой пояс") }
             }
@@ -63,10 +126,7 @@ func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: 
                 var saved = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
                 let previous = saved
                 if let status = (data.cachedData as? CachedUserData)?.peerStatusSettings {
-                    if let country = status.phoneCountry, !country.isEmpty { saved["Страна номера"] = country }
-                    if let date = status.registrationDate, !date.isEmpty { saved["Регистрация"] = date }
-                    if let date = status.nameChangeDate { saved["Смена имени"] = ayuProfileDate(date) }
-                    if let date = status.photoChangeDate { saved["Смена фото"] = ayuProfileDate(date) }
+                    saved = ayuSavedFields(previous, country: status.phoneCountry, registration: status.registrationDate, nameChanged: status.nameChangeDate, photoChanged: status.photoChangeDate)
                 }
                 if saved != previous { UserDefaults.standard.set(saved, forKey: key) }
                 if !saved.isEmpty { add("user_info_saver", "Сохранённые сведения Telegram") }
@@ -111,8 +171,8 @@ extension PeerInfoScreenNode {
             let context = self.context
             let query = context.engine.messages.searchMessages(location: .peer(peerId: peer.id, fromId: account, tags: nil, reactions: nil, threadId: nil, minDate: nil, maxDate: nil), query: "", state: nil, limit: 100)
             list.request.set((query |> deliverOnMainQueue).start(next: { [weak list] result, _ in
-                guard let list else { return }
-                let mine = result.messages.filter { $0.author?.id == account && $0.id.peerId == peer.id && !$0.flags.contains(.Incoming) && $0.id.namespace == Namespaces.Message.Cloud }
+                guard let list, Tools.enabled(id), !context.isFrozen else { return }
+                let mine = result.messages.filter { ayuOwnCloudMessage(author: $0.author?.id, account: account, chat: peer.id, id: $0.id, incoming: $0.flags.contains(.Incoming)) }
                 list.rows = mine.map { .init($0.text.isEmpty ? "#\($0.id.id)" : String($0.text.prefix(120)), ayuProfileDate($0.timestamp)) }
                 list.title = "Мои сообщения · \(mine.count)"
                 guard !mine.isEmpty else { return }
@@ -120,7 +180,7 @@ extension PeerInfoScreenNode {
                     let alert = UIAlertController(title: "Удалить показанную партию у всех?", message: "\(peer.compactDisplayTitle) · \(mine.count)", preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
                     alert.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak list] _ in
-                        guard Tools.enabled(id) else { return }
+                        guard Tools.enabled(id), !context.isFrozen, context.account.peerId == account, list?.viewIfLoaded?.window != nil else { return }
                         let _ = context.engine.messages.deleteMessagesInteractively(messageIds: mine.map { $0.id }, type: .forEveryone).startStandalone()
                         list?.navigationController?.dismiss(animated: true)
                     })
@@ -138,9 +198,10 @@ extension PeerInfoScreenNode {
             host.present(alert, animated: true)
         case "temp_sub":
             if current != nil { Tools.save(nil, id, account, peer.id); return }
-            Tools.input(host, title: "Выйти из канала при открытии списка чатов через указанное число минут", hint: "1…525600", initial: "60") { value in
-                guard let minutes = Int(value), (1...525600).contains(minutes) else { return }
-                Tools.save(String(Int(Date().timeIntervalSince1970) + minutes * 60), id, account, peer.id)
+            Tools.input(host, title: "Выйти из канала при открытии списка чатов через указанное число минут", hint: "1…525600", initial: "60") { [weak self] value in
+                guard let self, Tools.enabled(id), !self.context.isFrozen, self.context.account.peerId == account,
+                      let deadline = ayuSubscriptionDeadline(value, now: Int(Date().timeIntervalSince1970)) else { return }
+                Tools.save(String(deadline), id, account, peer.id)
             }
         case "custom_emoji_nick":
             guard data.isContact, case .user = peer, peer.id != account else { return }
@@ -180,7 +241,7 @@ extension PeerInfoScreenNode {
                 field.text = current
             }
             alert.addAction(UIAlertAction(title: "Применить ID", style: .default) { [weak alert] _ in
-                guard let text = alert?.textFields?.first?.text, let fileId = Int64(text), fileId > 0 else { return }
+                guard let text = alert?.textFields?.first?.text, let fileId = ayuEmojiFileId(text) else { return }
                 save(String(fileId))
             })
             if current != nil {
@@ -192,7 +253,7 @@ extension PeerInfoScreenNode {
             Tools.save(current == nil ? String(Int(Date().timeIntervalSince1970 * 1000)) : nil, id, account, peer.id)
         case "local_contact_override":
             Tools.input(host, title: "Имя на этом устройстве", hint: "Очистите для сброса", initial: current ?? "") { value in
-                Tools.save(String(value.prefix(96)), id, account, peer.id)
+                Tools.save(ayuProfileName(value), id, account, peer.id)
             }
         case "contact_time":
             let list = AyuProfileList("Часовой пояс")
@@ -243,12 +304,12 @@ extension PeerInfoScreenNode {
             let session = URLSession(configuration: .ephemeral)
             let task = session.dataTask(with: URLRequest(url: url, timeoutInterval: 12)) { [weak self] data, response, _ in
                 var title: String?
-                if let data, data.count < 2_000_000, response?.url?.host == "t.me", let html = String(data: data, encoding: .utf8), let match = html.range(of: #"<meta\s+property="og:title"\s+content="[^"]+""#, options: .regularExpression) {
-                    title = html[match].split(separator: "\"").dropLast().last.map(String.init)?.replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
+                if let data, data.count < 2_000_000, response?.url?.host == "t.me", let html = String(data: data, encoding: .utf8) {
+                    title = ayuPublicTitle(html)
                 }
                 DispatchQueue.main.async { [weak self, title] in
                     guard let self, let host = self.controller, Tools.enabled("contact_self_name"), self.data?.peer?.addressName == username else { return }
-                    guard let title, !title.isEmpty, !title.hasPrefix("Telegram:") else { Tools.message(host, "Имя недоступно", "@" + username, copy: false); return }
+                    guard let title else { Tools.message(host, "Имя недоступно", "@" + username, copy: false); return }
                     Tools.save(title, "contact_self_name", self.context.account.peerId, peer.id)
                     Tools.message(host, "@" + username, title)
                 }
@@ -272,9 +333,13 @@ extension PeerInfoScreenNode {
         list.button("Сравнить") { [weak list, weak self] in
             guard let list, let self else { return }
             Tools.input(list, title: "Сравнить с профилем", hint: "@username") { [weak list] query in
-                let name = query.trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+                guard Tools.enabled("profile_info"), !self.context.isFrozen else { return }
+                guard let name = ayuProfileQuery(query) else {
+                    if let list { Tools.message(list, "Укажите @username или ссылку t.me", query, copy: false) }
+                    return
+                }
                 list?.request.set((self.context.engine.peers.resolvePeerByName(name: name, referrer: nil) |> deliverOnMainQueue).start(next: { [weak list] result in
-                    guard let list, case let .result(other) = result else { return }
+                    guard let list, Tools.enabled("profile_info"), case let .result(other) = result else { return }
                     guard let other, case let .user(second) = other else { Tools.message(list, "Профиль не найден", query, copy: false); return }
                     func metrics(_ user: TelegramUser) -> String {
                         let names = user.usernames.filter { $0.isActive }.count
@@ -296,7 +361,7 @@ extension PeerInfoScreenNode {
         let list = AyuProfileList("Статус в имени")
         let apply: (String) -> Void = { [weak self, weak list] status in
             guard let self, let list else { return }
-            let name = status.isEmpty ? original : format.replacingOccurrences(of: "{name}", with: original).replacingOccurrences(of: "{status}", with: status)
+            let name = ayuStatusName(original, status: status, format: format)
             guard !name.isEmpty, name.count <= 64 else { Tools.message(list, "Имя должно содержать от 1 до 64 символов", name, copy: false); return }
             let confirm = UIAlertController(title: "Изменить публичное имя?", message: name + " " + (user.lastName ?? ""), preferredStyle: .alert)
             confirm.addAction(UIAlertAction(title: "Отмена", style: .cancel))
@@ -317,3 +382,31 @@ extension PeerInfoScreenNode {
         list.show(host)
     }
 }
+
+#if targetEnvironment(simulator)
+@MainActor public func ayuProfileBehaviorProbe() -> [String: Bool] {
+    let now = Date(timeIntervalSince1970: 1704067200)
+    let clock = ayuContactClock(zone: "Asia/Kathmandu", now: now, lastSeen: nil)
+    let color = ayuResolvedProfileColor("#80112233", fallback: 0)
+    let fields = ayuSavedFields(["Регистрация": "2024"], country: " US ", registration: " ", nameChanged: nil, photoChanged: nil)
+    let account = EnginePeer.Id(1)
+    let chat = EnginePeer.Id(2)
+    let message = EngineMessage.Id(peerId: chat, namespace: Namespaces.Message.Cloud, id: 10)
+    var result = [
+        "user_info_saver": fields == ["Страна номера": "US", "Регистрация": "2024"],
+        "temp_sub": ayuSubscriptionDeadline(" 60 ", now: 100) == 3700 && ayuSubscriptionDeadline("525601", now: 100) == nil,
+        "QPSwipe": ayuOwnCloudMessage(author: account, account: account, chat: chat, id: message, incoming: false) && !ayuOwnCloudMessage(author: account, account: account, chat: chat, id: message, incoming: true) && !ayuOwnCloudMessage(author: chat, account: account, chat: chat, id: message, incoming: false),
+        "profile_photo_remover": AyuPhotoList.removalOrder(selected: [1, 4, 0], count: 5) == [4, 1, 0] && AyuPhotoList.removalOrder(selected: [2, 5], count: 5) == nil,
+        "profile_info": ayuProfileQuery(" https://t.me/User_42/ ") == "User_42" && ayuProfileQuery("@name") == "name" && ayuProfileQuery("t.me/a/42") == nil,
+        "custom_emoji_nick": ayuEmojiFileId(" 9007199254740993 ") == 9007199254740993 && ayuEmojiFileId("-1") == nil && ayuEmojiFileId("9223372036854775808") == nil,
+        "ProfileForge": AyuColorInspector.hex(color, traits: UITraitCollection()) == "#80112233",
+        "contact_time": clock != nil && clock != ayuContactClock(zone: "UTC", now: now, lastSeen: nil) && clock != ayuContactClock(zone: "Asia/Kathmandu", now: now, lastSeen: now) && ayuContactClock(zone: "Invalid/Zone", now: now, lastSeen: nil) == nil,
+        "contact_self_name": ayuPublicTitle(#"<meta property="og:title" content="A &amp; B">"#) == "A & B" && ayuPublicTitle(#"<meta property="og:title" content="Telegram: Contact">"#) == nil,
+        "local_contact_override": ayuProfileName("  A\n B  ") == "A B" && ayuProfileName(String(repeating: "x", count: 100)).count == 96,
+        "status_adder": ayuStatusName("A{status}", status: "B", format: "{status} {name}") == "B A{status}" && ayuStatusName("A", status: "", format: "{status}") == "A"
+    ]
+    result.merge(ayuReportBehaviorProbe()) { $0 && $1 }
+    result["profile_wallpaper"] = AyuProfileWallpaper.behaviorProbe()
+    return result
+}
+#endif

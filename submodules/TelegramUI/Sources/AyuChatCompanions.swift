@@ -73,7 +73,7 @@ final class AyuTapGame: UIViewController {
     }
     private func update() {
         let now = Int(Date().timeIntervalSince1970)
-        balance += min(28800, max(0, now - stamp)) * rate
+        balance += Self.idleIncome(now: now, stamp: stamp, rate: rate)
         stamp = now
         if ProcessInfo.processInfo.systemUptime - lastTap >= 0.7 { combo = 0 }
         score.text = "♥ \(balance)\n+\(power) × \(1 + combo / 10)   ·   +\(rate)/с"
@@ -83,6 +83,11 @@ final class AyuTapGame: UIViewController {
         idle.isEnabled = balance >= (rate + 1) * 50
         UserDefaults.standard.set(["balance": balance, "stamp": stamp, "power": power, "rate": rate], forKey: key)
     }
+
+    static func idleIncome(now: Int, stamp: Int, rate: Int) -> Int {
+        let elapsed = min(28800, max(0, now - max(0, stamp)))
+        return elapsed * max(0, min(Int.max / 28800, rate))
+    }
 }
 
 final class AyuStella: SCNView {
@@ -90,7 +95,7 @@ final class AyuStella: SCNView {
     static func show(in host: UIView) {
         if let existing = host.subviews.first(where: { $0 is AyuStella }) { existing.removeFromSuperview(); return }
         let width = CGFloat(min(200, max(80, UserDefaults.standard.object(forKey: "ayu.plugin.runtime.stella.size") as? Int ?? 128)))
-        let view = AyuStella(frame: CGRect(x: host.bounds.width - width, y: host.bounds.midY - width / 2, width: width, height: width))
+        let view = AyuStella(frame: Self.initialFrame(width: width, area: host.safeAreaLayoutGuide.layoutFrame))
         view.backgroundColor = .clear
         view.isOpaque = false
         view.autoenablesDefaultLighting = true
@@ -107,6 +112,10 @@ final class AyuStella: SCNView {
         view.addGestureRecognizer(UILongPressGestureRecognizer(target: view, action: #selector(hide)))
         NotificationCenter.default.addObserver(view, selector: #selector(settingsChanged), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         host.addSubview(view)
+    }
+    static func initialFrame(width: CGFloat, area: CGRect) -> CGRect {
+        let side = min(width, area.width, area.height)
+        return CGRect(x: area.maxX - side, y: area.midY - side / 2, width: side, height: side)
     }
     private func build() {
         func part(_ color: UIColor, _ position: SCNVector3, _ scale: SCNVector3) {

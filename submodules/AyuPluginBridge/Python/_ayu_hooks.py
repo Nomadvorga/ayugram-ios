@@ -36,9 +36,11 @@ def _log(message):
 class _State:
     def __init__(self):
         self.events = {}        # (name, match_substring) -> priority
+        self.handles = {}
         self.references = None  # callback references of the four TL hook kinds
         self.send = None        # the exact send_message_hook record
         self.send_match = None  # (maximum substring priority, registration)
+        self.send_method = None  # reflected sendMessage(SendMessageParams)
         self.menus = {}         # item id -> Registration
 
 
@@ -170,28 +172,32 @@ def _sync(plugin, state):
                 targets[kind][constructor] = max(targets[kind].get(constructor, priority), priority)
     if sum(len(items) for items in targets.values()) > MAX_HOOK_CONSTRUCTORS:
         raise BridgeError("RESOURCE_LIMIT", "Hook names match too many TL constructors")
-    if state.references is None:
-        state.references = {name: runtime.callback(function) for name, function in _callbacks(plugin).items()}
     config = {kind: [[constructor, priority] for constructor, priority in sorted(items.items())]
               for kind, items in targets.items()}
-    config.update(state.references)
-    runtime.call(HOOKS, config)
-    _sync_send_matches(plugin, state)
-
-
-def _sync_send_matches(plugin, state):
-    """Removing a substring must also remove its interest in send_message_hook.
-
-    The typed host picks one callback of the highest priority per plugin. Keep the exact registration
-    independently cancellable, and collapse all substring records to one more at most.
-    """
+    # Reserve the substring send hook before committing the TL set. A rejected
+    # registration must leave both of the previous subscriptions in place.
     priority = max((p for (name, substring), p in state.events.items() if substring and name in SEND_MESSAGE_HOOK),
                    default=None)
     old = state.send_match
-    if priority == (old[0] if old else None):
-        return
-    state.send_match = None if priority is None else (priority, _register_send(plugin, priority))
-    if old:
+    new = old
+    references = {}
+    try:
+        if state.references is None:
+            for name, function in _callbacks(plugin).items():
+                references[name] = runtime.callback(function)
+        if priority != (old[0] if old else None):
+            new = None if priority is None else (priority, _register_send(plugin, priority))
+        config.update(state.references or references)
+        runtime.call(HOOKS, config)
+    except BaseException:
+        for callback in references.values():
+            callback.scope.callbacks.pop(callback.callback_id, None)
+        if new and new is not old:
+            new[1].cancel()
+        raise
+    state.references = state.references or references
+    state.send_match = new
+    if old and old is not new:
         old[1].cancel()
 
 
@@ -202,9 +208,11 @@ class EventHook:
         self._plugin, self._key = plugin, key
 
     def cancel(self):
+        if _ayu_threads.off_queue(runtime):
+            return _ayu_threads.marshal(runtime, self.cancel)
         state = _state(self._plugin)
-        if state.events.pop(self._key, None) is not None:
-            _sync(self._plugin, state)
+        if state.handles.get(self._key) is self:
+            _remove_events(self._plugin, state, [self._key])
 
     unhook = dispose = cancel
 
@@ -214,6 +222,10 @@ def typed_hooks():
 
 
 def add_hook(plugin, name, match_substring, priority):
+    if _ayu_threads.off_queue(runtime):
+        return _ayu_threads.marshal(runtime, add_hook, plugin, name, match_substring, priority)
+    if runtime.require().state == 'unloading':
+        raise BridgeError('PLUGIN_UNLOADING', 'Cannot register during unload')
     state = _state(plugin)
     key = (name, match_substring)
     # ``EventHookRecord`` equality ignores priority: registering the same name again changes nothing.
@@ -224,17 +236,30 @@ def add_hook(plugin, name, match_substring, priority):
         except BaseException:
             state.events.pop(key, None)
             raise
-    return EventHook(plugin, key)
+        state.handles[key] = EventHook(plugin, key)
+    return state.handles[key]
+
+
+def _remove_events(plugin, state, keys):
+    plugin._scope()
+    removed = {key: state.events.pop(key) for key in keys}
+    try:
+        _sync(plugin, state)
+    except BaseException:
+        state.events.update(removed)
+        raise
+    for key in keys:
+        del state.handles[key]
 
 
 def remove_hook(plugin, name):
     """Android's ``removeEventHook``: every record of that name, whatever its match mode."""
+    if _ayu_threads.off_queue(runtime):
+        return _ayu_threads.marshal(runtime, remove_hook, plugin, name)
     state = _state(plugin)
     removed = [key for key in state.events if key[0] == name]
-    for key in removed:
-        del state.events[key]
     if removed:
-        _sync(plugin, state)
+        _remove_events(plugin, state, removed)
     if name == SEND_MESSAGE_HOOK and state.send is not None:
         registration, state.send = state.send, None
         registration.cancel()
@@ -245,6 +270,8 @@ def typed_send_hook():
 
 
 def add_send_hook(plugin, priority):
+    if _ayu_threads.off_queue(runtime):
+        return _ayu_threads.marshal(runtime, add_send_hook, plugin, priority)
     state = _state(plugin)
     if state.send is None or state.send.closed:
         state.send = _register_send(plugin, priority)
@@ -420,6 +447,16 @@ def _send_replacement(value, replacement):
     return candidate
 
 
+def route_send_method(plugin, priority):
+    state = _state(plugin)
+    old = state.send_method
+    if priority == (old[0] if old else None):
+        return
+    state.send_method = None if priority is None else (priority, _register_typed_send(plugin, priority))
+    if old:
+        old[1].cancel()
+
+
 def _register_typed_send(plugin, priority):
     params_class = runtime.jclass("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
 
@@ -431,7 +468,20 @@ def _register_typed_send(plugin, priority):
         value = params_class._ayu_from_wire(params, account)
         before, entities = _send_baseline(value)
         try:
-            wire = _send_outcome(plugin, account, value, params_class)
+            # Swift asks only the highest-priority registration of this owner.
+            # Every registration therefore runs the same two phases exactly once.
+            state = _state(plugin)
+            if state.send_method:
+                import _ayu_xposed
+                from client_utils import account_scope, get_send_messages_helper
+                with account_scope(account):
+                    param = _ayu_xposed.fire(_ayu_xposed.SEND_MESSAGE, get_send_messages_helper(account), [value])
+                if param._call_skipped:
+                    return {"strategy": 1, "params": None}
+            if state.send_match or (state.send and not state.send.closed):
+                wire = _send_outcome(plugin, account, value, params_class)
+            else:
+                wire = {"strategy": 0, "params": None}
         finally:
             # A failure during the call or later, while encoding the answer, must still protect a replaced file.
             # Keep only the names, never the previous message or its attachments, between deliveries.

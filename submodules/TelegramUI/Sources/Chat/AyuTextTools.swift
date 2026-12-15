@@ -8,25 +8,58 @@ enum AyuTextTools {
     private static let reverse = Dictionary(uniqueKeysWithValues: zip(codes, alphabet.map { String($0) }))
 
     static func barcode(_ text: String, decode: Bool) -> String {
-        text.components(separatedBy: " ").map { word in
-            if word.count > 1, let first = word.first, "/@.".contains(first) { return word }
-            if decode { return word.components(separatedBy: "|").map { reverse[$0] ?? $0 }.joined() }
-            return word.map { c in c.lowercased().first.flatMap { forward[$0] } ?? String(c) }.joined(separator: "|")
-        }.joined(separator: " ")
+        var output = "", word = ""
+        func flush() {
+            guard let first = word.first else { return }
+            defer { word = "" }
+            if word.contains("://") || word.count > 1 && "/@.#".contains(first) {
+                output += word
+            } else if decode {
+                let parts = word.components(separatedBy: "|")
+                guard parts.contains(where: { reverse[$0] != nil || $0 == "¦¦" || $0 == "¦0" }) else { output += word; return }
+                output += parts.map { reverse[$0] ?? ($0 == "¦¦" ? "|" : $0 == "¦0" ? "¦" : $0) }.joined()
+            } else if !word.contains(where: { $0.lowercased().first.flatMap { forward[$0] } != nil || $0 == "|" || $0 == "¦" }) {
+                output += word
+            } else {
+                output += word.map { c in
+                    if c == "|" { return "¦¦" }
+                    if c == "¦" { return "¦0" }
+                    return c.lowercased().first.flatMap { forward[$0] } ?? String(c)
+                }.joined(separator: "|")
+            }
+        }
+        for char in text {
+            if char.isWhitespace { flush(); output.append(char) } else { word.append(char) }
+        }
+        flush()
+        return output
     }
 
     static func formula(_ input: String) -> String {
-        input.components(separatedBy: "$$").enumerated().map { index, part in
+        let parts = input.components(separatedBy: "$$")
+        return parts.enumerated().map { index, part in
             guard index % 2 != 0 else { return part }
+            guard index + 1 < parts.count else { return "$$" + part }
             var text = part
-            for (pattern, replacement) in [(#"\\frac\{([^{}]*)\}\{([^{}]*)\}"#, "($1)⁄($2)"), (#"\\sqrt\{([^{}]*)\}"#, "√($1)")] {
-                text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
-            }
             for (key, value) in ["alpha":"α", "beta":"β", "pi":"π", "sum":"∑", "int":"∫", "infty":"∞", "times":"×", "cdot":"·", "leq":"≤", "geq":"≥", "pm":"±", "theta":"θ", "Delta":"Δ"] {
                 text = text.replacingOccurrences(of: "\\" + key, with: value)
             }
-            for (number, glyph) in "⁰¹²³⁴⁵⁶⁷⁸⁹".enumerated() {
-                text = text.replacingOccurrences(of: "^\(number)", with: String(glyph)).replacingOccurrences(of: "^{\(number)}", with: String(glyph))
+            if let regex = try? NSRegularExpression(pattern: #"([_^])(?:\{([+-]?[0-9]+)\}|([0-9]))"#) {
+                let source = text as NSString
+                let result = NSMutableString(string: text)
+                for match in regex.matches(in: text, range: NSRange(location: 0, length: source.length)).reversed() {
+                    let glyphs = Array(source.substring(with: match.range(at: 1)) == "^" ? "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻" : "₀₁₂₃₄₅₆₇₈₉₊₋")
+                    let digits = source.substring(with: match.range(at: match.range(at: 2).location == NSNotFound ? 3 : 2))
+                    result.replaceCharacters(in: match.range, with: String(digits.map { glyphs[$0.wholeNumberValue ?? ($0 == "+" ? 10 : 11)] }))
+                }
+                text = result as String
+            }
+            for _ in 0..<8 {
+                let previous = text
+                for (pattern, replacement) in [(#"\\frac\{([^{}]*)\}\{([^{}]*)\}"#, "($1)⁄($2)"), (#"\\sqrt\{([^{}]*)\}"#, "√($1)")] {
+                    text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
+                }
+                if text == previous { break }
             }
             return "\n" + text + "\n"
         }.joined()
@@ -34,6 +67,49 @@ enum AyuTextTools {
 
     static func tiktok(_ input: String, host: String) -> String {
         input.replacingOccurrences(of: #"(?i)(?<![\w./])https?://(?:(?:vm|vt|www|m)\.)?tiktok\.com/"#, with: "https://" + host + "/", options: .regularExpression)
+    }
+
+    static func previewLinks(_ input: String, proxy: Int) -> String {
+        let hosts = ["kktiktok.com", "tnktok.com", "tiktokfix.com"]
+        guard hosts.indices.contains(proxy) else { return input }
+        return tiktok(input, host: hosts[proxy])
+    }
+
+    static func translation(_ input: String, language: String) -> (language: String, text: String)? {
+        let parts = input.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+        guard let first = parts.first else { return nil }
+        let explicit = first.hasPrefix(":")
+        let code = (explicit ? String(first.dropFirst()) : language).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard code.range(of: #"^[a-z]{2,3}(-[a-z]{2,4})?$"#, options: .regularExpression) != nil else { return nil }
+        let text = (explicit ? String(input.drop(while: { $0.isWhitespace }).dropFirst(first.count)) : input).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : (code, text)
+    }
+
+    static func mention(_ text: String, range: NSRange) -> String? {
+        guard let bounds = Range(range, in: text), text[bounds].first == "@", text[bounds].count > 1 else { return nil }
+        return text[bounds].dropFirst().lowercased()
+    }
+
+    static func effect(_ text: String) -> String? {
+        let routes = ["augh", "komaru", "lobster", "pipe", "relax", "saul", "xiaomi"]
+        for token in text.split(whereSeparator: { $0.isWhitespace }) where token.first == "/" {
+            let name = token.dropFirst().lowercased()
+            if routes.contains(name) { return name }
+        }
+        return nil
+    }
+
+    static func svg(_ text: String) -> String? {
+        guard let start = text.range(of: #"<svg(?=[\s>])"#, options: .regularExpression),
+              let end = text.range(of: "</svg>", range: start.upperBound..<text.endIndex) else { return nil }
+        let svg = String(text[start.lowerBound..<end.upperBound])
+        guard svg.utf8.count <= 16384, !svg.contains("<!"),
+              svg.range(of: #"(?i)href|<script|<foreignObject|url\s*\(\s*[^#]|@import"#, options: .regularExpression) == nil else { return nil }
+        return svg
+    }
+
+    static func matchesID(_ query: String, in text: String) -> Bool {
+        text.split(whereSeparator: { !$0.isNumber }).contains(Substring(query))
     }
 
     static func calculate(_ input: String) -> Double? {
@@ -47,12 +123,35 @@ enum AyuTextTools {
         }
         func term(_ precedence: Int) -> Double? {
             var value: Double
-            if consume("-") {
+            if consume("+") {
+                guard let n = term(3) else { return nil }
+                value = n
+            } else if consume("-") {
                 guard let n = term(3) else { return nil }
                 value = -n
             } else if consume("(") {
                 guard let n = term(1), consume(")") else { return nil }
                 value = n
+            } else if cursor < chars.count, chars[cursor].isLetter {
+                let begin = cursor
+                while cursor < chars.count, chars[cursor].isLetter { cursor += 1 }
+                let name = String(chars[begin..<cursor]).lowercased()
+                if name == "pi" || name == "π" { value = .pi }
+                else if name == "e" { value = exp(1.0) }
+                else {
+                    guard consume("("), let n = term(1), consume(")") else { return nil }
+                    switch name {
+                    case "sqrt": value = sqrt(n)
+                    case "abs": value = abs(n)
+                    case "ln": value = log(n)
+                    case "log": value = log10(n)
+                    case "sin": value = sin(n)
+                    case "cos": value = cos(n)
+                    case "tan": value = tan(n)
+                    default: return nil
+                    }
+                    guard value.isFinite else { return nil }
+                }
             } else {
                 let begin = cursor
                 while cursor < chars.count, chars[cursor].isNumber || chars[cursor] == "." { cursor += 1 }

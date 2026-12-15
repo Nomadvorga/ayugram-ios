@@ -170,7 +170,7 @@ enum AyuDialogTools {
         guard !host.context.isFrozen, presenter.viewIfLoaded?.window != nil, Tools.enabled("archive_folders") else { return }
         Tools.input(presenter, title: "Папка в архиве", hint: "Пусто для сброса", initial: Tools.value("archive_folders", account, peerId) ?? "") { [weak host] value in
             guard let host, !host.context.isFrozen, host.context.account.peerId == account, Tools.enabled("archive_folders") else { return }
-            Tools.save(String(value.prefix(64)), "archive_folders", account, peerId)
+            Tools.save(archiveTitle(value), "archive_folders", account, peerId)
             completion()
         }
     }
@@ -186,7 +186,7 @@ enum AyuDialogTools {
             let account = host.context.account.peerId
             let hidden = ayuHiddenDialogNames()
             let rows = peers.compactMap { peer -> AyuProfileList.Row? in
-                if Tools.value("hidethechat", account, peer.id) != nil || hidden.contains(String(peer.id.id._internalGetInt64Value())) || hidden.contains(peer.addressName?.lowercased() ?? "") { return nil }
+                if panelHidden(id: peer.id.id._internalGetInt64Value(), name: peer.addressName, hidden: hidden, local: Tools.flag("hidethechat", "hidden_mode") && Tools.value("hidethechat", account, peer.id) != nil) { return nil }
                 let folder = Tools.value("archive_folders", account, peer.id) ?? "Без папки"
                 return .init(peer.compactDisplayTitle, archive ? folder : (peer.addressName ?? ""), hold: { [weak host, weak list] in
                     guard let host, let list, archive else { return }
@@ -216,14 +216,24 @@ enum AyuDialogTools {
         }))
     }
 
+    static func panelHidden(id: Int64, name: String?, hidden: Set<String>, local: Bool) -> Bool {
+        local || hidden.contains(String(id)) || hidden.contains(name?.lowercased() ?? "")
+    }
+
+    static func mentionIds(_ values: [String]) -> [EngineMessage.Id] {
+        var seen = Set<EngineMessage.Id>()
+        return values.compactMap { raw -> EngineMessage.Id? in
+            let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 3, let peer = Int64(parts[0]), let namespace = Int32(parts[1]), let id = Int32(parts[2]) else { return nil }
+            let message = EngineMessage.Id(peerId: EnginePeer.Id(peer), namespace: namespace, id: id)
+            return seen.insert(message).inserted ? message : nil
+        }
+    }
+
     private static func mentions(_ host: ChatListControllerImpl) {
         let account = host.context.account.peerId
         let key = Tools.key("notification_center", account, account)
-        let ids = (UserDefaults.standard.stringArray(forKey: key) ?? []).compactMap { raw -> EngineMessage.Id? in
-            let parts = raw.split(separator: "/")
-            guard parts.count == 3, let peer = Int64(parts[0]), let namespace = Int32(parts[1]), let id = Int32(parts[2]) else { return nil }
-            return EngineMessage.Id(peerId: EnginePeer.Id(peer), namespace: namespace, id: id)
-        }
+        let ids = mentionIds(UserDefaults.standard.stringArray(forKey: key) ?? [])
         let list = AyuProfileList("Ответы и упоминания")
         list.show(host)
         list.button("Очистить") { [weak list] in
@@ -300,9 +310,17 @@ enum AyuDialogTools {
         host.present(alert, animated: true)
     }
 
+    static func archiveTitle(_ value: String) -> String {
+        String(value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(64))
+    }
+
+    static func folderIds(_ text: String) -> Set<Int32> {
+        Set(text.split { $0.isWhitespace || $0 == "," || $0 == ";" }.compactMap { Int32($0) }.filter { $0 > 0 })
+    }
+
     static func hiddenFolderIds() -> Set<Int32> {
         guard Tools.enabled("folder_control") else { return [] }
-        return Set(Tools.text("folder_control", "hidden_folder_ids").split { $0.isWhitespace || $0 == "," }.compactMap { Int32($0) })
+        return folderIds(Tools.text("folder_control", "hidden_folder_ids"))
     }
 
     static func folderKey(_ account: EnginePeer.Id, _ id: Int32) -> String {
@@ -356,6 +374,25 @@ enum AyuDialogTools {
         }))
     }
 
+    static func searchTerms(_ text: String, separator: String) -> Set<String>? {
+        if text.isEmpty { return [""] }
+        let parts = separator.isEmpty ? [text] : text.components(separatedBy: separator)
+        let terms = Set(parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        return (1...8).contains(terms.count) ? terms : nil
+    }
+
+    static func searchDate(_ text: String, formatter: DateFormatter, end: Bool) -> Int32? {
+        guard let date = formatter.date(from: text), formatter.string(from: date) == text else { return nil }
+        var timestamp = date.timeIntervalSince1970
+        if end {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = formatter.timeZone
+            guard let day = calendar.dateInterval(of: .day, for: date) else { return nil }
+            timestamp = day.end.timeIntervalSince1970 - 1
+        }
+        return Int32(exactly: timestamp)
+    }
+
     private static func search(_ host: ChatListControllerImpl, multiple: Bool) {
         let plugin = multiple ? "search_plus" : "advanced_search"
         let separator = Tools.text("search_plus", "multi_separator", "|")
@@ -372,13 +409,12 @@ enum AyuDialogTools {
             let df = DateFormatter()
             df.locale = Locale(identifier: "en_US_POSIX")
             df.dateFormat = "yyyy-MM-dd"
-            let minDate = df.date(from: fields[4]).flatMap { Int32(exactly: Int($0.timeIntervalSince1970)) }
-            let maxDate = df.date(from: fields[5]).flatMap { Calendar.current.date(byAdding: .day, value: 1, to: $0) }.flatMap { Int32(exactly: Int($0.timeIntervalSince1970) - 1) }
+            let minDate = searchDate(fields[4], formatter: df, end: false)
+            let maxDate = searchDate(fields[5], formatter: df, end: true)
             guard (fields[3].isEmpty || tag != nil), (fields[4].isEmpty || minDate != nil), (fields[5].isEmpty || maxDate != nil), (minDate ?? 0) <= (maxDate ?? Int32.max), !fields[0].isEmpty || tag != nil || !fields[1].isEmpty else {
                 Tools.message(host, "Проверьте фильтры", "Укажите текст, чат или тип медиа и корректные даты.", copy: false); return
             }
-            let queries = multiple && !separator.isEmpty ? fields[0].components(separatedBy: separator).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } : [fields[0]]
-            guard Set(queries).count <= 8, !queries.isEmpty || fields[0].isEmpty else {
+            guard let terms = searchTerms(fields[0], separator: multiple ? separator : "") else {
                 Tools.message(host, "Проверьте запрос", "Введите до восьми разных фраз.", copy: false)
                 return
             }
@@ -394,7 +430,6 @@ enum AyuDialogTools {
                     list.title = "Чат или автор не найден"; list.rows = []; return
                 }
                 let location: SearchMessagesLocation = chat.map { .peer(peerId: $0.id, fromId: author?.id, tags: tag, reactions: nil, threadId: nil, minDate: minDate, maxDate: maxDate) } ?? .general(scope: .everywhere, groupId: nil, tags: tag, minDate: minDate, maxDate: maxDate, folderId: nil, communityId: nil)
-                let terms = Set(queries.isEmpty ? [""] : queries)
                 var cursors: [String: SearchMessagesState] = [:]
                 var matches: [EngineMessage.Id: EngineMessage] = [:]
                 func page(_ terms: Set<String>, in list: AyuProfileList) {
@@ -426,6 +461,7 @@ enum AyuDialogTools {
                                 list.navigationController?.dismiss(animated: true) { open(host, peer: target, message: message.id) }
                             })
                         }
+                        list.nextPage = nil
                         if !pending.isEmpty {
                             list.nextPage = { [weak list, pending] in
                                 if let list { page(pending, in: list) }
@@ -439,3 +475,37 @@ enum AyuDialogTools {
         host.present(prompt, animated: true)
     }
 }
+
+#if targetEnvironment(simulator)
+@MainActor public func ayuDialogBehaviorProbe() -> [String: Bool] {
+    let order = ["unread", "private", "group"]
+    let unread = ayuDialogRank(order: order, category: "group", unread: true, pinned: false, localPin: nil)
+    let regular = ayuDialogRank(order: order, category: "private", unread: false, pinned: false, localPin: nil)
+    let local = ayuDialogRank(order: order, category: "group", unread: false, pinned: false, localPin: 1)
+    let server = ayuDialogRank(order: order, category: "group", unread: false, pinned: true, localPin: nil)
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(identifier: "America/New_York")
+    formatter.dateFormat = "yyyy-MM-dd"
+    let start = AyuDialogTools.searchDate("2024-03-10", formatter: formatter, end: false)
+    let end = AyuDialogTools.searchDate("2024-03-10", formatter: formatter, end: true)
+    let wave = AyuListMediaOverlay.waveFrame(size: CGSize(width: 320, height: 260), top: 44, bottom: 100, left: false)
+    let mentions = AyuDialogTools.mentionIds(["42/0/5", "42/0/5", "1//2/3", "42/0/2147483648"])
+    return [
+        "notification_center": mentions.count == 1 && mentions.first?.id == 5 && mentions.first?.peerId.toInt64() == 42,
+        "side_panel": AyuDialogTools.panelHidden(id: 1, name: "Name", hidden: ["name"], local: false) && !AyuDialogTools.panelHidden(id: 2, name: nil, hidden: ["1"], local: false),
+        "premium_dialog_cards": AyuDialogCardOverlayView.behaviorProbe(),
+        "wave": wave.maxX == 314 && wave.maxY == 160,
+        "volume_scroll": AyuListMediaOverlay.volumeDelta(increased: false, step: 15) == -40 && AyuListMediaOverlay.volumeDelta(increased: true, step: 999) == 800,
+        "AtmosFX": AyuListMediaOverlay.particleGlyph("  👩‍🚀🪐") == "👩‍🚀" && AyuListMediaOverlay.particleGlyph("") == "❄️",
+        "player_below": AyuListMediaOverlay.playerText(title: " T ", artist: " ", playing: false) == "  ▶   T  " && AyuListMediaOverlay.playerText(title: "T", artist: "A", playing: true) == "  Ⅱ   T — A  ",
+        "advanced_search": start == 1710046800 && end == 1710129599 && AyuDialogTools.searchDate("2023-02-29", formatter: formatter, end: false) == nil,
+        "search_plus": AyuDialogTools.searchTerms(" a::b::a:: ", separator: "::") == ["a", "b"] && AyuDialogTools.searchTerms("1|2|3|4|5|6|7|8|9", separator: "|") == nil,
+        "archive_folders": AyuDialogTools.archiveTitle("  Work\n  Team ") == "Work Team" && AyuDialogTools.archiveTitle(" \n").isEmpty,
+        "folder_control": AyuDialogTools.folderIds("3; 4,3 0 -1 bad 2147483648") == [3, 4],
+        "auto_sort_chats_ecubz": unread == 3 && regular == 2,
+        "x_pins": server > local && local > unread,
+        "hidethechat": ayuDialogNames("@One; https://t.me/TWO/42?x=1, 123 @") == ["one", "two", "123"]
+    ]
+}
+#endif

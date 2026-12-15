@@ -394,6 +394,21 @@ private struct PlaybackStack {
     }
 }
 
+private func ayuUpdateQueue<Id: Equatable>(_ entries: inout [Id], id: Id, queued: Bool) {
+    entries.removeAll { $0 == id }
+    if queued { entries.insert(id, at: 0) }
+}
+
+#if targetEnvironment(simulator)
+public func ayuMusicQueueProbe() -> Bool {
+    var entries = [13, 7, 8]
+    ayuUpdateQueue(&entries, id: 7, queued: true)
+    guard entries == [7, 13, 8] else { return false }
+    ayuUpdateQueue(&entries, id: 13, queued: false)
+    return entries == [7, 8]
+}
+#endif
+
 public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
     public let context: AccountContext
     private let messagesLocation: PeerMessagesPlaylistLocation
@@ -429,8 +444,7 @@ public final class PeerMessagesMediaPlaylist: SharedMediaPlaylist {
     /// Explicit requests precede shuffle and ordinary forward navigation.
     public func ayuSetQueued(_ message: EngineRawMessage, queued: Bool) {
         guard self.ayuQueued(message) != nil else { return }
-        self.ayuUpcoming.removeAll { $0 == message.id }
-        if queued { self.ayuUpcoming.insert(message.id, at: 0) }
+        ayuUpdateQueue(&self.ayuUpcoming, id: message.id, queued: queued)
     }
 
     /// Drop any pending requests when Music+ is disabled.

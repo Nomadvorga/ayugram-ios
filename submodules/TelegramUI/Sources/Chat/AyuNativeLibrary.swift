@@ -58,6 +58,28 @@ extension AyuNativeChatState: UIDocumentInteractionControllerDelegate {
     }
 }
 
+struct AyuLibraryContent {
+    let sticker: Bool
+    let gif: Bool
+    let attachment: Bool
+    let text: String
+
+    func accepts(_ plugin: String) -> Bool {
+        switch plugin {
+        case "favstickers": return self.sticker
+        case "Unlimited_GIFs": return self.gif && !self.sticker
+        case "meme_library": return self.attachment || !self.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        default: return false
+        }
+    }
+
+    static func update(_ ids: [String], value: String, adding: Bool) -> [String] {
+        var result = ids.filter { $0 != value }
+        if adding { result.insert(value, at: 0) }
+        return result
+    }
+}
+
 extension ChatControllerImpl {
     private func ayuLibraryKey(_ plugin: String) -> String {
         "ayu.chat.library.\(plugin)." + self.ayuScope
@@ -72,18 +94,19 @@ extension ChatControllerImpl {
         var actions: [AyuChatAction] = []
         let file = m.media.compactMap { $0 as? TelegramMediaFile }.first
         let sticker = file?.isSticker == true || file?.isAnimatedSticker == true || file?.isVideoSticker == true
-        let gif = !sticker && file?.isAnimated == true
+        let content = AyuLibraryContent(sticker: sticker, gif: file?.isAnimated == true, attachment: file != nil || m.media.contains(where: { $0 is TelegramMediaImage }), text: m.text)
+        let gif = content.accepts("Unlimited_GIFs")
         let defaults = UserDefaults.standard
-        for (plugin, label, eligible) in [("favstickers", "стикеры", sticker), ("Unlimited_GIFs", "GIF", gif), ("meme_library", "мемы", file != nil || m.media.first is TelegramMediaImage || !m.text.isEmpty)] where eligible && AyuChatOption.enabled(plugin) {
+        for (plugin, label) in [("favstickers", "стикеры"), ("Unlimited_GIFs", "GIF"), ("meme_library", "мемы")] where content.accepts(plugin) && AyuChatOption.enabled(plugin) {
             let key = self.ayuLibraryKey(plugin)
             let value = String(m.id.id)
             let exists = defaults.stringArray(forKey: key)?.contains(value) == true
             actions.append((plugin, (exists ? "Убрать из коллекции · " : "В коллекцию · ") + label, exists ? "star.slash" : "star", { chat in
-                guard chat.ayuReusable(m) else { return }
-                var ids = defaults.stringArray(forKey: key) ?? []
-                ids.removeAll { $0 == value }
-                if !exists { ids.insert(value, at: 0) }
-                defaults.set(ids, forKey: key)
+                guard chat.ayuLibraryKey(plugin) == key, AyuChatOption.enabled(plugin),
+                      let current = chat.chatDisplayNode.historyNode.messageInCurrentHistoryView(m.id)?._asMessage(),
+                      current.stableVersion == m.stableVersion, chat.ayuReusable(current) else { return }
+                let ids = defaults.stringArray(forKey: key) ?? []
+                defaults.set(AyuLibraryContent.update(ids, value: value, adding: !exists), forKey: key)
             }))
         }
         guard let file else { return actions }

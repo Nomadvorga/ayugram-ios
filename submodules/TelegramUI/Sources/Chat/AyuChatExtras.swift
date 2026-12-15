@@ -34,6 +34,7 @@ final class AyuChatExtras {
     var secretShelf: [String: [ChatTextInputState]] = [:]
     let shelfLoad = MetaDisposable()
     let historyLoad = MetaDisposable()
+    let inlineTranslation = AyuMenuTranslation()
     var historyRequest = UUID()
     var bar: UIScrollView?
     var barSignature = ""
@@ -57,6 +58,7 @@ final class AyuChatExtras {
         self.shelfLoad.set(nil)
         self.historyRequest = UUID()
         self.historyLoad.set(nil)
+        self.inlineTranslation.cancel()
         self.stickerLoad.set(nil)
         self.export.set(nil)
     }
@@ -111,6 +113,7 @@ extension ChatControllerImpl {
 
     func refreshAyuExtras(_ id: String?) {
         let extras = self.ayuChatTools.extras
+        if id == "translatorplus" { extras.inlineTranslation.cancel() }
         if let id, extras.media.plugin == id { extras.media.stop() }
         self.refreshNativeChat()
         let layout = ["topic_reopen_menu", "centered_header", "tbg", "centered_header_fork", "ios_adaptive_header"].map { AyuChatOption.enabled($0) ? "1" : "0" }.joined()

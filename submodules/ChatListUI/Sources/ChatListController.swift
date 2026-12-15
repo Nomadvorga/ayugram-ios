@@ -4131,7 +4131,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
         self.dismiss()
     }
     
-    public static func openMoreMenu(context: AccountContext, peerId: EnginePeer.Id, sourceController: ViewController, isViewingAsTopics: Bool, sourceView: UIView, gesture: ContextGesture?) {
+    public static func openMoreMenu(context: AccountContext, peerId: EnginePeer.Id, sourceController: ViewController, isViewingAsTopics: Bool, sourceView: UIView, gesture: ContextGesture?, transformItems: ((Signal<ContextController.Items, NoError>) -> Signal<ContextController.Items, NoError>)? = nil, onCreate: ((ContextController) -> Void)? = nil) {
         let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
         |> deliverOnMainQueue).startStandalone(next: { [sourceController] peer in
             let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
@@ -4351,7 +4351,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             }
 
             let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-            let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: sourceController, sourceView: sourceView)), items: .single(ContextController.Items(content: .list(items))), gesture: gesture)
+            let nativeItems = Signal<ContextController.Items, NoError>.single(ContextController.Items(content: .list(items)))
+            let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: sourceController, sourceView: sourceView)), items: transformItems?(nativeItems) ?? nativeItems, gesture: gesture)
+            onCreate?(contextController)
             sourceController.presentInGlobalOverlay(contextController)
         })
     }

@@ -4,9 +4,10 @@ import AVFoundation
 enum AyuAudioQuality {
     static func label(name: String?, mime: String, bytes: Int64?, duration: Double, streamRate: Double?) -> String {
         let ext = ((name ?? "") as NSString).pathExtension
-        let type = mime.split(separator: "/").last.map(String.init) ?? ""
+        let type = mime.prefix(while: { $0 != ";" }).split(separator: "/").last.map { $0.lowercased() } ?? ""
         let format = String((ext.isEmpty ? (type.isEmpty || type == "octet-stream" ? "Audio" : type) : ext).uppercased().prefix(12))
-        let rate = streamRate ?? (duration > 0 ? Double(bytes ?? 0) * 8.0 / duration : 0)
+        let measured = streamRate.flatMap { $0.isFinite && $0 >= 500 && $0 < Double(Int32.max) ? $0 : nil }
+        let rate = measured ?? (duration > 0 ? Double(bytes ?? 0) * 8.0 / duration : 0)
         guard rate.isFinite, rate >= 500, rate < Double(Int32.max) else { return format }
         return "\(format) • \(Int((rate / 1000).rounded())) kbps"
     }

@@ -459,6 +459,19 @@ private func updatedContextQueryResultStateForQuery(context: AccountContext, pee
     }
 }
 
+func ayuSenderQuery(_ query: String) -> String {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.hasPrefix("@") ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+}
+
+func ayuUniqueSenders(_ candidates: [EnginePeer], excluding: [EnginePeer]) -> [EnginePeer] {
+    var seen = Set(excluding.map { $0.id })
+    return candidates.filter { peer in
+        guard case .user = peer, !peer.isDeleted else { return false }
+        return seen.insert(peer.id).inserted
+    }
+}
+
 private func ayuSenderSuggestions(context: AccountContext, query: String) -> Signal<[EnginePeer], NoError> {
     guard !query.isEmpty else { return .single([]) }
     let local = context.engine.contacts.searchLocalPeers(query: query.lowercased())
@@ -467,16 +480,14 @@ private func ayuSenderSuggestions(context: AccountContext, query: String) -> Sig
     let remote = Signal<Void, NoError>.single(())
     |> delay(0.25, queue: Queue.mainQueue())
     |> mapToSignal { _ -> Signal<[EnginePeer], NoError> in
-        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.advanced_chat_search") else { return .single([]) }
+        guard !context.isFrozen, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.advanced_chat_search") else { return .single([]) }
         return context.engine.contacts.searchRemotePeers(query: query)
         |> map { mine, global in (mine + global).map { $0.peer } }
     }
     return combineLatest(local, Signal<[EnginePeer], NoError>.single([]) |> then(remote))
     |> map { local, remote in
-        return (local + remote).filter { peer in
-            guard case .user = peer else { return false }
-            return !peer.isDeleted
-        }
+        guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.advanced_chat_search") else { return [] }
+        return local + remote
     }
 }
 
@@ -509,7 +520,7 @@ func searchQuerySuggestionResultStateForChatInterfacePresentationState(_ chatPre
                         }
                     
                         let extended = UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.advanced_chat_search")
-                        let senderQuery = extended ? (query.hasPrefix("@") ? String(query.dropFirst()) : query).trimmingCharacters(in: .whitespacesAndNewlines) : query
+                        let senderQuery = extended ? ayuSenderQuery(query) : query
                         let suggestions: Signal<[EnginePeer], NoError> = extended ? ayuSenderSuggestions(context: context, query: senderQuery) : .single([])
                         let participants = combineLatest(
                             context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)),
@@ -536,8 +547,7 @@ func searchQuerySuggestionResultStateForChatInterfacePresentationState(_ chatPre
                                 }
                             }
                             if !suggestions.isEmpty {
-                                var seen = Set(sortedPeers.map { $0.id })
-                                for suggestion in suggestions where seen.insert(suggestion.id).inserted {
+                                for suggestion in ayuUniqueSenders(suggestions, excluding: sortedPeers) {
                                     sortedPeers.append(suggestion)
                                 }
                             }

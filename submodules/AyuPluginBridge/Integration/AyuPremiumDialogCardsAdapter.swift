@@ -133,6 +133,16 @@ final class AyuPremiumDialogCardsAdapter: AyuNativePluginAdapter {
         }
     }
 
+    #if targetEnvironment(simulator)
+    func probeStyle() throws -> Bool {
+        guard let row = try self.settings().first(where: { $0.key == "rcards.rounding" }) else { return false }
+        try self.set(row, value: .string("12,5"))
+        guard self.makeStyle().rounding == 12.5 else { return false }
+        try self.set(row, value: .string("99"))
+        return self.makeStyle().rounding == 30
+    }
+    #endif
+
     private func makeStyle() -> AyuDialogCardsStyle {
         let values = (try? self.loadValues()) ?? [:]
         func boolean(_ key: String, _ fallback: Bool) -> Bool {

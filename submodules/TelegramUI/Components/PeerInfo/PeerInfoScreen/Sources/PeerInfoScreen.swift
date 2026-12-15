@@ -7782,7 +7782,9 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
             })))
             
             let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-            let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: sourceController, sourceView: sourceView)), items: .single(ContextController.Items(content: .list(items))), gesture: gesture)
+            let menu = AyuPluginContextMenuHandle()
+            let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: sourceController, sourceView: sourceView)), items: AyuPluginContextMenu.header(items, accountKey: context.account.id.int64, peerId: context.account.peerId, profile: isViewingAsTopics, menu: menu), gesture: gesture)
+            menu.controller = contextController
             sourceController.presentInGlobalOverlay(contextController)
         })
     }

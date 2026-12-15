@@ -10,11 +10,11 @@ final class AyuChatColorPicker: UIView {
         let picker = AyuChatColorPicker(frame: view.bounds)
         let scale = min(view.window?.screen.scale ?? 1, 3000 / max(view.bounds.width, view.bounds.height))
         let width = Int(ceil(view.bounds.width * scale)), height = Int(ceil(view.bounds.height * scale))
-        guard let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 4 * width, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB), let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 4 * width, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return }
         bitmap.translateBy(x: 0, y: CGFloat(height))
         bitmap.scaleBy(x: scale, y: -scale)
         UIGraphicsPushContext(bitmap)
-        let drawn = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        let drawn = view.drawHierarchy(in: picker.bounds, afterScreenUpdates: true)
         UIGraphicsPopContext()
         guard drawn else { return }
         picker.bitmap = bitmap
@@ -52,12 +52,20 @@ final class AyuChatColorPicker: UIView {
         self.removeFromSuperview()
     }
 
+    static func pixel(_ bitmap: CGContext, x: Int, y: Int) -> (Int, Int, Int)? {
+        guard x >= 0, y >= 0, x < bitmap.width, y < bitmap.height, bitmap.bitsPerPixel == 32,
+              let bytes = bitmap.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let offset = y * bitmap.bytesPerRow + x * 4
+        let alpha = Int(bytes[offset + 3])
+        guard alpha > 0 else { return nil }
+        func channel(_ index: Int) -> Int { min(255, (Int(bytes[offset + index]) * 255 + alpha / 2) / alpha) }
+        return (channel(0), channel(1), channel(2))
+    }
+
     @objc private func pick(_ recognizer: UILongPressGestureRecognizer) {
         let point = recognizer.location(in: self)
-        guard let bitmap = self.bitmap, let bytes = bitmap.data?.assumingMemoryBound(to: UInt8.self), bounds.contains(point) else { return }
-        let offset = Int(point.y * self.scaleFactor) * bitmap.bytesPerRow + Int(point.x * self.scaleFactor) * 4
-        guard offset >= 0, offset + 3 < bitmap.height * bitmap.bytesPerRow else { return }
-        let r = Int(bytes[offset]), g = Int(bytes[offset + 1]), b = Int(bytes[offset + 2])
+        guard let bitmap = self.bitmap, bounds.contains(point),
+              let (r, g, b) = Self.pixel(bitmap, x: Int(point.x * scaleFactor), y: Int(point.y * scaleFactor)) else { return }
         let hex = String(format: "#%02X%02X%02X", r, g, b)
         let rgb = "rgb(\(r), \(g), \(b))"
         self.sample.text = hex + "\n" + rgb

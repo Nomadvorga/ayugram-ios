@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from typing import Any, Callable, List
 
 import _ayu_javalib
@@ -84,6 +84,15 @@ class Input(_Row):
     type: str = field(default=TYPE_INPUT, init=False)
     on_long_click: Callable[[Any], None] = field(default=None, compare=False, repr=False)
     link_alias: str = None
+    enabled: InitVar[bool] = field(default=True, kw_only=True)
+
+    def __post_init__(self, enabled):
+        super().__post_init__()
+        # The read-only form displays a supplied value even before any settings
+        # have been stored. Keep it out of the Android dataclass field list.
+        if type(enabled) is not bool or (not enabled and not self.default):
+            raise TypeError("A read-only Input requires a nonempty default and a boolean enabled flag")
+        self.enabled = enabled
 
 
 @dataclass
@@ -326,7 +335,13 @@ class _Descriptor:
         self._scope, self._descriptor = scope, descriptor
 
     def to_bridge(self):
-        return self.register(set())
+        callbacks = set()
+        try:
+            return self.register(callbacks)
+        except BaseException:
+            for identifier in callbacks:
+                self._scope.callbacks.pop(identifier, None)
+            raise
 
     def register(self, callbacks, path=()):
         # Settings listeners are owned by the page, not by objects.sync's

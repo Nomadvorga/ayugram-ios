@@ -1,10 +1,15 @@
 import Darwin
 import UIKit
+#if targetEnvironment(simulator)
+import ChatListUI
+import PeerInfoScreen
+import Display
+#endif
 
 final class AyuRootDecorations: NSObject, UIContextMenuInteractionDelegate {
     var openPlugins: (() -> Void)?
     var isRussian = false
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let ram = "ayu.plugin.runtime.ram_info_pill"
     private let snow = "ayu.plugin.runtime.custom_snow"
     private var emitter: CAEmitterLayer?
@@ -12,7 +17,8 @@ final class AyuRootDecorations: NSObject, UIContextMenuInteractionDelegate {
     private var timer: Timer?
     private var batteryOwner = false
 
-    override init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         super.init()
         for name in [UIDevice.batteryLevelDidChangeNotification, UIDevice.batteryStateDidChangeNotification, UIApplication.didReceiveMemoryWarningNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: name, object: nil)
@@ -107,12 +113,7 @@ final class AyuRootDecorations: NSObject, UIContextMenuInteractionDelegate {
             if result == KERN_SUCCESS {
                 let total = ProcessInfo.processInfo.physicalMemory
                 let free = min(total, (UInt64(stats.free_count) + UInt64(stats.inactive_count)) * UInt64(vm_kernel_page_size))
-                func gb(_ bytes: UInt64) -> String { String(format: "%.1f GB", Double(bytes) / 1073741824) }
-                switch defaults.integer(forKey: ram + ".show_type") {
-                case 1: parts.append(gb(total - free))
-                case 2: parts.append(gb(free))
-                default: parts.append(gb(total - free) + " / " + gb(total))
-                }
+                parts.append(Self.memoryText(total: total, free: free, mode: defaults.integer(forKey: ram + ".show_type")))
             }
         }
         if defaults.bool(forKey: ram + ".enable_battery"), UIDevice.current.batteryLevel >= 0 {
@@ -134,7 +135,17 @@ final class AyuRootDecorations: NSObject, UIContextMenuInteractionDelegate {
         pill?.center = center
     }
 
-    private func makeEmitter(_ size: CGSize) -> CAEmitterLayer {
+    fileprivate static func memoryText(total: UInt64, free: UInt64, mode: Int) -> String {
+        func gb(_ bytes: UInt64) -> String { String(format: "%.1f GB", Double(bytes) / 1073741824) }
+        let available = min(total, free)
+        switch mode {
+        case 1: return gb(total - available)
+        case 2: return gb(available)
+        default: return gb(total - available) + " / " + gb(total)
+        }
+    }
+
+    fileprivate func makeEmitter(_ size: CGSize) -> CAEmitterLayer {
         let layer = CAEmitterLayer()
         layer.frame = CGRect(origin: .zero, size: size)
         layer.masksToBounds = true
@@ -143,8 +154,12 @@ final class AyuRootDecorations: NSObject, UIContextMenuInteractionDelegate {
         layer.emitterShape = .line
         let mode = min(4, max(0, defaults.integer(forKey: snow + ".particle_mode")))
         let glyphs = [["❄", "❅"], ["🌸"], ["0", "1"], ["│"], ["🍁", "🍂"]][mode]
-        let speed = CGFloat(max(0.2, min(3, defaults.double(forKey: snow + ".particle_speed"))))
-        let rotation = CGFloat(max(0.2, min(3, defaults.double(forKey: snow + ".rotation_speed"))))
+        func multiplier(_ key: String) -> CGFloat {
+            guard let text = defaults.string(forKey: snow + key), let value = Double(text.replacingOccurrences(of: ",", with: ".")), value.isFinite else { return 1 }
+            return CGFloat(max(0.2, min(3, value)))
+        }
+        let speed = multiplier(".particle_speed")
+        let rotation = multiplier(".rotation_speed")
         let amount = Float(min(300, max(20, defaults.integer(forKey: snow + ".particle_count"))))
         layer.emitterCells = glyphs.map { glyph in
             let cell = CAEmitterCell()
@@ -164,7 +179,40 @@ final class AyuRootDecorations: NSObject, UIContextMenuInteractionDelegate {
             cell.scaleRange = 0.25
             return cell
         }
-        layer.opacity = Float(defaults.integer(forKey: snow + ".particle_alpha")) / 100
+        layer.opacity = Float(min(100, max(10, defaults.object(forKey: snow + ".particle_alpha") as? Int ?? 100))) / 100
         return layer
     }
 }
+
+#if targetEnvironment(simulator)
+@MainActor func ayuAppearanceBehaviorProbe() -> [String: Bool] {
+    var result = ayuDialogBehaviorProbe()
+    result.merge(ayuProfileBehaviorProbe()) { $0 && $1 }
+    let suite = "ayu.appearance.probe." + UUID().uuidString
+    guard let defaults = UserDefaults(suiteName: suite) else { return result }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    result.merge(AyuRuntimeSurface.behaviorProbe(defaults: defaults)) { $0 && $1 }
+    let snow = "ayu.plugin.runtime.custom_snow."
+    defaults.set(3, forKey: snow + "particle_mode")
+    defaults.set("1,5", forKey: snow + "particle_speed")
+    defaults.set(50, forKey: snow + "particle_alpha")
+    let emitter = AyuRootDecorations(defaults: defaults).makeEmitter(CGSize(width: 320, height: 80))
+    result["custom_snow"] = emitter.opacity == 0.5 && emitter.emitterCells?.count == 1 && emitter.emitterCells?.first?.velocity == 210
+    let gb: UInt64 = 1073741824
+    let memory = AyuRootDecorations.memoryText(total: 4 * gb, free: gb, mode: 0)
+    result["ram_info_pill"] = memory == "3.0 GB / 4.0 GB" && AyuRootDecorations.memoryText(total: gb, free: 2 * gb, mode: 1) == "0.0 GB"
+    result["altushka_clicker_pg"] = AyuTapGame.idleIncome(now: 40000, stamp: 1, rate: 2) == 57600 && AyuTapGame.idleIncome(now: 100, stamp: 101, rate: 10) == 0
+    let area = CGRect(x: 16, y: 44, width: 300, height: 500)
+    result["stella"] = AyuStella.initialFrame(width: 128, area: area) == CGRect(x: 188, y: 230, width: 128, height: 128)
+    let traits = UITraitCollection()
+    result["color_inspector"] = AyuColorInspector.hex(AyuColorInspector.parse("-65536"), traits: traits) == "#FFFF0000" && AyuColorInspector.parse("#nope") == nil
+    result["color_picker_plugin"] = {
+        guard let bitmap = CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 16, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+        bitmap.setFillColor(red: 1, green: 0, blue: 0, alpha: 0.5)
+        bitmap.fill(CGRect(x: 1, y: 0, width: 1, height: 2))
+        let pixel = AyuChatColorPicker.pixel(bitmap, x: 1, y: 1)
+        return pixel?.0 == 255 && pixel?.1 == 0 && pixel?.2 == 0 && AyuChatColorPicker.pixel(bitmap, x: 2, y: 0) == nil
+    }()
+    return result
+}
+#endif

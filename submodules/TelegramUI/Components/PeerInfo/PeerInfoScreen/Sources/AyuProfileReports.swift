@@ -26,6 +26,52 @@ private struct AyuGiftTotals {
     }
 }
 
+private struct AyuChannelViews {
+    var total = 0
+    var count = 0
+    var average: Int { total / max(1, count) }
+
+    mutating func record(_ value: Int?) {
+        guard let value, value >= 0 else { return }
+        total += value
+        count += 1
+    }
+}
+
+private func ayuNextMemberPage(offset: Int32, count: Int, fresh: Int) -> Int32? {
+    guard count == 100, fresh > 0, offset <= Int32.max - 100 else { return nil }
+    return offset + 100
+}
+
+private func ayuNewParticipants<T, Id: Hashable>(_ candidates: [T], excluding previous: Set<Id>, limit: Int, id: (T) -> Id?) -> [T] {
+    var seen = previous
+    var result: [T] = []
+    for candidate in candidates {
+        if seen.count >= limit { break }
+        if let key = id(candidate), seen.insert(key).inserted { result.append(candidate) }
+    }
+    return result
+}
+
+#if targetEnvironment(simulator)
+func ayuReportBehaviorProbe() -> [String: Bool] {
+    var total = AyuGiftTotals()
+    total.record(id: 7, title: "A", stars: 25)
+    total.record(id: 7, title: "A", stars: 15)
+    total.record(id: 8, title: "B", stars: 60)
+    var views = AyuChannelViews()
+    views.record(nil)
+    views.record(0)
+    views.record(103)
+    return [
+        "gift_stats": total.count == 3 && total.stars == 100 && total.kinds[7]?.count == 2 && total.kinds[7]?.amount == 40,
+        "channelstats": views.total == 103 && views.average == 51 && views.count == 2,
+        "channel_inspector": ayuNextMemberPage(offset: 100, count: 100, fresh: 2) == 200 && ayuNextMemberPage(offset: 100, count: 100, fresh: 0) == nil,
+        "participants_channels": ayuNewParticipants([1, 0, 3, 3, 2, 4], excluding: [1], limit: 3, id: { $0 == 0 ? nil : $0 }) == [3, 2]
+    ]
+}
+#endif
+
 extension PeerInfoScreenNode {
     private func ayuOpen(_ peer: EnginePeer, from list: AyuProfileList, profile: Bool) {
         list.navigationController?.dismiss(animated: true) { [weak self] in
@@ -92,9 +138,10 @@ extension PeerInfoScreenNode {
                     if let list { self?.ayuOpen(member, from: list, profile: true) }
                 })
             }
-            if members.count == 100, !fresh.isEmpty {
+            list.nextPage = nil
+            if let next = ayuNextMemberPage(offset: offset, count: members.count, fresh: fresh.count) {
                 list.nextPage = { [weak self, weak list, ids] in
-                    if let list { self?.ayuInspectorPage(peer, list: list, offset: offset + Int32(members.count), seen: ids) }
+                    if let list { self?.ayuInspectorPage(peer, list: list, offset: next, seen: ids) }
                 }
             }
         }))
@@ -119,11 +166,11 @@ extension PeerInfoScreenNode {
         list.request.set(loading)
         loading.set((combineLatest(members, recent) |> deliverOnMainQueue).start(next: { [weak self, weak list] page, result in
             guard let self, let list, AyuProfileTools.enabled("participants_channels") else { return }
-            var seen = Set(people.map { $0.id })
-            var users = people
+            let seen = Set(people.map { $0.id })
             let authors = result?.0.messages.prefix(historyLimit).compactMap { $0.author.map { EnginePeer($0) } } ?? []
-            for person in authors + page where users.count < limit {
-                if case let .user(user) = person, user.botInfo == nil, seen.insert(person.id).inserted { users.append(person) }
+            let users = people + ayuNewParticipants(authors + page, excluding: seen, limit: limit) { person in
+                if case let .user(user) = person, user.botInfo == nil { return person.id }
+                return nil
             }
             let nextOffset = page.count == 100 && users.count > people.count ? offset.map { $0 + Int32(page.count) } : nil
             let moreHistory = result.map { !$0.0.completed && $0.1 != cursor && $0.0.messages.count < historyLimit } ?? false
@@ -195,8 +242,7 @@ extension PeerInfoScreenNode {
             guard !collected.isEmpty else { if list.rows.isEmpty { list.rows = [] }; return }
             var authors: [String: Int] = [:]
             var days: [String: Int] = [:]
-            var views = 0
-            var viewsCount = 0
+            var views = AyuChannelViews()
             var media = 0
             let date = DateFormatter()
             date.dateFormat = "yyyy-MM-dd"
@@ -204,9 +250,9 @@ extension PeerInfoScreenNode {
                 authors[item.author?.debugDisplayTitle ?? peer.debugDisplayTitle, default: 0] += 1
                 days[date.string(from: Date(timeIntervalSince1970: TimeInterval(item.timestamp))), default: 0] += 1
                 if !item.media.isEmpty { media += 1 }
-                if let count = item.attributes.compactMap({ ($0 as? ViewCountMessageAttribute)?.count }).first { views += count; viewsCount += 1 }
+                views.record(item.attributes.compactMap { ($0 as? ViewCountMessageAttribute)?.count }.first)
             }
-            let summary = "Сообщений — \(collected.count)\nС медиа — \(media)\nДней активности — \(days.count)\nПросмотры — \(views)\nВ среднем — \(views / max(1, viewsCount))"
+            let summary = "Сообщений — \(collected.count)\nС медиа — \(media)\nДней активности — \(days.count)\nПросмотры — \(views.total)\nВ среднем — \(views.average)"
             UserDefaults.standard.set(summary, forKey: key)
             var rows = [AyuProfileList.Row("Сводка", summary)]
             for (name, count) in authors.sorted(by: { $0.value > $1.value }) { rows.append(.init(name, "Сообщений — \(count)")) }

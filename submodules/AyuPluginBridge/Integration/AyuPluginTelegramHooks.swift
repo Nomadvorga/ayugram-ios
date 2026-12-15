@@ -118,8 +118,17 @@ extension AyuPluginTelegramBridge {
     func preparePointHook(_ point: WritableKeyPath<Owner, PointHook?>, owner: String, arguments: [String: AyuBridgeValue],
                           context: AyuBridgeAdapterContext) throws -> AyuBridgeProviderResult {
         try Self.closed(arguments, required: ["priority", "callback"])
-        let hook = PointHook(priority: Int32(try Self.integer(arguments["priority"], Self.int32Range, "priority")),
-                             callbackID: try Self.callback(arguments["callback"], context: context).id)
+        let callbackID = try Self.callback(arguments["callback"], context: context).id
+        // A null priority retires this specific dispatcher after its last unhook.
+        if arguments["priority"] == .null {
+            return AyuBridgeProviderResult(.value(.null), commit: { _ in
+                self.lock.lock(); defer { self.lock.unlock() }
+                if self.owners[owner]?[keyPath: point]?.callbackID == callbackID {
+                    self.owners[owner]?[keyPath: point] = nil
+                }
+            })
+        }
+        let hook = PointHook(priority: Int32(try Self.integer(arguments["priority"], Self.int32Range, "priority")), callbackID: callbackID)
         return AyuBridgeProviderResult(.value(.null), commit: { _ in
             self.lock.lock()
             var state = self.owners[owner] ?? Owner()

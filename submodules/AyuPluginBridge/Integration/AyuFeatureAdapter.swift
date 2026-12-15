@@ -9,7 +9,29 @@ import Foundation
     private var prefix: String { "ayu.plugin.runtime." + self.pluginID }
 
     override func enable() throws {
-        let rows = try self.settings()
+        let saved = try self.loadValues()
+        var migrated = saved
+        for (key, legacy) in self.runtimeKeys {
+            if let old = migrated.removeValue(forKey: legacy), migrated[key] == nil {
+                migrated[key] = try self.fromLegacy(old, key: key)
+            }
+        }
+        for preset in self.presets {
+            if migrated[preset.source] != nil {
+                migrated.removeValue(forKey: preset.native)
+            } else if let old = migrated[preset.native] {
+                preset.store(old, in: &migrated)
+            }
+        }
+        if self.pluginID == "EasyShortcuts" {
+            if migrated["shortcuts"] != nil {
+                migrated.removeValue(forKey: "rules")
+            } else if let rules = migrated["rules"]?.string {
+                Self.storeShortcuts(rules, in: &migrated)
+            }
+        }
+        let rows = try self.settings(saved: migrated)
+        if migrated != saved { try self.saveValues(migrated) }
         self.active = true
         let binding: (String, String, ClosedRange<Int>)?
         switch self.pluginID {
@@ -46,23 +68,35 @@ import Foundation
             guard let key = row.key else { continue }
             let name = self.prefix + "." + key
             switch row.value {
-            case let .bool(value): flags[name] = value
+            case let .bool(value):
+                flags[name] = value
+                // Consumers check the root flag. Keep the adapter editable while the effect is off.
+                if case .gate = self.schema[key] { flags[self.prefix] = self.active && value }
             case let .integer(value): flags[name] = Int(clamping: value)
             case let .string(value):
                 if case .numeric = self.schema[key] { flags[name] = Int(value) }
                 else { flags[name] = value }
             default: break
             }
+            if let legacy = self.runtimeKeys[key] {
+                flags[self.prefix + "." + legacy] = self.runtimeValue(row.value, key: key) ?? flags[name]
+            }
+        }
+        // Zero selects Telegram's own capacity calculation, which runs outside the override.
+        if self.pluginID == "gifts_studio", rows.contains(where: { $0.key == "cols" && $0.value == .integer(0) }) {
+            flags[self.prefix] = false
         }
         if !self.active {
             // Drop any projected settings, including text entered for Profile Number.
             for key in self.schema.keys { flags[self.prefix + "." + key] = "" }
+            for key in self.runtimeKeys.values { flags[self.prefix + "." + key] = "" }
         }
         self.defaults.register(defaults: flags)
         NotificationCenter.default.post(name: Notification.Name("AyuPluginRuntimeChanged"), object: self.pluginID)
     }
 
     private enum Option {
+        case gate(String)
         case toggle(String, Bool)
         case choice(String, [String], Int = 0)
         case text(String, String, Int)
@@ -77,6 +111,7 @@ import Foundation
             ("use_premium_emoji", .toggle("Эмодзи Telegram Premium", true))
         ]
         case "quotify_plus": return [
+            ("show_quote_context_menu", .toggle("Создать цитату из меню сообщения", true)),
             ("layout", .choice("Расположение", ["Горизонтальное", "Вертикальное"], 1)),
             ("theme", .choice("Оформление", ["Ночь", "Бумага", "Океан"])),
             ("font", .choice("Шрифт", ["Системный", "Georgia", "Menlo"], 1)),
@@ -100,22 +135,29 @@ import Foundation
             ("album", .text("Альбом (необязательно)", "", 256))
         ]
         // media compatibility settings
-        case "qr_gallery", "voice_relay", "second_voice", "lyrics", "whyfantiq_lyricsplus_plugin": return []
-        case "femboys_music_stats", "ok_playlists", "nowfy", "nowMediaRn", "lyrics_genius": return []
-        case "edge_tts_voiceover": return [("speed", .numeric("Темп речи", 50, 20...70))]
+        case "qr_gallery": return [("enabled", .gate("Галерея в сканере QR"))]
+        case "voice_relay": return [("enabled", .gate("Отключать прямые P2P-звонки"))]
+        case "second_voice", "lyrics", "whyfantiq_lyricsplus_plugin": return []
+        case "femboys_music_stats": return [("enabled", .gate("Вести статистику прослушиваний"))]
+        case "ok_playlists": return [("reset_progress", .gate("Начинать следующий трек с начала"))]
+        case "nowfy", "nowMediaRn", "lyrics_genius": return []
+        case "edge_tts_voiceover": return [("rate", .text("Темп относительно обычного, от -60% до +40%", "+0%", 5))]
         case "groq_transcriber_dop", "n0transcriber", "voicer": return [("locale", .text("Язык распознавания", "ru-RU", 32))]
         case "music_tab", "aj_music_plus", "soundgram", "music_dl", "media_folders", "google_photo_picker": return []
-        case "ayu_soundpad", "voice_soundpad": return [("volume", .numeric("Громкость наложения, %", 40, 1...100))]
-        case "unlimited_rounds", "circlet", "media_transformer_ecubz", "voice_video_split", "playlist_to_profile": return []
-        case "send_sound_on_message": return [("tone", .choice("Звук отправки", ["Письмо", "Щелчок", "Сигнал"]))]
+        case "ayu_soundpad": return [("volume", .numeric("Громкость наложения, %", 40, 1...100))]
+        case "voice_soundpad": return [("plugin_enabled", .gate("Накладывать звук на голосовые")), ("volume_pct", .numeric("Громкость наложения, %", 40, 1...100))]
+        case "unlimited_rounds": return [("enabled", .gate("Длинные кружки"))]
+        case "circlet", "media_transformer_ecubz", "voice_video_split", "playlist_to_profile": return []
+        case "send_sound_on_message": return [("enabled", .gate("Звук при отправке")), ("tone", .choice("Звук отправки", ["Письмо", "Щелчок", "Сигнал"]))]
         case "ayu_round_effects": return [("filter", .choice("Эффект кружка", ["Моно", "Хром", "Нуар", "Ретро"]))]
-        case "AtmosFX": return [("emoji", .text("Эмодзи осадков", "❄️", 16))]
-        case "wave": return [("left", .toggle("Слева", false))]
+        case "AtmosFX": return [("custom_emoji", .text("Эмодзи осадков", "❄️", 16))]
+        case "wave": return [("wave_enabled", .gate("Показывать боковую ручку")), ("left", .toggle("Слева", false))]
         case "volume_scroll": return [("step", .numeric("Шаг прокрутки", 220, 40...800))]
-        case "player_below", "downloader", "pictostories", "pinterest_pic", "subtitles_plus", "shareui_vanillamusicplayer", "zwyCrossfade", "telegram_jam": return []
+        case "player_below": return [("mini_player_dialogs", .gate("Мини-плеер в списке чатов"))]
+        case "downloader", "pictostories", "pinterest_pic", "subtitles_plus", "shareui_vanillamusicplayer", "zwyCrossfade", "telegram_jam": return []
         case "pill_stats_fm": return [("username", .text("Публичное имя на stats.fm", "", 64))]
         case "iphone_like_Portret": return [("radius", .numeric("Размытие фона", 18, 2...50))]
-        case "ayu_lyrics_sources": return [("provider", .choice("Источник текста", ["Авто", "LRCLIB", "LRCMux", "BetterLyrics", "Встроенный"]))]
+        case "ayu_lyrics_sources": return [("enabled", .gate("Использовать источники текста")), ("provider", .choice("Источник текста", ["Авто", "LRCLIB", "LRCMux", "BetterLyrics", "Встроенный"]))]
         case "femboy_lyricsPP_plugin": return [("offset", .numeric("Смещение караоке, мс", 0, -5000...5000))]
         // End media settings
         // chat compatibility settings
@@ -123,15 +165,15 @@ import Foundation
         case "animtou": return []
         case "anti_via_bot": return []
         case "ayu_rofls": return []
-        case "boykisser_meow": return []
+        case "boykisser_meow": return [("enabled", .gate("Показывать персонажа"))]
         case "cactus_export": return []
         case "centered_header_fork": return []
-        case "channel_autoread": return []
-        case "chat_colors": return []
-        case "chat_glide": return []
+        case "channel_autoread": return [("enabled", .gate("Автопрочтение выбранных каналов"))]
+        case "chat_colors": return [("enabled", .gate("Оттенки чатов"))]
+        case "chat_glide": return [("enabled", .gate("Недавние чаты"))]
         case "chat_storage": return []
         case "chatemojistickers": return []
-        case "doc_viewer": return []
+        case "doc_viewer": return [("enabled", .gate("Предпросмотр документов"))]
         case "edit_mode": return []
         case "favstickers": return []
         case "gifs_unlocker": return []
@@ -144,45 +186,47 @@ import Foundation
         case "local_chat_archive": return []
         case "local_db_analysis": return []
         case "local_pin": return []
-        case "melodic_piano_typing": return []
+        case "melodic_piano_typing": return [("enabled", .gate("Мелодия при наборе"))]
         case "meme_library": return []
-        case "mention_avatars": return []
+        case "mention_avatars": return [("enabled", .gate("Аватары упоминаний"))]
         case "meow_reply": return [("trigger", .text("Входящее слово", "мяу", 128)),("answer", .text("Ответ", "Мяу!", 500))]
         case "message_cleaner": return []
         case "mikoto_nikki": return []
         case "mini_avatar": return []
-        case "mute_ls": return []
-        case "mute_person": return []
-        case "neural_typing": return []
+        case "mute_ls": return [("enabled", .gate("Скрывать выбранные личные сообщения"))]
+        case "mute_person": return [("enabled", .gate("Меню уведомлений собеседника"))]
+        case "neural_typing": return [("enabled", .gate("Анимация набора текста"))]
         case "NoColorButton": return []
         case "owed_plugin": return []
-        case "photo_bubbles": return []
-        case "protect_filter": return [("keywords", .text("Фразы через |", "", 1024))]
+        case "photo_bubbles": return [("enabled", .gate("Оформление пузырей с фото"))]
+        case "protect_filter": return [("enabled", .gate("Фильтровать сообщения")), ("keywords", .text("Фразы через |", "", 1024))]
         case "scam_base_writer": return []
-        case "shadow_ban": return []
+        case "shadow_ban": return [("enabled", .gate("Скрывать сообщения выбранных авторов"))]
         case "shareui_advcalc": return []
         case "shikimori_search": return []
-        case "BarcodeLang": return []
-        case "smart_sender": return []
+        case "BarcodeLang": return [("barcode_on", .gate("Преобразование штрихкодов"))]
+        case "smart_sender": return [("enabled", .gate("Отправка после прочтения"))]
         case "split_forwards": return [("size", .numeric("Размер партии", 5, 1...100))]
-        case "svg_inline": return []
+        case "svg_inline": return [("enabled", .gate("Просмотр SVG"))]
         case "tg-streaks": return []
         case "translatica": return [("lang", .text("Код языка перевода", "ru", 12))]
         case "Unlimited_GIFs": return []
         case "unlinked_stickers": return []
         case "zwyAdminTools": return []
         case "zwyNoForwardLimit": return []
-        case "antispam": return [("count", .numeric("Сообщений за 8 с", 5, 3...15))]
+        case "antispam": return [("rapid", .gate("Фильтровать частые сообщения")), ("count", .numeric("Сообщений за 8 с", 5, 3...15))]
         case "meeow_reswaga": return []
         // End chat settings
         // profile compatibility settings
-        case "AdBlock", "custom_emoji_nick", "delete_gifts", "litegram", "localPremium", "okgram", "pill_labels": return []
+        case "AdBlock", "custom_emoji_nick", "delete_gifts", "litegram", "localPremium", "okgram": return []
+        case "pill_labels": return [("enabled", .gate("Обводка подписей профиля"))]
         case "Combined_Custom_Banner": return [("color", .text("Цвет баннера #RRGGBB", "#34578b", 7)), ("opacity", .numeric("Непрозрачность, %", 85, 0...100))]
         case "feel_rich": return [("balance", .numeric("Демо-баланс Stars", 100000, 0...999999999))]
-        case "gifts_studio": return [("columns", .numeric("Подарков в строке", 2, 1...6))]
+        case "gifts_studio": return [("enabled", .gate("Изменять сетку подарков")), ("cols", .choice("Подарков в строке", ["Авто", "1", "2", "3", "4", "5", "6", "7", "8"], 2))]
         case "more_features": return [("call_confirmation_enabled", .toggle("Подтверждать звонок из профиля", true))]
         case "tab_order": return [("order", .text("Вкладки профиля по порядку", "media files music voice links gifs gifts stories", 256))]
-        case "archive_folders", "bot_sponsor_manager", "etg_max", "mute_account", "notification_center", "QPSwipe", "shareui_efch", "side_panel", "temp_sub": return []
+        case "notification_center": return [("show_in_drawer", .gate("Ответы и упоминания в меню чатов"))]
+        case "archive_folders", "bot_sponsor_manager", "etg_max", "mute_account", "QPSwipe", "shareui_efch", "side_panel", "temp_sub": return []
         case "iconmover": return [("position", .numeric("Позиция кнопки создания с нуля", 0, 0...10))]
         case "in_app_notifications": return [("notification_lines", .numeric("Строк текста", 3, 1...6)), ("notification_duration", .numeric("Длительность, с", 6, 1...30)), ("notify_only_private", .toggle("Только личные чаты", false))]
         case "rescue_call": return [("name", .text("Имя для имитации вызова", "Контакт", 64))]
@@ -190,39 +234,45 @@ import Foundation
         case "pill_stack_to_header", "shareui_bettersearch", "sorter_plus", "wp", "zwyBirthdaysPill": return []
         case "QPS": return [("show_disabled_plugins", .toggle("Показывать выключенные плагины", false))]
         case "settings_wallpaper": return [("opacity", .numeric("Непрозрачность фото, %", 12, 1...30))]
-        case "gift_scheduler", "story_scheduler", "GWS", "rounder", "IPhonePeek", "QuickCloseButton", "spekgram": return []
+        case "GWS": return [("send_as_gif", .gate("Автоматически зацикливать короткие видео со звуком"))]
+        case "gift_scheduler", "story_scheduler", "rounder", "IPhonePeek", "QuickCloseButton", "spekgram": return []
         // End profile settings
         // ui compatibility settings
         case "expressive_tab": return [("labels", .toggle("Подписи вкладок", false)), ("haptic_feedback", .toggle("Вибрация при выборе", true))]
         case "md3_navbars_everywhere": return []
         case "material_settings_list": return [("reorder_settings_list", .toggle("Поднять основные настройки", true)), ("debloat_tg_prem", .toggle("Скрыть Premium", false)), ("debloat_tg_stars", .toggle("Скрыть звёзды", false)), ("debloat_my_ton", .toggle("Скрыть TON", false)), ("debloat_wallet", .toggle("Скрыть кошелёк", false)), ("debloat_tg_business", .toggle("Скрыть Business", false)), ("debloat_send_gift", .toggle("Скрыть подарки", false)), ("debloat_help_section", .toggle("Скрыть помощь", false))]
-        case "md3_loader": return [("wavy", .toggle("Волнистая дуга", true))]
-        case "ios_overscroll": return [("intensity", .numeric("Растяжение края, %", 45, 1...100))]
-        case "ios_circle": return [("mix_duration", .numeric("Смена камеры в предпросмотре, мс", 350, 100...900))]
-        case "monocolorui": return [("gradient", .toggle("Градиент аватаров", true))]
-        case "fake_motion_blur": return [("strength", .numeric("Размытие при прокрутке, %", 35, 1...100))]
+        case "md3_loader": return [("enabled", .gate("Изменять индикатор загрузки")), ("wavy", .toggle("Волнистая дуга", true))]
+        case "ios_overscroll": return [("stretch_enabled", .gate("Растяжение края")), ("intensity", .numeric("Растяжение края, %", 45, 1...100))]
+        case "ios_circle": return [("enabled", .gate("Плавная смена камеры")), ("mix_duration", .numeric("Смена камеры в предпросмотре, мс", 350, 100...900))]
+        case "monocolorui": return [("avatars", .gate("Менять цвета аватаров")), ("gradient", .toggle("Градиент аватаров", true))]
+        case "fake_motion_blur": return [("enabled", .gate("Размывать при прокрутке")), ("strength", .numeric("Размытие при прокрутке, %", 35, 1...100))]
         case "motion_blur_fx": return [("blur_intensity", .numeric("Шлейф при прокрутке, %", 40, 1...100))]
         case "ui_tweaks": return [("hide_phone_number", .toggle("Скрывать телефон в чужих профилях", true))]
-        case "dynamic_backgrounds": return [("city", .text("Город для Open-Meteo (пусто — по времени)", "", 80))]
+        case "dynamic_backgrounds": return [("enabled", .gate("Динамический фон")), ("city", .text("Город для Open-Meteo (пусто — по времени)", "", 80))]
         case "theme_per_account": return []
         case "fix_endpoint_gooey": return [("offset_x", .numeric("Смещение по горизонтали, пт", 0, -80...80)), ("offset_y", .numeric("Смещение по вертикали, пт", 0, -30...30))]
         case "docky": return [("docky_invert_side", .toggle("Док слева", false))]
-        case "shimeji": return [("scale", .numeric("Размер кота, пт", 42, 24...88)), ("bottom_offset", .numeric("Отступ снизу, пт", 90, 0...300)), ("drag_enabled", .toggle("Перетаскивание", true))]
+        case "shimeji": return [("enabled", .gate("Показывать кота")), ("scale", .numeric("Размер кота, пт", 42, 24...88)), ("bottom_offset", .numeric("Отступ снизу, пт", 90, 0...300)), ("drag_enabled", .toggle("Перетаскивание", true))]
         // End ui settings
         // tools compatibility settings
         case "altushka_clicker_pg": return []
         case "asb": return [("mode_always_send", .toggle("Всегда показывать отправку", true)), ("mode_mod1", .toggle("Без меню удержания", false)), ("mode_no_video", .toggle("Запретить видеосообщения", false)), ("mode_no_audio", .toggle("Запретить голосовые", false))]
-        case "ayu_yandex_maps": return []
-        case "browser_shortcut": return [("name", .text("Имя ярлыка .browser", "Браузер", 60)), ("url", .text("Адрес сайта", "", 2048))]
+        case "ayu_yandex_maps": return [("enabled", .gate("Поиск на карте через .ymap"))]
+        case "browser_shortcut": return [("client_name", .text("Имя ярлыка .browser", "Браузер", 60)), ("target_url", .text("Адрес сайта", "", 2048))]
         case "EasyShortcuts": return [("rules", .text("Сокращения через ;", "!time={time};!date={date};!chat={chat}", 4096))]
         case "exitfy": return []
         case "exitFy_v2": return []
-        case "extera_clean": return [("days", .numeric("Дней без сообщений", 90, 1...3650))]
+        case "extera_clean": return [("inactive_days", .numeric("Дней без сообщений", 90, 1...3650))]
         case "killex": return [("blocked", .text("@имена и ID через запятую", "", 2048))]
         case "ndb": return [("opacity", .numeric("Непрозрачность фона, %", 35, 5...80))]
-        case "quantahut": return []
+        case "quantahut": return [
+            ("enable_enhanced_plugin_search", .toggle("Расширенный поиск плагинов", true)),
+            ("enable_plugin_filter_pills", .toggle("Фильтры списка плагинов", true)),
+            ("enable_plugin_settings_search", .toggle("Поиск в настройках плагина", true)),
+            ("enable_link_alias_search", .toggle("Поиск по псевдонимам ссылок", true))
+        ]
         case "steam": return [("steam_id", .text("SteamID64", "", 17))]
-        case "stella": return [("size", .numeric("Размер персонажа", 128, 80...200))]
+        case "stella": return [("enable", .gate("Показывать персонажа")), ("height_dp", .numeric("Высота персонажа, пт", 128, 80...200))]
         case "lang_maker": return []
         case "spen_support": return []
         // End tools settings
@@ -250,6 +300,7 @@ import Foundation
         ]
         case "topic_reopen_menu", "draft_shelf", "send_file_text", "emoji_downloader", "save_emoji", "extended_message_details", "todo_list", "floating_attach_button", "direct_drop_send", "centered_header", "tbg": return []
         case "animated_new_messages": return [
+            ("enabled", .gate("Анимировать новые сообщения")),
             ("effect", .choice("Появление сообщений", ["Масштаб", "Сдвиг", "Проявление"])),
             ("duration_ms", .numeric("Длительность, мс", 280, 80...900))
         ]
@@ -264,6 +315,7 @@ import Foundation
         ]
         case "personal_quick_reactions": return [("groups", .toggle("По автору сообщения в группах", true))]
         case "custom_recent_reactions": return [
+            ("enabled", .gate("Свой список реакций")),
             ("reactions", .text("Реакции через пробел", "❤ 👍 🔥 😁 🎉", 256)),
             ("show_standard", .toggle("Добавлять стандартные реакции", true))
         ]
@@ -275,9 +327,10 @@ import Foundation
             ("copy_timestamp_enabled", .toggle("Добавлять дату и время", true)),
             ("reply_quote_limit", .numeric("Длина цитаты ответа", 180, 0...1000))
         ]
-        case "formatsend": return [("mode", .choice("Формат по умолчанию", ["Без формата", "Спойлер", "Жирный", "Курсив", "Жирный курсив", "Моно", "Зачёркнутый", "Подчёркнутый", "Цитата"]))]
+        case "formatsend": return [("formatsend_enabled", .gate("Форматировать при отправке")), ("mode", .choice("Формат по умолчанию", ["Без формата", "Спойлер", "Жирный", "Курсив", "Жирный курсив", "Моно", "Зачёркнутый", "Подчёркнутый", "Цитата"]))]
         case "LatRussLang": return [("latin_rus_on", .toggle("Транслитерация при отправке", true))]
         case "TextReplacement": return [
+            ("enabled", .gate("Заменять оформление текста")),
             ("message_format", .choice("Оформление", ["Без формата", "Жирный", "Курсив", "Моно", "Цитата", "Спойлер", "Жирный курсив"])),
             ("russian_style", .choice("Кириллица", ["Обычная", "Капитель", "Штриховое подчёркивание"])),
             ("english_style", .choice("Латиница", ["Обычная", "Машинопись", "Жирный курсив", "Курсив", "Жирный", "Антиква"]))
@@ -289,10 +342,11 @@ import Foundation
         ]
         case "quick_stickers": return [("limit", .numeric("Недавние стикеры в меню", 8, 2...20))]
         case "sticker_bar": return [("panel_enabled", .toggle("Показывать избранные стикеры", true))]
-        case "sticker_hints_ecubz": return [("case_sensitive", .toggle("Учитывать регистр фразы", false))]
+        case "sticker_hints_ecubz": return [("enabled", .gate("Подсказки стикеров")), ("case_sensitive", .toggle("Учитывать регистр фразы", false))]
         case "msg_stats": return [("default_range", .choice("Период", ["Сутки", "Неделя", "Месяц", "Последние 5000 сообщений"], 1))]
-        case "smart_bookmark": return [("default_category", .text("Категория по умолчанию", "Личное", 64))]
+        case "smart_bookmark": return [("feature_enabled", .gate("Закладки чата")), ("default_category", .text("Категория по умолчанию", "Личное", 64))]
         case "KWFilter": return [
+            ("filter_enabled", .gate("Фильтрация по словам")),
             ("keywords_list", .text("Слова или фразы через |", "", 2048)),
             ("case_insensitive", .toggle("Без учёта регистра", true)),
             ("filter_own_messages", .toggle("Скрывать и свои сообщения", false))
@@ -310,7 +364,7 @@ import Foundation
             ("opacity", .numeric("Непрозрачность баннера в процентах", 85, 0...100))
         ]
         case "all_chats_loader": return [("limit", .numeric("Размер загружаемого списка", 1000, 100...5000))]
-        case "auto_sort_chats_ecubz": return [("type_order", .text("Порядок категорий через пробел", "unread owner admin private bot group channel secret other", 180))]
+        case "auto_sort_chats_ecubz": return [("enabled", .gate("Сортировать чаты")), ("type_order", .text("Порядок категорий через пробел", "unread owner admin private bot group channel secret other", 180))]
         case "channelstats": return [("limit", .numeric("Сообщений в выборке", 200, 20...1000))]
         case "contact_self_name": return [("contact_self_name_local_mode_v1", .toggle("Использовать полученное имя локально", false))]
         case "custom_fab": return [
@@ -333,7 +387,7 @@ import Foundation
             ("hidden_mode", .toggle("Скрывать выбранные чаты", true)),
             ("hidden_ids", .text("Дополнительные ID, @username или ссылки t.me через запятую", "", 512))
         ]
-        case "one_line_chats": return [("hide_time", .toggle("Скрывать время", true)), ("hide_checks", .toggle("Скрывать галочки", true))]
+        case "one_line_chats": return [("enabled", .gate("Чаты в одну строку")), ("hide_time", .toggle("Скрывать время", true)), ("hide_checks", .toggle("Скрывать галочки", true))]
         case "pacman_archive_chance": return [("chance_percent", .numeric("Вероятность анимации в процентах", 67, 0...100))]
         case "participants_channels": return [
             ("limit", .numeric("Максимум профилей за просмотр", 50, 1...200)),
@@ -342,9 +396,12 @@ import Foundation
         ]
         case "search_bar_control": return [("pin_mode", .choice("Строка поиска", ["Закрепить", "Системное поведение"])), ("collapse_stories", .toggle("Сворачивать истории", false))]
         case "search_plus": return [("multi_separator", .text("Разделитель поисковых запросов", "|", 8))]
-        case "similar_nft": return [("stars_only", .toggle("Только предложения за звёзды", false))]
+        case "similar_nft": return [("enabled", .gate("Показывать похожие подарки")), ("stars_only", .toggle("Только предложения за звёзды", false))]
         case "status_adder": return [("templates", .text("Статусы через |", "Занят|На связи|Сплю", 512)), ("name_format", .text("Шаблон публичного имени", "{status} {name}", 64))]
-        case "advanced_search", "channel_inspector", "contact_time", "custom_support", "gift_search", "hide_empty_stories", "local_contact_override", "profile_info", "profile_photo_remover", "save_selected_files", "user_info_saver", "x_pins": return []
+        case "advanced_search": return [("show_main_search_btn", .gate("Показывать расширенный поиск"))]
+        case "local_contact_override": return [("enabled", .gate("Применять локальные имена"))]
+        case "x_pins": return [("enabled", .gate("Локальные закрепления"))]
+        case "channel_inspector", "contact_time", "custom_support", "gift_search", "hide_empty_stories", "profile_info", "profile_photo_remover", "save_selected_files", "user_info_saver": return []
         case "camera_enhancer": return [
             ("enable_double_tap_switch", .toggle("Смена камеры двойным касанием", true)),
             ("lock_fps_30", .toggle("Ограничить съёмку до 30 кадров/с", false)),
@@ -396,6 +453,7 @@ import Foundation
         ]
         case "voice_changer": return [("voice_type", .choice("Тембр", ["Оригинал", "Низкий", "Динозавр"], 1))]
         case "voice_changer_rt": return [
+            ("enabled", .gate("Обрабатывать голос")),
             ("enable_voice", .toggle("Обрабатывать голосовые", true)),
             ("enable_round", .toggle("Обрабатывать кружки", true)),
             ("effect", .choice("Обработка голоса", ["Нет", "Робот", "Радио", "8 бит"], 1)),
@@ -435,7 +493,12 @@ import Foundation
             ("bloom_effect", .toggle("Свечение", true)),
             ("peak_hold", .toggle("Удерживать пики", false))
         ]
-        case "fast_crop", "fullscreen_music_player", "femboyaudioscope", "music_editor", "player_resume", "my_wave", "voice_collector", "shareui_dkta", "shareui_dkta_fixed", "send_as_round_video": return []
+        case "fullscreen_music_player": return [("enable_audioplayer", .gate("Полноэкранный плеер"))]
+        case "music_editor": return [("player_button", .gate("Редактор трека в плеере"))]
+        case "mini_app_float": return [("enabled", .gate("Плавающий режим мини-приложений"))]
+        case "miniapp_devtools": return [("enabled", .gate("Инструменты разработчика мини-приложений"))]
+        case "hook_inspector": return [("inspector_enabled", .gate("Инспектор иерархии интерфейса"))]
+        case "fast_crop", "femboyaudioscope", "player_resume", "my_wave", "voice_collector", "shareui_dkta", "shareui_dkta_fixed", "send_as_round_video": return []
         case "jpeg_quality": return [("quality", .numeric("Качество JPEG (1–100)", 85, 1...100))]
         case "tabCustom": return [("icon_size", .numeric("Размер иконок (1–88)", 44, 1...88))]
         case "in_chat_sound": return [
@@ -610,11 +673,148 @@ import Foundation
 
     private lazy var schema: [String: Option] = Dictionary(uniqueKeysWithValues: self.fields)
 
+    // A source selector can be narrower than an iOS editor (e.g. custom locales).
+    // Keep exactly one representation. Never round a custom value to a nearby preset.
+    private struct Preset {
+        let source: String
+        let native: String
+        let values: [AyuBridgeValue?]
+
+        func store(_ value: AyuBridgeValue, in saved: inout [String: AyuBridgeValue]) {
+            if let index = self.values.firstIndex(of: value) {
+                saved[self.source] = .integer(Int64(index))
+                saved.removeValue(forKey: self.native)
+            } else {
+                saved[self.native] = value
+                saved.removeValue(forKey: self.source)
+            }
+        }
+
+        func read(_ value: AyuBridgeValue) throws -> AyuBridgeValue {
+            guard case let .integer(index) = value, index >= 0, index < Int64(self.values.count),
+                  let selected = self.values[Int(index)] else { throw AyuPluginService.Failure.operation("INVALID_SETTING") }
+            return selected
+        }
+    }
+
+    private lazy var presets: [Preset] = {
+        switch self.pluginID {
+        case "volume_scroll":
+            return [Preset(source: "scroll_amount", native: "step", values: [.string("120"), .string("260"), .string("500")])]
+        case "animated_new_messages":
+            // The native translation starts at negative X. Source index 8 slides from the left.
+            return [Preset(source: "anim_style", native: "effect", values: Array(repeating: nil, count: 8) + [.integer(1)]),
+                    Preset(source: "anim_speed", native: "duration_ms", values: [.string("560"), .string("280"), .string("187"), .string("140")])]
+        case "itt":
+            // The third source host is unavailable in the iOS URL rewriter.
+            return [Preset(source: "host", native: "proxy", values: [.integer(0), .integer(1), nil, .integer(2)])]
+        case "groq_transcriber_dop":
+            return [Preset(source: "language_idx", native: "locale", values: [.string("ru-RU"), nil, .string("en-US"), .string("de-DE"), .string("fr-FR"), .string("es-ES"), .string("pl-PL")])]
+        case "n0transcriber":
+            return [Preset(source: "language", native: "locale", values: [.string("uk-UA"), .string("en-US"), .string("ru-RU"), .string("pl-PL"), .string("de-DE"), .string("fr-FR"), .string("es-ES"), nil])]
+        case "image_fx_fork":
+            return [Preset(source: "default_intensity", native: "intensity", values: [.string("25"), .string("50"), .string("75"), .string("100")])]
+        case "ayu_soundpad":
+            return [Preset(source: "volume_mvp", native: "volume", values: [nil, .string("25"), .string("50"), .string("75"), .string("100")])]
+        case "gradient_mini_player":
+            return [Preset(source: "transparency", native: "opacity", values: [.string("25"), .string("40"), .string("55"), nil, nil])]
+        case "attach_gallery_grid":
+            return [Preset(source: "grid_columns_portrait", native: "columns", values: [.string("2"), .string("3"), .string("4"), .string("5")]),
+                    Preset(source: "grid_columns_landscape", native: "columns_landscape", values: [.string("3"), .string("4"), .string("5")])]
+        default: return []
+        }
+    }()
+
+    // The native editor represents literal rules only. Preserve noncanonical formatting
+    // in its original field and never turn a regex or a compound replacement into text.
+    private static func storeShortcuts(_ text: String, in saved: inout [String: AyuBridgeValue]) {
+        let rules: [AyuBridgeValue] = text.split(separator: ";").compactMap { line in
+            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            return .object(["pattern": .string(String(parts[0])), "replacement": .string(String(parts[1])), "is_regex": .bool(false)])
+        }
+        if (try? self.shortcutText(.array(rules))) == text {
+            saved["shortcuts"] = .array(rules)
+            saved.removeValue(forKey: "rules")
+        } else {
+            saved["rules"] = .string(text)
+            saved.removeValue(forKey: "shortcuts")
+        }
+    }
+
+    private static func shortcutText(_ value: AyuBridgeValue) throws -> String {
+        guard case let .array(rules) = value else { throw AyuPluginService.Failure.operation("INVALID_SETTING") }
+        var patterns = Set<String>()
+        return try rules.map { rule in
+            guard case let .object(fields) = rule, fields.count == 3, fields["is_regex"] == .bool(false),
+                  let pattern = fields["pattern"]?.string, let replacement = fields["replacement"]?.string,
+                  !pattern.contains("="), patterns.insert(pattern).inserted,
+                  [pattern, replacement].allSatisfy({ !$0.isEmpty && !$0.contains(";") && !$0.contains(where: \.isNewline) && $0 == $0.trimmingCharacters(in: .whitespaces) }) else {
+                throw AyuPluginService.Failure.operation("INVALID_SETTING")
+            }
+            return pattern + "=" + replacement
+        }.joined(separator: ";")
+    }
+
+    // Source keys own persistence. Existing native consumers use the previous iOS names.
+    private var runtimeKeys: [String: String] {
+        switch self.pluginID {
+        case "AtmosFX": return ["custom_emoji": "emoji"]
+        case "browser_shortcut": return ["client_name": "name", "target_url": "url"]
+        case "edge_tts_voiceover": return ["rate": "speed"]
+        case "extera_clean": return ["inactive_days": "days"]
+        case "gifts_studio": return ["cols": "columns"]
+        case "stella": return ["height_dp": "size"]
+        case "voice_soundpad": return ["volume_pct": "volume"]
+        default: return [:]
+        }
+    }
+
+    private func fromLegacy(_ value: AyuBridgeValue, key: String) throws -> AyuBridgeValue {
+        if let stored = self.integerPreference(value, key: key) { return stored }
+        if self.pluginID == "gifts_studio", let count = value.string.flatMap(Int64.init), (1...6).contains(count) {
+            return .integer(count)
+        }
+        guard self.pluginID == "edge_tts_voiceover", key == "rate" else { return value }
+        guard let speed = value.string.flatMap(Int.init), (20...70).contains(speed) else {
+            throw AyuPluginService.Failure.operation("INVALID_SETTING")
+        }
+        return .string(Self.rateText((speed - 50) * 2))
+    }
+
+    // The editor accepts text, but these source preferences are integers.
+    private func integerPreference(_ value: AyuBridgeValue, key: String) -> AyuBridgeValue? {
+        switch (self.pluginID, key) {
+        case ("extera_clean", "inactive_days"), ("voice_soundpad", "volume_pct"):
+            return value.string.flatMap(Int64.init).map(AyuBridgeValue.integer)
+        default: return nil
+        }
+    }
+
+    private static func rateText(_ percent: Int) -> String {
+        return (percent >= 0 ? "+" : "") + String(percent) + "%"
+    }
+
+    private func runtimeValue(_ value: AyuBridgeValue, key: String) -> Any? {
+        if self.pluginID == "edge_tts_voiceover", key == "rate", let text = value.string, let percent = Int(text.dropLast()) {
+            // AVSpeechUtterance uses 0.50 as the normal rate, in hundredths on this path.
+            return (100 + percent) / 2
+        }
+        return nil
+    }
+
     private func normalize(_ value: AyuBridgeValue, option: Option) throws -> AyuBridgeValue {
         switch (option, value) {
-        case (.toggle, .bool): return value
+        case (.toggle, .bool), (.gate, .bool): return value
         case let (.choice(_, items, _), .integer(index)) where index >= 0 && index < Int64(items.count): return value
-        case let (.text(_, _, limit), .string(text)) where text.count <= limit: return value
+        case let (.text(_, _, limit), .string(text)) where text.count <= limit:
+            if self.pluginID == "edge_tts_voiceover" {
+                guard text.hasSuffix("%"), let number = Int(text.dropLast()), (-60...40).contains(number) else {
+                    throw AyuPluginService.Failure.operation("INVALID_SETTING")
+                }
+                return .string(Self.rateText(number))
+            }
+            return value
         case let (.numeric(_, initial, range), .string(text)):
             let number = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? initial
             return .string(String(min(range.upperBound, max(range.lowerBound, number))))
@@ -626,11 +826,22 @@ import Foundation
     }
 
     override func settings() throws -> [AyuPluginSetting] {
-        let saved = try self.loadValues()
+        return try self.settings(saved: self.loadValues())
+    }
+
+    private func settings(saved: [String: AyuBridgeValue]) throws -> [AyuPluginSetting] {
+        var values = saved
+        if self.pluginID == "EasyShortcuts", let shortcuts = saved["shortcuts"] {
+            values["rules"] = .string(try Self.shortcutText(shortcuts))
+        }
+        for preset in self.presets {
+            if let selected = saved[preset.source] { values[preset.native] = try preset.read(selected) }
+        }
         return try self.fields.map { key, option in
             var descriptor: [String: AyuBridgeValue] = ["key": .string(key), "native_generation": .string(self.generation)]
             let type: String, label: String, fallback: AyuBridgeValue
             switch option {
+            case let .gate(title): (type, label, fallback) = ("Switch", title, .bool(true))
             case let .toggle(title, flag): (type, label, fallback) = ("Switch", title, .bool(flag))
             case let .choice(title, items, initial):
                 (type, label, fallback) = ("Selector", title, .integer(Int64(initial)))
@@ -649,7 +860,14 @@ import Foundation
             descriptor["type"] = .string(type)
             descriptor["text"] = .string(label)
             descriptor["default"] = fallback
-            return AyuPluginSetting(descriptor: .object(descriptor), value: try self.normalize(saved[key] ?? fallback, option: option))
+            let stored = values[key] ?? fallback
+            let input: AyuBridgeValue
+            if case .numeric = option, self.runtimeKeys[key] != nil, case let .integer(number) = stored {
+                input = .string(String(number))
+            } else {
+                input = stored
+            }
+            return AyuPluginSetting(descriptor: .object(descriptor), value: try self.normalize(input, option: option))
         }
     }
 
@@ -659,7 +877,17 @@ import Foundation
         var rows = try self.settings()
         guard let index = rows.firstIndex(where: { $0.key == key && $0.type == row.type }) else { throw AyuPluginService.Failure.operation("INVALID_SETTING") }
         rows[index].value = try self.normalize(value, option: option)
-        try self.setValue(rows[index].value, for: key)
+        if self.pluginID == "EasyShortcuts", let text = rows[index].value.string {
+            var saved = try self.loadValues()
+            Self.storeShortcuts(text, in: &saved)
+            try self.saveValues(saved)
+        } else if let preset = self.presets.first(where: { $0.native == key }) {
+            var saved = try self.loadValues()
+            preset.store(rows[index].value, in: &saved)
+            try self.saveValues(saved)
+        } else {
+            try self.setValue(self.integerPreference(rows[index].value, key: key) ?? rows[index].value, for: key)
+        }
         self.publish(rows)
     }
 }

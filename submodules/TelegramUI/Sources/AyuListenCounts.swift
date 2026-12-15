@@ -1,7 +1,51 @@
 import UIKit
 
+enum AyuPlaybackAdapter {
+    static func updateLibrary<Entry: Codable>(_ type: Entry.Type, defaults: UserDefaults, key: String, change: (inout [Entry]) -> Void) {
+        guard defaults.bool(forKey: "ayu.plugin.runtime.voice_collector") else { return }
+        var entries: [Entry] = []
+        if let data = defaults.data(forKey: key) {
+            guard let saved = try? JSONDecoder().decode([Entry].self, from: data) else { return }
+            entries = saved
+        }
+        change(&entries)
+        if let data = try? JSONEncoder().encode(Array(entries.prefix(100))) { defaults.set(data, forKey: key) }
+    }
+
+    static func startTime(requested: Double?, switching: Bool, reset: Bool) -> Double? {
+        if switching && reset { return 0 }
+        guard let requested, requested.isFinite, requested >= 0 else { return nil }
+        return requested
+    }
+
+    static func seek(position: Double, delta: Double, duration: Double) -> Double? {
+        guard position.isFinite, delta.isFinite, duration.isFinite, duration > 0 else { return nil }
+        return min(duration, max(0, position + delta))
+    }
+
+    static func earlySkip(position: Double, duration: Double, listened: Double) -> Bool {
+        return duration > 0 && position < duration * 0.3 && listened < 30 && listened < duration * 0.5
+    }
+
+    static func adjacent(current: Int32, next: Int32, sameChat: Bool) -> Bool {
+        return sameChat && abs(Int64(current) - Int64(next)) == 1
+    }
+
+    static func chapters(_ values: [Int], adding second: Int? = nil, removing removed: Int? = nil) -> [Int] {
+        var valid = Set(values.filter { $0 >= 0 && $0 <= Int(Int32.max) && $0 != removed })
+        if let second, valid.count < 50, second >= 0, second <= Int(Int32.max) { valid.insert(second) }
+        return Array(valid.sorted().prefix(50))
+    }
+}
+
 enum AyuListenCounts {
     struct Session {
+        private let defaults: UserDefaults
+
+        init(defaults: UserDefaults = .standard) {
+            self.defaults = defaults
+        }
+
         private var last: (position: Double, clock: Double, rate: Double, seek: Int)?
         private var pausedAt: Double?
         private var started = false
@@ -12,7 +56,7 @@ enum AyuListenCounts {
 
         mutating func update(account: String, position: Double, duration: Double, clock: Double, rate: Double, seek: Int, stats: Bool) {
             guard position.isFinite, clock.isFinite, rate.isFinite else { return }
-            if let last, position < 5 && last.position - position > 10 || (pausedAt.map { clock - $0 > 120 } ?? false) {
+            if let last, (last.seek == seek && position < 5 && last.position - position > 10) || (pausedAt.map { clock - $0 > 120 } ?? false) {
                 self.finish(account: account)
             }
             if let last, last.rate > 0, last.seek == seek, clock > last.clock, position > last.position {
@@ -26,44 +70,42 @@ enum AyuListenCounts {
             guard stats else { return }
             if !self.started && rate > 0 {
                 self.started = true
-                AyuListenCounts.increment(account: account, skipped: false)
+                AyuListenCounts.increment(account: account, skipped: false, defaults: self.defaults)
             }
             if !self.counted && self.listened >= 2 && (self.listened >= 30 || (duration > 0 && self.listened >= duration * 0.5)) {
                 self.counted = true
                 let key = "ayu.music.count.\(account).play"
-                UserDefaults.standard.set(UserDefaults.standard.integer(forKey: key) + 1, forKey: key)
+                self.defaults.set(self.defaults.integer(forKey: key) + 1, forKey: key)
             }
             if self.pending >= 10 || rate == 0 { self.flush(account: account) }
         }
 
         mutating func skip(account: String) {
-            guard self.started, !self.skipped else { return }
+            guard self.started, !self.skipped, !self.counted else { return }
             self.skipped = true
-            AyuListenCounts.increment(account: account, skipped: true)
+            AyuListenCounts.increment(account: account, skipped: true, defaults: self.defaults)
         }
 
         private mutating func flush(account: String) {
             guard self.pending > 0 else { return }
             let key = "ayu.music.count.\(account).seconds"
-            UserDefaults.standard.set(UserDefaults.standard.double(forKey: key) + self.pending, forKey: key)
+            self.defaults.set(self.defaults.double(forKey: key) + self.pending, forKey: key)
             self.pending = 0
         }
 
         mutating func finish(account: String) {
             self.flush(account: account)
-            self = Session()
+            self = Session(defaults: self.defaults)
         }
     }
 
-    static func increment<T>(account: T, skipped: Bool) {
+    static func increment<T>(account: T, skipped: Bool, defaults: UserDefaults = .standard) {
         let key = "ayu.music.count.\(account)." + (skipped ? "skip" : "start")
-        let defaults = UserDefaults.standard
         defaults.set(defaults.integer(forKey: key) + 1, forKey: key)
     }
 
-    static func summary(account: String, russian: Bool) -> String {
+    static func summary(account: String, russian: Bool, defaults: UserDefaults = .standard) -> String {
         let key = "ayu.music.count.\(account)."
-        let defaults = UserDefaults.standard
         let seconds = Int(defaults.double(forKey: key + "seconds"))
         let time = String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
         if !russian {

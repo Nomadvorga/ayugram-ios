@@ -4,7 +4,27 @@ import AccountContext
 
 func ayuHiddenDialogNames() -> Set<String> {
     guard AyuProfileTools.enabled("hidethechat"), AyuProfileTools.flag("hidethechat", "hidden_mode") else { return [] }
-    return Set(AyuProfileTools.text("hidethechat", "hidden_ids").lowercased().replacingOccurrences(of: "https://t.me/", with: "").replacingOccurrences(of: "@", with: "").split { $0.isWhitespace || $0 == "," }.map(String.init))
+    return ayuDialogNames(AyuProfileTools.text("hidethechat", "hidden_ids"))
+}
+
+func ayuDialogNames(_ text: String) -> Set<String> {
+    return Set(text.lowercased().split { $0.isWhitespace || $0 == "," || $0 == ";" }.compactMap { token -> String? in
+        var name = String(token)
+        for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] where name.hasPrefix(prefix) {
+            name.removeFirst(prefix.count)
+            break
+        }
+        name = String(name.prefix { $0 != "/" && $0 != "?" && $0 != "#" })
+        return name.isEmpty ? nil : name
+    })
+}
+
+func ayuDialogRank(order: [String], category: String, unread: Bool, pinned: Bool, localPin: Int?) -> Int {
+    if pinned { return Int.max }
+    if let localPin, localPin > 0 { return min(Int.max - 1, max(order.count + 1, localPin)) }
+    let priority = order.firstIndex(of: category) ?? order.count
+    let unreadPriority = unread ? order.firstIndex(of: "unread") ?? order.count : order.count
+    return order.count - min(priority, unreadPriority)
 }
 
 func ayuArrangeDialogs(_ entries: inout [ChatListNodeEntry], account: EnginePeer.Id) {
@@ -40,15 +60,8 @@ func ayuArrangeDialogs(_ entries: inout [ChatListNodeEntry], account: EnginePeer
         guard case var .PeerEntry(data) = item, case let .chatList(index) = data.index, data.promoInfo == nil else { return item }
         let id = data.peer.peerId
         if hide, hidden.contains(String(id.id._internalGetInt64Value())) || hidden.contains(data.peer.peer?.addressName?.lowercased() ?? "") || AyuProfileTools.value("hidethechat", account, id) != nil { return nil }
-        if index.pinningIndex != nil { data.ayuOrder = Int.max }
-        else if pin, let timestamp = AyuProfileTools.value("x_pins", account, id).flatMap(Int.init) { data.ayuOrder = timestamp }
-        else if sort {
-            var priority = order.firstIndex(of: category(data)) ?? order.count
-            if data.readState?.isUnread == true || data.hasUnseenMentions, let unread = order.firstIndex(of: "unread") {
-                priority = min(priority, unread)
-            }
-            data.ayuOrder = order.count - priority
-        }
+        let timestamp = pin ? AyuProfileTools.value("x_pins", account, id).flatMap(Int.init) : nil
+        data.ayuOrder = ayuDialogRank(order: sort ? order : [], category: sort ? category(data) : "", unread: data.readState?.isUnread == true || data.hasUnseenMentions, pinned: index.pinningIndex != nil, localPin: timestamp)
         return .PeerEntry(data)
     }
     // Preserve archive, holes, promotions and section separators in their own slots.

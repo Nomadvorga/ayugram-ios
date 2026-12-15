@@ -92,7 +92,9 @@ final class AyuPhotoList: UITableViewController {
     }
     @objc private func confirmRemoval() {
         guard !self.busy, self.removable, !self.selected.isEmpty else { return }
-        let refs = self.selected.sorted(by: >).compactMap { self.photos[$0].reference }
+        guard let indices = Self.removalOrder(selected: self.selected, count: self.photos.count) else { return }
+        let refs = indices.compactMap { self.photos[$0].reference }
+        guard refs.count == indices.count else { return }
         let confirm = UIAlertController(title: "Удалить выбранные фотографии?", message: "Из профиля Telegram будут удалены фотографии (\(refs.count)). Это действие нельзя отменить.", preferredStyle: .alert)
         confirm.addAction(UIAlertAction(title: "Отмена", style: .cancel))
         confirm.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak self] _ in
@@ -104,8 +106,14 @@ final class AyuPhotoList: UITableViewController {
         })
         self.present(confirm, animated: true)
     }
+
+    static func removalOrder(selected: Set<Int>, count: Int) -> [Int]? {
+        guard !selected.isEmpty, selected.allSatisfy({ $0 >= 0 && $0 < count }) else { return nil }
+        return selected.sorted(by: >)
+    }
+
     private func remove(_ refs: [TelegramMediaImageReference], index: Int) {
-        guard index < refs.count, self.removable, AyuProfileTools.enabled("profile_photo_remover"), self.view.window != nil else { self.reloadPhotos(); return }
+        guard index < refs.count, self.removable, !self.context.isFrozen, self.context.account.peerId == self.peerId, AyuProfileTools.enabled("profile_photo_remover"), self.view.window != nil else { self.reloadPhotos(); return }
         let end = min(index + 50, refs.count)
         self.title = "Удаление · \(end)/\(refs.count)"
         let batch = Array(refs[index..<end])

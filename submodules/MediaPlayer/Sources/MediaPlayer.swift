@@ -142,6 +142,9 @@ private final class MediaPlayerContext {
     
     private var tickTimer: SwiftSignalKit.Timer?
     private var fadeTimer: SwiftSignalKit.Timer?
+    private var ayuPendingFadeIn = false
+    private var ayuFadeInTimer: SwiftSignalKit.Timer?
+    private var ayuFadeGain = 1.0
     
     private var lastStatusUpdateTimestamp: Double?
     private let playerStatus: Promise<MediaPlayerStatus>
@@ -251,6 +254,7 @@ private final class MediaPlayerContext {
         assert(self.queue.isCurrent())
         
         self.fadeTimer?.invalidate()
+        self.ayuFadeInTimer?.invalidate()
         self.tickTimer?.invalidate()
         
         if case let .seeking(_, _, _, disposable, _, _) = self.state {
@@ -482,6 +486,31 @@ private final class MediaPlayerContext {
         }
     }
     
+    fileprivate func ayuStartTrack() {
+        self.ayuPendingFadeIn = true
+        self.play()
+    }
+
+    private func ayuBeginFadeIn() {
+        self.ayuPendingFadeIn = false
+        self.ayuFadeInTimer?.invalidate()
+        self.ayuFadeGain = 0
+        self.audioRenderer?.renderer.setVolume(0)
+        var step = 0
+        let timer = SwiftSignalKit.Timer(timeout: 0.025, repeat: true, completion: { [weak self] in
+            guard let self else { return }
+            step += 1
+            self.ayuFadeGain = ayuCrossfadeGain(step: step, incoming: true)
+            self.audioRenderer?.renderer.setVolume(self.ayuFadeGain)
+            if step >= 10 {
+                self.ayuFadeInTimer?.invalidate()
+                self.ayuFadeInTimer = nil
+            }
+        }, queue: self.queue)
+        self.ayuFadeInTimer = timer
+        timer.start()
+    }
+
     fileprivate func play(faded: Bool = false) {
         assert(self.queue.isCurrent())
         
@@ -720,6 +749,14 @@ private final class MediaPlayerContext {
     
     fileprivate func pause(lostAudioSession: Bool, faded: Bool = false) {
         assert(self.queue.isCurrent())
+        self.ayuPendingFadeIn = false
+        let outgoingGain = self.ayuFadeGain
+        self.ayuFadeGain = 1
+        if self.ayuFadeInTimer != nil {
+            self.ayuFadeInTimer?.invalidate()
+            self.ayuFadeInTimer = nil
+            if !faded { self.audioRenderer?.renderer.setVolume(1) }
+        }
         
         switch self.state {
             case .empty:
@@ -741,10 +778,11 @@ private final class MediaPlayerContext {
                 if faded {
                     self.fadeTimer?.invalidate()
                     
-                    var volume: Double = 1.0
+                    var step = 0
                     let fadeTimer = SwiftSignalKit.Timer(timeout: 0.025, repeat: true, completion: { [weak self] in
                         if let strongSelf = self {
-                            volume -= 0.1
+                            step += 1
+                            let volume = outgoingGain * ayuCrossfadeGain(step: step, incoming: false)
                             if volume > 0 {
                                 strongSelf.audioRenderer?.renderer.setVolume(volume)
                             } else {
@@ -955,6 +993,7 @@ private final class MediaPlayerContext {
         
         if loadedState.controlTimebase.isAudio {
             if !rate.isZero {
+                if self.ayuPendingFadeIn { self.ayuBeginFadeIn() }
                 self.audioRenderer?.renderer.start()
             }
             self.audioRenderer?.renderer.setRate(rate)
@@ -1152,7 +1191,7 @@ public final class MediaPlayer {
     public func ayuTransition(playing: Bool) {
         self.queue.async {
             guard let context = self.contextRef?.takeUnretainedValue() else { return }
-            if playing { context.play(faded: true) } else { context.pause(lostAudioSession: false, faded: true) }
+            if playing { context.ayuStartTrack() } else { context.pause(lostAudioSession: false, faded: true) }
         }
     }
 

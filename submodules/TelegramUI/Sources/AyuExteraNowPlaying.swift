@@ -3,17 +3,17 @@ import MediaPlayer
 
 /// Local iOS playback metadata for AyuGram music only. MediaManager owns playback.
 final class AyuExteraNowPlaying {
-    private struct Labels: Equatable {
+    struct Labels: Equatable {
         let title: String
         let artist: String
         let album: String
 
-        init?() {
-            guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.extera_rpc") else {
+        init?(defaults: UserDefaults = .standard) {
+            guard defaults.bool(forKey: "ayu.plugin.runtime.extera_rpc") else {
                 return nil
             }
             func field(_ name: String) -> String {
-                return UserDefaults.standard.string(forKey: "ayu.plugin.runtime.extera_rpc.\(name)")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return defaults.string(forKey: "ayu.plugin.runtime.extera_rpc.\(name)")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             }
             self.title = field("title")
             self.artist = field("artist")
@@ -48,14 +48,15 @@ final class AyuExteraNowPlaying {
 
     func publish(_ info: [String: Any]?) {
         self.original = info
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = Self.metadata(info, labels: self.labels)
+    }
+
+    static func metadata(_ info: [String: Any]?, labels: Labels?) -> [String: Any]? {
         // MediaManager supplies an artist only for .music, including unknown artists.
-        guard var info, info[MPMediaItemPropertyArtist] != nil, let labels = self.labels else {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-            return
-        }
+        guard var info, info[MPMediaItemPropertyArtist] != nil, let labels else { return info }
         info[MPMediaItemPropertyTitle] = labels.title
         info[MPMediaItemPropertyArtist] = labels.artist
         info[MPMediaItemPropertyAlbumTitle] = labels.album.isEmpty ? nil : labels.album
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        return info
     }
 }

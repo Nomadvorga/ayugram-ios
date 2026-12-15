@@ -540,23 +540,30 @@ public final class MediaManagerImpl: NSObject, MediaManager {
             let account = String(describing: context.account.id)
             if voice, defaults.bool(forKey: "ayu.plugin.runtime.voice_chapters") {
                 let key = "ayu.plugin.runtime.voice_chapters.marks.\(account).\(message.id)"
-                let marks = (defaults.array(forKey: key) as? [Int] ?? []).filter { $0 >= 0 && $0 <= Int(Int32.max) }
+                func currentMarks() -> [Int] { AyuPlaybackAdapter.chapters(defaults.array(forKey: key) as? [Int] ?? []) }
+                let marks = currentMarks()
                 let namesKey = key + ".names"
-                var names = defaults.dictionary(forKey: namesKey) as? [String: String] ?? [:]
+                func currentNames() -> [String: String] { defaults.dictionary(forKey: namesKey) as? [String: String] ?? [:] }
+                let names = currentNames()
                 let second = Int(min(timestamp, Double(Int32.max)))
                 func label(_ mark: Int) -> String { String(format: "%d:%02d", mark / 60, mark % 60) + " " + (names[String(mark)] ?? "") }
                 if !marks.contains(second), marks.count < 50 {
                     add((russian ? "Добавить метку " : "Add marker ") + label(second)) { [weak self, weak controller] in
                         guard let controller else { return }
                         self?.ayuName(from: controller, title: label(second), value: "", russian: russian) { name in
-                            names[String(second)] = name
-                            defaults.set(names, forKey: namesKey)
-                            defaults.set((marks + [second]).sorted(), forKey: key)
+                            guard defaults.bool(forKey: "ayu.plugin.runtime.voice_chapters") else { return }
+                            let updated = AyuPlaybackAdapter.chapters(currentMarks(), adding: second)
+                            guard updated.contains(second) else { return }
+                            var updatedNames = currentNames()
+                            updatedNames[String(second)] = name
+                            defaults.set(updatedNames, forKey: namesKey)
+                            defaults.set(updated, forKey: key)
                         }
                     }
                 }
                 for mark in marks {
                     add("▶ " + label(mark)) {
+                        guard defaults.bool(forKey: "ayu.plugin.runtime.voice_chapters"), currentMarks().contains(mark) else { return }
                         player.control(.seek(Double(mark)))
                         if defaults.object(forKey: "ayu.plugin.runtime.voice_chapters.auto_play_on_seek") as? Bool ?? true { player.control(.playback(.play)) }
                     }
@@ -566,9 +573,11 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                         let list = UIAlertController(title: nil, message: nil, preferredStyle: .alert)
                         for mark in marks {
                             list.addAction(UIAlertAction(title: label(mark), style: .destructive) { _ in
-                                names.removeValue(forKey: String(mark))
-                                defaults.set(names, forKey: namesKey)
-                                defaults.set(marks.filter { $0 != mark }, forKey: key)
+                                guard defaults.bool(forKey: "ayu.plugin.runtime.voice_chapters") else { return }
+                                var updatedNames = currentNames()
+                                updatedNames.removeValue(forKey: String(mark))
+                                defaults.set(updatedNames, forKey: namesKey)
+                                defaults.set(AyuPlaybackAdapter.chapters(currentMarks(), removing: mark), forKey: key)
                             })
                         }
                         list.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
@@ -578,17 +587,21 @@ public final class MediaManagerImpl: NSObject, MediaManager {
             }
             if defaults.bool(forKey: "ayu.plugin.runtime.voice_collector") {
                 let key = "ayu.plugin.runtime.voice_collector.library.\(account)"
-                var entries = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([LibraryTrack].self, from: $0) } ?? []
+                let entries = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([LibraryTrack].self, from: $0) } ?? []
+                func update(_ change: (inout [LibraryTrack]) -> Void) {
+                    AyuPlaybackAdapter.updateLibrary(LibraryTrack.self, defaults: defaults, key: key, change: change)
+                }
                 if entries.contains(where: { $0.id == message.id }) {
                     add(russian ? "Убрать из библиотеки" : "Remove from library") {
-                        entries.removeAll { $0.id == message.id }
-                        defaults.set(try? JSONEncoder().encode(entries), forKey: key)
+                        update { $0.removeAll { $0.id == message.id } }
                     }
                 } else {
                     add(russian ? "В библиотеку" : "Add to library") {
                         let name = reference.media.fileName ?? DateFormatter.localizedString(from: Date(timeIntervalSince1970: Double(message.timestamp)), dateStyle: .short, timeStyle: .short)
-                        entries.insert(LibraryTrack(id: message.id, voice: voice, name: name), at: 0)
-                        defaults.set(try? JSONEncoder().encode(Array(entries.prefix(100))), forKey: key)
+                        update { current in
+                            guard !current.contains(where: { $0.id == message.id }) else { return }
+                            current.insert(LibraryTrack(id: message.id, voice: voice, name: name), at: 0)
+                        }
                     }
                 }
                 if !entries.isEmpty {
@@ -599,20 +612,21 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                             list.addAction(UIAlertAction(title: entry.name, style: .default) { [weak self, weak controller] _ in
                                 let actions = UIAlertController(title: entry.name, message: nil, preferredStyle: .alert)
                                 actions.addAction(UIAlertAction(title: russian ? "Воспроизвести" : "Play", style: .default) { [weak self] _ in
+                                    guard defaults.bool(forKey: "ayu.plugin.runtime.voice_collector") else { return }
                                     let playlist = PeerMessagesMediaPlaylist(context: context, location: .singleMessage(entry.id), chatLocationContextHolder: nil)
                                     self?.setPlaylist((context, playlist), type: entry.voice ? .voice : .music, control: .playback(.play))
                                 })
                                 actions.addAction(UIAlertAction(title: russian ? "Переименовать" : "Rename", style: .default) { [weak self, weak controller] _ in
                                     guard let controller else { return }
                                     self?.ayuName(from: controller, title: entry.name, value: entry.name, russian: russian) { name in
-                                        guard !name.isEmpty, let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
-                                        entries[index].name = name
-                                        defaults.set(try? JSONEncoder().encode(entries), forKey: key)
+                                        update { current in
+                                            guard !name.isEmpty, let index = current.firstIndex(where: { $0.id == entry.id }) else { return }
+                                            current[index].name = name
+                                        }
                                     }
                                 })
                                 actions.addAction(UIAlertAction(title: russian ? "Удалить" : "Remove", style: .destructive) { _ in
-                                    entries.removeAll { $0.id == entry.id }
-                                    defaults.set(try? JSONEncoder().encode(entries), forKey: key)
+                                    update { $0.removeAll { $0.id == entry.id } }
                                 })
                                 actions.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
                                 controller?.present(actions, animated: true)

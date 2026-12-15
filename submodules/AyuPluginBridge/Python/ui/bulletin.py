@@ -11,6 +11,15 @@ Telegram's localized Android strings.
 import _ayu_javalib
 from ayu_bridge import UnsupportedAPI, runtime
 
+_MISSING = object()
+
+
+def _message(message, text, subtext):
+    if (message is _MISSING) == (text is _MISSING):
+        raise TypeError("Supply exactly one of message or text")
+    title = text if message is _MISSING else message
+    return str(title) + "\n" + str(subtext) if subtext else title
+
 
 class BulletinHelper:
     DURATION_SHORT = 1500
@@ -56,16 +65,18 @@ class BulletinHelper:
         raise UnsupportedAPI("Android bulletin icons require a native adapter")
 
     @classmethod
-    def show_info(cls, message, fragment=None):
-        return cls._show("simple", message, fragment)
+    def show_info(cls, message=_MISSING, fragment=None, *, text=_MISSING, subtext=None):
+        return cls._show("simple", _message(message, text, subtext), fragment)
+
+    show = show_info
 
     @classmethod
-    def show_error(cls, message, fragment=None):
-        return cls._show("error", message, fragment)
+    def show_error(cls, message=_MISSING, fragment=None, *, text=_MISSING, subtext=None):
+        return cls._show("error", _message(message, text, subtext), fragment)
 
     @classmethod
-    def show_success(cls, message, fragment=None):
-        return cls._show("success", message, fragment)
+    def show_success(cls, message=_MISSING, fragment=None, *, text=_MISSING, subtext=None):
+        return cls._show("success", _message(message, text, subtext), fragment)
 
     @classmethod
     def show_simple(cls, text, icon_res_id=0, fragment=None):

@@ -67,6 +67,17 @@ class AyuNativePluginAdapter {
     /// execute a pinned embedded asset (SandBox `GAME_HTML`) read it instead of
     /// duplicating the file path or re-reading unverified bytes.
     var verifiedSource: String?
+    private let instanceID = UUID()
+
+    final func boundSettings() throws -> [AyuPluginSetting] {
+        try self.settings().map { row in
+            AyuPluginSetting(descriptor: row.descriptor, value: row.value, adapterInstance: self.instanceID)
+        }
+    }
+
+    final func owns(_ row: AyuPluginSetting) -> Bool {
+        row.adapterInstance == self.instanceID
+    }
 
     init(pluginID: String, defaults: UserDefaults, reportError: @escaping (String?) -> Void) {
         self.pluginID = pluginID

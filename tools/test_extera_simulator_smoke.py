@@ -4,10 +4,25 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from extera_simulator_smoke import Smoke, feature_catalog, select_device, verify_composer, verify_features, verify_inventory, verify_load, verify_manager
+from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_behavior, verify_composer, verify_features, verify_inventory, verify_load, verify_manager
 
 
 class FeatureProbeTests(unittest.TestCase):
+    def test_behavior_requires_specific_versions_and_true_results(self):
+        pins = sorted(digest for name, digest in feature_catalog() if name == 'custom_fab')
+        expected = {'appearance': {'custom_fab': pins[0]}}
+        rows = [dict(id=name, sha256=digest, result='passed') for name, digest in sorted(special_catalog())]
+        report = dict(specialAdapters=rows, behavior={'appearance': {'custom_fab': True}})
+        self.assertEqual(verify_behavior(report, expected)[0]['sha256'], pins[0])
+        for bad in ({}, {'custom_fab': 1}, {'custom_fab': False}, {'custom_fab': True, 'extra': True}):
+            with self.assertRaises(RuntimeError):
+                verify_behavior(dict(report, behavior={'appearance': bad}), expected)
+        with self.assertRaises(RuntimeError):
+            verify_behavior(report, {'appearance': {'custom_fab': '0' * 64}})
+        rows[0]['sha256'] = rows[-1]['sha256']
+        with self.assertRaises(RuntimeError):
+            verify_behavior(report, expected)
+
     def test_empty_manager_cannot_pass_by_scrolling(self):
         report = dict(scrolled=True, returned=True)
         with self.assertRaises(RuntimeError):

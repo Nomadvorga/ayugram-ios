@@ -125,6 +125,16 @@ import AyuPluginTelegramAdapter
                 guard service.plugins.isEmpty else { throw AyuPluginService.Failure.busy }
                 try save("composer")
                 report["composer"] = ayuComposerProbe()
+                try save("behavior")
+                report["behavior"] = [
+                    "commands": ayuCommandBehaviorProbe(),
+                    "history": ayuHistoryBehaviorProbe(),
+                    "messages": ayuMessageBehaviorProbe(),
+                    "media": ayuMediaBehaviorProbe(),
+                    "appearance": ayuAppearanceBehaviorProbe()
+                ]
+                try save("specialAdapters")
+                report["specialAdapters"] = AyuSpecialAdapterProbe.run()
                 let file = dir.appendingPathComponent("probe.plugin")
                 try fixture.write(to: file, atomically: true, encoding: .utf8)
                 try save("hookImport")

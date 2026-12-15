@@ -115,6 +115,12 @@ URL_OPEN_SYSTEM = Target("org.telegram.messenger.browser.Browser", "openUrlInSys
                          URL_OPEN_POINT)
 
 REACTION_SEND_POINT = HookPoint("reaction.send", "hooks.reaction_send")
+SEND_POINT = HookPoint("message.send", "telegram.hooks.send_message")
+# Only the single-object overload runs at the typed enqueue boundary. Forwards
+# and post-send callbacks have no corresponding host event.
+SEND_MESSAGE = Target("org.telegram.messenger.SendMessagesHelper", "sendMessage",
+                      ("org.telegram.messenger.SendMessagesHelper$SendMessageParams",), "void", SEND_POINT,
+                      contract=Contract(result=True, after=False))
 _VISIBLE_REACTION = "org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble$VisibleReaction"
 # The one method every reaction the user sets or removes goes through. A callback may rewrite ``big``
 # (``args[3]``); the app cannot take back a reaction it already shows, so a hook that skips the call is refused.
@@ -203,7 +209,7 @@ UNVIEWED_DOWNLOADS = Target("org.telegram.messenger.DownloadController", "hasUnv
                             contract=Contract(constant=(True,)))
 
 TARGETS = {}
-for _target in (ACTIVITY_RESULT, *ACTIVITY_EVENTS.values(), *CHAT_EVENTS.values(), URL_OPEN, URL_OPEN_SYSTEM, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
+for _target in (ACTIVITY_RESULT, *ACTIVITY_EVENTS.values(), *CHAT_EVENTS.values(), URL_OPEN, URL_OPEN_SYSTEM, SEND_MESSAGE, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
                 BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS, BROWSER_PAGE_SWIPE, CALL_ENTRY, CALL_START, GROUP_CALL_START, GROUP_CALL_CHECKED,
                 GROUP_CALL_ALERT, BOT_BUTTON_COLOR, UNVIEWED_DOWNLOADS):
     # Every overload Android declares under the name: ``hook_all_methods`` hooks them all.
@@ -360,16 +366,19 @@ class Unhook:
         hook = self._hook
         point = hook.target.point
         routed = point in _DISPATCHERS
-        if hook.active and (point is CHAT_LIFECYCLE or routed):
+        if hook.active and (point in (CHAT_LIFECYCLE, SEND_POINT) or routed):
             from ayu_bridge import runtime
             import _ayu_threads
             if _ayu_threads.off_queue(runtime):
                 return _ayu_threads.marshal(runtime, self.unhook)
             if not routed and hook.store is not _store():
                 return
-            if routed:
+            if point is SEND_POINT:
+                if runtime.require().state != "unloading":
+                    _route_send(runtime.require().instance, hook.store, removing=hook)
+            elif routed and hook.store is _store():
                 _route(point, hook.store, removing=hook)
-            elif len(hook.store[hook.target]) == 1 and runtime.require().state != "unloading":
+            elif not routed and len(hook.store[hook.target]) == 1 and runtime.require().state != "unloading":
                 _unsubscribe_chat(hook.target)
         if hook.active:
             hook.active = False
@@ -555,7 +564,7 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     import _ayu_operations
     scope = runtime.require()
     point = targets[0].point
-    if point is CHAT_LIFECYCLE or point in _DISPATCHERS:
+    if point in (CHAT_LIFECYCLE, SEND_POINT) or point in _DISPATCHERS:
         import _ayu_threads
         if _ayu_threads.off_queue(runtime):
             return _ayu_threads.marshal(runtime, _install, plugin, targets, xposed_hook, priority, before, after,
@@ -570,6 +579,9 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     if phases is None:
         _log(f"Could not determine hook type for {type(xposed_hook).__name__}.")
         return None
+    if point is SEND_POINT and phases[2] is not None:
+        from ayu_bridge import UnsupportedAPI
+        raise UnsupportedAPI("sendMessage only provides a before hook")
     priority = _ayu_javalib.unbox(priority)
     if priority is not None and type(priority) is not int:
         raise TypeError("priority must be an int")
@@ -584,6 +596,8 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     priority = PRIORITY_DEFAULT if priority is None else priority
     if point in _DISPATCHERS:
         _route(point, store, adding=priority)
+    elif point is SEND_POINT:
+        _route_send(plugin, store, adding=priority)
     unhooks = []
     for target in targets:
         hook = _Hook()
@@ -717,7 +731,17 @@ def _deliver_chat(target, identity, info):
         chat = ChatActivity()
         screens["live"][key] = chat
     chat._info = dict(info, kind="chat")
-    fire(target, chat, [])
+    from client_utils import account_scope
+    with account_scope(info["account"]):
+        fire(target, chat, [])
+
+
+def _route_send(plugin, store, *, adding=None, removing=None):
+    from _ayu_hooks import route_send_method
+    priorities = [hook.priority for hook in store.get(SEND_MESSAGE, ()) if hook is not removing]
+    if adding is not None:
+        priorities.append(adding)
+    route_send_method(plugin, max(priorities, default=None))
 
 
 def _deliver_url(url, system_browser):
@@ -725,16 +749,28 @@ def _deliver_url(url, system_browser):
     return {"url": open_url(url, system_browser=system_browser is True) if isinstance(url, str) else url}
 
 
+def _account_event(callback):
+    @functools.wraps(callback)
+    def scoped(account, *args):
+        from client_utils import account_scope
+        with account_scope(account):
+            return callback(account, *args)
+    return scoped
+
+
+@_account_event
 def _deliver_reaction(account, message, reactions, added, big, add_to_recent):
     """The host's ``hooks.reaction_send`` callback: ``{"big": ...}``, the flag the reaction is sent with."""
     return {"big": send_reaction(account, message, reactions, added, big, add_to_recent)}
 
 
+@_account_event
 def _deliver_copy(account, message, text):
     """The host's ``hooks.message_copy`` callback: ``{"text": ...}``, the text to put on the clipboard."""
     return {"text": copied_text(account, message, text)}
 
 
+@_account_event
 def _deliver_call(account, peer_id, video, confirmed, stage, invite=None):
     """The host's ``hooks.call_start`` callback: ``{"confirmed": ...}``, None for a call a hook skipped.
 
@@ -765,24 +801,31 @@ def _route(point, store, *, adding=None, removing=None):
                   for hook in hooks if hook is not removing]
     if adding is not None:
         priorities.append(adding)
-    # Point dispatchers live until unload. With no remaining hooks they pass through.
+    route = _lang().scoped_store("xposed_route." + point.name)
+    if removing is not None and ("priority" not in route or runtime.require().state == "unloading"):
+        return
     if not priorities:
+        # Leave a pass-through for calls already queued. A new subscription
+        # gets a fresh callback id so it cannot consume those old events.
+        runtime.call(point.operation, {"priority": None, "callback": route["callback"]})
+        route.pop("priority", None)
         return
     priority = max(priorities)
-    if removing is not None and (priority >= removing.priority or store is not _store()
-                                 or runtime.require().state == "unloading"):
+    if removing is not None and priority >= removing.priority:
         return
     priority = max(-2 ** 31, min(2 ** 31 - 1, priority))
-    route = _lang().scoped_store("xposed_route." + point.name)
     if route.get("priority") == priority:
         return
-    callback = route.get("callback") or runtime.callback(_DISPATCHERS[point])
+    previous = route.get("callback")
+    callback = previous if "priority" in route else runtime.callback(_DISPATCHERS[point])
     try:
         runtime.call(point.operation, {"priority": priority, "callback": callback})
     except BaseException:
-        if "callback" not in route:
+        if callback is not previous:
             callback.scope.callbacks.pop(callback.callback_id, None)
         raise
+    if previous and previous is not callback:
+        previous.scope.callbacks.pop(previous.callback_id, None)
     route.update(priority=priority, callback=callback)
 
 
@@ -807,7 +850,7 @@ def hook_all_methods(plugin, hook_class, method_name, xposed_hook=None, priority
     if class_name is not None and not declares(class_name, method_name):
         return None
     overloads = mapped(class_name, method_name) if class_name is not None else None
-    if overloads is None:
+    if overloads is None or SEND_MESSAGE in overloads:
         return NotImplemented
     return _install(plugin, list(overloads), xposed_hook, priority, before, after, before_filters, after_filters)
 
@@ -1381,6 +1424,9 @@ class _Inspector:
                 return None
             # The parameter types as the source spells them: they tell the overloads of a name apart.
             types = node.args[1:]
+            if (SEND_MESSAGE.class_name in owners and any(item[1] == SEND_MESSAGE.method for item in names)
+                    and (node.keywords or len(types) != 1 or self._classes(types[0], depth, True) != set(SEND_MESSAGE.parameters))):
+                return None
             spelled = None if node.keywords or any(isinstance(item, ast.Starred) for item in types) else tuple(map(ast.unparse, types))
             return frozenset(("method", owner, item[1], spelled) for owner in owners for item in names)
         if name in _METHOD_LISTS and not node.args:
@@ -1724,6 +1770,8 @@ class _Inspector:
                 found = self._target(value[1], value[2]) if value[0] == "method" else None
                 if found is None:
                     return None
+                if SEND_MESSAGE.label in found and (len(value) < 4 or value[3] is None):
+                    return None
                 if value[1] == MESSAGE_CONTENT.class_name and value[2] in CHAT_EVENTS and len(value) > 3:
                     if value[3] not in ((), ("[]",), ("()",)):
                         return None
@@ -1754,7 +1802,7 @@ class _Inspector:
                         # Android's class has no method of that name: nothing is registered.
                         continue
                     found = self._target(item[1], method_name[1])
-                    if found is None:
+                    if found is None or SEND_MESSAGE.label in found:
                         return None
                     labels |= found
             return labels

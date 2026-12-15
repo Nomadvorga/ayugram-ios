@@ -323,6 +323,7 @@ final class AyuDialogCardOverlayView: UIView {
 
     func apply(radius: CGFloat, fill: UIColor?, border: UIColor?, borderWidth: CGFloat) {
         let frame = self.bounds
+        let borderWidth = min(max(0, borderWidth), min(frame.width, frame.height) / 2)
         let radius = max(0.0, min(radius, min(frame.width, frame.height) * 0.5))
         if let configured = self.configured, configured.radius == radius, configured.fill == fill,
            configured.border == border, configured.borderWidth == borderWidth, configured.size == frame.size {
@@ -349,6 +350,18 @@ final class AyuDialogCardOverlayView: UIView {
         }
         CATransaction.commit()
     }
+
+    #if targetEnvironment(simulator)
+    static func behaviorProbe() -> Bool {
+        let overlay = AyuDialogCardOverlayView()
+        overlay.frame = CGRect(x: 0, y: 0, width: 200, height: 64)
+        overlay.apply(radius: 100, fill: nil, border: .green, borderWidth: 2)
+        guard overlay.fillLayer.isHidden, !overlay.borderLayer.isHidden,
+              overlay.borderLayer.path?.boundingBoxOfPath == overlay.bounds.insetBy(dx: 1, dy: 1) else { return false }
+        overlay.apply(radius: 12, fill: .black, border: nil, borderWidth: 0)
+        return overlay.borderLayer.isHidden && !overlay.fillLayer.isHidden && overlay.fillLayer.path?.boundingBoxOfPath == overlay.bounds
+    }
+    #endif
 }
 
 /// Per-row card state. It owns exactly one background and one overlay view and

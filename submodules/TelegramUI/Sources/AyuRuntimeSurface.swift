@@ -21,33 +21,37 @@ final class AyuRuntimeSurface: NSObject {
 
     func switchTheme(_ context: AccountContext) {
         let key = self.prefix + "theme_per_account"
-        let active = key + ".activeAccount"
         let account = String(context.account.peerId.toInt64())
         let defaults = self.defaults
         let target = defaults.bool(forKey: key) ? account : nil
-        guard defaults.string(forKey: active) != target else { return }
         // Read the outgoing settings inside the same serialized transaction as the switch.
         let _ = updatePresentationThemeSettingsInteractively(accountManager: context.sharedContext.accountManager) { current in
-            let previous = defaults.string(forKey: active)
-            guard previous != target else { return current }
-            let storage = key + ".saved."
-            var snapshot = PresentationThemeSettings.defaultSettings
-            snapshot.theme = current.theme
-            snapshot.themeSpecificAccentColors = current.themeSpecificAccentColors
-            snapshot.themePreferredBaseTheme = current.themePreferredBaseTheme
-            snapshot.automaticThemeSwitchSetting = current.automaticThemeSwitchSetting
-            guard let data = EnginePreferencesEntry(snapshot)?.data else { return current }
-            defaults.set(data, forKey: storage + (previous ?? "shared"))
-            defaults.set(target, forKey: active)
-            guard let saved = defaults.data(forKey: storage + (target ?? "shared")) ?? defaults.data(forKey: storage + "shared"),
-                  let settings = EnginePreferencesEntry(data: saved).get(PresentationThemeSettings.self) else { return current }
-            var result = current
-            result.theme = settings.theme
-            result.themeSpecificAccentColors = settings.themeSpecificAccentColors
-            result.themePreferredBaseTheme = settings.themePreferredBaseTheme
-            result.automaticThemeSwitchSetting = settings.automaticThemeSwitchSetting
-            return result
+            Self.theme(current, target: target, defaults: defaults, key: key)
         }.startStandalone()
+    }
+
+    private static func theme(_ current: PresentationThemeSettings, target: String?, defaults: UserDefaults, key: String) -> PresentationThemeSettings {
+        let active = key + ".activeAccount"
+        let previous = defaults.string(forKey: active)
+        guard previous != target else { return current }
+        let storage = key + ".saved."
+        func applying(_ source: PresentationThemeSettings, to base: PresentationThemeSettings) -> PresentationThemeSettings {
+            var result = base
+            result.theme = source.theme
+            result.themeSpecificAccentColors = source.themeSpecificAccentColors
+            result.themePreferredBaseTheme = source.themePreferredBaseTheme
+            result.automaticThemeSwitchSetting = source.automaticThemeSwitchSetting
+            return result
+        }
+        guard let data = EnginePreferencesEntry(applying(current, to: .defaultSettings))?.data else { return current }
+        defaults.set(data, forKey: storage + (previous ?? "shared"))
+        defaults.set(target, forKey: active)
+        for name in [target ?? "shared", "shared"] {
+            if let saved = defaults.data(forKey: storage + name), let settings = EnginePreferencesEntry(data: saved).get(PresentationThemeSettings.self) {
+                return applying(settings, to: current)
+            }
+        }
+        return current
     }
 
     func reset(_ id: String) {
@@ -82,10 +86,11 @@ final class AyuRuntimeSurface: NSObject {
         } else if self.weather != nil { self.reset("dynamic_backgrounds") }
 
         if visible, let id = chat?.chatLocation.peerId, self.defaults.bool(forKey: self.prefix + "docky") {
-            if self.dockPeer != id {
+            let key = self.prefix + "docky.favorites." + String(context.account.peerId.toInt64())
+            if self.dockPeer != id || self.dockKey != key {
                 self.reset("docky")
                 self.dockPeer = id
-                self.dockKey = self.prefix + "docky.favorites." + String(context.account.peerId.toInt64())
+                self.dockKey = key
                 self.open = open
                 let stack = UIStackView()
                 stack.axis = .vertical
@@ -125,10 +130,7 @@ final class AyuRuntimeSurface: NSObject {
 
     private func populateDock(_ context: AccountContext) {
         guard let dock = self.dock, let current = self.dockPeer else { return }
-        self.targets = (self.defaults.stringArray(forKey: self.dockKey) ?? []).compactMap { value in
-            guard let raw = Int64(value) else { return nil }
-            return EnginePeer.Id(raw)
-        }
+        self.targets = Self.favorites(self.defaults.stringArray(forKey: self.dockKey) ?? []).map { EnginePeer.Id($0) }
         let button = UIButton(type: .system)
         button.backgroundColor = .secondarySystemBackground
         button.layer.cornerRadius = 20
@@ -153,6 +155,16 @@ final class AyuRuntimeSurface: NSObject {
                 item?.setTitle(String(peer.compactDisplayTitle.prefix(2)), for: .normal)
             }))
         }
+    }
+
+    private static func favorites(_ strings: [String]) -> [Int64] {
+        var ids: [Int64] = []
+        for value in strings {
+            guard let id = Int64(value), id != 0, !ids.contains(id) else { continue }
+            ids.append(id)
+            if ids.count == 5 { break }
+        }
+        return ids
     }
 
     @objc private func toggleFavorite() {
@@ -188,9 +200,34 @@ final class AyuRuntimeSurface: NSObject {
         guard let pet = self.pet, let view = pet.superview else { return }
         pet.layer.removeAllAnimations()
         let p = gesture.location(in: view)
-        pet.center = CGPoint(x: min(view.bounds.width - pet.bounds.midX, max(pet.bounds.midX, p.x)), y: min(view.bounds.height - pet.bounds.midY, max(pet.bounds.midY, p.y)))
+        pet.center = Self.petPosition(p, size: pet.bounds.size, area: view.safeAreaLayoutGuide.layoutFrame)
         if gesture.state == .ended || gesture.state == .cancelled { self.walk(pet, in: view) }
     }
+
+    private static func petPosition(_ point: CGPoint, size: CGSize, area: CGRect) -> CGPoint {
+        let dx = min(size.width, area.width) / 2
+        let dy = min(size.height, area.height) / 2
+        return CGPoint(x: min(area.maxX - dx, max(area.minX + dx, point.x)), y: min(area.maxY - dy, max(area.minY + dy, point.y)))
+    }
+
+    #if targetEnvironment(simulator)
+    @MainActor static func behaviorProbe(defaults: UserDefaults) -> [String: Bool] {
+        let key = "ayu.plugin.runtime.theme_per_account"
+        let shared = PresentationThemeSettings.defaultSettings
+        var custom = theme(shared, target: "1", defaults: defaults, key: key)
+        custom.theme = .builtin(.night)
+        let second = theme(custom, target: "2", defaults: defaults, key: key)
+        let restored = theme(second, target: "1", defaults: defaults, key: key)
+        let disabled = theme(restored, target: nil, defaults: defaults, key: key)
+        let position = petPosition(CGPoint(x: -1, y: 900), size: CGSize(width: 50, height: 50), area: CGRect(x: 20, y: 40, width: 300, height: 600))
+        return [
+            "theme_per_account": second.theme == shared.theme && restored.theme == custom.theme && disabled.theme == shared.theme && defaults.string(forKey: key + ".activeAccount") == nil,
+            "docky": favorites(["0", "1", "1", "bad", "9007199254740993", "3", "4", "5", "6"]) == [1, 9007199254740993, 3, 4, 5],
+            "shimeji": position == CGPoint(x: 45, y: 615),
+            "dynamic_backgrounds": AyuWeatherTint.sky(95, hour: 12) == .systemPurple && AyuWeatherTint.sky(85, hour: 12) == .white && AyuWeatherTint.sky(0, hour: 23) == .systemIndigo
+        ]
+    }
+    #endif
 }
 
 private final class AyuWalkingPet: UILabel {
@@ -225,16 +262,19 @@ private final class AyuWeatherTint: UIView {
         self.gradient.frame = self.bounds
     }
 
+    static func sky(_ code: Int, hour: Int) -> UIColor {
+        switch code {
+        case 95...99: return .systemPurple
+        case 71...77, 85...86: return .white
+        case 51...94: return .systemBlue
+        case 3...50: return .gray
+        default: return (6..<18).contains(hour) ? .systemTeal : .systemIndigo
+        }
+    }
+
     private func paint(_ code: Int) {
         let hour = Calendar.current.component(.hour, from: Date())
-        let sky: UIColor
-        switch code {
-        case 95...99: sky = .systemPurple
-        case 71...77, 85...86: sky = .white
-        case 51...94: sky = .systemBlue
-        case 3...50: sky = .gray
-        default: sky = (6..<18).contains(hour) ? .systemTeal : .systemIndigo
-        }
+        let sky = Self.sky(code, hour: hour)
         let horizon: UIColor = (6...8).contains(hour) || (17...19).contains(hour) ? .systemOrange : sky
         self.gradient.colors = [sky.withAlphaComponent(0.18).cgColor, sky.withAlphaComponent(0.025).cgColor, horizon.withAlphaComponent(0.11).cgColor]
     }

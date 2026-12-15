@@ -18,6 +18,13 @@ final class AyuNativeChatState: NSObject, UIGestureRecognizerDelegate {
     var latest: MessageId?
     var read: MessageId?
     let request = MetaDisposable()
+    let historySearch = MetaDisposable()
+    var searchGeneration = UUID()
+
+    func cancelHistorySearch() {
+        searchGeneration = UUID()
+        historySearch.set(nil)
+    }
     var wallpaper: UIView?
     var pet: UIButton?
     weak var hiddenControl: UIView?
@@ -30,11 +37,22 @@ final class AyuNativeChatState: NSObject, UIGestureRecognizerDelegate {
     private var notes: [Int: Data] = [:]
     static var recent: [Int64: [(PeerId, String)]] = [:]
 
+    static func visiting(_ peer: PeerId, title: String, in previous: [(PeerId, String)]) -> [(PeerId, String)] {
+        [(peer, title)] + Array(previous.filter { $0.0 != peer }.prefix(11))
+    }
+
+    static func nextRead(_ candidate: MessageId, after previous: MessageId?) -> Bool {
+        guard candidate.namespace == Namespaces.Message.Cloud, candidate.id > 0 else { return false }
+        guard let previous, previous.peerId == candidate.peerId else { return true }
+        return candidate.id > previous.id
+    }
+
     func stop() {
         timer?.invalidate()
         timer = nil
         waiting = nil
         request.set(nil)
+        cancelHistorySearch()
         wallpaper?.removeFromSuperview()
         wallpaper = nil
         pet?.removeFromSuperview()
@@ -50,7 +68,7 @@ final class AyuNativeChatState: NSObject, UIGestureRecognizerDelegate {
         tone?.stop()
     }
 
-    deinit { request.dispose() }
+    deinit { request.dispose(); historySearch.dispose() }
 
     func typing(_ length: Int) {
         defer { previousLength = length }
@@ -120,7 +138,7 @@ extension ChatControllerImpl {
             if AyuChatOption.enabled("chat_glide"), let title = self.presentationInterfaceState.renderedPeer?.peer?.debugDisplayTitle {
                 let account = self.context.account.id.int64
                 let old = AyuNativeChatState.recent[account] ?? []
-                AyuNativeChatState.recent[account] = [(peer, title)] + Array(old.filter { $0.0 != peer }.prefix(11))
+                AyuNativeChatState.recent[account] = AyuNativeChatState.visiting(peer, title: title, in: old)
             }
             let autoRead = AyuChatOption.enabled("channel_autoread") && defaults.bool(forKey: "ayu.chat.autoread." + self.ayuScope)
             let reply = AyuChatOption.enabled("meow_reply") && peer.namespace == Namespaces.Peer.CloudUser
@@ -132,7 +150,7 @@ extension ChatControllerImpl {
                     if native.waiting?() == true { native.waiting = nil }
                     if !autoRead && !reply && native.waiting == nil { timer.invalidate(); return }
                     guard let newest = self.ayuCloudWindow.first else { return }
-                    if autoRead, native.read != newest.id, let channel = self.presentationInterfaceState.renderedPeer?.peer as? TelegramChannel, case .broadcast = channel.info {
+                    if autoRead, AyuChatOption.enabled("channel_autoread"), defaults.bool(forKey: "ayu.chat.autoread." + scope), AyuNativeChatState.nextRead(newest.id, after: native.read), let channel = self.presentationInterfaceState.renderedPeer?.peer as? TelegramChannel, case .broadcast = channel.info {
                         native.read = newest.id
                         let _ = self.context.engine.messages.applyMaxReadIndexInteractively(index: newest.index).startStandalone()
                     }

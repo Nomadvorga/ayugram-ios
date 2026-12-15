@@ -465,7 +465,9 @@ extension ChatControllerImpl {
 
         let presentationData = self.presentationData
         
-        let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: self, sourceView: sourceView)), items: .single(ContextController.Items(content: .list(items))), gesture: gesture)
+        let menu = AyuPluginContextMenuHandle()
+        let contextController = makeContextController(presentationData: presentationData, source: .reference(HeaderContextReferenceContentSource(controller: self, sourceView: sourceView)), items: AyuPluginContextMenu.header(items, accountKey: self.context.account.id.int64, peerId: peerId, menu: menu), gesture: gesture)
+        menu.controller = contextController
         self.presentInGlobalOverlay(contextController)
     }
 }

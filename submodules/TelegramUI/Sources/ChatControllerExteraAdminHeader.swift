@@ -1,6 +1,7 @@
 import AccountContext
 import ChatPresentationInterfaceState
 import ContextUI
+import PeerInfoScreen
 import Display
 import Foundation
 import PeerInfoUI
@@ -108,7 +109,9 @@ extension ChatControllerImpl {
                 if let controller { controller.dismiss(completion: originalMenu) }
                 else { completion(.dismissWithoutContent); originalMenu() }
             })))
-            let controller = makeContextController(presentationData: self.presentationData, source: .reference(ChatControllerContextReferenceContentSource(controller: self, sourceView: sourceView, insets: .zero)), items: .single(ContextController.Items(content: .list(items))), gesture: gesture)
+            let menu = AyuPluginContextMenuHandle()
+            let controller = makeContextController(presentationData: self.presentationData, source: .reference(ChatControllerContextReferenceContentSource(controller: self, sourceView: sourceView, insets: .zero)), items: AyuPluginContextMenu.header(items, accountKey: self.context.account.id.int64, peerId: peerId, menu: menu), gesture: gesture)
+            menu.controller = controller
             self.presentInGlobalOverlay(controller)
         }))
         return true

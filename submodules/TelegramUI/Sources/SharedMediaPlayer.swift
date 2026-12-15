@@ -243,8 +243,8 @@ final class SharedMediaPlayer {
                 let previousPlaybackItem = strongSelf.playbackItem
                 strongSelf.updatePrefetchItems(item: state.item, previousItem: state.previousItem, nextItem: state.nextItem, ordering: state.order)
                 if state.item?.playbackData != strongSelf.stateValue?.item?.playbackData {
-                    if strongSelf.type == .music, strongSelf.stateValue?.item != nil, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ok_playlists") {
-                        strongSelf.scheduledStartTime = 0
+                    if strongSelf.type == .music, state.item != nil {
+                        strongSelf.scheduledStartTime = AyuPlaybackAdapter.startTime(requested: strongSelf.scheduledStartTime, switching: strongSelf.stateValue?.item != nil, reset: UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.ok_playlists"))
                     }
                     strongSelf.ayuSession.finish(account: String(describing: strongSelf.engine.account.id))
                     if let playbackItem = strongSelf.playbackItem {
@@ -519,15 +519,16 @@ final class SharedMediaPlayer {
     }
 
     func ayuSeek(by delta: Double, for item: SharedMediaPlaylistItem) {
-        guard let position = self.ayuPosition(for: item), case let .item(state) = self._playbackStateValue else { return }
-        self.control(.seek(min(state.status.duration, max(0, position + delta))))
+        guard let position = self.ayuPosition(for: item), case let .item(state) = self._playbackStateValue,
+              let target = AyuPlaybackAdapter.seek(position: position, delta: delta, duration: state.status.duration) else { return }
+        self.control(.seek(target))
     }
 
     func control(_ action: SharedMediaPlayerControlAction) {
         switch action {
             case .next:
                 if self.type == .music, case let .item(state) = self._playbackStateValue,
-                   let position = self.ayuPosition(for: state.item), position < state.status.duration * 0.3 {
+                   let position = self.ayuPosition(for: state.item), AyuPlaybackAdapter.earlySkip(position: position, duration: state.status.duration, listened: self.ayuSession.listened) {
                     if self.ayuStatsEnabled && position < 30 {
                         self.ayuSession.skip(account: String(describing: self.engine.account.id))
                     }
@@ -621,7 +622,7 @@ final class SharedMediaPlayer {
         }
         guard let currentId = (item.id as? PeerMessagesMediaPlaylistItemId)?.messageId,
               let nextId = (next?.id as? PeerMessagesMediaPlaylistItemId)?.messageId else { return true }
-        return currentId.peerId != nextId.peerId || currentId.namespace != nextId.namespace || abs(Int64(currentId.id) - Int64(nextId.id)) > 1
+        return !AyuPlaybackAdapter.adjacent(current: currentId.id, next: nextId.id, sameChat: currentId.peerId == nextId.peerId && currentId.namespace == nextId.namespace)
     }
 
     private func updatePrefetchItems(item: SharedMediaPlaylistItem?, previousItem: SharedMediaPlaylistItem?, nextItem: SharedMediaPlaylistItem?, ordering: MusicPlaybackSettingsOrder) {

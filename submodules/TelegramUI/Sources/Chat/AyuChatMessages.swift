@@ -10,6 +10,42 @@ import ChatInterfaceState
 import ContextUI
 import SwiftSignalKit
 import TelegramPresentationData
+import TranslateUI
+
+final class AyuMenuTranslation {
+    private var token: UUID?
+    private(set) var messageId: MessageId?
+    let load = MetaDisposable()
+
+    func cancel() {
+        self.token = nil
+        self.messageId = nil
+        self.load.set(nil)
+    }
+
+    func begin(_ id: MessageId) -> UUID {
+        self.cancel()
+        let token = UUID()
+        self.token = token
+        self.messageId = id
+        return token
+    }
+
+    func finish(_ token: UUID) -> Bool {
+        guard self.token == token else { return false }
+        self.cancel()
+        return true
+    }
+
+    static func target(_ language: String) -> String {
+        return normalizeTranslationLanguage(language.hasSuffix("-raw") ? String(language.dropLast(4)) : language)
+    }
+
+    static func usable(_ text: String?) -> String? {
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+}
 
 func ayuReactionName(_ reaction: MessageReaction.Reaction) -> String {
     switch reaction {
@@ -19,13 +55,18 @@ func ayuReactionName(_ reaction: MessageReaction.Reaction) -> String {
     }
 }
 
+private func ayuMatchesReaction(_ reaction: MessageReaction.Reaction, emoji: String?, customOnly: Bool) -> Bool {
+    if customOnly {
+        guard case .custom = reaction else { return false }
+    }
+    guard let emoji else { return true }
+    return ayuReactionName(reaction).replacingOccurrences(of: "\u{FE0F}", with: "") == emoji.replacingOccurrences(of: "\u{FE0F}", with: "")
+}
+
 private func ayuReactionCount(_ message: Message, emoji: String? = nil, customOnly: Bool = false) -> Int {
     let attribute = message.attributes.compactMap { $0 as? ReactionsMessageAttribute }.first
     return attribute?.reactions.reduce(0) { total, entry in
-        if customOnly {
-            guard case .custom = entry.value else { return total }
-        }
-        if let emoji, ayuReactionName(entry.value).replacingOccurrences(of: "\u{FE0F}", with: "") != emoji { return total }
+        guard ayuMatchesReaction(entry.value, emoji: emoji, customOnly: customOnly) else { return total }
         return total + Int(entry.count)
     } ?? 0
 }
@@ -56,6 +97,21 @@ private func ayuReplyExcerpt(_ text: String, limit: Int) -> String {
     let line = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     guard limit > 0, line.count > limit else { return line }
     return String(line.prefix((limit + 1) / 2)) + "…" + String(line.suffix(limit / 2))
+}
+
+private func ayuHiddenSignature(_ signature: String?, hasSource: Bool) -> String? {
+    guard !hasSource, let value = signature?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+    return value
+}
+
+private func ayuHiddenSignature(_ message: Message) -> String? {
+    guard let info = message.forwardInfo else { return nil }
+    return ayuHiddenSignature(info.authorSignature, hasSource: info.author != nil || info.source != nil || info.sourceMessageId != nil)
+}
+
+private func ayuMessageReport(_ fields: [String: Any]) -> String? {
+    guard JSONSerialization.isValidJSONObject(fields), let data = try? JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted, .sortedKeys]) else { return nil }
+    return String(data: data, encoding: .utf8)
 }
 
 private func ayuMessageLabel(_ message: Message) -> String {
@@ -118,6 +174,43 @@ extension ChatControllerImpl {
         return lines.joined(separator: "\n")
     }
 
+    private func ayuTranslationRequest(_ message: Message) -> TranslatorPlus? {
+        let state = self.presentationInterfaceState
+        guard TranslatorPlus.enabled, self.ayuReusable(message), message.adAttribute == nil,
+              state.translationState?.isEnabled != true, self.controllerInteraction?.summarizedMessageIds.contains(message.id) == false,
+              !message.attributes.contains(where: { $0 is QuickTranslationMessageAttribute || $0 is RichTextMessageAttribute }) else { return nil }
+        if case .messageOptions = self.subject { return nil }
+        let language = state.translationState?.toLang ?? ayuTranslationTargetLanguage(appLanguage: self.presentationData.strings.baseLanguageCode)
+        return TranslatorPlus(account: self.context.account.peerId, message: message.id, text: message.text, target: AyuMenuTranslation.target(language))
+    }
+
+    private func ayuTranslateFromMenu(_ id: MessageId, request: TranslatorPlus, cancelling: Bool, restoring: Bool) {
+        let pending = self.ayuChatTools.extras.inlineTranslation
+        if cancelling {
+            if pending.messageId == id { pending.cancel() }
+            return
+        }
+        guard let message = self.chatDisplayNode.historyNode.messageInCurrentHistoryView(id)?._asMessage(),
+              self.ayuTranslationRequest(message) == request, (request.displayedText != nil) == restoring,
+              !request.toggleCached(), !restoring else { return }
+        let scope = self.ayuScope
+        let token = pending.begin(id)
+        pending.load.set((request.translate()
+        |> then(.single(nil))
+        |> take(1)
+        |> timeout(45.0, queue: .mainQueue(), alternate: .single(nil))
+        |> deliverOnMainQueue).start(next: { [weak self, weak pending] result in
+            guard pending?.finish(token) == true, let self, self.viewIfLoaded?.window != nil, self.ayuScope == scope,
+                  let current = self.chatDisplayNode.historyNode.messageInCurrentHistoryView(id)?._asMessage(),
+                  self.ayuTranslationRequest(current) == request, request.displayedText == nil else { return }
+            if let text = AyuMenuTranslation.usable(result) {
+                request.display(text)
+            } else {
+                self.ayuChoices("TranslatorPlus", message: "Перевод недоступен. Проверьте язык и сервис в настройках TranslatorPlus.")
+            }
+        }))
+    }
+
     func ayuExtraMessageItems(_ message: Message) -> [ContextMenuItem] {
         var rows = self.ayuNativeMessageMenu(message)
         rows.append(contentsOf: self.ayuMediaMessageActions(message))
@@ -141,6 +234,13 @@ extension ChatControllerImpl {
             add("todo_list", "Редактировать задачи", "checklist") { $0.openTodoEditing(messageId: message.id, itemId: nil, append: false) }
         }
         guard self.ayuMayCopy(message) else { return rows }
+        if self.ayuReusable(message), let name = ayuHiddenSignature(message) {
+            add("HiddenForwardNameCopy", "Копировать имя отправителя", "person.crop.circle") { chat in
+                guard let current = chat.chatDisplayNode.historyNode.messageInCurrentHistoryView(message.id)?._asMessage(),
+                      chat.ayuReusable(current), ayuHiddenSignature(current) == name else { return }
+                UIPasteboard.general.string = name
+            }
+        }
         if AyuChatOption.enabled("formatted_copy"), !ayuCopyBody(message).isEmpty {
             add("formatted_copy", "Копировать с автором", "doc.on.doc") { chat in
                 guard let text = chat.ayuFormattedCopy(message) else { return }
@@ -148,14 +248,29 @@ extension ChatControllerImpl {
             }
         }
         if !message.text.isEmpty {
+            if let request = self.ayuTranslationRequest(message) {
+                let cancelling = self.ayuChatTools.extras.inlineTranslation.messageId == message.id
+                let restoring = request.displayedText != nil
+                let title = cancelling ? "Отменить перевод" : (restoring ? "Показать оригинал" : "Перевести в сообщении")
+                add("translatorplus", title, cancelling ? "xmark.circle" : "globe") { chat in
+                    chat.ayuTranslateFromMenu(message.id, request: request, cancelling: cancelling, restoring: restoring)
+                }
+            }
             if AyuChatOption.flag("quotify_plus.show_quote_context_menu", true) {
                 add("quotify_plus", "Создать цитату", "quote.bubble") { chat in
-                    _ = AyuQuotifyPlus.handle(".q", argument: "", parent: chat, selectedMessage: EngineMessage(message))
+                    AyuQuotifyPlus.fromMenu(EngineMessage(message), parent: chat)
                 }
             }
             add("LatRussLang", "Показать кириллицей", "character.book.closed") { chat in
+                guard chat.ayuMayCopy(message) else { return }
+                let scope = chat.ayuScope
                 let value = ayuCyrillicText(message.text)
-                chat.ayuChoices("Кириллица", message: value, rows: [("Копировать", { UIPasteboard.general.string = value })])
+                chat.ayuChoices("Кириллица", message: value, rows: [("Копировать", { [weak chat] in
+                    guard let chat, chat.ayuScope == scope, AyuChatOption.enabled("LatRussLang"),
+                          let current = chat.chatDisplayNode.historyNode.messageInCurrentHistoryView(message.id)?._asMessage(),
+                          current.text == message.text, chat.ayuMayCopy(current) else { return }
+                    UIPasteboard.general.string = value
+                })])
             }
         }
         add("extended_message_details", "Сведения о сообщении", "info.circle") { chat in
@@ -185,7 +300,7 @@ extension ChatControllerImpl {
                 fields["width"] = representation.dimensions.width
                 fields["height"] = representation.dimensions.height
             }
-            guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted, .sortedKeys]), let report = String(data: data, encoding: .utf8) else { return }
+            guard let report = ayuMessageReport(fields) else { return }
             chat.ayuChoices("Сведения", message: report, rows: [("Копировать JSON", { [weak chat] in
                 guard let chat, chat.ayuScope == scope, AyuChatOption.enabled("extended_message_details"), chat.ayuMayCopy(message) else { return }
                 UIPasteboard.general.string = report
@@ -285,7 +400,6 @@ extension ChatControllerImpl {
 
     private func ayuRankReactions(_ emoji: String?, customOnly: Bool = false) {
         let limit = AyuChatOption.int("reaction_finder.msg_limit", 500, 1...5000)
-        let normalized = emoji?.replacingOccurrences(of: "\u{FE0F}", with: "")
         self.ayuReadHistory(plugin: "reaction_finder", limit: limit) { chat, messages in
             var totals: [String: Int] = [:]
             var ranked: [(Message, Int)] = []
@@ -294,7 +408,7 @@ extension ChatControllerImpl {
                 for entry in attribute.reactions where entry.count > 0 {
                     totals[ayuReactionName(entry.value), default: 0] += Int(entry.count)
                 }
-                let count = ayuReactionCount(message, emoji: normalized, customOnly: customOnly)
+                let count = ayuReactionCount(message, emoji: emoji, customOnly: customOnly)
                 if count > 0 { ranked.append((message, count)) }
             }
             ranked.sort { $0.1 == $1.1 ? $0.0.index > $1.0.index : $0.1 > $1.1 }
@@ -391,3 +505,38 @@ private extension TelegramChannelInfo {
         return false
     }
 }
+
+#if targetEnvironment(simulator)
+@MainActor func ayuMessageBehaviorProbe() -> [String: Bool] {
+    let pending = AyuMenuTranslation()
+    let id = MessageId(peerId: PeerId(1), namespace: Namespaces.Message.Cloud, id: 7)
+    let stale = pending.begin(id)
+    let current = pending.begin(id)
+    let acceptsLatest = !pending.finish(stale) && pending.messageId == id && pending.finish(current) && !pending.finish(current)
+    let cancelled = pending.begin(id)
+    pending.cancel()
+    let translation = acceptsLatest && !pending.finish(cancelled) && pending.messageId == nil
+        && AyuMenuTranslation.target("nb-raw") == "no" && AyuMenuTranslation.target("pt-BR") == "pt"
+        && AyuMenuTranslation.usable(" \n") == nil && AyuMenuTranslation.usable("Olá\n🌍") == "Olá\n🌍"
+    let report = ayuMessageReport(["peer": "9007199254740993", "utf16": "🙂".utf16.count])
+    let decoded = report?.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+    let sticker = AyuLibraryContent(sticker: true, gif: true, attachment: true, text: "")
+    let gif = AyuLibraryContent(sticker: false, gif: true, attachment: true, text: "")
+    let caption = AyuLibraryContent(sticker: false, gif: false, attachment: false, text: "мем")
+    let saved = AyuLibraryContent.update(["3", "7", "7"], value: "7", adding: true)
+    return [
+        "favstickers": sticker.accepts("favstickers") && !gif.accepts("favstickers") && saved == ["7", "3"],
+        "Unlimited_GIFs": gif.accepts("Unlimited_GIFs") && !sticker.accepts("Unlimited_GIFs") && AyuLibraryContent.update(saved, value: "7", adding: false) == ["3"],
+        "meme_library": caption.accepts("meme_library") && gif.accepts("meme_library") && !caption.accepts("favstickers"),
+        "quotify_plus": AyuQuotifyPlus.behaviorProbe(),
+        "translatorplus": translation,
+        "formatted_copy": ayuReplyExcerpt("a\n  b", limit: 0) == "a b" && ayuReplyExcerpt("🙂bcde", limit: 3) == "🙂b…e",
+        "HiddenForwardNameCopy": ayuHiddenSignature(" Iris\n", hasSource: false) == "Iris" && ayuHiddenSignature("Iris", hasSource: true) == nil,
+        "extended_message_details": decoded?["peer"] as? String == "9007199254740993" && decoded?["utf16"] as? Int == 2,
+        "LatRussLang": ayuCyrillicText("Privet! 42") == "Привет! 42",
+        "reaction_finder": ayuMatchesReaction(.builtin("❤️"), emoji: "❤", customOnly: false)
+            && ayuMatchesReaction(.custom(42), emoji: "#42", customOnly: true)
+            && !ayuMatchesReaction(.stars, emoji: nil, customOnly: true)
+    ]
+}
+#endif
