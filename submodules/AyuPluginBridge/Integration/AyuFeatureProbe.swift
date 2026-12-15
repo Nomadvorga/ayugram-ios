@@ -103,19 +103,21 @@ import Foundation
         "shareui_advcalc": Change("precision", .string("4"))
     ]
 
-    // In addition to the hand-picked boundary cases, exercise a writable
-    // setting on every other adapter with a settings page.
-    private static func sample(_ rows: [AyuPluginSetting]) -> Change? {
-        for row in rows {
-            guard let key = row.key else { continue }
-            switch row.value {
-            case let .bool(value): return Change(key, .bool(!value))
-            case let .integer(index) where (row.descriptor["items"].array?.count ?? 0) > 1:
-                return Change(key, .integer(index == 0 ? 1 : 0))
-            default: break
+    private static func sample(_ row: AyuPluginSetting, adapter: AyuFeatureAdapter) -> Change? {
+        guard let key = row.key else { return nil }
+        if let change = self.changes[adapter.pluginID], change.key == key { return change }
+        switch row.value {
+        case let .bool(value): return Change(key, .bool(!value))
+        case let .integer(index) where (row.descriptor["items"].array?.count ?? 0) > 1:
+            return Change(key, .integer(index == 0 ? 1 : 0))
+        case let .string(text):
+            if let range = adapter.probeRange(for: key) {
+                let other = Int(text) == range.lowerBound ? range.upperBound : range.lowerBound
+                return Change(key, .string(String(other)))
             }
+            return Change(key, .string(text == "7" ? "8" : "7"))
+        default: return nil
         }
-        return nil
     }
 
     public static func run() async -> [[String: String]] {
@@ -124,17 +126,18 @@ import Foundation
         defer { defaults.removePersistentDomain(forName: suite) }
         var results: [[String: String]] = []
         for item in AyuFeatureCatalog.plugins {
-            let result = self.check(item, defaults: defaults, suite: suite)
-            results.append(["id": item.id, "sha256": item.sha256, "result": result])
+            var fields: [String] = []
+            let result = self.check(item, defaults: defaults, suite: suite, fields: &fields)
+            results.append(["id": item.id, "sha256": item.sha256, "result": result, "fields": fields.sorted().joined(separator: ",")])
             await Task.yield()
         }
         return results
     }
 
-    private static func check(_ item: AyuNativePluginDescriptor, defaults: UserDefaults, suite: String) -> String {
+    private static func check(_ item: AyuNativePluginDescriptor, defaults: UserDefaults, suite: String, fields: inout [String]) -> String {
         let prefix = "ayu.plugin.runtime." + item.id
         let reporter = AyuNativePluginReporter { _ in }
-        let first = item.make(defaults, reporter)
+        guard let first = item.make(defaults, reporter) as? AyuFeatureAdapter else { return "adapter" }
         defer {
             first.disable()
             defaults.removeObject(forKey: first.storageKey)
@@ -150,26 +153,38 @@ import Foundation
             guard defaults.object(forKey: prefix) as? Bool == activeByDefault, defaults.persistentDomain(forName: suite)?[prefix] == nil else { return stage }
             let rows = try first.settings()
             guard Set(rows.compactMap(\.key)).count == rows.count else { return "schema" }
-            guard let change = self.changes[item.id] ?? self.sample(rows) else {
-                guard rows.isEmpty else { return "missing_sample" }
+            if let change = self.changes[item.id], !rows.contains(where: { $0.key == change.key }) { return "missing_sample" }
+            if rows.isEmpty {
                 first.disable()
                 return !defaults.bool(forKey: prefix) && defaults.string(forKey: generation) == "" ? "lifecycle" : "disable"
             }
-            stage = "change"
-            guard let row = rows.first(where: { $0.key == change.key }), row.value != change.expected else { return stage }
-            let field = prefix + "." + change.key
-            try first.set(row, value: change.input)
-            guard try first.settings().first(where: { $0.key == change.key })?.value == change.expected else { return stage }
+            var expected = rows.map(\.value)
+            let keys = rows.compactMap(\.key)
+            func matches(_ current: [AyuPluginSetting]) -> Bool {
+                current.compactMap(\.key) == keys && current.map(\.value) == expected
+            }
             func projected() -> Bool {
-                switch change.expected {
-                case let .bool(flag): return defaults.object(forKey: field) as? Bool == flag
-                case let .integer(number): return defaults.object(forKey: field) as? Int == Int(number)
-                case let .string(text): return defaults.string(forKey: field) == text
-                default: return false
+                let persistent = defaults.persistentDomain(forName: suite)
+                return zip(keys, expected).allSatisfy { key, value in
+                    let field = prefix + "." + key
+                    guard persistent?[field] == nil else { return false }
+                    switch value {
+                    case let .bool(flag): return defaults.object(forKey: field) as? Bool == flag
+                    case let .integer(number): return defaults.object(forKey: field) as? Int == Int(number)
+                    case let .string(text): return defaults.string(forKey: field) == text
+                    default: return false
+                    }
                 }
             }
+            for (index, row) in rows.enumerated() {
+                stage = "change." + keys[index]
+                guard let change = self.sample(row, adapter: first), row.value != change.expected else { return stage }
+                try first.set(row, value: change.input)
+                expected[index] = change.expected
+                guard try matches(first.settings()) else { return stage }
+                guard projected() else { return "projection." + change.key }
+            }
             let effect = defaults.bool(forKey: prefix)
-            guard projected(), defaults.persistentDomain(forName: suite)?[field] == nil else { return "projection" }
             first.disable()
             func disabled() -> Bool {
                 !defaults.bool(forKey: prefix) && defaults.string(forKey: generation) == "" && rows.compactMap(\.key).allSatisfy { defaults.string(forKey: prefix + "." + $0) == "" }
@@ -182,17 +197,20 @@ import Foundation
             try second.enable()
             guard let secondGeneration = defaults.string(forKey: generation), !secondGeneration.isEmpty,
                   secondGeneration != firstGeneration else { return "generation" }
-            guard try second.settings().first(where: { $0.key == change.key })?.value == change.expected,
-                  projected(), defaults.bool(forKey: prefix) == effect else { return stage }
-            stage = "stale"
-            do {
-                try second.set(row, value: row.value)
-                return stage
-            } catch AyuPluginService.Failure.operation("STALE_SETTING") {
-                guard try second.settings().first(where: { $0.key == change.key })?.value == change.expected else { return stage }
+            guard try matches(second.settings()), projected(), defaults.bool(forKey: prefix) == effect else { return stage }
+            for (index, row) in rows.enumerated() {
+                stage = "stale." + keys[index]
+                do {
+                    try second.set(row, value: row.value)
+                    return stage
+                } catch AyuPluginService.Failure.operation("STALE_SETTING") {
+                    guard try matches(second.settings()), projected(), defaults.bool(forKey: prefix) == effect else { return stage }
+                }
             }
             second.disable()
-            return disabled() ? "settings" : "disable"
+            guard disabled() else { return "disable" }
+            fields = keys
+            return "settings"
         } catch {
             return stage
         }

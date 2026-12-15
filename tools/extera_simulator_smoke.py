@@ -72,7 +72,11 @@ def feature_catalog():
     return set(entries)
 
 
-def verify_features(rows):
+# One sorted id:sha256:fields line per adapter, including those without a page.
+FEATURE_FIELDS_SHA256 = '7939bcef48b7ea79a9a1499cfbb512da8d1bca6357b6a458799b45c433422f6b'
+
+
+def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
     expected = feature_catalog()
     if len(rows) != len(expected) or {(r.get('id'), r.get('sha256')) for r in rows} != expected:
         raise RuntimeError('Missing or duplicate feature probe, check import.json')
@@ -81,6 +85,14 @@ def verify_features(rows):
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
     if sum(r['result'] == 'settings' for r in rows) < 207:
         raise RuntimeError('Missing native settings coverage')
+    lines = []
+    for row in rows:
+        fields = row.get('fields')
+        if not isinstance(fields, str) or bool(fields) != (row['result'] == 'settings'):
+            raise RuntimeError(f"Missing or unexpected settings fields for {row['id']}")
+        lines.append(f"{row['id']}:{row['sha256']}:{fields}")
+    if hashlib.sha256('\n'.join(sorted(lines)).encode()).hexdigest() != fields_digest:
+        raise RuntimeError('Native settings fields changed, check featureProbes in import.json')
 
 
 def special_catalog():
@@ -457,10 +469,14 @@ class Smoke:
         scenarios = verify_behavior(first, expected)
         self.report['behavior_scenarios'] = len(scenarios)
         self.report['behavior_versions'] = len({row['sha256'] for row in scenarios if row['sha256']})
+        pages = [r for r in first['featureProbes'] if r['result'] == 'settings']
+        self.report['settings_versions'] = len(pages)
+        self.report['settings_fields'] = sum(len(r['fields'].split(',')) for r in pages)
         (self.output / 'behavior.json').write_text(json.dumps(scenarios, sort_keys=True, indent=2))
         if os.environ.get('GITHUB_STEP_SUMMARY'):
             with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
                 print('### Plugin scenarios on iOS Simulator\n', file=summary)
+                print(f"Checked {self.report['settings_fields']} native fields across {len(pages)} adapter versions for writes, restoration and stale edits.\n", file=summary)
                 print('Each check covers one adapter scenario. Full plugin parity is not assessed.\n', file=summary)
                 print('| Group | Plugin | SHA-256 prefix | Scenario |\n|---|---|---|---|', file=summary)
                 for row in scenarios:

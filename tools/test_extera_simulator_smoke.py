@@ -86,10 +86,13 @@ class FeatureProbeTests(unittest.TestCase):
             verify_load(samples)
 
     def setUp(self):
-        self.rows = [dict(id=name, sha256=digest, result='settings') for name, digest in sorted(feature_catalog())]
+        self.rows = [dict(id=name, sha256=digest, result='settings', fields='mode') for name, digest in sorted(feature_catalog())]
+        for row in self.rows[207:]:
+            row.update(result='lifecycle', fields='')
+        self.digest = hashlib.sha256('\n'.join(f"{r['id']}:{r['sha256']}:{r['fields']}" for r in self.rows).encode()).hexdigest()
 
     def test_missing_version_cannot_be_covered_by_another_pin(self):
-        verify_features(self.rows)
+        verify_features(self.rows, self.digest)
         first, second = [r for r in self.rows if r['id'] == 'custom_fab']
         second['sha256'] = first['sha256']
         with self.assertRaisesRegex(RuntimeError, 'duplicate'):
@@ -100,12 +103,19 @@ class FeatureProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'failed'):
             verify_features(self.rows)
         self.rows[0]['result'] = 'settings'
-        for row in self.rows[207:]:
-            row['result'] = 'lifecycle'
-        verify_features(self.rows)
+        verify_features(self.rows, self.digest)
         self.rows[206]['result'] = 'lifecycle'
         with self.assertRaisesRegex(RuntimeError, 'coverage'):
             verify_features(self.rows)
+
+    def test_fields_belong_to_each_version_even_at_equal_counts(self):
+        verify_features(list(reversed(self.rows)), self.digest)
+        self.rows[0]['fields'] = 'other'
+        with self.assertRaisesRegex(RuntimeError, 'fields changed'):
+            verify_features(self.rows, self.digest)
+        self.rows[0]['fields'] = ''
+        with self.assertRaisesRegex(RuntimeError, 'unexpected settings fields'):
+            verify_features(self.rows, self.digest)
 
 
 class SelectDeviceTests(unittest.TestCase):

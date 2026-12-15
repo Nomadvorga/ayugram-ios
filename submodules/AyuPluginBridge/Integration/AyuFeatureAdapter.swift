@@ -726,6 +726,13 @@ import Foundation
 
     private lazy var schema: [String: Option] = Dictionary(uniqueKeysWithValues: self.fields)
 
+    #if targetEnvironment(simulator)
+    func probeRange(for key: String) -> ClosedRange<Int>? {
+        if case let .numeric(_, _, range) = self.schema[key] { return range }
+        return nil
+    }
+    #endif
+
     // A source selector can be narrower than an iOS editor (e.g. custom locales).
     // Keep exactly one representation. Never round a custom value to a nearby preset.
     private struct Preset {
