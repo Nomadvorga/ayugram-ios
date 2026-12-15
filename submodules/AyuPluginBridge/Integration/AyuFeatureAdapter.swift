@@ -395,7 +395,12 @@ import Foundation
             ("file_name_format", .text("Шаблон имени файла", "message-{date}-{time}-{chars}-{lines}", 256)),
             ("file_signature", .text("Подпись к файлу", "", 1024))
         ]
-        case "topic_reopen_menu", "draft_shelf", "emoji_downloader", "save_emoji", "extended_message_details", "todo_list", "floating_attach_button", "direct_drop_send", "centered_header", "tbg": return []
+        case "todo_list": return [
+            ("lang", .choice("Язык списка задач", ["English", "Русский"], 0)),
+            ("emoji_done", .text("Выполнено", "✅", 32)),
+            ("emoji_pending", .text("Осталось сделать", "⏳", 32))
+        ]
+        case "topic_reopen_menu", "draft_shelf", "emoji_downloader", "save_emoji", "extended_message_details", "floating_attach_button", "direct_drop_send", "centered_header", "tbg": return []
         case "animated_new_messages": return [
             ("enabled", .gate("Включить анимации")),
             ("anim_msgs", .gate("Анимировать новые сообщения")),
@@ -504,7 +509,11 @@ import Foundation
         case "advanced_search": return [("show_main_search_btn", .gate("Показывать расширенный поиск"))]
         case "local_contact_override": return [("enabled", .gate("Применять локальные имена"))]
         case "x_pins": return [("enabled", .gate("Локальные закрепления"))]
-        case "channel_inspector", "contact_time", "custom_support", "gift_search", "hide_empty_stories", "profile_info", "profile_photo_remover", "save_selected_files", "user_info_saver": return []
+        case "contact_time": return [
+            ("contact_time_message_time_v1", .toggle("Время сообщений по часовому поясу контакта", false)),
+            ("contact_time_last_seen_time_v1", .toggle("Последний визит по часовому поясу контакта", false))
+        ]
+        case "channel_inspector", "custom_support", "gift_search", "hide_empty_stories", "profile_info", "profile_photo_remover", "save_selected_files", "user_info_saver": return []
         case "camera_enhancer": return [
             ("enable_double_tap_switch", .toggle("Смена камеры двойным касанием", true)),
             ("lock_fps_30", .toggle("Ограничить съёмку до 30 кадров/с", false)),

@@ -230,10 +230,16 @@ extension ChatControllerImpl {
             let marked = self.ayuMarks["\(message.id.id)"] != nil
             add("smart_bookmark", marked ? "Удалить закладку" : "Добавить закладку", "bookmark") { $0.ayuToggleMark(message.id) }
         }
-        if message.media.contains(where: { $0 is TelegramMediaTodo }), message.author?.id == self.context.account.peerId, self.context.isPremium {
-            add("todo_list", "Редактировать задачи", "checklist") { $0.openTodoEditing(messageId: message.id, itemId: nil, append: false) }
+        if AyuChatOption.enabled("todo_list"), message.media.contains(where: { $0 is TelegramMediaTodo }), message.author?.id == self.context.account.peerId, self.context.isPremium {
+            add("todo_list", AyuTodoOptions.current.edit, "checklist") { $0.openTodoEditing(messageId: message.id, itemId: nil, append: false) }
         }
         guard self.ayuMayCopy(message) else { return rows }
+        if AyuChatOption.enabled("todo_list"), self.ayuReusable(message), self.presentationInterfaceState.subject == nil, canSendMessagesToChat(self.presentationInterfaceState), let list = AyuTodoText.parse(message.text, options: .current) {
+            add("todo_list", AyuTodoOptions.current.russian ? "Копия задач в черновик" : "Copy tasks to draft", "checklist") { chat in
+                guard let current = chat.chatDisplayNode.historyNode.messageInCurrentHistoryView(message.id)?._asMessage(), chat.ayuReusable(current), current.text == message.text else { return }
+                chat.ayuEditTodo(list, source: message.id)
+            }
+        }
         if self.ayuReusable(message), let name = ayuHiddenSignature(message) {
             add("HiddenForwardNameCopy", "Копировать имя отправителя", "person.crop.circle") { chat in
                 guard let current = chat.chatDisplayNode.historyNode.messageInCurrentHistoryView(message.id)?._asMessage(),
@@ -475,27 +481,54 @@ extension ChatControllerImpl {
                     chat.ayuChoices("Загруженная история", message: "Сообщений \(messages.count)\nИсходящих \(own)\nС медиа \(media)\nРеакций \(reactions)\n\n\(top)")
                 }
             }),
-            ("todo_list", "Списки задач", "checkmark.circle", { chat in
-                var rows: [(String, () -> Void)] = []
-                if chat.context.isPremium, canSendMessagesToChat(chat.presentationInterfaceState), let peer = chat.presentationInterfaceState.renderedPeer?.peer, !(peer is TelegramSecretChat), (peer as? TelegramChannel)?.info.isAyuBroadcast != true {
-                    rows.append(("Создать список", { [weak chat] in
-                        guard let chat, let screen = chat.configureTodoCreation() else { return }
-                        chat.push(screen)
-                    }))
-                }
-                for message in chat.ayuHistory() {
-                    guard let list = message.media.compactMap({ $0 as? TelegramMediaTodo }).first else { continue }
-                    rows.append(("\(list.completions.count)/\(list.items.count) · \(list.text)", { [weak chat] in chat?.ayuJump(message.id) }))
-                }
-                chat.ayuChoices("Списки задач", message: rows.isEmpty ? "В загруженной истории списков нет. Создание доступно с Premium в поддерживаемых чатах." : nil, rows: rows)
-            })
         ]
+        if AyuChatOption.enabled("todo_list") {
+            result.append(("todo_list", AyuTodoOptions.current.title, "checkmark.circle", { $0.ayuTodoMenu() }))
+        }
         if self.presentationInterfaceState.threadData?.isClosed == true, self.chatLocation.threadId == 1, let channel = self.presentationInterfaceState.renderedPeer?.peer as? TelegramChannel, channel.hasPermission(.manageTopics) || channel.flags.contains(.isCreator) {
             result.append(("topic_reopen_menu", self.presentationData.strings.ChatList_Context_ReopenTopic, "play", { chat in
                 chat.interfaceInteraction?.restartTopic()
             }))
         }
         return result
+    }
+    private func ayuTodoMenu() {
+        let options = AyuTodoOptions.current
+        let scope = self.ayuScope
+        var rows: [(String, (ChatControllerImpl) -> Void)] = []
+        let state = self.presentationInterfaceState
+        if state.subject == nil, canSendMessagesToChat(state), !state.isNotAccessible, !self.context.isFrozen {
+            rows.append((options.create, { $0.ayuEditTodo(AyuTodoText(title: "")) }))
+            if self.context.isPremium, let peer = state.renderedPeer?.peer, !(peer is TelegramSecretChat), (peer as? TelegramChannel)?.info.isAyuBroadcast != true {
+                rows.append((options.russian ? "Создать список Telegram" : "New Telegram checklist", { chat in
+                    guard chat.context.isPremium, canSendMessagesToChat(chat.presentationInterfaceState), let screen = chat.configureTodoCreation() else { return }
+                    chat.push(screen)
+                }))
+            }
+        }
+        for message in self.ayuHistory() where self.ayuReusable(message) {
+            let label: String
+            if let list = message.media.compactMap({ $0 as? TelegramMediaTodo }).first {
+                let ids = Set(list.completions.map { $0.id })
+                label = options.label(list.text, completed: list.items.filter { ids.contains($0.id) }.count, total: list.items.count)
+            } else if let list = AyuTodoText.parse(message.text, options: options) {
+                label = options.label(list.title, completed: list.completed.count, total: list.tasks.count)
+            } else { continue }
+            let id = message.id
+            rows.append((label, { chat in
+                guard let current = chat.chatDisplayNode.historyNode.messageInCurrentHistoryView(id)?._asMessage(), chat.ayuReusable(current) else { return }
+                chat.ayuJump(id)
+            }))
+        }
+        guard !rows.isEmpty else {
+            self.ayuChoices(options.title, message: options.russian ? "В загруженной истории нет списков" : "No lists in loaded history")
+            return
+        }
+        let list = AyuToolList(title: options.title, rows: rows.map { $0.0 }) { [weak self, rows] index in
+            guard let self, self.viewIfLoaded?.window != nil, self.ayuScope == scope, AyuChatOption.enabled("todo_list"), !options.generation.isEmpty, options == .current else { return }
+            rows[index].1(self)
+        }
+        self.viewIfLoaded?.window?.rootViewController?.present(UINavigationController(rootViewController: list), animated: true)
     }
 }
 
@@ -530,6 +563,7 @@ private extension TelegramChannelInfo {
         "meme_library": caption.accepts("meme_library") && gif.accepts("meme_library") && !caption.accepts("favstickers"),
         "quotify_plus": AyuQuotifyPlus.behaviorProbe(),
         "translatorplus": translation,
+        "todo_list": AyuTodoText.behaviorProbe(),
         "formatted_copy": ayuReplyExcerpt("a\n  b", limit: 0) == "a b" && ayuReplyExcerpt("🙂bcde", limit: 3) == "🙂b…e",
         "HiddenForwardNameCopy": ayuHiddenSignature(" Iris\n", hasSource: false) == "Iris" && ayuHiddenSignature("Iris", hasSource: true) == nil,
         "extended_message_details": decoded?["peer"] as? String == "9007199254740993" && decoded?["utf16"] as? Int == 2,

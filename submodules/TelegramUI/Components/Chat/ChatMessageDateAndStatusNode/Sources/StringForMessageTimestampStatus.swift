@@ -165,7 +165,12 @@ public func stringForMessageTimestampStatus(
         timestamp = orignalDate
     }
     
-    var dateText = stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat)
+    let useContactClock = !displayFullDate && message.id.namespace == Namespaces.Message.Cloud && timestamp > 0
+        && timestamp != scheduleWhenOnlineTimestamp && message.scheduleTime == nil && message.scheduleRepeatPeriod == nil
+        && message.sourceAuthorInfo?.orignalDate == nil && message.forwardInfo?.flags.contains(.isImported) != true
+        && !associatedData.isForwardOptionsPreview
+    let timeZone = useContactClock ? AyuProfileTools.ContactClock.message.zone(context.account.peerId, message.id.peerId) : nil
+    var dateText = stringForMessageTimestamp(timestamp: timestamp, dateTimeFormat: dateTimeFormat, timeZone: timeZone)
     if timestamp == scheduleWhenOnlineTimestamp {
         dateText = "         "
     }

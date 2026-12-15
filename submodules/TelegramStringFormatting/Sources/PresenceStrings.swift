@@ -231,13 +231,14 @@ public enum RelativeTimestampFormatDay {
     case tomorrow
 }
 
-public func stringForUserPresence(strings: PresentationStrings, day: RelativeTimestampFormatDay, dateTimeFormat: PresentationDateTimeFormat, hours: Int32, minutes: Int32) -> String {
+public func stringForUserPresence(strings: PresentationStrings, day: RelativeTimestampFormatDay, dateTimeFormat: PresentationDateTimeFormat, hours: Int32, minutes: Int32, applyClockOffset: Bool = true) -> String {
     let dayString: String
+    let clock = stringForShortTimestamp(hours: hours, minutes: minutes, dateTimeFormat: dateTimeFormat, applyClockOffset: applyClockOffset)
     switch day {
     case .today, .tomorrow:
-        dayString = strings.LastSeen_TodayAt(stringForShortTimestamp(hours: hours, minutes: minutes, dateTimeFormat: dateTimeFormat)).string
+        dayString = strings.LastSeen_TodayAt(clock).string
     case .yesterday:
-        dayString = strings.LastSeen_YesterdayAt(stringForShortTimestamp(hours: hours, minutes: minutes, dateTimeFormat: dateTimeFormat)).string
+        dayString = strings.LastSeen_YesterdayAt(clock).string
     }
     return dayString
 }
@@ -572,7 +573,7 @@ public func stringForStoryActivityTimestamp(strings: PresentationStrings, dateTi
     }
 }
 
-public func stringAndActivityForUserPresence(strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, presence: EnginePeer.Presence, relativeTo timestamp: Int32, expanded: Bool = false) -> (String, Bool) {
+public func stringAndActivityForUserPresence(strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, presence: EnginePeer.Presence, relativeTo timestamp: Int32, expanded: Bool = false, timeZone: TimeZone? = nil) -> (String, Bool) {
     // MARK: AyuGram
     // "Save Last Seen Date": a hidden last seen shows the account's last known activity (a message or a read),
     // marked as approximate.
@@ -611,13 +612,19 @@ public func stringAndActivityForUserPresence(strings: PresentationStrings, dateT
                 let minutes = difference / 60
                 return (strings.LastSeen_MinutesAgo(minutes), false)
             } else {
-                var t: time_t = time_t(statusTimestamp)
-                var timeinfo: tm = tm()
-                localtime_r(&t, &timeinfo)
-                
-                var now: time_t = time_t(timestamp)
-                var timeinfoNow: tm = tm()
-                localtime_r(&now, &timeinfoNow)
+                func calendarTime(_ value: Int32) -> tm {
+                    var t = time_t(value)
+                    var result = tm()
+                    if let timeZone {
+                        t += timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(value)))
+                        gmtime_r(&t, &result)
+                    } else {
+                        localtime_r(&t, &result)
+                    }
+                    return result
+                }
+                let timeinfo = calendarTime(statusTimestamp)
+                let timeinfoNow = calendarTime(timestamp)
                 
                 if timeinfo.tm_year != timeinfoNow.tm_year {
                     return (strings.LastSeen_AtDate(stringForTimestamp(day: timeinfo.tm_mday, month: timeinfo.tm_mon + 1, year: timeinfo.tm_year, dateTimeFormat: dateTimeFormat)).string, false)
@@ -636,7 +643,7 @@ public func stringAndActivityForUserPresence(strings: PresentationStrings, dateT
                     } else {
                         day = .yesterday
                     }
-                    return (stringForUserPresence(strings: strings, day: day, dateTimeFormat: dateTimeFormat, hours: timeinfo.tm_hour, minutes: timeinfo.tm_min), false)
+                    return (stringForUserPresence(strings: strings, day: day, dateTimeFormat: dateTimeFormat, hours: timeinfo.tm_hour, minutes: timeinfo.tm_min, applyClockOffset: timeZone == nil), false)
                 } else {
                     return (strings.LastSeen_AtDate(stringForTimestamp(day: timeinfo.tm_mday, month: timeinfo.tm_mon + 1, year: timeinfo.tm_year, dateTimeFormat: dateTimeFormat)).string, false)
                 }

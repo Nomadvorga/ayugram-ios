@@ -3,6 +3,62 @@ import TelegramCore
 import SwiftSignalKit
 
 public enum AyuProfileTools {
+    public enum ContactClock: String {
+        case message = "contact_time_message_time_v1"
+        case lastSeen = "contact_time_last_seen_time_v1"
+
+        public func zone(_ account: EnginePeer.Id, _ peer: EnginePeer.Id) -> TimeZone? {
+            self.zone(account, peer, defaults: .standard)
+        }
+
+        private func zone(_ account: EnginePeer.Id, _ peer: EnginePeer.Id, defaults: UserDefaults) -> TimeZone? {
+            guard peer != account, peer.namespace == Namespaces.Peer.CloudUser,
+                  defaults.bool(forKey: "ayu.plugin.runtime.contact_time"), defaults.bool(forKey: "ayu.plugin.runtime.contact_time." + self.rawValue),
+                  let name = defaults.string(forKey: AyuProfileTools.key("contact_time", account, peer)) else { return nil }
+            return TimeZone(identifier: name)
+        }
+
+        #if targetEnvironment(simulator)
+        public static func behaviorProbe() -> Bool {
+            let suite = "ayu.contact-clock.probe.\(UUID())"
+            guard let defaults = UserDefaults(suiteName: suite) else { return false }
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let account = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(17))
+            let other = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(18))
+            let peer = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(77))
+            let group = EnginePeer.Id(namespace: Namespaces.Peer.CloudGroup, id: ._internalFromInt64Value(77))
+            let key = AyuProfileTools.key("contact_time", account, peer)
+            let root = "ayu.plugin.runtime.contact_time"
+            defaults.set("Asia/Kathmandu", forKey: key)
+            defaults.set("UTC", forKey: AyuProfileTools.key("contact_time", account, account))
+            defaults.set("UTC", forKey: AyuProfileTools.key("contact_time", account, group))
+            defaults.set(true, forKey: root + "." + Self.message.rawValue)
+            guard Self.message.zone(account, peer, defaults: defaults) == nil else { return false }
+            defaults.set(true, forKey: root)
+            guard Self.message.zone(account, peer, defaults: defaults)?.secondsFromGMT(for: Date(timeIntervalSince1970: 1704067200)) == 20700,
+                  Self.lastSeen.zone(account, peer, defaults: defaults) == nil,
+                  Self.message.zone(other, peer, defaults: defaults) == nil,
+                  Self.message.zone(account, account, defaults: defaults) == nil,
+                  Self.message.zone(account, group, defaults: defaults) == nil else { return false }
+            defaults.set(false, forKey: root + "." + Self.message.rawValue)
+            defaults.set(true, forKey: root + "." + Self.lastSeen.rawValue)
+            defaults.set("America/New_York", forKey: key)
+            guard let zone = Self.lastSeen.zone(account, peer, defaults: defaults), Self.message.zone(account, peer, defaults: defaults) == nil,
+                  zone.secondsFromGMT(for: Date(timeIntervalSince1970: 1710053999)) == -18000,
+                  zone.secondsFromGMT(for: Date(timeIntervalSince1970: 1710054000)) == -14400 else { return false }
+            defaults.set("Invalid/Zone", forKey: key)
+            return Self.lastSeen.zone(account, peer, defaults: defaults) == nil
+        }
+        #endif
+    }
+
+    public static func observeContactClock(_ update: @escaping () -> Void) -> Disposable {
+        let observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { event in
+            if event.object as? String == "contact_time" { update() }
+        }
+        return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
+    }
+
     public struct ChatHeader: Equatable {
         public let avatarSize: CGFloat
         public let showsUnread: Bool

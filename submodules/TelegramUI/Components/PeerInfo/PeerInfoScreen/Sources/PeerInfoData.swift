@@ -1310,7 +1310,8 @@ func peerInfoScreenData(
                     let data = manager.with { manager -> PeerInfoStatusData? in
                         if let presence = manager.currentValue {
                             let timestamp = CFAbsoluteTimeGetCurrent() + NSTimeIntervalSince1970
-                            let (text, isActivity) = stringAndActivityForUserPresence(strings: strings, dateTimeFormat: dateTimeFormat, presence: EnginePeer.Presence(presence), relativeTo: Int32(timestamp), expanded: true)
+                            let zone = AyuProfileTools.ContactClock.lastSeen.zone(context.account.peerId, userPeerId)
+                            let (text, isActivity) = stringAndActivityForUserPresence(strings: strings, dateTimeFormat: dateTimeFormat, presence: EnginePeer.Presence(presence), relativeTo: Int32(timestamp), expanded: true, timeZone: zone)
                             var isHiddenStatus = false
                             switch presence.status {
                             case .recently(let isHidden), .lastWeek(let isHidden), .lastMonth(let isHidden):
@@ -1401,7 +1402,11 @@ func peerInfoScreenData(
                         notify()
                     }
                 }
+                let clockObserver = AyuProfileTools.observeContactClock {
+                    if manager.with({ $0.currentValue != nil }) { notify() }
+                }
                 return ActionDisposable {
+                    clockObserver.dispose()
                     disposable.dispose()
                     NotificationCenter.default.removeObserver(settingsObserver)
                 }

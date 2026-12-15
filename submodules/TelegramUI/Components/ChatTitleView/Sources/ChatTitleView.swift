@@ -192,6 +192,7 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
     /// An agent bot's chat shows its model under the title, and follows the composer's model chip.
     private var agentSelectionPeerId: EnginePeer.Id?
     private let agentSelectionDisposable = MetaDisposable()
+    private var contactClockObserver: Disposable?
     
     private var theme: PresentationTheme
     private var strings: PresentationStrings
@@ -657,7 +658,8 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
                                         } else {
                                             userPresence = TelegramUserPresence(status: .none, lastActivity: 0)
                                         }
-                                        let (string, activity) = stringAndActivityForUserPresence(strings: self.strings, dateTimeFormat: self.dateTimeFormat, presence: EnginePeer.Presence(userPresence), relativeTo: Int32(timestamp))
+                                        let zone = AyuProfileTools.ContactClock.lastSeen.zone(self.context.account.peerId, peer.id)
+                                        let (string, activity) = stringAndActivityForUserPresence(strings: self.strings, dateTimeFormat: self.dateTimeFormat, presence: EnginePeer.Presence(userPresence), relativeTo: Int32(timestamp), timeZone: zone)
                                         let attributedString = NSAttributedString(string: string, font: subtitleFont, textColor: activity ? titleTheme.rootController.navigationBar.accentTextColor : titleTheme.rootController.navigationBar.secondaryTextColor)
                                         state = .info(attributedString, activity ? .online : .lastSeenTime)
                                     } else {
@@ -769,6 +771,7 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
     }
     
     deinit {
+        self.contactClockObserver?.dispose()
         self.agentSelectionDisposable.dispose()
     }
     
@@ -840,6 +843,9 @@ public final class ChatTitleView: UIView, NavigationBarTitleView {
         self.contentContainer.addSubnode(self.activityNode)
         self.addSubnode(self.button)
         
+        self.contactClockObserver = AyuProfileTools.observeContactClock { [weak self] in
+            let _ = self?.updateStatus(enableAnimation: false)
+        }
         self.presenceManager = PeerPresenceStatusManager(update: { [weak self] in
             let _ = self?.updateStatus()
         })

@@ -616,13 +616,16 @@ public final class ChatTitleComponent: Component {
         /// An agent bot's chat shows its model under the title, and follows the composer's model chip.
         private var agentSelectionPeerId: EnginePeer.Id?
         private let agentSelectionDisposable = MetaDisposable()
+        private var contactClockObserver: Disposable?
         
         override init(frame: CGRect) {
             self.contentContainer = UIView()
             self.contentContainer.clipsToBounds = true
             
             super.init(frame: frame)
-            
+            self.contactClockObserver = AyuProfileTools.observeContactClock { [weak self] in
+                self?.state?.updated(transition: .immediate)
+            }
             self.presenceManager = PeerPresenceStatusManager(update: { [weak self] in
                 guard let self else {
                     return
@@ -646,6 +649,7 @@ public final class ChatTitleComponent: Component {
         }
         
         deinit {
+            self.contactClockObserver?.dispose()
             self.agentSelectionDisposable.dispose()
         }
         
@@ -1117,7 +1121,8 @@ public final class ChatTitleComponent: Component {
                                     } else {
                                         userPresence = TelegramUserPresence(status: .none, lastActivity: 0)
                                     }
-                                    let (string, activity) = stringAndActivityForUserPresence(strings: component.strings, dateTimeFormat: component.dateTimeFormat, presence: EnginePeer.Presence(userPresence), relativeTo: Int32(timestamp))
+                                    let zone = AyuProfileTools.ContactClock.lastSeen.zone(component.context.account.peerId, peer.id)
+                                    let (string, activity) = stringAndActivityForUserPresence(strings: component.strings, dateTimeFormat: component.dateTimeFormat, presence: EnginePeer.Presence(userPresence), relativeTo: Int32(timestamp), timeZone: zone)
                                     let attributedString = NSAttributedString(string: string, font: subtitleFont, textColor: activity ? component.theme.rootController.navigationBar.accentTextColor : component.theme.chat.inputPanel.inputControlColor)
                                     state = .info(attributedString, activity ? .online : .lastSeenTime)
                                 } else {

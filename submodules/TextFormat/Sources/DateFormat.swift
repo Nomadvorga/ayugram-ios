@@ -90,8 +90,8 @@ private func stringForDayOfWeek(strings: PresentationStrings, day: Int32, short:
     }
 }
 
-public func stringForShortTimestamp(hours: Int32, minutes: Int32, seconds: Int32? = nil, dateTimeFormat: PresentationDateTimeFormat, formatAsPlainText: Bool = false) -> String {
-    let shift = AyuClockOffset.shared.hours
+public func stringForShortTimestamp(hours: Int32, minutes: Int32, seconds: Int32? = nil, dateTimeFormat: PresentationDateTimeFormat, formatAsPlainText: Bool = false, applyClockOffset: Bool = true) -> String {
+    let shift = applyClockOffset ? AyuClockOffset.shared.hours : 0
     let hours = shift == 0 ? hours : (hours + 24 + shift) % 24
     switch dateTimeFormat.timeFormat {
     case .regular:
@@ -151,10 +151,13 @@ private final class AyuClockOffset: NSObject {
     }
 }
 
-public func stringForMessageTimestamp(timestamp: Int32, dateTimeFormat: PresentationDateTimeFormat, withSeconds: Bool = false, local: Bool = true) -> String {
+public func stringForMessageTimestamp(timestamp: Int32, dateTimeFormat: PresentationDateTimeFormat, withSeconds: Bool = false, local: Bool = true, timeZone: TimeZone? = nil) -> String {
     var t = Int(timestamp)
     var timeinfo = tm()
-    if local {
+    if let timeZone {
+        t += timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(timestamp)))
+        gmtime_r(&t, &timeinfo)
+    } else if local {
         localtime_r(&t, &timeinfo)
     } else {
         gmtime_r(&t, &timeinfo)
@@ -163,7 +166,7 @@ public func stringForMessageTimestamp(timestamp: Int32, dateTimeFormat: Presenta
     // MARK: AyuGram
     if SGSimpleSettings.shared.secondsInMessages { withSeconds = true }
     //
-    return stringForShortTimestamp(hours: timeinfo.tm_hour, minutes: timeinfo.tm_min, seconds: withSeconds ? timeinfo.tm_sec : nil, dateTimeFormat: dateTimeFormat)
+    return stringForShortTimestamp(hours: timeinfo.tm_hour, minutes: timeinfo.tm_min, seconds: withSeconds ? timeinfo.tm_sec : nil, dateTimeFormat: dateTimeFormat, applyClockOffset: timeZone == nil)
 }
 
 public func stringForShortDate(timestamp: Int32, strings: PresentationStrings, dateTimeFormat: PresentationDateTimeFormat, withTime: Bool = true) -> String {

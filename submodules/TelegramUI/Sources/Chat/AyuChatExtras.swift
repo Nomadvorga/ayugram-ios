@@ -122,6 +122,9 @@ extension ChatControllerImpl {
     func refreshAyuExtras(_ id: String?) {
         let extras = self.ayuChatTools.extras
         if id == "translatorplus" { extras.inlineTranslation.cancel() }
+        if id == "contact_time", self.chatLocation.peerId?.namespace == Namespaces.Peer.CloudUser {
+            self.chatDisplayNode.historyNode.refreshAyuFilteredHistory()
+        }
         if let id, extras.media.plugin == id { extras.media.stop() }
         self.refreshNativeChat()
         let layout = ["topic_reopen_menu", "centered_header", "tbg", "centered_header_fork", "ios_adaptive_header"].map { AyuChatOption.enabled($0) ? "1" : "0" }.joined()

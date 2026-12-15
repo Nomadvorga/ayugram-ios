@@ -114,7 +114,7 @@ func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: 
             if Tools.enabled("contact_time") {
                 let zone = Tools.value("contact_time", account, user.id) ?? (data.cachedData as? CachedUserData)?.businessHours?.timezoneId
                 var lastSeen: Date?
-                if let status = data.status, !status.isHiddenStatus, !status.isActivity, let timestamp = status.exactLastSeen {
+                if Tools.flag("contact_time", "contact_time_last_seen_time_v1", false), let status = data.status, !status.isHiddenStatus, !status.isActivity, let timestamp = status.exactLastSeen {
                     lastSeen = Date(timeIntervalSince1970: TimeInterval(timestamp))
                 }
                 if let zone, let label = ayuContactClock(zone: zone, now: Date(), lastSeen: lastSeen) {
@@ -400,7 +400,7 @@ extension PeerInfoScreenNode {
         "profile_info": ayuProfileQuery(" https://t.me/User_42/ ") == "User_42" && ayuProfileQuery("@name") == "name" && ayuProfileQuery("t.me/a/42") == nil,
         "custom_emoji_nick": ayuEmojiFileId(" 9007199254740993 ") == 9007199254740993 && ayuEmojiFileId("-1") == nil && ayuEmojiFileId("9223372036854775808") == nil,
         "ProfileForge": AyuColorInspector.hex(color, traits: UITraitCollection()) == "#80112233",
-        "contact_time": clock != nil && clock != ayuContactClock(zone: "UTC", now: now, lastSeen: nil) && clock != ayuContactClock(zone: "Asia/Kathmandu", now: now, lastSeen: now) && ayuContactClock(zone: "Invalid/Zone", now: now, lastSeen: nil) == nil,
+        "contact_time": Tools.ContactClock.behaviorProbe() && clock != nil && clock != ayuContactClock(zone: "UTC", now: now, lastSeen: nil) && clock != ayuContactClock(zone: "Asia/Kathmandu", now: now, lastSeen: now) && ayuContactClock(zone: "Invalid/Zone", now: now, lastSeen: nil) == nil,
         "contact_self_name": ayuPublicTitle(#"<meta property="og:title" content="A &amp; B">"#) == "A & B" && ayuPublicTitle(#"<meta property="og:title" content="Telegram: Contact">"#) == nil,
         "local_contact_override": ayuProfileName("  A\n B  ") == "A B" && ayuProfileName(String(repeating: "x", count: 100)).count == 96,
         "status_adder": ayuStatusName("A{status}", status: "B", format: "{status} {name}") == "B A{status}" && ayuStatusName("A", status: "", format: "{status}") == "A"

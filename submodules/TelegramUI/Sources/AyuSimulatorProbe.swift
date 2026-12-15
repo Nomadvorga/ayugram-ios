@@ -379,6 +379,8 @@ import AyuPluginTelegramAdapter
                         try save("chatHeader")
                     }
                 }
+                try save("todoEditor")
+                report["todoEditor"] = try await ayuTodoPreview(window)
             }
             try save("done")
         } catch {
