@@ -146,7 +146,7 @@ extension ChatControllerImpl {
         
         var kind: PeerInfoControllerMode.PeerInfoMediaKind?
         if message.tags.contains(EngineMessage.Tags.photoOrVideo) {
-            kind = .photoVideo
+            kind = message.tags.contains(.video) ? .video : .photoVideo
         } else if message.tags.contains(EngineMessage.Tags.file) {
             kind = .file
         }

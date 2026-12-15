@@ -955,19 +955,13 @@ extension ChatControllerImpl {
             }
             rows.append(("google_photo_picker", "Фото из файлов и облака", "photo", { $0.ayuChatTools.extras.media.begin($0, "google_photo_picker").photo() }))
         }
-        for (id, title) in [("circlet", "Отправить запись"), ("media_transformer_ecubz", "Преобразовать файл"), ("voice_video_split", "Режим записи")] {
+        for (id, title) in [("circlet", "Отправить запись"), ("media_transformer_ecubz", "Преобразовать файл")] {
             rows.append((id, title, "mic.circle", { chat in
                 var choices: [(String, () -> Void)] = []
                 for video in [false, true] where chat.ayuMediaAllowed(video: video) {
                     choices.append((video ? "Кружок" : "Голосовое", { [weak chat] in
                         guard let chat, AyuChatOption.enabled(id), chat.ayuMediaAllowed(video: video) else { return }
-                        if id == "voice_video_split" {
-                            let mode = chat.presentationInterfaceState.interfaceState.mediaRecordingMode
-                            switch (mode, video) {
-                            case (.video, false), (.audio, true): chat.interfaceInteraction?.switchMediaRecordingMode()
-                            default: break
-                            }
-                        } else { chat.ayuChatTools.extras.media.begin(chat, id).importRecording(video: video) }
+                        chat.ayuChatTools.extras.media.begin(chat, id).importRecording(video: video)
                     }))
                 }
                 chat.ayuChoices(choices.isEmpty ? "Запись недоступна" : title, rows: choices)

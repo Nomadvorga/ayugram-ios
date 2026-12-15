@@ -5351,6 +5351,8 @@ private func peerInfoControllerImpl(context: AccountContext, updatedPresentation
         switch kind {
         case .photoVideo:
             mappedKind = .photoVideo
+        case .video:
+            mappedKind = .video
         case .file:
             mappedKind = .file
         }

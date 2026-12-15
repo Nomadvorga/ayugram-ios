@@ -2712,7 +2712,20 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
             }
         })
 
-        self.refreshMessageTagStatsDisposable = context.engine.messages.refreshMessageTagStats(peerId: peerId, threadId: chatLocation.threadId, tags: [.video, .photo, .gif, .music, .voiceOrInstantVideo, .webPage, .file, .polls]).startStrict()
+        let mediaLocation = self.sharedMediaChatLocation
+        let mediaStats = DisposableSet()
+        mediaStats.add(context.engine.messages.refreshMessageTagStats(peerId: mediaLocation.peerId, threadId: mediaLocation.chatLocation.threadId, tags: [.video, .photo, .gif, .music, .voiceOrInstantVideo, .webPage, .file, .polls]).startStrict())
+        if !isMyProfile {
+            mediaStats.add((AyuSplitMediaTabs.flags
+            |> map { $0 & 2 != 0 }
+            |> distinctUntilChanged
+            |> mapToSignal { split -> Signal<Never, NoError> in
+                guard split else { return .complete() }
+                return context.engine.messages.ayuIndexRecordings(peerId: mediaLocation.peerId, cacheCollectionId: ApplicationSpecificItemCacheCollectionId.ayuRecordingIndex)
+                |> then(context.engine.messages.refreshMessageTagStats(peerId: mediaLocation.peerId, threadId: mediaLocation.chatLocation.threadId, tags: [.voice, .roundVideo]))
+            }).startStrict())
+        }
+        self.refreshMessageTagStatsDisposable = mediaStats
         
         if peerId.namespace == Namespaces.Peer.CloudChannel {
             self.translationStateDisposable = (chatTranslationState(context: context, peerId: peerId, threadId: nil)
@@ -6215,6 +6228,10 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     
     private var batchTag: EngineMessage.Tags? {
         switch self.paneContainerNode.currentPaneKey {
+        case .photos: return .photo
+        case .videos: return .video
+        case .voiceMessages: return .voice
+        case .roundVideos: return .roundVideo
         case .media:
             switch (self.paneContainerNode.currentPane?.node as? PeerInfoVisualMediaPane)?.contentType {
             case .photo: return .photo
@@ -6789,6 +6806,7 @@ public enum PeerInfoSwitchToGiftsTarget {
 public struct PeerInfoSwitchToMediaTarget {
     public enum Kind {
         case photoVideo
+        case video
         case file
     }
     
@@ -7293,7 +7311,9 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
         } else if let switchToMediaTarget = self.switchToMediaTarget {
             switch switchToMediaTarget.kind {
             case .photoVideo:
-                initialPaneKey = .media
+                initialPaneKey = .photos
+            case .video:
+                initialPaneKey = .videos
             case .file:
                 initialPaneKey = .files
             }

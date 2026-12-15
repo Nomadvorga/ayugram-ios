@@ -559,7 +559,9 @@ final class PeerInfoScreenData {
         if AyuProfileTools.enabled("tab_order") {
             let order = AyuProfileTools.text("tab_order", "order").lowercased().split { $0.isWhitespace || $0 == "," }
             func rank(_ pane: PeerInfoPaneKey) -> Int {
-                order.firstIndex(of: Substring(String(describing: pane).lowercased())) ?? order.count
+                order.firstIndex(of: Substring(String(describing: pane).lowercased()))
+                    ?? order.firstIndex(of: Substring(String(describing: pane.ayuCombinedMediaPane).lowercased()))
+                    ?? order.count
             }
             panes.sort { rank($0) < rank($1) }
         }
@@ -646,21 +648,71 @@ public func hasAvailablePeerInfoMediaPanes(context: AccountContext, peerId: Engi
     }
 }
 
+enum AyuSplitMediaTabs {
+    static let plugin = "voice_video_split"
+
+    static var flags: Signal<Int, NoError> {
+        AyuProfileTools.changes
+        |> map { _ -> Int in
+            guard AyuProfileTools.enabled(plugin) else { return 0 }
+            return (AyuProfileTools.flag(plugin, "split_media") ? 1 : 0) | (AyuProfileTools.flag(plugin, "split_voice") ? 2 : 0)
+        }
+        |> distinctUntilChanged
+    }
+
+    static func prioritizing(_ key: PeerInfoPaneKey, in panes: [PeerInfoPaneKey]) -> [PeerInfoPaneKey] {
+        panes.filter { $0.ayuCombinedMediaPane == key } + panes.filter { $0.ayuCombinedMediaPane != key }
+    }
+
+    static func tags(splitMedia: Bool, splitVoice: Bool) -> [(EngineMessage.Tags, PeerInfoPaneKey)] {
+        let media: [(EngineMessage.Tags, PeerInfoPaneKey)] = splitMedia ? [(.photo, .photos), (.video, .videos)] : [(.photoOrVideo, .media)]
+        let recordings: [(EngineMessage.Tags, PeerInfoPaneKey)] = splitVoice ? [(.voice, .voiceMessages), (.roundVideo, .roundVideos)] : [(.voiceOrInstantVideo, .voice)]
+        return media + [(.file, .files), (.music, .music)] + recordings + [(.webPage, .links), (.gif, .gifs), (.polls, .polls)]
+    }
+
+    static func preferred(_ key: PeerInfoPaneKey, in panes: [PeerInfoPaneKey]) -> PeerInfoPaneKey? {
+        if panes.contains(key) { return key }
+        let combined = key.ayuCombinedMediaPane
+        guard combined == .media || combined == .voice else { return nil }
+        return panes.first { $0.ayuCombinedMediaPane == combined }
+    }
+
+    #if targetEnvironment(simulator)
+    static func behaviorProbe() -> Bool {
+        for media in [false, true] {
+            for voice in [false, true] {
+                let pairs = tags(splitMedia: media, splitVoice: voice)
+                let panes = pairs.map { $0.1 }
+                let visual: [PeerInfoPaneKey] = media ? [.photos, .videos] : [.media]
+                let audio: [PeerInfoPaneKey] = voice ? [.voiceMessages, .roundVideos] : [.voice]
+                guard panes == visual + [.files, .music] + audio + [.links, .gifs, .polls],
+                      preferred(.videos, in: panes) == visual.last, preferred(.roundVideos, in: panes) == audio.last,
+                      prioritizing(.voice, in: panes).starts(with: audio),
+                      pairs.first(where: { $0.1 == audio.last })?.0 == (voice ? .roundVideo : .voiceOrInstantVideo) else { return false }
+            }
+        }
+        guard preferred(.media, in: [.files, .videos]) == .videos, preferred(.voice, in: [.files]) == nil else { return false }
+        for round in [false, true] {
+            let attribute: TelegramMediaFileAttribute = round ? .Video(duration: 2, size: PixelDimensions(width: 240, height: 240), flags: [.instantRoundVideo], preloadSize: nil, coverTime: nil, videoCodec: nil) : .Audio(isVoice: true, duration: 2, title: nil, performer: nil, waveform: nil)
+            let file = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: 1), partialReference: nil, resource: LocalFileMediaResource(fileId: 1), previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: round ? "video/mp4" : "audio/ogg", size: 128, attributes: [attribute], alternativeRepresentations: [])
+            let regular = tagsForStoreMessage(incoming: true, attributes: [], media: [file], textEntities: nil, isPinned: false).0
+            let once = AutoclearTimeoutMessageAttribute(timeout: viewOnceTimeout, countdownBeginTime: nil)
+            let ephemeral = tagsForStoreMessage(incoming: true, attributes: [once], media: [file], textEntities: nil, isPinned: false).0
+            guard regular == [.voiceOrInstantVideo, round ? .roundVideo : .voice], ephemeral.intersection([.voice, .roundVideo]).isEmpty else { return false }
+        }
+        return true
+    }
+    #endif
+}
+
 private func peerInfoAvailableMediaPanes(context: AccountContext, peerId: EnginePeer.Id, chatLocation: ChatLocation, isMyProfile: Bool, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, sharedMediaFromForumTopic: (EnginePeer.Id, Int64)?) -> Signal<[PeerInfoPaneKey]?, NoError> {
+    guard !isMyProfile else { return .single([]) }
     let (_, chatLocation, chatLocationContextHolder) = peerInfoSharedMediaChatLocation(peerId: peerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, sharedMediaFromForumTopic: sharedMediaFromForumTopic)
-    
-    var tags: [(EngineMessage.Tags, PeerInfoPaneKey)] = []
-    
-    if !isMyProfile {
-        tags = [
-            (.photoOrVideo, .media),
-            (.file, .files),
-            (.music, .music),
-            (.voiceOrInstantVideo, .voice),
-            (.webPage, .links),
-            (.gif, .gifs),
-            (.polls, .polls)
-        ]
+
+    let hasPanes = Atomic<Bool>(value: false)
+    return AyuSplitMediaTabs.flags
+    |> mapToSignal { flags -> Signal<[PeerInfoPaneKey]?, NoError> in
+        var tags = AyuSplitMediaTabs.tags(splitMedia: flags & 1 != 0, splitVoice: flags & 2 != 0)
         // The Polls pane (PeerInfoChatPaneNode) always lists the whole chat of the profile's peer
         // (`.peer(id: peerId)`), never a thread, while this availability check reads the listed
         // thread. For a channel's direct-messages thread or a forum topic that would be another
@@ -669,7 +721,16 @@ private func peerInfoAvailableMediaPanes(context: AccountContext, peerId: Engine
         if case let .replyThread(message) = chatLocation, message.peerId != context.account.peerId {
             tags.removeAll(where: { $0.1 == .polls })
         }
+        return peerInfoObserveMediaPanes(context: context, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, tags: tags)
+        |> filter { panes in
+            if panes == nil { return !hasPanes.with { $0 } }
+            let _ = hasPanes.swap(true)
+            return true
+        }
     }
+}
+
+private func peerInfoObserveMediaPanes(context: AccountContext, chatLocation: ChatLocation, chatLocationContextHolder: Atomic<ChatLocationContextHolder?>, tags: [(EngineMessage.Tags, PeerInfoPaneKey)]) -> Signal<[PeerInfoPaneKey]?, NoError> {
     enum PaneState {
         case loading
         case empty
@@ -1728,7 +1789,7 @@ func peerInfoScreenData(
                             }
                         } else if hasSavedMessages && hasSavedMessagesChats {
                             if var availablePanesValue = availablePanes {
-                                if let index = availablePanesValue.firstIndex(of: .media) {
+                                if let index = availablePanesValue.lastIndex(where: { $0.ayuCombinedMediaPane == .media }) {
                                     availablePanesValue.insert(.savedMessages, at: index + 1)
                                 } else {
                                     availablePanesValue.insert(.savedMessages, at: 0)
@@ -1751,13 +1812,8 @@ func peerInfoScreenData(
                     availablePanes = nil
                 }
                 
-                if var currentAvailablePanes = availablePanes, let cachedData = peerView.cachedData as? CachedUserData, let mainProfileTab = cachedData.mainProfileTab {
-                    let mainTabKey = PeerInfoPaneKey(tab: mainProfileTab)
-                    if currentAvailablePanes.contains(mainTabKey) && currentAvailablePanes.first != mainTabKey {
-                        currentAvailablePanes = currentAvailablePanes.filter { $0 != mainTabKey }
-                        currentAvailablePanes.insert(mainTabKey, at: 0)
-                        availablePanes = currentAvailablePanes
-                    }
+                if let currentAvailablePanes = availablePanes, let cachedData = peerView.cachedData as? CachedUserData, let mainProfileTab = cachedData.mainProfileTab {
+                    availablePanes = AyuSplitMediaTabs.prioritizing(PeerInfoPaneKey(tab: mainProfileTab), in: currentAvailablePanes)
                 }
                 
                 let peer = peerView.peers[userPeerId]
@@ -2042,7 +2098,7 @@ func peerInfoScreenData(
                     
                     if case .peer = chatLocation {
                         if hasSavedMessages, hasSavedMessagesChats, var availablePanesValue = availablePanes {
-                            if let index = availablePanesValue.firstIndex(of: .media) {
+                            if let index = availablePanesValue.lastIndex(where: { $0.ayuCombinedMediaPane == .media }) {
                                 availablePanesValue.insert(.savedMessages, at: index + 1)
                             } else if let index = availablePanesValue.firstIndex(of: .stories) {
                                 availablePanesValue.insert(.savedMessages, at: index + 1)
@@ -2062,13 +2118,8 @@ func peerInfoScreenData(
                     availablePanes = nil
                 }
                 
-                if var currentAvailablePanes = availablePanes, let cachedData = peerView.cachedData as? CachedChannelData, let mainProfileTab = cachedData.mainProfileTab {
-                    let mainTabKey = PeerInfoPaneKey(tab: mainProfileTab)
-                    if currentAvailablePanes.contains(mainTabKey) && currentAvailablePanes.first != mainTabKey {
-                        currentAvailablePanes = currentAvailablePanes.filter { $0 != mainTabKey }
-                        currentAvailablePanes.insert(mainTabKey, at: 0)
-                        availablePanes = currentAvailablePanes
-                    }
+                if let currentAvailablePanes = availablePanes, let cachedData = peerView.cachedData as? CachedChannelData, let mainProfileTab = cachedData.mainProfileTab {
+                    availablePanes = AyuSplitMediaTabs.prioritizing(PeerInfoPaneKey(tab: mainProfileTab), in: currentAvailablePanes)
                 }
                 
                 var discussionPeer: EnginePeer?
@@ -2439,7 +2490,7 @@ func peerInfoScreenData(
                     }
                     if case .peer = chatLocation {
                         if hasSavedMessages, hasSavedMessagesChats, var availablePanesValue = availablePanes {
-                            if let index = availablePanesValue.firstIndex(of: .media) {
+                            if let index = availablePanesValue.lastIndex(where: { $0.ayuCombinedMediaPane == .media }) {
                                 availablePanesValue.insert(.savedMessages, at: index + 1)
                             } else if let index = availablePanesValue.firstIndex(of: .stories) {
                                 availablePanesValue.insert(.savedMessages, at: index + 1)

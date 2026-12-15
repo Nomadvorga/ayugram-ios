@@ -796,6 +796,7 @@ public enum DeviceContactInfoSubject {
 public enum PeerInfoControllerMode {
     public enum PeerInfoMediaKind {
         case photoVideo
+        case video
         case file
     }
     

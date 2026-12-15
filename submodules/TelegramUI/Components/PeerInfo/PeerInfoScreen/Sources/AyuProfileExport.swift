@@ -10,7 +10,7 @@ extension PeerInfoScreenNode {
               self.sharedMediaChatLocation.peerId.namespace != Namespaces.Peer.SecretChat,
               !peerInfoIsCopyProtected(data: data, sharedMediaFromForumTopic: self.sharedMediaFromForumTopic) else { return false }
         switch self.paneContainerNode.currentPaneKey {
-        case .media, .files, .music, .voice, .gifs: return true
+        case .media, .photos, .videos, .files, .music, .voice, .voiceMessages, .roundVideos, .gifs: return true
         default: return false
         }
     }

@@ -1180,15 +1180,16 @@ public final class Transaction {
         return self.postbox?.pendingMessageActionsMetadataTable.getCount(.peerNamespaceAction(peerId, namespace, type))
     }
     
-    public func getMessageIndicesWithTag(peerId: PeerId, threadId: Int64?, namespace: MessageId.Namespace, tag: MessageTags) -> [MessageIndex] {
+    public func getMessageIndicesWithTag(peerId: PeerId, threadId: Int64?, namespace: MessageId.Namespace, tag: MessageTags, before: MessageIndex? = nil, limit: Int = 1000) -> [MessageIndex] {
         assert(!self.disposed)
-        guard let postbox = self.postbox else {
+        guard let postbox = self.postbox, limit > 0 else {
             return []
         }
+        if let before, before.id.peerId != peerId || before.id.namespace != namespace { return [] }
         if let threadId = threadId {
-            return postbox.messageHistoryThreadTagsTable.earlierIndices(tag: tag, threadId: threadId, peerId: peerId, namespace: namespace, index: nil, includeFrom: false, count: 1000)
+            return postbox.messageHistoryThreadTagsTable.earlierIndices(tag: tag, threadId: threadId, peerId: peerId, namespace: namespace, index: before, includeFrom: false, count: min(1000, limit))
         } else {
-            return postbox.messageHistoryTagsTable.earlierIndices(tag: tag, peerId: peerId, namespace: namespace, index: nil, includeFrom: false, count: 1000)
+            return postbox.messageHistoryTagsTable.earlierIndices(tag: tag, peerId: peerId, namespace: namespace, index: before, includeFrom: false, count: min(1000, limit))
         }
     }
     

@@ -516,12 +516,13 @@ private final class PeerInfoPendingPane {
             visualPaneNode.emptyAction = {
                 openAddStory()
             }
-        case .media:
+        case .media, .photos, .videos:
+            let mediaType: PeerInfoVisualMediaPaneNode.ContentType = key == .photos ? .photo : (key == .videos ? .video : .photoOrVideo)
             let visualPaneNode: PeerInfoVisualMediaPane
             if context.usesSharedMediaGridV2 {
-                visualPaneNode = PeerInfoMediaGridPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .photoOrVideo, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .photoVideo ? switchToMediaTarget?.messageIndex : nil)
+                visualPaneNode = PeerInfoMediaGridPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: mediaType, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.messageIndex)
             } else {
-                visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .photoOrVideo, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .photoVideo ? switchToMediaTarget?.messageIndex : nil)
+                visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: mediaType, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.messageIndex)
             }
             paneNode = visualPaneNode
             // VoiceOver: the legacy grid scrolls the profile to the focused tile; the MediaGrid pane has no such hook.
@@ -535,15 +536,16 @@ private final class PeerInfoPendingPane {
                 paneDidScroll()
             }
         case .files:
-            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .files, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .photoVideo ? switchToMediaTarget?.messageIndex : nil)
+            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .files, captureProtected: captureProtected, initialFocusMessageIndex: switchToMediaTarget?.kind == .file ? switchToMediaTarget?.messageIndex : nil)
             paneNode = visualPaneNode
             visualPaneNode.ensureRectVisible = { sourceView, rect in
                 ensureRectVisible(sourceView, rect)
             }
         case .links:
             paneNode = PeerInfoListPaneNode(context: context, updatedPresentationData: updatedPresentationData, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, tagMask: .webPage)
-        case .voice:
-            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: .voiceAndVideoMessages, captureProtected: captureProtected, initialFocusMessageIndex: nil)
+        case .voice, .voiceMessages, .roundVideos:
+            let recordingType: PeerInfoVisualMediaPaneNode.ContentType = key == .voiceMessages ? .voiceMessages : (key == .roundVideos ? .roundVideos : .voiceAndVideoMessages)
+            let visualPaneNode = PeerInfoVisualMediaPaneNode(context: context, chatControllerInteraction: chatControllerInteraction, peerId: chatLocationPeerId, chatLocation: chatLocation, chatLocationContextHolder: chatLocationContextHolder, contentType: recordingType, captureProtected: captureProtected, initialFocusMessageIndex: nil)
             paneNode = visualPaneNode
             visualPaneNode.ensureRectVisible = { sourceView, rect in
                 ensureRectVisible(sourceView, rect)
@@ -986,15 +988,15 @@ final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizerDelegat
         
         if let previousAvailablePanes, !previousAvailablePanes.contains(.stories), availablePanes.contains(.stories) {
             // MARK: AyuGram
-            let keepPreferredPane = self.ayuPreferredPaneKey.map { availablePanes.contains($0) } ?? false
+            let keepPreferredPane = self.ayuPreferredPaneKey.flatMap { AyuSplitMediaTabs.preferred($0, in: availablePanes) } != nil
             if !keepPreferredPane {
                 self.pendingSwitchToPaneKey = .stories
             }
         }
         
         if let currentPaneKey = self.currentPaneKey, !availablePanes.contains(currentPaneKey) {
-            var nextCandidatePaneKey: PeerInfoPaneKey?
-            if let previousAvailablePanes = previousAvailablePanes, let index = previousAvailablePanes.firstIndex(of: currentPaneKey), index != 0 {
+            var nextCandidatePaneKey = AyuSplitMediaTabs.preferred(currentPaneKey, in: availablePanes)
+            if nextCandidatePaneKey == nil, let previousAvailablePanes = previousAvailablePanes, let index = previousAvailablePanes.firstIndex(of: currentPaneKey), index != 0 {
                 for i in (0 ... index - 1).reversed() {
                     if availablePanes.contains(previousAvailablePanes[i]) {
                         nextCandidatePaneKey = previousAvailablePanes[i]
@@ -1014,11 +1016,11 @@ final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizerDelegat
         } else if self.currentPaneKey == nil {
             // The default profile tab is applied below by `ayuPreferredPaneKey`, which also covers a pane that
             // becomes available after the first layout.
-            self.pendingSwitchToPaneKey = self.initialPaneKey.flatMap { availablePanes.contains($0) ? $0 : nil } ?? availablePanes.first
+            self.pendingSwitchToPaneKey = self.initialPaneKey.flatMap { AyuSplitMediaTabs.preferred($0, in: availablePanes) } ?? availablePanes.first
         }
         
         // MARK: AyuGram
-        if let ayuPreferredPaneKey = self.ayuPreferredPaneKey, self.currentPaneKey != ayuPreferredPaneKey, availablePanes.contains(ayuPreferredPaneKey) {
+        if let ayuPreferredPaneKey = self.ayuPreferredPaneKey.flatMap({ AyuSplitMediaTabs.preferred($0, in: availablePanes) }), self.currentPaneKey != ayuPreferredPaneKey {
             self.pendingSwitchToPaneKey = ayuPreferredPaneKey
         }
         
@@ -1095,8 +1097,9 @@ final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizerDelegat
                         initialGiftCollectionId = initialGiftCollectionIdValue
                     }
                 }
-                if case .media = key {
-                    if let switchToMediaTargetValue = self.switchToMediaTarget, case .photoVideo = switchToMediaTargetValue.kind {
+                if key.ayuCombinedMediaPane == .media {
+                    if let switchToMediaTargetValue = self.switchToMediaTarget, switchToMediaTargetValue.kind != .file,
+                       key == .media || key == (switchToMediaTargetValue.kind == .video ? .videos : .photos) {
                         self.switchToMediaTarget = nil
                         switchToMediaTarget = switchToMediaTargetValue
                     }
@@ -1351,6 +1354,16 @@ final class PeerInfoPaneContainerNode: ASDisplayNode, ASGestureRecognizerDelegat
                     case .media:
                         content = .title(HorizontalTabsComponent.Tab.Title(text: presentationData.strings.PeerInfo_PaneMedia, entities: [], enableAnimations: false))
                         canReorder = self.peerId.namespace == Namespaces.Peer.CloudChannel
+                    case .photos, .videos, .voiceMessages, .roundVideos:
+                        let russian = presentationData.strings.primaryComponent.languageCode.hasPrefix("ru")
+                        let title: String
+                        switch paneKey {
+                        case .photos: title = russian ? "Фото" : "Photos"
+                        case .videos: title = russian ? "Видео" : "Videos"
+                        case .voiceMessages: title = russian ? "Голосовые" : "Voice messages"
+                        default: title = russian ? "Кружки" : "Video messages"
+                        }
+                        content = .title(HorizontalTabsComponent.Tab.Title(text: title, entities: [], enableAnimations: false))
                     case .files:
                         content = .title(HorizontalTabsComponent.Tab.Title(text: presentationData.strings.PeerInfo_PaneFiles, entities: [], enableAnimations: false))
                         canReorder = self.peerId.namespace == Namespaces.Peer.CloudChannel

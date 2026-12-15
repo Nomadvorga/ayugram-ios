@@ -109,7 +109,7 @@ public func peerInfoNavigationButtonSets(_ flags: PeerInfoNavigationFlags) -> (n
             expanded.right.append(.more)
         case .savedMessages:
             expanded.right.append(flags.hasSavedMessageTags ? .searchWithTags : .search)
-        case .media:
+        case .media, .photos, .videos:
             expanded.right.append(.more)
         case .botPreview:
             if flags.canEditBotPreviews {

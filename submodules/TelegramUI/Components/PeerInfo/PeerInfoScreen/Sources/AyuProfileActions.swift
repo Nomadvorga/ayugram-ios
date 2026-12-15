@@ -407,6 +407,7 @@ extension PeerInfoScreenNode {
     ]
     result.merge(ayuReportBehaviorProbe()) { $0 && $1 }
     result["profile_wallpaper"] = AyuProfileWallpaper.behaviorProbe()
+    result[AyuSplitMediaTabs.plugin] = AyuSplitMediaTabs.behaviorProbe()
     return result
 }
 #endif

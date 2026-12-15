@@ -4,6 +4,10 @@ import SwiftSignalKit
 import Postbox
 internal import TelegramApi
 
+private struct AyuRecordingIndexCursor: Codable {
+    let before: MessageIndex?
+}
+
 public enum EngineOutgoingMessageContent {
     case text(String, [MessageTextEntity])
     case file(FileMediaReference)
@@ -900,6 +904,37 @@ public extension TelegramEngine {
 
         public func sparseMessageCalendar(peerId: EnginePeer.Id, threadId: Int64?, tag: EngineMessage.Tags, displayMedia: Bool) -> SparseMessageCalendar {
             return SparseMessageCalendar(account: self.account, peerId: peerId, threadId: threadId, messageTag: tag, displayMedia: displayMedia)
+        }
+
+        // Older messages only have the shared tag. Keep the cursor and the updates in
+        // the same transaction so closing a profile never loses a partially indexed page.
+        public func ayuIndexRecordings(peerId: EnginePeer.Id, cacheCollectionId: Int8) -> Signal<Never, NoError> {
+            guard peerId.namespace != Namespaces.Peer.SecretChat else { return .complete() }
+            let key = ValueBoxKey(length: 8)
+            key.setInt64(0, value: peerId.toInt64())
+            let cacheId = ItemCacheEntryId(collectionId: cacheCollectionId, key: key)
+            return self.account.postbox.transaction { transaction -> Bool in
+                let cursor = transaction.retrieveItemCacheEntry(id: cacheId)?.get(AyuRecordingIndexCursor.self)
+                if let cursor, cursor.before == nil { return true }
+                let page = transaction.getMessageIndicesWithTag(peerId: peerId, threadId: nil, namespace: Namespaces.Message.Cloud, tag: .voiceOrInstantVideo, before: cursor?.before, limit: 32)
+                for index in page {
+                    transaction.updateMessage(index.id) { message in
+                        guard message.tags.contains(.voiceOrInstantVideo), message.tags.intersection([.voice, .roundVideo]).isEmpty else { return .skip }
+                        let tags = tagsForStoreMessage(incoming: message.flags.contains(.Incoming), attributes: message.attributes, media: message.media, textEntities: nil, isPinned: false).0.intersection([.voice, .roundVideo])
+                        guard !tags.isEmpty else { return .skip }
+                        return .update(StoreMessage(id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: StoreMessageFlags(message.flags), tags: message.tags.union(tags), globalTags: message.globalTags, localTags: message.localTags, forwardInfo: message.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: message.author?.id, text: message.text, attributes: message.attributes, media: message.media))
+                    }
+                }
+                let next = AyuRecordingIndexCursor(before: page.count == 32 ? page.last : nil)
+                guard let entry = CodableEntry(next) else { return true }
+                transaction.putItemCacheEntry(id: cacheId, entry: entry)
+                return next.before == nil
+            }
+            |> delay(0.05, queue: Queue.concurrentDefaultQueue())
+            |> restart
+            |> filter { $0 }
+            |> take(1)
+            |> ignoreValues
         }
 
         public func refreshMessageTagStats(peerId: EnginePeer.Id, threadId: Int64?, tags: [EngineMessage.Tags]) -> Signal<Never, NoError> {

@@ -78,6 +78,26 @@ final class TransactionMessageRangeReadTests: XCTestCase {
 
     // MARK: - messageIndicesWithTag(range:)
 
+    func testTaggedCursorResumesAcrossEqualDatesAndImportedMessages() {
+        self.store([(90, 800, self.tag), (4, 900, self.tag), (5, 900, self.tag), (6, 901, self.otherTag), (7, 902, self.tag)])
+        self.store(peer: self.otherPeer, [(8, 901, self.tag)])
+        let peer = self.peerId(self.peer)
+        let other = self.peerId(self.otherPeer)
+        let tag = self.tag
+        func page(_ peerId: PeerId, before: MessageIndex? = nil) -> [MessageIndex] {
+            return self.fixture.transaction { transaction in
+                transaction.getMessageIndicesWithTag(peerId: peerId, threadId: nil, namespace: PostboxFixture.messageNamespace, tag: tag, before: before, limit: 2)
+            } ?? []
+        }
+        let first = page(peer)
+        XCTAssertEqual(first.map { $0.id.id }, [7, 5])
+        self.store([(10, 903, self.tag)])
+        let second = page(peer, before: first.last)
+        XCTAssertEqual(second.map { $0.id.id }, [4, 90])
+        XCTAssertTrue(page(peer, before: second.last).isEmpty)
+        XCTAssertTrue(page(other, before: first.last).isEmpty)
+    }
+
     /// Only the messages carrying the tag, of this chat, inside the range, in date order from either end,
     /// with a limit that counts what is returned.
     func testTaggedIndicesInRangeReadOnlyTheRange() {

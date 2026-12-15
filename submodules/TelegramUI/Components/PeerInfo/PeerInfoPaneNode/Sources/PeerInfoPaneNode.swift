@@ -55,6 +55,18 @@ public enum PeerInfoPaneKey: Int32 {
     case similarChannels
     case similarBots
     case storyArchive
+    case photos
+    case videos
+    case voiceMessages
+    case roundVideos
+
+    public var ayuCombinedMediaPane: PeerInfoPaneKey {
+        switch self {
+        case .photos, .videos: return .media
+        case .voiceMessages, .roundVideos: return .voice
+        default: return self
+        }
+    }
     
     public init(tab: TelegramProfileTab) {
         switch tab {

@@ -327,7 +327,7 @@ extension PeerInfoScreenNode {
                     })))
                 }
                 
-                if photoCount != 0 && videoCount != 0 {
+                if strongSelf.paneContainerNode.currentPaneKey == .media && photoCount != 0 && videoCount != 0 {
                     items.append(.separator)
                     
                     let showPhotos: Bool

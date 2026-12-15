@@ -1193,6 +1193,10 @@ func tagMaskForType(_ type: PeerInfoVisualMediaPaneNode.ContentType) -> EngineMe
         return .file
     case .voiceAndVideoMessages:
         return .voiceOrInstantVideo
+    case .voiceMessages:
+        return .voice
+    case .roundVideos:
+        return .roundVideo
     case .music:
         return .music
     }
@@ -1210,6 +1214,8 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
         case gifs
         case files
         case voiceAndVideoMessages
+        case voiceMessages
+        case roundVideos
         case music
     }
 
@@ -1320,13 +1326,13 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
 
         let useListItems: Bool
         let roundListThumbnails: Bool
-        if case .voiceAndVideoMessages = contentType {
+        if contentType == .voiceAndVideoMessages || contentType == .voiceMessages || contentType == .roundVideos {
             roundListThumbnails = true
         } else {
             roundListThumbnails = false
         }
         switch contentType {
-        case .files, .voiceAndVideoMessages, .music:
+        case .files, .voiceAndVideoMessages, .voiceMessages, .roundVideos, .music:
             useListItems = true
         default:
             useListItems = false
@@ -1727,8 +1733,8 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
                 summaries.append(.gif)
             case .files:
                 summaries.append(.file)
-            case .voiceAndVideoMessages:
-                summaries.append(.voiceOrInstantVideo)
+            case .voiceAndVideoMessages, .voiceMessages, .roundVideos:
+                summaries.append(tagMaskForType(contentType))
             case .music:
                 summaries.append(.music)
             }
@@ -1802,11 +1808,15 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
                 } else {
                     return nil
                 }
-            case .voiceAndVideoMessages:
-                let itemCount: Int32 = dict[.voiceOrInstantVideo] ?? 0
+            case .voiceAndVideoMessages, .voiceMessages, .roundVideos:
+                let itemCount: Int32 = dict[tagMaskForType(contentType)] ?? 0
 
                 if itemCount != 0 {
-                    return PeerInfoStatusData(text: presentationData.strings.SharedMedia_VoiceMessageCount(Int32(itemCount)), isActivity: false, key: .voice)
+                    if contentType == .roundVideos {
+                        let label = presentationData.strings.primaryComponent.languageCode.hasPrefix("ru") ? "Кружки" : "Video messages"
+                        return PeerInfoStatusData(text: "\(label) · \(itemCount)", isActivity: false, key: .roundVideos)
+                    }
+                    return PeerInfoStatusData(text: presentationData.strings.SharedMedia_VoiceMessageCount(itemCount), isActivity: false, key: contentType == .voiceMessages ? .voiceMessages : .voice)
                 } else {
                     return nil
                 }
@@ -1836,7 +1846,7 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
                 }
                 var isList = false
                 switch strongSelf.contentType {
-                case .files, .music, .voiceAndVideoMessages:
+                case .files, .music, .voiceAndVideoMessages, .voiceMessages, .roundVideos:
                     isList = true
                 default:
                     break
@@ -2276,14 +2286,14 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
     
     public func updateSelectedMessages(animated: Bool) {
         switch self.contentType {
-        case .files, .music, .voiceAndVideoMessages:
+        case .files, .music, .voiceAndVideoMessages, .voiceMessages, .roundVideos:
             self.itemGrid.forEachVisibleItem { item in
                 guard let itemView = item.view as? ItemView, let (size, topInset, sideInset, bottomInset, _, _, _, _, _, _) = self.currentParams else {
                     return
                 }
                 var isList = false
                 switch self.contentType {
-                case .files, .music, .voiceAndVideoMessages:
+                case .files, .music, .voiceAndVideoMessages, .voiceMessages, .roundVideos:
                     isList = true
                 default:
                     break
@@ -2355,7 +2365,7 @@ public final class PeerInfoVisualMediaPaneNode: ASDisplayNode, PeerInfoPaneNode,
             let fixedItemHeight: CGFloat?
             var isList = false
             switch self.contentType {
-            case .files, .music, .voiceAndVideoMessages:
+            case .files, .music, .voiceAndVideoMessages, .voiceMessages, .roundVideos:
                 let fakeFile = TelegramMediaFile(
                     fileId: EngineMedia.Id(namespace: 0, id: 1),
                     partialReference: nil,
