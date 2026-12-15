@@ -80,16 +80,18 @@ enum AyuTrackAdapter {
     defer { defaults.removePersistentDomain(forName: suite) }
     var checks = ayuPlaybackDSPProbe(defaults: defaults)
     checks["second_voice"] = ayuVoiceTimesProbe()
+    checks["subtitles_plus"] = AyuSubtitles.probe(defaults)
     checks["aj_music_plus"] = ayuMusicQueueProbe()
     let prefix = "ayu.plugin.runtime."
     let library = prefix + "voice_collector.library.local"
     defaults.set(true, forKey: prefix + "voice_collector")
+    let libraryIsolation = AyuVoiceLibrary.probe(defaults)
     AyuPlaybackAdapter.updateLibrary(Int.self, defaults: defaults, key: library) { $0 = Array(0...100) }
     AyuPlaybackAdapter.updateLibrary(Int.self, defaults: defaults, key: library) { $0.removeAll { $0 == 10 } }
     defaults.set(false, forKey: prefix + "voice_collector")
     AyuPlaybackAdapter.updateLibrary(Int.self, defaults: defaults, key: library) { $0.removeAll() }
     let saved = defaults.data(forKey: library).flatMap { try? JSONDecoder().decode([Int].self, from: $0) }
-    checks["voice_collector"] = saved == Array(0..<100).filter { $0 != 10 }
+    checks["voice_collector"] = libraryIsolation && saved == Array(0..<100).filter { $0 != 10 }
     checks["ok_playlists"] = AyuPlaybackAdapter.startTime(requested: 47, switching: true, reset: true) == 0 && AyuPlaybackAdapter.startTime(requested: 47, switching: false, reset: true) == 47
     var session = AyuListenCounts.Session(defaults: defaults)
     func tick(_ position: Double, _ time: Double, _ seek: Int) {

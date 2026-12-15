@@ -192,7 +192,11 @@ import Foundation
         case "wave": return [("wave_enabled", .gate("Показывать боковую ручку")), ("left", .toggle("Слева", false))]
         case "volume_scroll": return [("step", .numeric("Шаг прокрутки", 220, 40...800))]
         case "player_below": return [("mini_player_dialogs", .gate("Мини-плеер в списке чатов"))]
-        case "downloader", "pictostories", "pinterest_pic", "subtitles_plus", "shareui_vanillamusicplayer", "zwyCrossfade", "telegram_jam": return []
+        case "subtitles_plus": return [
+            ("language_ui", .choice("Язык субтитров", ["Автоматически", "Русский", "Английский", "Украинский", "Из файла", "Выключены"])),
+            ("scale_ui", .choice("Размер текста", ["80%", "90%", "100%", "110%", "125%", "150%"], 2))
+        ]
+        case "downloader", "pictostories", "pinterest_pic", "shareui_vanillamusicplayer", "zwyCrossfade", "telegram_jam": return []
         case "pill_stats_fm": return [("enable_pill", .gate("Показывать текущий трек stats.fm в меню чата")), ("username", .text("Публичное имя на stats.fm", "", 64))]
         case "iphone_like_Portret": return [("radius", .numeric("Размытие фона", 18, 2...50))]
         case "ayu_lyrics_sources": return [("enabled", .gate("Использовать источники текста")), ("provider", .choice("Источник текста", ["Авто", "LRCLIB", "LRCMux", "BetterLyrics", "Встроенный"]))]

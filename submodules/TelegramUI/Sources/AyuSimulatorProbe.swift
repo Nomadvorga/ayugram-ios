@@ -90,7 +90,8 @@ import AyuPluginTelegramAdapter
                     hits.append(hit?.isDescendant(of: view) == true)
                 }
             }
-            let hidden = [avatar, more, cancel].filter { candidate in !items.contains(where: { $0 === candidate }) }
+            let allButtons: [UIBarButtonItem] = [avatar, more, cancel]
+            let hidden = allButtons.filter { candidate in !items.contains(where: { $0 === candidate }) }
             let visible = !title.isHidden && title.window === window && title.intrinsicContentSize.width > title.bounds.width
             let image = avatarNode.avatarNode.view
             let picture = items.contains(where: { $0 === avatar }) ? rect(image.convert(image.bounds, to: bar.view)) : []
@@ -385,6 +386,8 @@ import AyuPluginTelegramAdapter
                 report["resultGrid"] = try await AyuResultGrid.preview(window)
                 try save("recordingProgress")
                 report["recordingProgress"] = try await AyuRecordingProgress.preview(window)
+                try save("subtitleOverlay")
+                report["subtitleOverlay"] = try await AyuSubtitleOverlay.preview(window)
             }
             try save("done")
         } catch {

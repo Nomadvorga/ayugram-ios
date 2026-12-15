@@ -224,6 +224,19 @@ enum AyuCommandTools {
             return true
         }
         switch command {
+        case ".gs" where enabled("voice_collector") && (argument.isEmpty || argument == "add"):
+            let reply = parent.presentationInterfaceState.interfaceState.replyMessageSubject
+            let scope = parent.ayuScope
+            let library = AyuVoiceLibrary(context: parent.context)
+            insert("")
+            DispatchQueue.main.async { [weak parent] in
+                guard let parent, library.current, parent.ayuScope == scope, parent.viewIfLoaded?.window != nil,
+                      parent.presentationInterfaceState.interfaceState.replyMessageSubject == reply else { return }
+                if argument.isEmpty { parent.ayuShowAudioLibrary() }
+                else if let id = reply?.messageId { parent.ayuSaveAudio(id) }
+                else { parent.ayuChoices("Ответьте на аудио командой .gs add") }
+            }
+            return true
         case ".anime" where enabled("shikimori_search"):
             parent.ayuAnime(argument, insert: insert)
             return true

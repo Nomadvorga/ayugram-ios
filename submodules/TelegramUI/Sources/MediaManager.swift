@@ -486,12 +486,6 @@ public final class MediaManagerImpl: NSObject, MediaManager {
         }
     }
     
-    private struct LibraryTrack: Codable {
-        let id: EngineMessage.Id
-        let voice: Bool
-        var name: String
-    }
-
     private func ayuName(from controller: UIViewController, title: String, value: String, russian: Bool, save: @escaping (String) -> Void) {
         let alert = UIAlertController(title: title, message: nil, preferredStyle: .alert)
         alert.addTextField { $0.text = value }
@@ -585,57 +579,47 @@ public final class MediaManagerImpl: NSObject, MediaManager {
                     }
                 }
             }
-            if defaults.bool(forKey: "ayu.plugin.runtime.voice_collector") {
-                let key = "ayu.plugin.runtime.voice_collector.library.\(account)"
-                let entries = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([LibraryTrack].self, from: $0) } ?? []
-                func update(_ change: (inout [LibraryTrack]) -> Void) {
-                    AyuPlaybackAdapter.updateLibrary(LibraryTrack.self, defaults: defaults, key: key, change: change)
-                }
-                if entries.contains(where: { $0.id == message.id }) {
+            let library = AyuVoiceLibrary(context: context)
+            if library.current, AyuVoiceLibrary.audio(message, context: context)?.fileId == reference.media.fileId {
+                let entries = library.entries
+                if let existing = entries.first(where: { $0.id == message.id }) {
                     add(russian ? "Убрать из библиотеки" : "Remove from library") {
-                        update { $0.removeAll { $0.id == message.id } }
+                        library.remove(existing)
                     }
                 } else {
                     add(russian ? "В библиотеку" : "Add to library") {
                         let name = reference.media.fileName ?? DateFormatter.localizedString(from: Date(timeIntervalSince1970: Double(message.timestamp)), dateStyle: .short, timeStyle: .short)
-                        update { current in
-                            guard !current.contains(where: { $0.id == message.id }) else { return }
-                            current.insert(LibraryTrack(id: message.id, voice: voice, name: name), at: 0)
-                        }
+                        library.add(.init(id: message.id, voice: voice, name: String(name.prefix(100)), fileId: reference.media.fileId))
                     }
                 }
                 if !entries.isEmpty {
+                    let isCurrent = { [weak self, weak player, weak controller] in
+                        guard let self, let player, controller?.viewIfLoaded?.window != nil, library.current else { return false }
+                        return player === (voice ? self.voiceMediaPlayer : self.musicMediaPlayer) && player.ayuPosition(for: item) != nil
+                    }
                     add(russian ? "Библиотека…" : "Library…") { [weak self, weak controller] in
-                        guard let controller else { return }
-                        let list = UIAlertController(title: russian ? "Библиотека" : "Library", message: nil, preferredStyle: .actionSheet)
-                        for entry in entries {
-                            list.addAction(UIAlertAction(title: entry.name, style: .default) { [weak self, weak controller] _ in
-                                let actions = UIAlertController(title: entry.name, message: nil, preferredStyle: .alert)
-                                actions.addAction(UIAlertAction(title: russian ? "Воспроизвести" : "Play", style: .default) { [weak self] _ in
-                                    guard defaults.bool(forKey: "ayu.plugin.runtime.voice_collector") else { return }
-                                    let playlist = PeerMessagesMediaPlaylist(context: context, location: .singleMessage(entry.id), chatLocationContextHolder: nil)
-                                    self?.setPlaylist((context, playlist), type: entry.voice ? .voice : .music, control: .playback(.play))
-                                })
-                                actions.addAction(UIAlertAction(title: russian ? "Переименовать" : "Rename", style: .default) { [weak self, weak controller] _ in
-                                    guard let controller else { return }
-                                    self?.ayuName(from: controller, title: entry.name, value: entry.name, russian: russian) { name in
-                                        update { current in
-                                            guard !name.isEmpty, let index = current.firstIndex(where: { $0.id == entry.id }) else { return }
-                                            current[index].name = name
-                                        }
-                                    }
-                                })
-                                actions.addAction(UIAlertAction(title: russian ? "Удалить" : "Remove", style: .destructive) { _ in
-                                    update { $0.removeAll { $0.id == entry.id } }
-                                })
-                                actions.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
-                                controller?.present(actions, animated: true)
+                        guard let host = controller, isCurrent() else { return }
+                        let list = AyuToolList(title: russian ? "Библиотека" : "Library", rows: entries.map(\.name)) { [weak self, weak controller] index in
+                            guard isCurrent(), entries.indices.contains(index), library.entries.contains(entries[index]) else { return }
+                            let entry = entries[index]
+                            let actions = UIAlertController(title: entry.name, message: nil, preferredStyle: .alert)
+                            actions.addAction(UIAlertAction(title: russian ? "Воспроизвести" : "Play", style: .default) { [weak controller] _ in
+                                guard let controller, isCurrent() else { return }
+                                library.play(entry, context: context, from: controller, isCurrent: isCurrent)
                             })
+                            actions.addAction(UIAlertAction(title: russian ? "Переименовать" : "Rename", style: .default) { [weak self, weak controller] _ in
+                                guard let controller, isCurrent() else { return }
+                                self?.ayuName(from: controller, title: entry.name, value: entry.name, russian: russian) { name in
+                                    if isCurrent() { library.rename(entry, name: name) }
+                                }
+                            })
+                            actions.addAction(UIAlertAction(title: russian ? "Удалить" : "Remove", style: .destructive) { _ in
+                                if isCurrent() { library.remove(entry) }
+                            })
+                            actions.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
+                            controller?.present(actions, animated: true)
                         }
-                        list.addAction(UIAlertAction(title: russian ? "Отмена" : "Cancel", style: .cancel))
-                        list.popoverPresentationController?.sourceView = controller.view
-                        list.popoverPresentationController?.sourceRect = CGRect(x: controller.view.bounds.midX, y: controller.view.safeAreaInsets.top + 44, width: 1, height: 1)
-                        controller.present(list, animated: true)
+                        host.present(UINavigationController(rootViewController: list), animated: true)
                     }
                 }
             }

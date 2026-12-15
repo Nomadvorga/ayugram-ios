@@ -128,6 +128,8 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     private var recognitionTimeout: DispatchWorkItem?
     private var authorizationObserver: NSObjectProtocol?
     private weak var transcriptionAlert: UIAlertController?
+    private weak var subtitlePlayer: AVPlayerViewController?
+    private var subtitleAsset: AVURLAsset?
     private var export: AVAssetExportSession?
     private var recording = AyuRecordingOptions()
     private var recordingProgress: AyuRecordingProgress?
@@ -158,6 +160,11 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         self.selected = nil
         self.draftStillCurrent = nil
         self.preview?.dismiss(animated: false)
+        self.subtitleAsset?.cancelLoading()
+        self.subtitleAsset = nil
+        self.subtitlePlayer?.player?.pause()
+        self.subtitlePlayer?.dismiss(animated: false)
+        self.subtitlePlayer = nil
         self.afterPreview = nil
         self.picker?.delegate = nil
         self.picker?.dismiss(animated: false)
@@ -281,7 +288,19 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0, size <= 256 * 1024 * 1024 else { chat.ayuChoices("Нужен файл до 256 МБ"); return }
         let selection = self.selected
         self.selected = nil
-        selection?(url)
+        let finish: () -> Void = { [weak self, token] in
+            guard self?.current(token) != nil else { return }
+            selection?(url)
+        }
+        if controller.isBeingDismissed, let transition = controller.transitionCoordinator,
+           transition.animate(alongsideTransition: nil, completion: { context in
+               if !context.isCancelled { finish() }
+           }) { return }
+        if controller.presentingViewController != nil {
+            controller.dismiss(animated: true, completion: finish)
+        } else {
+            finish()
+        }
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -412,21 +431,87 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         task.resume()
     }
 
-    func subtitles(_ file: TelegramMediaFile) {
+    func subtitles(_ file: TelegramMediaFile, message: Message) {
         guard let chat = self.current(self.token), let path = chat.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id(file.resource.id), pathExtension: (file.fileName as NSString?)?.pathExtension ?? "mp4") else { self.chat?.ayuChoices("Сначала загрузите видео"); return }
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-        guard let group = asset.mediaSelectionGroup(forMediaCharacteristic: .legible), !group.options.isEmpty else { chat.ayuChoices("iOS не нашла встроенных субтитров"); return }
-        chat.ayuChoices("Субтитры", rows: group.options.map { option in
-            (option.displayName, { [weak self, token] in
+        self.importStillCurrent = { [weak chat] in
+            guard let chat, let live = chat.ayuHistory().first(where: { $0.id == message.id }), chat.ayuMediaReadable(live) else { return false }
+            return live.media.contains { ($0 as? TelegramMediaFile)?.fileId == file.fileId }
+        }
+        self.subtitleAsset = asset
+        let keys = ["playable", "availableMediaCharacteristicsWithMediaSelectionOptions"]
+        asset.loadValuesAsynchronously(forKeys: keys) { [weak self, token] in
+            DispatchQueue.main.async {
+                guard let self, let chat = self.current(token) else { return }
+                guard asset.statusOfValue(forKey: "playable", error: nil) == .loaded, asset.isPlayable else {
+                    chat.ayuChoices("Системный плеер iOS не поддерживает это видео")
+                    return
+                }
+                self.chooseSubtitles(asset, chat: chat, token: token)
+            }
+        }
+    }
+
+    private func chooseSubtitles(_ asset: AVURLAsset, chat: ChatControllerImpl, token: UUID) {
+        let settings = AyuSubtitles()
+        let group = asset.mediaSelectionGroup(forMediaCharacteristic: .legible)
+        let options = group?.options ?? []
+        let preferred = settings.preferred(options.map { $0.extendedLanguageTag ?? $0.locale?.identifier ?? "" })
+        let play: (AVMediaSelectionOption?, AyuSubtitles.Timeline?) -> Void = { [weak self] option, timeline in
+            guard let self, let root = self.current(token)?.view.window?.rootViewController, root.presentedViewController == nil else { return }
+            let item = AVPlayerItem(asset: asset)
+            let player = AVPlayer(playerItem: item)
+            player.appliesMediaSelectionCriteriaAutomatically = false
+            if let group { item.select(option, in: group) }
+            if option != nil, let rule = AVTextStyleRule(textMarkupAttributes: [kCMTextMarkupAttribute_RelativeFontSize as String: settings.scale * 100]) {
+                item.textStyleRules = [rule]
+            }
+            let controller = AVPlayerViewController()
+            controller.player = player
+            controller.allowsPictureInPicturePlayback = false
+            if let timeline {
+                controller.loadViewIfNeeded()
+                guard let host = controller.contentOverlayView else { self.current(token)?.ayuChoices("Не удалось показать субтитры"); return }
+                AyuSubtitleOverlay(host: host, scale: settings.scale).follow(player, timeline: timeline)
+            }
+            self.subtitlePlayer = controller
+            root.present(controller, animated: true) { [weak owner = self] in
+                guard owner?.token == token else { return }
+                player.play()
+            }
+        }
+        let external: () -> Void = { [weak self] in
+            guard self?.current(token) != nil else { return }
+            self?.pick(["public.data"]) { [weak self] url in
                 guard let chat = self?.current(token) else { return }
-                let item = AVPlayerItem(asset: asset)
-                item.select(option, in: group)
-                let controller = AVPlayerViewController()
-                controller.player = AVPlayer(playerItem: item)
-                controller.allowsPictureInPicturePlayback = false
-                chat.view.window?.rootViewController?.present(controller, animated: true) { controller.player?.play() }
-            })
-        })
+                guard ["ass", "ssa"].contains(url.pathExtension.lowercased()), let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 2 * 1024 * 1024 else {
+                    chat.ayuChoices("Выберите файл ASS или SSA до 2 МБ")
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let timeline = (try? Data(contentsOf: url)).flatMap(AyuSubtitles.Timeline.init)
+                    DispatchQueue.main.async {
+                        guard let chat = self?.current(token) else { return }
+                        guard let timeline else { chat.ayuChoices("Не найдены реплики ASS или SSA в кодировке UTF-8"); return }
+                        play(nil, timeline)
+                    }
+                }
+            }
+        }
+        var rows: [(String, () -> Void)] = []
+        for (index, option) in options.enumerated() {
+            let row = (option.displayName, { play(option, nil) })
+            if index == preferred { rows.insert(("✓ " + row.0, row.1), at: 0) } else { rows.append(row) }
+        }
+        let file = ("Из файла ASS или SSA…", external)
+        let off = ("Без субтитров", { play(nil, nil) })
+        if settings.preference == .file { rows.insert(file, at: 0) } else { rows.append(file) }
+        if settings.preference == .off { rows.insert(off, at: 0) } else { rows.append(off) }
+        let list = AyuToolList(title: "Субтитры", rows: rows.map { $0.0 }) { index in
+            guard rows.indices.contains(index) else { return }
+            rows[index].1()
+        }
+        chat.view.window?.rootViewController?.present(UINavigationController(rootViewController: list), animated: true)
     }
 
     func importRecording(video: Bool, split: Bool = false, mix: Bool = false) {
@@ -898,10 +983,15 @@ extension ChatControllerImpl {
         self.ayuMayCopy(message) && message.paidContent == nil && message.minAutoremoveOrClearTimeout == nil && message.id.peerId == self.chatLocation.peerId
     }
 
-    func ayuMediaAllowed(video: Bool?) -> Bool {
+    func ayuMediaAllowed(video: Bool?, music: Bool = false) -> Bool {
         let state = self.presentationInterfaceState
         guard !state.isNotAccessible, !state.isPremiumRequiredForMessaging, state.threadData?.isClosed != true, state.isGeneralThreadClosed != true, !state.peerIsBlocked else { return false }
-        guard let peer = state.renderedPeer?.peer, peer.id == self.chatLocation.peerId, peer.id.namespace != Namespaces.Peer.SecretChat, !self.context.isFrozen, canSendMessagesToChat(state), state.sendPaidMessageStars == nil, state.slowmodeState == nil, state.interfaceState.editMessage == nil, state.interfaceState.postSuggestionState == nil, video == nil || state.voiceMessagesAvailable else { return false }
+        guard let peer = state.renderedPeer?.peer, peer.id == self.chatLocation.peerId, peer.id.namespace != Namespaces.Peer.SecretChat, !self.context.isFrozen, canSendMessagesToChat(state), state.sendPaidMessageStars == nil, state.slowmodeState == nil, state.interfaceState.editMessage == nil, state.interfaceState.postSuggestionState == nil, music || video == nil || state.voiceMessagesAvailable else { return false }
+        if music {
+            if let channel = peer as? TelegramChannel { return channel.hasBannedPermission(.banSendMusic) == nil }
+            if let group = peer as? TelegramGroup { return !group.hasBannedPermission(.banSendMusic) }
+            return peer is TelegramUser
+        }
         if let channel = peer as? TelegramChannel { return channel.hasBannedPermission(video == nil ? .banSendPhotos : (video == true ? .banSendInstantVideos : .banSendVoice)) == nil }
         if let group = peer as? TelegramGroup { return !group.hasBannedPermission(video == nil ? .banSendPhotos : (video == true ? .banSendInstantVideos : .banSendVoice)) }
         return peer is TelegramUser
@@ -927,6 +1017,12 @@ extension ChatControllerImpl {
             }
         }
         guard let file = message.media.compactMap({ $0 as? TelegramMediaFile }).first else { return result }
+        if AyuChatOption.enabled("voice_collector"), AyuVoiceLibrary.audio(message, context: self.context)?.fileId == file.fileId {
+            let saved = AyuVoiceLibrary(context: self.context).entries.contains { $0.id == message.id }
+            result.append(self.ayuMenuItem("voice_collector", saved ? "Убрать из библиотеки аудио…" : "В библиотеку аудио…", "waveform") { chat in
+                chat.ayuSaveAudio(message.id, expected: file.fileId)
+            })
+        }
         if file.isMusic, AyuChatOption.enabled("telegram_jam") {
             result.append(self.ayuMenuItem("telegram_jam", "Слушать вместе", "person.2.wave.2") { chat in
                 let start = Int(Date().timeIntervalSince1970) + 30
@@ -940,7 +1036,7 @@ extension ChatControllerImpl {
         if file.isVideo, AyuChatOption.enabled("subtitles_plus") {
             result.append(self.ayuMenuItem("subtitles_plus", "Воспроизвести с субтитрами", "captions.bubble") { chat in
                 guard chat.ayuMediaReadable(message) else { return }
-                chat.ayuChatTools.extras.media.begin(chat, "subtitles_plus").subtitles(file)
+                chat.ayuChatTools.extras.media.begin(chat, "subtitles_plus").subtitles(file, message: message)
             })
         }
         if file.isMusic, AyuChatOption.enabled("playlist_to_profile"), message.id.namespace == Namespaces.Message.Cloud {
@@ -975,6 +1071,7 @@ extension ChatControllerImpl {
 
     func ayuMediaActions() -> [AyuChatAction] {
         var rows: [AyuChatAction] = [
+            ("voice_collector", "Библиотека аудио", "music.note.list", { $0.ayuShowAudioLibrary() }),
             ("pill_stats_fm", "Сейчас на stats.fm", "music.note", { $0.ayuChatTools.extras.media.begin($0, "pill_stats_fm").stats() }),
             ("pictostories", "Фото из файлов в историю", "photo.on.rectangle", { $0.ayuChatTools.extras.media.begin($0, "pictostories").photo() }),
             ("downloader", "Загрузить медиа по ссылке", "arrow.down.circle", { chat in

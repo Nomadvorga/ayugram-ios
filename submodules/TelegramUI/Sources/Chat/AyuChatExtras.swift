@@ -165,11 +165,12 @@ extension ChatControllerImpl {
 
     func ayuMenuItem(_ id: String, _ label: String, _ image: String, action: @escaping (ChatControllerImpl) -> Void) -> ContextMenuItem {
         let scope = self.ayuScope
+        let generation = AyuChatOption.text(id + ".native_generation")
         return .action(ContextMenuActionItem(id: "ayu.chat." + id, text: label, icon: { theme in
             UIImage(systemName: image)?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal)
         }, action: { [weak self] controller, dismiss in
             let perform = { [weak self] in
-                guard let self, self.viewIfLoaded?.window != nil, self.ayuScope == scope, AyuChatOption.enabled(id) else { return }
+                guard let self, self.viewIfLoaded?.window != nil, self.ayuScope == scope, AyuChatOption.enabled(id), AyuChatOption.text(id + ".native_generation") == generation else { return }
                 action(self)
             }
             if let controller { controller.dismiss(completion: perform) } else { dismiss(.default); perform() }
