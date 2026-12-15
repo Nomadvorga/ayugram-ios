@@ -47,6 +47,7 @@ public struct AyuPluginSetting: Sendable {
     }
     public var type: String { self.descriptor["type"].string ?? "Unknown" }
     public var key: String? { self.descriptor["key"].string }
+    var isDynamicSwitch: Bool { self.type == "Switch" && self.descriptor["current_value"].bool != nil }
     public var text: String { String((self.descriptor["text"].string ?? self.type).prefix(256)) }
     public var isSecret: Bool { ["key", "token", "password", "secret"].contains { self.key?.lowercased().contains($0) == true } }
 }
@@ -171,6 +172,7 @@ public struct AyuPluginImportPreview: Sendable {
             case .protocolError: return "SDK вернул неподдерживаемый формат данных."
             case .unsupportedPlugin: return AyuPluginService.unsupportedBlocker
             case .operation("STALE_SETTING"): return "Плагин перезапущен. Откройте настройки заново."
+            case .operation("SETTING_DISABLED"): return "Эта настройка отключена."
             case let .operation(code): return "Операция моста отклонена: \(code)."
             }
         }
@@ -967,10 +969,21 @@ public struct AyuPluginImportPreview: Sendable {
     private func settingsPage(_ json: String, owner: String, generation: String) async throws -> [AyuPluginSetting] {
         guard self.shouldReloadSettings(pluginID: owner, generation: generation) else { throw Failure.operation("STALE_SETTING") }
         guard let rows = try self.decode(json).array, rows.count <= 256 else { throw Failure.protocolError }
-        let values = try await self.command("settings.all", owner: owner, arguments: [:])
+        let values: AyuBridgeValue
+        if rows.contains(where: { $0["key"].string != nil && $0["current_value"] == .null }) {
+            values = try await self.command("settings.all", owner: owner, arguments: [:])
+        } else {
+            values = .object([:])
+        }
         guard self.shouldReloadSettings(pluginID: owner, generation: generation) else { throw Failure.operation("STALE_SETTING") }
         return try rows.map { row in
-            let value = row["key"].string.flatMap { values.object?[$0] } ?? row["default"]
+            let value: AyuBridgeValue
+            if row["current_value"] != .null {
+                guard row["type"] == .string("Switch"), let current = row["current_value"].bool else { throw Failure.protocolError }
+                value = .bool(current)
+            } else {
+                value = row["key"].string.flatMap { values.object?[$0] } ?? row["default"]
+            }
             guard (value.string?.utf8.count ?? 0) <= 8192 else { throw Failure.operation("SETTING_VALUE_TOO_LARGE") }
             return AyuPluginSetting(descriptor: row, value: value, pythonGeneration: generation)
         }
@@ -1051,9 +1064,13 @@ public struct AyuPluginImportPreview: Sendable {
     }
 
     public func set(_ row: AyuPluginSetting, value: AyuBridgeValue, pluginID: String) async throws {
-        guard let key = row.key, key.utf8.count <= 256, (value.string?.utf8.count ?? 0) <= 8192 else { throw Failure.protocolError }
         guard self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }) else { throw Failure.inactive }
         guard row.pythonGeneration == self.pythonGenerations[pluginID] else { throw Failure.operation("STALE_SETTING") }
+        guard row.descriptor["enabled"] != .bool(false) else { throw Failure.operation("SETTING_DISABLED") }
+        guard (value.string?.utf8.count ?? 0) <= 8192 else { throw Failure.protocolError }
+        if let key = row.key {
+            guard !key.isEmpty, key.utf8.count <= 256 else { throw Failure.protocolError }
+        } else if !row.isDynamicSwitch || row.pythonGeneration == nil { throw Failure.protocolError }
         if pluginID == AyuAtmosphericPluginAdapter.pluginID, let adapter = self.atmosphericAdapter {
             try adapter.set(row, value: value); self.changed(); return
         }
@@ -1062,16 +1079,33 @@ public struct AyuPluginImportPreview: Sendable {
             try adapter.set(row, value: value); self.changed(); return
         }
         guard let generation = row.pythonGeneration else { throw Failure.inactive }
-        do {
-            _ = try await self.command("settings.set", owner: pluginID, arguments: [
-                "key": .string(key), "value": value, "reload_settings": .bool(true), "expected_generation": .string(generation)
-            ])
-        } catch Failure.operation("callback_expired") { throw Failure.operation("STALE_SETTING") }
-        guard self.shouldReloadSettings(pluginID: pluginID, generation: generation) else { throw Failure.operation("STALE_SETTING") }
-        if let callback = row.descriptor["on_change"]["$callback"].string { self.relay.deliver(pluginID, callback, [value]) }
+        let callback = row.descriptor["on_change"]["$callback"].string
+        if row.isDynamicSwitch {
+            guard value.bool != nil, row.key != nil || callback != nil else { throw Failure.protocolError }
+            if let callback {
+                guard callback.utf8.count <= 128, callback.hasPrefix(generation + ":") else { throw Failure.operation("STALE_SETTING") }
+            }
+        }
+        if let key = row.key {
+            do {
+                _ = try await self.command("settings.set", owner: pluginID, arguments: [
+                    "key": .string(key), "value": value, "reload_settings": .bool(!row.isDynamicSwitch), "expected_generation": .string(generation)
+                ])
+            } catch Failure.operation("callback_expired") { throw Failure.operation("STALE_SETTING") }
+            guard self.shouldReloadSettings(pluginID: pluginID, generation: generation) else { throw Failure.operation("STALE_SETTING") }
+        }
+        if row.isDynamicSwitch {
+            // A new root serialization revokes the previous listeners. Wait for the
+            // change before requesting the authoritative value from get_value.
+            if let callback { _ = try await self.invokeCallback(pluginID, callback, [value]) }
+            guard self.shouldReloadSettings(pluginID: pluginID, generation: generation) else { throw Failure.operation("STALE_SETTING") }
+            self.reloadSettings(pluginID: pluginID)
+        } else if let callback {
+            self.relay.deliver(pluginID, callback, [value])
+        }
     }
     public func activate(_ row: AyuPluginSetting, pluginID: String, presenter: UIViewController? = nil, completion: @escaping () -> Void = {}) {
-        guard row.pythonGeneration == self.pythonGenerations[pluginID],
+        guard row.descriptor["enabled"] != .bool(false), row.pythonGeneration == self.pythonGenerations[pluginID],
               self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }) else { completion(); return }
         if pluginID == AyuAtmosphericPluginAdapter.pluginID, let adapter = self.atmosphericAdapter {
             do { try adapter.activate(row); self.changed() }
@@ -1091,7 +1125,7 @@ public struct AyuPluginImportPreview: Sendable {
     /// Android's long click on a settings row: runs the row's `on_long_click`. False when the row has
     /// none, so the caller can leave the gesture to the table.
     @discardableResult public func longPress(_ row: AyuPluginSetting, pluginID: String) -> Bool {
-        guard row.pythonGeneration == self.pythonGenerations[pluginID],
+        guard row.descriptor["enabled"] != .bool(false), row.pythonGeneration == self.pythonGenerations[pluginID],
               self.plugins.contains(where: { $0.id == pluginID && $0.isEnabled && !$0.isBusy }),
               let callback = row.descriptor["on_long_click"]["$callback"].string else { return false }
         self.relay.deliver(pluginID, callback, [.null])

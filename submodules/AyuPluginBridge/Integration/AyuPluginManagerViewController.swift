@@ -1142,6 +1142,7 @@ private enum AyuManagerSearch {
         self.tableView.estimatedRowHeight = 64
         self.tableView.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.longPressed(_:))))
         NotificationCenter.default.addObserver(self, selector: #selector(self.settingsChanged(_:)), name: AyuPluginNativeHost.settingsDidChange, object: self.service.host)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.pluginChanged(_:)), name: AyuPluginService.didChange, object: self.service)
         NotificationCenter.default.addObserver(self, selector: #selector(self.runtimeChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
         self.searchBar.placeholder = "Поиск по настройкам"
         self.searchBar.searchBarStyle = .minimal
@@ -1192,6 +1193,14 @@ private enum AyuManagerSearch {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         self.reload()
+    }
+    @objc private func pluginChanged(_ notification: Notification) {
+        guard self.rows.first?.pythonGeneration != nil,
+              !self.service.plugins.contains(where: { $0.id == self.plugin.id && $0.isEnabled }) else { return }
+        self.reloadRequested = false
+        self.pendingReloadGeneration = nil
+        self.rows.removeAll()
+        self.filterRows()
     }
     @objc private func settingsChanged(_ notification: Notification) {
         guard let owner = notification.userInfo?["pluginID"] as? String, owner == self.plugin.id,
@@ -1260,14 +1269,15 @@ private enum AyuManagerSearch {
         alert.addAction(UIAlertAction(title: "Понятно", style: .default))
         self.present(alert, animated: true)
     }
-    private func finishRowOperation() {
+    private func finishRowOperation(awaitingGetter: Bool = false) {
         self.loading = false
-        self.tableView.isUserInteractionEnabled = true
-        self.filterRows()
+        // Keep the control disabled until the queued read replaces its snapshot.
+        if !awaitingGetter || !self.reloadRequested { self.filterRows() }
         if self.reloadRequested {
             self.reloadRequested = false
             self.reload()
         }
+        self.tableView.isUserInteractionEnabled = !self.loading
     }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { self.visibleIndices.count }
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
@@ -1368,9 +1378,11 @@ private enum AyuManagerSearch {
         Task {
             do {
                 try await self.service.set(row, value: value, pluginID: self.plugin.id)
-                self.rows[index].value = value
+                // The plugin can reject or normalize a toggle. Its queued reload
+                // reads get_value again, including on a nested page.
+                if !row.isDynamicSwitch, self.rows.indices.contains(index) { self.rows[index].value = value }
             } catch { self.present(AyuPluginAlerts.error(error), animated: true) }
-            self.finishRowOperation()
+            self.finishRowOperation(awaitingGetter: row.isDynamicSwitch)
         }
     }
 }

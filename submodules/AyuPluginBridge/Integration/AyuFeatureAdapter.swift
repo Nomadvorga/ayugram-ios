@@ -3,14 +3,20 @@ import Foundation
 /// The enabled flag lives only in the registration domain, never in persistent preferences.
 /// Only the settings dictionary under the service's per-plugin key survives an app restart.
 @MainActor final class AyuFeatureAdapter: AyuNativePluginAdapter {
-    private let generation = UUID().uuidString
+    private var generation = UUID().uuidString
     private var active = false
     private var settingObserver: NSObjectProtocol?
     private var prefix: String { "ayu.plugin.runtime." + self.pluginID }
 
     override func enable() throws {
+        guard !self.active else { return }
         let saved = try self.loadValues()
         var migrated = saved
+        // Previous versions routed audio immediately after an explicit selection.
+        if self.pluginID == "audio_router", saved["plugin_active_master"] == nil {
+            // Persist the new default before the user can edit a route while off.
+            migrated["plugin_active_master"] = .bool(saved["input"] != nil || saved["output"] != nil)
+        }
         for (key, legacy) in self.runtimeKeys {
             if let old = migrated.removeValue(forKey: legacy), migrated[key] == nil {
                 migrated[key] = try self.fromLegacy(old, key: key)
@@ -55,6 +61,7 @@ import Foundation
     override func disable() {
         guard self.active else { return }
         self.active = false
+        self.generation = UUID().uuidString
         if let observer = self.settingObserver {
             NotificationCenter.default.removeObserver(observer)
             self.settingObserver = nil
@@ -64,6 +71,8 @@ import Foundation
 
     private func publish(_ rows: [AyuPluginSetting]) {
         var flags: [String: Any] = [self.prefix: self.active]
+        // A delayed dialog action must not cross a disable/enable boundary.
+        flags[self.prefix + ".native_generation"] = self.active ? self.generation : ""
         for row in rows {
             guard let key = row.key else { continue }
             let name = self.prefix + "." + key
@@ -71,7 +80,7 @@ import Foundation
             case let .bool(value):
                 flags[name] = value
                 // Consumers check the root flag. Keep the adapter editable while the effect is off.
-                if case .gate = self.schema[key] { flags[self.prefix] = self.active && value }
+                if case .gate = self.schema[key], !value { flags[self.prefix] = false }
             case let .integer(value): flags[name] = Int(clamping: value)
             case let .string(value):
                 if case .numeric = self.schema[key] { flags[name] = Int(value) }
@@ -96,7 +105,7 @@ import Foundation
     }
 
     private enum Option {
-        case gate(String)
+        case gate(String, Bool = true)
         case toggle(String, Bool)
         case choice(String, [String], Int = 0)
         case text(String, String, Int)
@@ -155,10 +164,10 @@ import Foundation
         case "volume_scroll": return [("step", .numeric("Шаг прокрутки", 220, 40...800))]
         case "player_below": return [("mini_player_dialogs", .gate("Мини-плеер в списке чатов"))]
         case "downloader", "pictostories", "pinterest_pic", "subtitles_plus", "shareui_vanillamusicplayer", "zwyCrossfade", "telegram_jam": return []
-        case "pill_stats_fm": return [("username", .text("Публичное имя на stats.fm", "", 64))]
+        case "pill_stats_fm": return [("enable_pill", .gate("Показывать текущий трек stats.fm в меню чата")), ("username", .text("Публичное имя на stats.fm", "", 64))]
         case "iphone_like_Portret": return [("radius", .numeric("Размытие фона", 18, 2...50))]
         case "ayu_lyrics_sources": return [("enabled", .gate("Использовать источники текста")), ("provider", .choice("Источник текста", ["Авто", "LRCLIB", "LRCMux", "BetterLyrics", "Встроенный"]))]
-        case "femboy_lyricsPP_plugin": return [("offset", .numeric("Смещение караоке, мс", 0, -5000...5000))]
+        case "femboy_lyricsPP_plugin": return [("sync_offset_sec", .text("Смещение караоке, с (−5…5)", "0.8", 12))]
         // End media settings
         // chat compatibility settings
         case "AI_TG_PLUS": return []
@@ -174,7 +183,7 @@ import Foundation
         case "chat_storage": return []
         case "chatemojistickers": return []
         case "doc_viewer": return [("enabled", .gate("Предпросмотр документов"))]
-        case "edit_mode": return []
+        case "edit_mode": return [("edit_mode_active", .gate("Настраивать кнопки прокрутки в чате", false))]
         case "favstickers": return []
         case "gifs_unlocker": return []
         case "hide_system_notifications": return []
@@ -202,7 +211,7 @@ import Foundation
         case "protect_filter": return [("enabled", .gate("Фильтровать сообщения")), ("keywords", .text("Фразы через |", "", 1024))]
         case "scam_base_writer": return []
         case "shadow_ban": return [("enabled", .gate("Скрывать сообщения выбранных авторов"))]
-        case "shareui_advcalc": return []
+        case "shareui_advcalc": return [("precision", .numeric("Значащие цифры результата (1–12)", 12, 1...12))]
         case "shikimori_search": return []
         case "BarcodeLang": return [("barcode_on", .gate("Преобразование штрихкодов"))]
         case "smart_sender": return [("enabled", .gate("Отправка после прочтения"))]
@@ -218,16 +227,50 @@ import Foundation
         case "meeow_reswaga": return []
         // End chat settings
         // profile compatibility settings
-        case "AdBlock", "custom_emoji_nick", "delete_gifts", "litegram", "localPremium", "okgram": return []
+        case "okgram": return [("status", .gate("Зацикливать анимацию статусов в списке чатов"))]
+        case "AdBlock", "custom_emoji_nick", "delete_gifts", "litegram", "localPremium": return []
         case "pill_labels": return [("enabled", .gate("Обводка подписей профиля"))]
         case "Combined_Custom_Banner": return [("color", .text("Цвет баннера #RRGGBB", "#34578b", 7)), ("opacity", .numeric("Непрозрачность, %", 85, 0...100))]
         case "feel_rich": return [("balance", .numeric("Демо-баланс Stars", 100000, 0...999999999))]
         case "gifts_studio": return [("enabled", .gate("Изменять сетку подарков")), ("cols", .choice("Подарков в строке", ["Авто", "1", "2", "3", "4", "5", "6", "7", "8"], 2))]
         case "more_features": return [("call_confirmation_enabled", .toggle("Подтверждать звонок из профиля", true))]
         case "tab_order": return [("order", .text("Вкладки профиля по порядку", "media files music voice links gifs gifts stories", 256))]
-        case "notification_center": return [("show_in_drawer", .gate("Ответы и упоминания в меню чатов"))]
-        case "archive_folders", "bot_sponsor_manager", "etg_max", "mute_account", "QPSwipe", "shareui_efch", "side_panel", "temp_sub": return []
-        case "iconmover": return [("position", .numeric("Позиция кнопки создания с нуля", 0, 0...10))]
+        case "notification_center": return [
+            ("show_in_drawer", .gate("Ответы и упоминания в меню чатов")),
+            ("confirm_clear", .toggle("Подтверждать очистку списка", true)),
+            ("close_after_clear", .toggle("Закрывать список после очистки", false))
+        ]
+        case "archive_folders": return [
+            ("hide_all", .toggle("Скрывать «Все чаты», если есть папки", false)),
+            ("hide_sorted", .toggle("Не показывать распределённые чаты в «Все чаты»", false)),
+            ("remember", .toggle("Запоминать открытую папку архива", true))
+        ]
+        case "side_panel": return [
+            ("chat_mode", .choice("Чаты быстрого доступа", ["Выбранные", "По категориям"])),
+            ("selected_usernames_text", .text("Выбранные чаты из списка по @username или ID", "", 4096)),
+            ("show_saved", .toggle("Избранное", true)),
+            ("show_pinned", .toggle("Включать закреплённые чаты", true)),
+            ("show_users", .toggle("Категория «Личные чаты»", true)),
+            ("show_bots", .toggle("Категория «Боты»", true)),
+            ("show_groups", .toggle("Категория «Группы»", true)),
+            ("show_channels", .toggle("Категория «Каналы»", true)),
+            ("count_custom", .numeric("Чатов в списке (5–500)", 50, 5...500))
+        ]
+        case "shareui_efch": return [
+            ("show_device_model", .toggle("Модель устройства", true)),
+            ("show_android_version", .toggle("Версия iOS", true)),
+            ("show_package_name", .toggle("Идентификатор приложения", true)),
+            ("show_app_version", .toggle("Версия приложения", true)),
+            ("show_cpu_cores", .toggle("Число ядер процессора", true)),
+            ("show_total_ram", .toggle("Объём оперативной памяти", true)),
+            ("show_pid", .toggle("Идентификатор процесса", true)),
+            ("show_os_uptime", .toggle("Время работы системы", true)),
+            ("show_screen_resolution", .toggle("Разрешение экрана", true)),
+            ("show_refresh_rate", .toggle("Максимальная частота экрана", true))
+        ]
+        case "temp_sub": return [("drawer_button", .toggle("Временные подписки в меню чатов", false))]
+        case "bot_sponsor_manager", "etg_max", "mute_account", "QPSwipe": return []
+        case "iconmover": return [("enabled", .gate("Перемещать кнопку создания")), ("position", .numeric("Позиция кнопки создания с нуля", 0, 0...10))]
         case "in_app_notifications": return [("notification_lines", .numeric("Строк текста", 3, 1...6)), ("notification_duration", .numeric("Длительность, с", 6, 1...30)), ("notify_only_private", .toggle("Только личные чаты", false))]
         case "rescue_call": return [("name", .text("Имя для имитации вызова", "Контакт", 64))]
         case "stars_unlock_rub": return [("kopecks", .numeric("Копеек за Star, 0 — без пересчёта", 0, 0...100000))]
@@ -235,7 +278,9 @@ import Foundation
         case "QPS": return [("show_disabled_plugins", .toggle("Показывать выключенные плагины", false))]
         case "settings_wallpaper": return [("opacity", .numeric("Непрозрачность фото, %", 12, 1...30))]
         case "GWS": return [("send_as_gif", .gate("Автоматически зацикливать короткие видео со звуком"))]
-        case "gift_scheduler", "story_scheduler", "rounder", "IPhonePeek", "QuickCloseButton", "spekgram": return []
+        case "gift_scheduler": return [("max_late_min", .text("Допустимое опоздание, мин (0–525600)", "360", 16))]
+        case "QuickCloseButton": return [("drawer_button_enabled", .gate("Показывать блокировку в меню чатов"))]
+        case "story_scheduler", "rounder", "IPhonePeek", "spekgram": return []
         // End profile settings
         // ui compatibility settings
         case "expressive_tab": return [("labels", .toggle("Подписи вкладок", false)), ("haptic_feedback", .toggle("Вибрация при выборе", true))]
@@ -280,7 +325,7 @@ import Foundation
         case "customcrash": return [("active_theme", .choice("Тема журнала сбоев", ["Терминал", "Ночная", "Бумага"])), ("font_size", .numeric("Размер шрифта", 13, 9...28))]
         case "proxy_sub": return [("url", .text("HTTPS-адрес списка прокси", "", 2048))]
         case "accounts_limit_16", "unlim_accounts", "sessions_manager", "plugin_guard": return []
-        case "liquid_glass": return [("strong_glass", .toggle("Плотное стекло", false)), ("interactive", .toggle("Подсветка при касании", true))]
+        case "liquid_glass": return [("enabled", .gate("Эффект стекла")), ("strong_glass", .toggle("Плотное стекло", false)), ("interactive", .toggle("Подсветка при касании", true))]
         case "re_extera_dex", "re_extera_loader": return [("ghost_mode", .toggle("Режим призрака AyuGram", false))]
         case "kangel_plugins_manager": return [("order", .choice("Порядок после закреплённых", ["По имени", "Сначала активные", "Сначала с ошибками", "По автору"])), ("search_author", .toggle("Искать по автору и ID", true))]
         case "glassify": return [("glass_strength", .numeric("Интенсивность стекла, %", 50, 1...100))]
@@ -300,7 +345,8 @@ import Foundation
         ]
         case "topic_reopen_menu", "draft_shelf", "send_file_text", "emoji_downloader", "save_emoji", "extended_message_details", "todo_list", "floating_attach_button", "direct_drop_send", "centered_header", "tbg": return []
         case "animated_new_messages": return [
-            ("enabled", .gate("Анимировать новые сообщения")),
+            ("enabled", .gate("Включить анимации")),
+            ("anim_msgs", .gate("Анимировать новые сообщения")),
             ("effect", .choice("Появление сообщений", ["Масштаб", "Сдвиг", "Проявление"])),
             ("duration_ms", .numeric("Длительность, мс", 280, 80...900))
         ]
@@ -343,7 +389,7 @@ import Foundation
         case "quick_stickers": return [("limit", .numeric("Недавние стикеры в меню", 8, 2...20))]
         case "sticker_bar": return [("panel_enabled", .toggle("Показывать избранные стикеры", true))]
         case "sticker_hints_ecubz": return [("enabled", .gate("Подсказки стикеров")), ("case_sensitive", .toggle("Учитывать регистр фразы", false))]
-        case "msg_stats": return [("default_range", .choice("Период", ["Сутки", "Неделя", "Месяц", "Последние 5000 сообщений"], 1))]
+        case "msg_stats": return [("show_chat", .gate("Статистика в меню чата")), ("default_range", .choice("Период", ["Сутки", "Неделя", "Месяц", "Последние 5000 сообщений"], 1))]
         case "smart_bookmark": return [("feature_enabled", .gate("Закладки чата")), ("default_category", .text("Категория по умолчанию", "Личное", 64))]
         case "KWFilter": return [
             ("filter_enabled", .gate("Фильтрация по словам")),
@@ -351,7 +397,7 @@ import Foundation
             ("case_insensitive", .toggle("Без учёта регистра", true)),
             ("filter_own_messages", .toggle("Скрывать и свои сообщения", false))
         ]
-        case "spam_collapse": return [("min_count", .numeric("Повторов подряд для сворачивания", 3, 2...20))]
+        case "spam_collapse": return [("collapse_messages", .gate("Сворачивать повторяющиеся сообщения")), ("min_count", .numeric("Повторов подряд для сворачивания", 3, 2...20))]
         case "direct_drop_send_fork": return [
             ("open_preview_before_send", .toggle("Подтвердить отправку файла", true)),
             ("enable_text_drag", .toggle("Переносить текст в поле ввода", true))
@@ -384,6 +430,7 @@ import Foundation
             ("export_limit", .numeric("Строк в экспорте", 10, 1...500))
         ]
         case "hidethechat": return [
+            ("show_menu_item", .toggle("Скрытые чаты в инструментах списка", true)),
             ("hidden_mode", .toggle("Скрывать выбранные чаты", true)),
             ("hidden_ids", .text("Дополнительные ID, @username или ссылки t.me через запятую", "", 512))
         ]
@@ -395,7 +442,11 @@ import Foundation
             ("history_limit", .numeric("Максимум сообщений для поиска авторов", 100, 1...5000))
         ]
         case "search_bar_control": return [("pin_mode", .choice("Строка поиска", ["Закрепить", "Системное поведение"])), ("collapse_stories", .toggle("Сворачивать истории", false))]
-        case "search_plus": return [("multi_separator", .text("Разделитель поисковых запросов", "|", 8))]
+        case "search_plus": return [
+            ("multi_enabled", .toggle("Мультипоиск в инструментах списка", true)),
+            ("multi_separator", .text("Разделитель поисковых запросов", "|", 8)),
+            ("type_button_enabled", .toggle("Фильтр медиа в инструментах списка", true))
+        ]
         case "similar_nft": return [("enabled", .gate("Показывать похожие подарки")), ("stars_only", .toggle("Только предложения за звёзды", false))]
         case "status_adder": return [("templates", .text("Статусы через |", "Занят|На связи|Сплю", 512)), ("name_format", .text("Шаблон публичного имени", "{status} {name}", 64))]
         case "advanced_search": return [("show_main_search_btn", .gate("Показывать расширенный поиск"))]
@@ -442,6 +493,7 @@ import Foundation
             ("intensity", .numeric("Сила фильтра, %", 80, 0...100))
         ]
         case "audio_router": return [
+            ("plugin_active_master", .gate("Применять маршруты звука", false)),
             ("input", .choice("Микрофон", ["Автоматически", "Встроенный", "Гарнитура", "Bluetooth HFP", "USB"])),
             ("output", .choice("Вывод звука", ["Автоматически", "Динамик", "Системный маршрут"]))
         ]
@@ -498,7 +550,8 @@ import Foundation
         case "mini_app_float": return [("enabled", .gate("Плавающий режим мини-приложений"))]
         case "miniapp_devtools": return [("enabled", .gate("Инструменты разработчика мини-приложений"))]
         case "hook_inspector": return [("inspector_enabled", .gate("Инспектор иерархии интерфейса"))]
-        case "fast_crop", "femboyaudioscope", "player_resume", "my_wave", "voice_collector", "shareui_dkta", "shareui_dkta_fixed", "send_as_round_video": return []
+        case "player_resume": return [("minimize_on_close", .gate("Сворачивать плеер при закрытии"))]
+        case "fast_crop", "femboyaudioscope", "my_wave", "voice_collector", "shareui_dkta", "shareui_dkta_fixed", "send_as_round_video": return []
         case "jpeg_quality": return [("quality", .numeric("Качество JPEG (1–100)", 85, 1...100))]
         case "tabCustom": return [("icon_size", .numeric("Размер иконок (1–88)", 44, 1...88))]
         case "in_chat_sound": return [
@@ -701,6 +754,10 @@ import Foundation
         switch self.pluginID {
         case "volume_scroll":
             return [Preset(source: "scroll_amount", native: "step", values: [.string("120"), .string("260"), .string("500")])]
+        case "ayu_lyrics_sources":
+            return [Preset(source: "pref_source", native: "provider", values: [.integer(0), .integer(2), .integer(1), nil, nil, .integer(3)])]
+        case "voice_changer_rt":
+            return [Preset(source: "effect_index", native: "effect", values: [.integer(0), nil, nil, nil, nil, nil, .integer(1)])]
         case "animated_new_messages":
             // The native translation starts at negative X. Source index 8 slides from the left.
             return [Preset(source: "anim_style", native: "effect", values: Array(repeating: nil, count: 8) + [.integer(1)]),
@@ -763,6 +820,7 @@ import Foundation
         case "browser_shortcut": return ["client_name": "name", "target_url": "url"]
         case "edge_tts_voiceover": return ["rate": "speed"]
         case "extera_clean": return ["inactive_days": "days"]
+        case "femboy_lyricsPP_plugin": return ["sync_offset_sec": "offset"]
         case "gifts_studio": return ["cols": "columns"]
         case "stella": return ["height_dp": "size"]
         case "voice_soundpad": return ["volume_pct": "volume"]
@@ -772,6 +830,12 @@ import Foundation
 
     private func fromLegacy(_ value: AyuBridgeValue, key: String) throws -> AyuBridgeValue {
         if let stored = self.integerPreference(value, key: key) { return stored }
+        if self.pluginID == "femboy_lyricsPP_plugin", key == "sync_offset_sec" {
+            guard let ms = value.integer ?? value.string.flatMap(Int64.init), (-5000...5000).contains(ms) else {
+                throw AyuPluginService.Failure.operation("INVALID_SETTING")
+            }
+            return .string(String(Double(ms) / 1000))
+        }
         if self.pluginID == "gifts_studio", let count = value.string.flatMap(Int64.init), (1...6).contains(count) {
             return .integer(count)
         }
@@ -785,7 +849,7 @@ import Foundation
     // The editor accepts text, but these source preferences are integers.
     private func integerPreference(_ value: AyuBridgeValue, key: String) -> AyuBridgeValue? {
         switch (self.pluginID, key) {
-        case ("extera_clean", "inactive_days"), ("voice_soundpad", "volume_pct"):
+        case ("extera_clean", "inactive_days"), ("voice_soundpad", "volume_pct"), ("side_panel", "count_custom"):
             return value.string.flatMap(Int64.init).map(AyuBridgeValue.integer)
         default: return nil
         }
@@ -796,6 +860,9 @@ import Foundation
     }
 
     private func runtimeValue(_ value: AyuBridgeValue, key: String) -> Any? {
+        if self.pluginID == "femboy_lyricsPP_plugin", key == "sync_offset_sec", let seconds = value.string.flatMap(Double.init) {
+            return Int((seconds * 1000).rounded())
+        }
         if self.pluginID == "edge_tts_voiceover", key == "rate", let text = value.string, let percent = Int(text.dropLast()) {
             // AVSpeechUtterance uses 0.50 as the normal rate, in hundredths on this path.
             return (100 + percent) / 2
@@ -808,6 +875,18 @@ import Foundation
         case (.toggle, .bool), (.gate, .bool): return value
         case let (.choice(_, items, _), .integer(index)) where index >= 0 && index < Int64(items.count): return value
         case let (.text(_, _, limit), .string(text)) where text.count <= limit:
+            if self.pluginID == "gift_scheduler" {
+                let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+                guard let minutes = Double(normalized), minutes.isFinite, (0...525600).contains(minutes) else {
+                    throw AyuPluginService.Failure.operation("INVALID_SETTING")
+                }
+                return .string(normalized)
+            }
+            if self.pluginID == "femboy_lyricsPP_plugin" {
+                guard let seconds = Double(text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")),
+                      seconds.isFinite, (-5...5).contains(seconds) else { throw AyuPluginService.Failure.operation("INVALID_SETTING") }
+                return .string(String((seconds * 1000).rounded() / 1000))
+            }
             if self.pluginID == "edge_tts_voiceover" {
                 guard text.hasSuffix("%"), let number = Int(text.dropLast()), (-60...40).contains(number) else {
                     throw AyuPluginService.Failure.operation("INVALID_SETTING")
@@ -841,7 +920,7 @@ import Foundation
             var descriptor: [String: AyuBridgeValue] = ["key": .string(key), "native_generation": .string(self.generation)]
             let type: String, label: String, fallback: AyuBridgeValue
             switch option {
-            case let .gate(title): (type, label, fallback) = ("Switch", title, .bool(true))
+            case let .gate(title, initial): (type, label, fallback) = ("Switch", title, .bool(initial))
             case let .toggle(title, flag): (type, label, fallback) = ("Switch", title, .bool(flag))
             case let .choice(title, items, initial):
                 (type, label, fallback) = ("Selector", title, .integer(Int64(initial)))
@@ -862,7 +941,8 @@ import Foundation
             descriptor["default"] = fallback
             let stored = values[key] ?? fallback
             let input: AyuBridgeValue
-            if case .numeric = option, self.runtimeKeys[key] != nil, case let .integer(number) = stored {
+            if case .numeric = option, case let .integer(number) = stored,
+               self.runtimeKeys[key] != nil || (self.pluginID == "side_panel" && key == "count_custom") {
                 input = .string(String(number))
             } else {
                 input = stored

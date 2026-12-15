@@ -15,6 +15,8 @@ extension AyuPluginTelegramBridge {
         let epoch: UUID?
         let priority: Int32
         let callbackID: String
+        /// Recheck the original selection under the lock when this participant's turn arrives.
+        let subscribed: @Sendable (Owner) -> Bool
     }
 
     enum Step<State: Sendable>: Sendable {
@@ -30,6 +32,14 @@ extension AyuPluginTelegramBridge {
 
     // MARK: Registration
 
+    private func hookEpoch(for owner: String) -> UUID {
+        self.lock.lock(); defer { self.lock.unlock() }
+        if let state = self.owners[owner] { return state.epoch }
+        let state = Owner()
+        self.owners[owner] = state
+        return state.epoch
+    }
+
     func prepareHookSet(owner: String, arguments: [String: AyuBridgeValue], context: AyuBridgeAdapterContext) throws -> AyuBridgeProviderResult {
         try Self.closed(arguments, required: ["requests", "updates", "containers", "on_request", "on_response", "on_update", "on_updates"])
         let total = ["requests", "updates", "containers"].reduce(0) { $0 + (arguments[$1]?.array?.count ?? 0) }
@@ -42,12 +52,12 @@ extension AyuPluginTelegramBridge {
             onResponse: try Self.callback(arguments["on_response"], context: context).id,
             onUpdate: try Self.callback(arguments["on_update"], context: context).id,
             onUpdates: try Self.callback(arguments["on_updates"], context: context).id)
+        let epoch = self.hookEpoch(for: owner)
         return AyuBridgeProviderResult(.value(.null), commit: { _ in
             self.lock.lock()
-            var state = self.owners[owner] ?? Owner()
+            guard self.owners[owner]?.epoch == epoch else { self.lock.unlock(); return }
             // One assignment replaces the whole set; three empty lists clear it.
-            state.hooks = total == 0 ? nil : set
-            self.owners[owner] = state
+            self.owners[owner]?.hooks = total == 0 ? nil : set
             let (filter, backend) = self.refreshFilterLocked()
             self.lock.unlock()
             if let filter { backend?.hookFilterDidChange(filter) }
@@ -129,12 +139,10 @@ extension AyuPluginTelegramBridge {
             })
         }
         let hook = PointHook(priority: Int32(try Self.integer(arguments["priority"], Self.int32Range, "priority")), callbackID: callbackID)
+        let epoch = self.hookEpoch(for: owner)
         return AyuBridgeProviderResult(.value(.null), commit: { _ in
-            self.lock.lock()
-            var state = self.owners[owner] ?? Owner()
-            state[keyPath: point] = hook
-            self.owners[owner] = state
-            self.lock.unlock()
+            self.lock.lock(); defer { self.lock.unlock() }
+            if self.owners[owner]?.epoch == epoch { self.owners[owner]?[keyPath: point] = hook }
         })
     }
 
@@ -144,12 +152,11 @@ extension AyuPluginTelegramBridge {
     func prepareOverride(_ point: AyuPluginStaticOverride, owner: String, arguments: [String: AyuBridgeValue]) throws -> AyuBridgeProviderResult {
         try Self.closed(arguments, required: ["enabled"])
         let enabled = try Self.bool(arguments["enabled"], "enabled")
+        let epoch = self.hookEpoch(for: owner)
         return AyuBridgeProviderResult(.value(.null), commit: { _ in
-            self.lock.lock()
-            var state = self.owners[owner] ?? Owner()
-            if enabled { state.overrides.insert(point) } else { state.overrides.remove(point) }
-            self.owners[owner] = state
-            self.lock.unlock()
+            self.lock.lock(); defer { self.lock.unlock() }
+            guard self.owners[owner]?.epoch == epoch else { return }
+            if enabled { self.owners[owner]?.overrides.insert(point) } else { self.owners[owner]?.overrides.remove(point) }
         })
     }
 
@@ -426,7 +433,7 @@ extension AyuPluginTelegramBridge {
     // MARK: Chains
 
     private func interceptObject(account: Int64, object: Data, field: String, completion: @escaping @Sendable (AyuPluginTelegramHookDecision) -> Void,
-                                 select: (HookSet, UInt32) -> (Int32, String)?, accept: @escaping @Sendable (Data) -> Bool) {
+                                 select: @escaping @Sendable (HookSet, UInt32) -> (Int32, String)?, accept: @escaping @Sendable (Data) -> Bool) {
         guard AyuPluginTelegramTL.isBoxed(object) else { completion(.proceed(object)); return }
         let constructor = AyuPluginTelegramTL.constructor(of: object)
         let participants = self.participants { $0.hooks.flatMap { select($0, constructor) } }
@@ -453,10 +460,12 @@ extension AyuPluginTelegramBridge {
     }
 
     /// Interested plugins of one TL hook stream, in calling order.
-    private func participants(_ select: (Owner) -> (Int32, String)?) -> [Participant] {
+    private func participants(_ select: @escaping @Sendable (Owner) -> (Int32, String)?) -> [Participant] {
         self.lock.lock()
-        let found = self.owners.compactMap { owner, state in
-            select(state).map { Participant(owner: owner, epoch: state.epoch, priority: $0.0, callbackID: $0.1) }
+        let found: [Participant] = self.owners.compactMap { owner, state in
+            guard let (priority, callbackID) = select(state) else { return nil }
+            return Participant(owner: owner, epoch: state.epoch, priority: priority, callbackID: callbackID,
+                               subscribed: { select($0)?.1 == callbackID })
         }
         self.lock.unlock()
         return Self.ordered(found)
@@ -466,16 +475,20 @@ extension AyuPluginTelegramBridge {
         self.lock.lock()
         var found: [Participant] = self.owners.compactMap { owner, state in
             // One call per plugin per event: its highest-priority registration.
-            let hooks = state.sendHooks.values.filter(\.committed)
-            guard let hook = hooks.max(by: { $0.priority == $1.priority ? $0.order > $1.order : $0.priority < $1.priority }) else { return nil }
-            return Participant(owner: owner, epoch: state.epoch, priority: hook.priority, callbackID: hook.callbackID)
+            let hooks = state.sendHooks.filter { $0.value.committed }
+            guard let (token, hook) = hooks.max(by: {
+                $0.value.priority == $1.value.priority ? $0.value.order > $1.value.order : $0.value.priority < $1.value.priority
+            }) else { return nil }
+            return Participant(owner: owner, epoch: state.epoch, priority: hook.priority, callbackID: hook.callbackID,
+                               subscribed: { $0.sendHooks[token]?.committed == true })
         }
         let environment = self.environment
         self.lock.unlock()
         var seen = Set(found.map(\.owner))
         // The source lists hooks by descending priority, then registration order.
         for hook in environment?.legacySendHooks() ?? [] where seen.insert(hook.pluginID).inserted {
-            found.append(Participant(owner: hook.pluginID, epoch: nil, priority: Int32(clamping: hook.priority), callbackID: hook.callbackID))
+            found.append(Participant(owner: hook.pluginID, epoch: nil, priority: Int32(clamping: hook.priority),
+                                     callbackID: hook.callbackID, subscribed: { _ in false }))
         }
         return Self.ordered(found)
     }
@@ -546,7 +559,9 @@ extension AyuPluginTelegramBridge {
         }
         let key = UUID()
         self.lock.lock()
-        let live = registered && (participant.epoch == nil || self.owners[participant.owner]?.epoch == participant.epoch)
+        let live = participant.epoch == nil ? registered : self.owners[participant.owner].map {
+            $0.epoch == participant.epoch && participant.subscribed($0)
+        } ?? false
         guard live, let invoker = self.invoker else {
             self.lock.unlock()
             box.fire(nil)

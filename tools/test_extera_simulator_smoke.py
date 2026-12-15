@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_behavior, verify_composer, verify_features, verify_inventory, verify_load, verify_manager
+from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_composer, verify_features, verify_inventory, verify_load, verify_manager
 
 
 class FeatureProbeTests(unittest.TestCase):
@@ -62,12 +62,21 @@ class FeatureProbeTests(unittest.TestCase):
             verify_inventory(report, expected)
 
     def test_composer_requires_both_link_and_code_after_styling(self):
-        checks = dict(shortcuts=True, link=True, code=True, quote=True, bold=True, disabled=True, remap=True)
+        checks = dict(shortcuts=True, link=True, code=True, quote=True, bold=True, disabled=True, remap=True, barcode=True, preview=True)
         verify_composer(checks)
         del checks['code']
         checks['link'] = False
         with self.assertRaisesRegex(RuntimeError, 'link, code'):
             verify_composer(checks)
+
+    def test_action_menus_require_current_screen_and_cleanup(self):
+        checks = dict(chatRows=True, profileRows=True, chatTap=True, profileHold=True, foreignRow=True,
+                      dismissed=True, changedChat=True, unloaded=True)
+        verify_action_menus(checks)
+        checks['changedChat'] = 1
+        del checks['unloaded']
+        with self.assertRaisesRegex(RuntimeError, 'changedChat, unloaded'):
+            verify_action_menus(checks)
 
     def test_load_requires_settings_for_every_active_owner(self):
         samples = [dict(active=n, verified=n, addMs=12, readMs=8) for n in (10, 50, 100, 192)]
@@ -90,8 +99,11 @@ class FeatureProbeTests(unittest.TestCase):
         self.rows[0]['result'] = 'stale'
         with self.assertRaisesRegex(RuntimeError, 'failed'):
             verify_features(self.rows)
-        for row in self.rows:
+        self.rows[0]['result'] = 'settings'
+        for row in self.rows[207:]:
             row['result'] = 'lifecycle'
+        verify_features(self.rows)
+        self.rows[206]['result'] = 'lifecycle'
         with self.assertRaisesRegex(RuntimeError, 'coverage'):
             verify_features(self.rows)
 

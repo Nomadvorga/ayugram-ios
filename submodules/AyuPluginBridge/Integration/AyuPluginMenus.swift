@@ -82,6 +82,8 @@ public struct AyuPluginMenuLocation: Sendable, Equatable {
 
 /// One plugin row of an opened native menu.
 public struct AyuPluginMenuEntry: Sendable {
+    // A registration token can appear in several open menus for different peers.
+    fileprivate let presentationID = UUID()
     /// Stable within the menu: `<plugin id>:<item id>`.
     public let identifier: String
     public let text: String
@@ -109,14 +111,16 @@ public final class AyuPluginMenuSession: @unchecked Sendable {
     /// `on_long_click` for a row that has one; nothing is delivered when the
     /// screen or account changed or the item was removed meanwhile.
     public func activate(_ entry: AyuPluginMenuEntry, longClick: Bool = false) {
-        guard !longClick || entry.hasLongClick else { return }
-        let bridge = self.bridge, isCurrent = self.isScreenCurrent, legacyContext = self.legacyContext
-        Task { @MainActor in
-            if entry.arguments != nil {
-                await bridge.deliver(entry, longClick: longClick, isCurrent: isCurrent)
-            } else if let legacyContext {
-                await bridge.perform(token: entry.token, context: legacyContext, isCurrent: isCurrent)
-            }
+        Task { @MainActor in await self.dispatch(entry, longClick: longClick) }
+    }
+
+    @MainActor func dispatch(_ entry: AyuPluginMenuEntry, longClick: Bool = false) async {
+        guard !longClick || entry.hasLongClick,
+              self.entries.contains(where: { $0.presentationID == entry.presentationID }) else { return }
+        if entry.arguments != nil {
+            await self.bridge.deliver(entry, longClick: longClick, isCurrent: self.isScreenCurrent)
+        } else if let legacyContext = self.legacyContext {
+            await self.bridge.perform(token: entry.token, context: legacyContext, isCurrent: self.isScreenCurrent)
         }
     }
 }
@@ -169,6 +173,7 @@ final class AyuPluginTypedMenus: @unchecked Sendable {
     }
 
     struct LocationBinding {
+        let identity = UUID()
         let resolve: @MainActor (AyuPluginMenuRequest) -> AyuPluginMenuLocation?
         let isCurrent: @MainActor (AyuPluginMenuLocation, AyuPluginMenuRequest) -> Bool
     }
@@ -187,6 +192,15 @@ final class AyuPluginTypedMenus: @unchecked Sendable {
     func setTLSource(_ source: (@Sendable () -> TLSource?)?) {
         self.lock.lock(); self.source = source; self.lock.unlock()
     }
+
+#if targetEnvironment(simulator)
+    func swapProbeSource(_ source: @escaping @Sendable () -> TLSource?) -> (@Sendable () -> TLSource?)? {
+        self.lock.lock(); defer { self.lock.unlock() }
+        let previous = self.source
+        self.source = source
+        return previous
+    }
+#endif
 
     func tlSource() -> TLSource? {
         self.lock.lock(); let source = self.source; self.lock.unlock()
@@ -432,8 +446,11 @@ public extension AyuPluginMenuBridge {
         guard let binding = self.typed.locations, let location = binding.resolve(request) else {
             return AyuPluginMenuSession(bridge: self, entries: [], legacyContext: nil, isScreenCurrent: { false })
         }
-        let isScreenCurrent: @MainActor () -> Bool = { binding.isCurrent(location, request) }
-        let isMenuCurrent: @MainActor () -> Bool = { isPresented() && binding.isCurrent(location, request) }
+        let typed = self.typed
+        let isScreenCurrent: @MainActor () -> Bool = {
+            typed.locations?.identity == binding.identity && binding.isCurrent(location, request)
+        }
+        let isMenuCurrent: @MainActor () -> Bool = { isPresented() && isScreenCurrent() }
         var entries = await self.typedEntries(location, isCurrent: isMenuCurrent)
         var legacyContext: AyuPluginMenuContext?
         if location.kind == .messageContextMenu, let dialogID = location.dialogID, let messageID = location.messageID {
@@ -485,6 +502,11 @@ public extension AyuPluginMenuBridge {
             for entry in conditional {
                 guard let condition = entry.condition else { continue }
                 Task { @MainActor in
+                    // The cache read or another condition may have outlived this registration.
+                    guard isCurrent(), typed.entry(entry.token) != nil else {
+                        gate.answer(entry.token, false)
+                        return
+                    }
                     let value = await invoke(entry.owner, condition.id, arguments)
                     gate.answer(entry.token, value == .bool(true))
                 }
@@ -529,3 +551,64 @@ extension AyuPluginTelegramBridge {
             messages: { account, dialogID, ids, completion in backend.messages(account: account, dialogID: dialogID, ids: ids, completion: completion) })
     }
 }
+
+#if targetEnvironment(simulator)
+@MainActor public enum AyuActionMenuProbe {
+    // Keep the actual service, registrations, conditions and delivery chain. The CI
+    // simulator has no signed-in account, so supply only the screen and TL cache.
+    public static func run() async -> [String: Bool] {
+        let bridge = AyuPluginMenuBridge.shared
+        let account = UUID()
+        let screen = AyuPluginScreenSnapshot(identity: UUID(), accountIndex: 0, dialogID: 77, telegram: nil)
+        let saved = bridge.typed.locations
+        let previous = bridge.typed.swapProbeSource {
+            AyuPluginTypedMenus.TLSource(account: { index in
+                index == 0 ? AyuPluginTelegramAccount(index: index, identity: account, userID: 1) : nil
+            }, peer: { _, kind, id, done in
+                let user = Data([122, 75, 188, 211, 77, 0, 0, 0, 0, 0, 0, 0]) // userEmpty(77)
+                done(.success(kind == .user && id == 77 ? user : nil))
+            }, messages: { _, _, ids, done in done(.success(ids.map { _ in nil })) })
+        }
+        defer {
+            bridge.typed.locations = saved
+            bridge.typed.setTLSource(previous)
+        }
+        func bind(_ snapshot: AyuPluginScreenSnapshot) {
+            bridge.bindLocations(resolve: { request in
+                AyuPluginMenuLocation(kind: request.kind, screen: snapshot, accountIdentity: account, dialogID: 77, messageID: nil)
+            }, isCurrent: { location, _ in location.isCurrent(screen: snapshot, accountIdentity: account) })
+        }
+        func recorded(_ key: String) -> AyuBridgeValue? {
+            guard let data = UserDefaults.standard.data(forKey: "AyuPluginBridge.v1.ayu_ci_probe") else { return nil }
+            return (try? AyuBridgeJSON.decode(data))?.object?[key]
+        }
+        bind(screen)
+        let request = AyuPluginMenuRequest(kind: .chatActionMenu, accountKey: nil)
+        let chat = await bridge.open(request, isPresented: { true })
+        let profile = await bridge.open(AyuPluginMenuRequest(kind: .profileActionMenu, accountKey: nil), isPresented: { true })
+        var checks = ["chatRows": chat.entries.map(\.identifier) == ["ayu_ci_probe:chat", "ayu_ci_probe:second"],
+                      "profileRows": profile.entries.map(\.identifier) == ["ayu_ci_probe:profile"]]
+        guard let tap = chat.entries.first, let hold = profile.entries.first, hold.hasLongClick else { return checks }
+        await chat.dispatch(tap)
+        await profile.dispatch(hold, longClick: true)
+        let value = AyuBridgeValue.array([.integer(0), .integer(77), .integer(77)])
+        checks["chatTap"] = recorded("chatTap") == value
+        checks["profileHold"] = recorded("profileHold") == value
+        await chat.dispatch(hold)
+        checks["foreignRow"] = recorded("unexpected") == nil
+        let dismissed = await bridge.open(request, isPresented: { false })
+        checks["dismissed"] = dismissed.entries.isEmpty
+        bind(AyuPluginScreenSnapshot(identity: UUID(), accountIndex: 0, dialogID: 78, telegram: nil))
+        await profile.dispatch(hold)
+        let changed = await bridge.open(request, isPresented: { true })
+        checks["changedChat"] = changed.entries.isEmpty && recorded("unexpected") == nil
+        return checks
+    }
+
+    public static var unloaded: Bool {
+        AyuPluginMenuKind.allCases.allSatisfy { kind in
+            !AyuPluginMenuBridge.shared.typed.entries(shownIn: kind).contains { $0.owner == "ayu_ci_probe" }
+        }
+    }
+}
+#endif

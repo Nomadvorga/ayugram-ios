@@ -8,6 +8,7 @@ the native renderer's row types.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import unicodedata
 from dataclasses import InitVar, dataclass, field
@@ -49,15 +50,24 @@ class _Row:
 
 @dataclass
 class Switch(_Row):
-    key: str
-    text: str
-    default: bool
+    key: str | None = None
+    text: str | None = None
+    default: bool | None = None
     subtext: str = None
     icon: str = None
-    on_change: Callable[[bool], None] = field(default=None, compare=False, repr=False)
+    on_change: Callable[[bool], None] | Callable[[Any, bool], None] = field(default=None, compare=False, repr=False)
     type: str = field(default=TYPE_SWITCH, init=False)
     on_long_click: Callable[[Any], None] = field(default=None, compare=False, repr=False)
     link_alias: str = None
+    get_value: InitVar[Callable[[], bool] | None] = field(default=None, kw_only=True)
+    enabled: InitVar[bool] = field(default=True, kw_only=True)
+
+    def __post_init__(self, get_value, enabled):
+        super().__post_init__()
+        if type(enabled) is not bool:
+            raise TypeError("enabled must be a boolean")
+        self.get_value = get_value
+        self.enabled = enabled
 
 
 @dataclass
@@ -260,7 +270,22 @@ def _sub_fragment(function, ancestors):
     return reference
 
 
-def _descriptor(row):
+def _switch_listener(listener):
+    # Prefer the SDK's single argument, including lambdas with captured defaults.
+    # Bind before delivery so a TypeError inside the listener never retries it.
+    try:
+        signature = inspect.signature(listener)
+    except (ValueError, TypeError):
+        return listener
+    try:
+        signature.bind(True)
+    except TypeError:
+        signature.bind(None, True)
+        return lambda checked: listener(None, checked)
+    return listener
+
+
+def _descriptor(row, *, searching=False):
     """The native row descriptor of one Android row object, or None when Android drops it."""
     def get(name, default=None):
         value = getattr(row, name, default)
@@ -280,9 +305,21 @@ def _descriptor(row):
     elif kind == TYPE_DIVIDER:
         result = {"type": "Divider", "text": text}
     elif kind == TYPE_SWITCH:
-        if key is not None and text is not None and default is not None:
-            result = {"type": "Switch", "key": key, "text": text, "default": _flag(default),
-                      "subtext": _text(get("subtext")), "on_change": void(get("on_change"))}
+        getter = get("get_value")
+        if text is not None and (getter is not None or (key is not None and default is not None)):
+            listener = get("on_change")
+            result = {"type": "Switch", "key": key, "text": text, "subtext": _text(get("subtext"))}
+            if getter is not None:
+                if not callable(getter):
+                    raise TypeError("get_value must be callable")
+                if not searching:
+                    result["current_value"] = bool(getter())
+                if key is None and listener is None:
+                    result["enabled"] = False
+            else:
+                result["default"] = _flag(default)
+            if listener is not None and not searching:
+                result["on_change"] = void(_switch_listener(listener))
     elif kind == TYPE_SELECTOR:
         items = get("items")
         if (key is not None and text is not None and default is not None
@@ -350,14 +387,16 @@ class _Descriptor:
         result = self._descriptor.copy()
         for name in _CALLBACKS:
             if name in result:
-                function = result[name]
+                function = result.pop(name)
+                if result.get("enabled") is False:
+                    continue
                 ref = _sub_fragment(function, path) if name == "create_sub_fragment" else runtime.callback(function)
                 callbacks.add(ref.callback_id)
                 result[name] = ref
         return result
 
 
-def _descriptors(rows):
+def _descriptors(rows, *, searching=False):
     """Rows of ``create_settings`` or a sub-fragment as Android's host reads them.
 
     ``None`` and an empty sequence mean no settings; a row Android would drop
@@ -373,7 +412,7 @@ def _descriptors(rows):
     for row in rows:
         owner = getattr(row, "_ayu_scope", scope)
         runtime.require(owner)
-        descriptor = _descriptor(row)
+        descriptor = _descriptor(row, searching=searching)
         if descriptor is not None:
             if count >= MAX_ROWS:
                 raise ValueError("A settings page holds at most 256 rows")
@@ -400,5 +439,5 @@ def filter_rows(rows, query, *, include_aliases=True):
     fields = ("text", "key", "subtext", "hint")
     if include_aliases:
         fields += ("link_alias",)
-    return [row for row, descriptor in _descriptors(rows)
+    return [row for row, descriptor in _descriptors(rows, searching=True)
             if not needle or any(needle in normalized(descriptor[name]) for name in fields if name in descriptor)]

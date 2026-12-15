@@ -43,7 +43,7 @@ final class AyuFeatureAdapterTests: XCTestCase {
             let key = "ayu.plugin.runtime." + feature.id
             let adapter = feature.make(defaults, reporter)
             try adapter.enable()
-            XCTAssertTrue(defaults.bool(forKey: key))
+            XCTAssertEqual(defaults.object(forKey: key) as? Bool, !["audio_router", "edit_mode"].contains(feature.id), feature.id)
             XCTAssertNil(defaults.persistentDomain(forName: suite)?[key])
             let rows = try adapter.settings()
             for row in rows {
@@ -72,14 +72,24 @@ final class AyuFeatureAdapterTests: XCTestCase {
         let suite = "feature.switch." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        for (id, key) in [("qr_gallery", "enabled"), ("KWFilter", "filter_enabled"), ("formatsend", "formatsend_enabled"), ("ok_playlists", "reset_progress")] {
+        for (id, key) in [("qr_gallery", "enabled"), ("KWFilter", "filter_enabled"), ("formatsend", "formatsend_enabled"), ("ok_playlists", "reset_progress"),
+                          ("audio_router", "plugin_active_master"), ("edit_mode", "edit_mode_active"), ("iconmover", "enabled"), ("liquid_glass", "enabled"),
+                          ("msg_stats", "show_chat"), ("player_resume", "minimize_on_close"), ("pill_stats_fm", "enable_pill"), ("QuickCloseButton", "drawer_button_enabled"),
+                          ("spam_collapse", "collapse_messages"), ("okgram", "status"), ("animated_new_messages", "anim_msgs"), ("animated_new_messages", "enabled")] {
             let feature = try XCTUnwrap(AyuFeatureCatalog.plugins.first { $0.id == id })
             let reporter = AyuNativePluginReporter { _ in XCTFail() }
             let prefix = "ayu.plugin.runtime." + id
             let first = feature.make(defaults, reporter)
             try first.enable()
             let row = try XCTUnwrap(first.settings().first { $0.key == key })
+            try first.set(row, value: .bool(true))
+            XCTAssertTrue(defaults.bool(forKey: prefix), id)
             try first.set(row, value: .bool(false))
+            XCTAssertFalse(defaults.bool(forKey: prefix), id)
+            first.disable()
+            XCTAssertThrowsError(try first.set(row, value: .bool(true)))
+            try first.enable()
+            XCTAssertThrowsError(try first.set(row, value: .bool(true)))
             XCTAssertFalse(defaults.bool(forKey: prefix), id)
             first.disable()
             let next = feature.make(defaults, reporter)
@@ -99,6 +109,9 @@ final class AyuFeatureAdapterTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let cases: [(String, String, AyuBridgeValue, String, AyuBridgeValue, String)] = [
+            ("ayu_lyrics_sources", "provider", .integer(2), "pref_source", .integer(1), "2"),
+            ("voice_changer_rt", "effect", .integer(1), "effect_index", .integer(6), "1"),
+            ("femboy_lyricsPP_plugin", "offset", .string("-125"), "sync_offset_sec", .string("-0.125"), "-125"),
             ("AtmosFX", "emoji", .string("🍁"), "custom_emoji", .string("🍁"), "🍁"),
             ("browser_shortcut", "url", .string("https://example.org"), "target_url", .string("https://example.org"), "https://example.org"),
             ("extera_clean", "days", .string("180"), "inactive_days", .integer(180), "180"),
@@ -165,6 +178,82 @@ final class AyuFeatureAdapterTests: XCTestCase {
         try shortcuts.saveValues(["shortcuts": regex])
         XCTAssertThrowsError(try shortcuts.enable())
         XCTAssertEqual(try shortcuts.loadValues(), ["shortcuts": regex])
+    }
+
+    @MainActor func testSettingsKeepIndependentGatesAndNativeSelections() throws {
+        let suite = "feature.gates." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let audio = AyuFeatureAdapter(pluginID: "audio_router", defaults: defaults) { _ in XCTFail() }
+        try audio.enable()
+        try audio.set(XCTUnwrap(audio.settings().first { $0.key == "output" }), value: .integer(1))
+        audio.disable()
+        try audio.enable()
+        XCTAssertFalse(defaults.bool(forKey: "ayu.plugin.runtime.audio_router"))
+        XCTAssertEqual(defaults.integer(forKey: "ayu.plugin.runtime.audio_router.output"), 1)
+        audio.disable()
+        try audio.saveValues(["input": .integer(2)])
+        try audio.enable()
+        XCTAssertTrue(defaults.bool(forKey: "ayu.plugin.runtime.audio_router"))
+        try audio.set(XCTUnwrap(audio.settings().first { $0.key == "plugin_active_master" }), value: .bool(false))
+        audio.disable()
+        try audio.enable()
+        XCTAssertFalse(defaults.bool(forKey: "ayu.plugin.runtime.audio_router"))
+        XCTAssertEqual(defaults.integer(forKey: "ayu.plugin.runtime.audio_router.input"), 2)
+        audio.disable()
+
+        let animation = AyuFeatureAdapter(pluginID: "animated_new_messages", defaults: defaults) { _ in XCTFail() }
+        try animation.enable()
+        let rows = try animation.settings()
+        let master = try XCTUnwrap(rows.first { $0.key == "enabled" })
+        let messages = try XCTUnwrap(rows.first { $0.key == "anim_msgs" })
+        try animation.set(master, value: .bool(false))
+        try animation.set(messages, value: .bool(true))
+        XCTAssertFalse(defaults.bool(forKey: "ayu.plugin.runtime.animated_new_messages"))
+        try animation.set(messages, value: .bool(false))
+        try animation.set(master, value: .bool(true))
+        XCTAssertFalse(defaults.bool(forKey: "ayu.plugin.runtime.animated_new_messages"))
+        animation.disable()
+
+        let lyrics = AyuFeatureAdapter(pluginID: "femboy_lyricsPP_plugin", defaults: defaults) { _ in XCTFail() }
+        try lyrics.enable()
+        let offset = try XCTUnwrap(lyrics.settings().first)
+        try lyrics.set(offset, value: .string("-1,234"))
+        for invalid in ["nan", "inf", "5.01", "-6", ""] {
+            XCTAssertThrowsError(try lyrics.set(offset, value: .string(invalid)))
+        }
+        XCTAssertEqual(defaults.integer(forKey: "ayu.plugin.runtime.femboy_lyricsPP_plugin.offset"), -1234)
+        lyrics.disable()
+    }
+
+    @MainActor func testGiftDeadlineAndRunLifetime() throws {
+        let suite = "feature.gift." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let adapter = AyuFeatureAdapter(pluginID: "gift_scheduler", defaults: defaults) { _ in XCTFail() }
+        let prefix = "ayu.plugin.runtime.gift_scheduler."
+        let generation = prefix + "native_generation"
+        let limit = prefix + "max_late_min"
+        try adapter.enable()
+        let row = try XCTUnwrap(adapter.settings().first { $0.key == "max_late_min" })
+        let run = try XCTUnwrap(defaults.string(forKey: generation))
+        XCTAssertEqual(row.descriptor["native_generation"].string, run)
+        XCTAssertEqual(defaults.string(forKey: limit), "360")
+        try adapter.set(row, value: .string(" 0,5 "))
+        for invalid in ["-1", "NaN", "inf", "525601", "1,2,3", ""] {
+            XCTAssertThrowsError(try adapter.set(row, value: .string(invalid)))
+        }
+        XCTAssertEqual(defaults.string(forKey: limit), "0.5")
+        XCTAssertEqual(defaults.string(forKey: generation), run)
+        XCTAssertNil(defaults.persistentDomain(forName: suite)?[generation])
+        adapter.disable()
+        XCTAssertEqual(defaults.string(forKey: generation), "")
+        XCTAssertEqual(defaults.string(forKey: limit), "")
+        try adapter.enable()
+        XCTAssertNotEqual(defaults.string(forKey: generation), run)
+        XCTAssertThrowsError(try adapter.set(row, value: .string("100")))
+        XCTAssertEqual(defaults.string(forKey: limit), "0.5")
+        adapter.disable()
     }
 
     func testUnverifiedVersionsCannotUseNativeFeatures() throws {

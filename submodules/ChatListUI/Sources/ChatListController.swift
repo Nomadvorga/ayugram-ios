@@ -5363,7 +5363,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
         })
     }
 
-    fileprivate func ayuDialogTools() {
+    func ayuDialogTools() {
         AyuDialogTools.show(self, load: { [weak self] in
             self?.chatListDisplayNode.mainContainerNode.currentItemNode.ayuLoadDialogs()
         }, compose: { [weak self] in self?.composePressed() })

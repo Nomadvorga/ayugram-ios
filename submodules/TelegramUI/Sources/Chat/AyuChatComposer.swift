@@ -127,23 +127,54 @@ private func ayuStyleCharacter(_ c: Character, russian: Int, english: Int) -> St
 }
 
 private enum AyuComposerStyle {
-    static func apply(_ input: NSAttributedString, latin: Bool, ru: Int, en: Int, replacementMode: Int, formatMode: Int) -> NSAttributedString {
-        guard input.length > 0, latin || ru != 0 || en != 0 || replacementMode != 0 || formatMode != 0 else { return input }
+    static func editable(_ attrs: [NSAttributedString.Key: Any]) -> Bool {
+        if let block = attrs[ChatTextInputAttributes.block] as? ChatTextInputTextQuoteAttribute, case .code = block.kind { return false }
+        return [ChatTextInputAttributes.customEmoji, ChatTextInputAttributes.textMention, ChatTextInputAttributes.textUrl, ChatTextInputAttributes.date, ChatTextInputAttributes.monospace].allSatisfy { attrs[$0] == nil }
+    }
+
+    static func apply(_ input: NSAttributedString, latin: Bool, ru: Int, en: Int, replacementMode: Int, formatMode: Int, barcode: Bool = false, proxy: Int? = nil) -> NSAttributedString {
+        guard input.length > 0, latin || ru != 0 || en != 0 || replacementMode != 0 || formatMode != 0 || barcode || proxy != nil else { return input }
         let result = NSMutableAttributedString(attributedString: input)
-        if latin || ru != 0 || en != 0 {
+        if let proxy, AyuTextTools.previewHosts.indices.contains(proxy), let regex = AyuTextTools.tiktokPrefix {
+            for match in regex.matches(in: input.string, range: NSRange(location: 0, length: input.length)).reversed() {
+                var run = NSRange()
+                let attrs = input.attributes(at: match.range.location, effectiveRange: &run)
+                guard NSMaxRange(run) >= NSMaxRange(match.range), editable(attrs) else { continue }
+                result.replaceCharacters(in: match.range, with: "https://" + AyuTextTools.previewHosts[proxy] + "/")
+            }
+        }
+        if barcode || latin || ru != 0 || en != 0 {
+            let input = NSAttributedString(attributedString: result)
             let tokens = try? NSRegularExpression(pattern: #"\S+"#)
             let original = input.string as NSString
             for token in (tokens?.matches(in: input.string, range: NSRange(location: 0, length: input.length)) ?? []).reversed() {
                 let word = original.substring(with: token.range)
                 let core = word.trimmingCharacters(in: .punctuationCharacters)
-                if word.contains("@") || word.contains("://") || word.hasPrefix("#") || word.hasPrefix("/") || core.contains(".") && word.contains(where: { $0.isASCII && $0.isLetter }) { continue }
+                if word.contains("@") || word.contains("://") || word.hasPrefix("#") || word.hasPrefix("/") || word.hasPrefix("$") || core.contains(".") && word.contains(where: { $0.isLetter }) || AyuTextTools.isBarcode(word) { continue }
+                if barcode {
+                    // Encode the whole word, retaining each character's style and UTF-16 boundaries.
+                    let encoded = AyuTextTools.barcode(word, decode: false)
+                    guard encoded != word else { continue }
+                    let parts = encoded.components(separatedBy: "|")
+                    guard parts.count == word.count else { continue }
+                    let replacement = NSMutableAttributedString(string: "")
+                    var offset = token.range.location
+                    for (character, part) in zip(word, parts) {
+                        var run = NSRange()
+                        let attrs = input.attributes(at: offset, effectiveRange: &run)
+                        offset += character.utf16.count
+                        guard editable(attrs), NSMaxRange(run) >= offset else { break }
+                        replacement.append(NSAttributedString(string: (replacement.length == 0 ? "" : "|") + part, attributes: attrs))
+                    }
+                    if replacement.string == encoded { result.replaceCharacters(in: token.range, with: replacement) }
+                    continue
+                }
                 let wordRu = ru != 0 && word.unicodeScalars.contains(where: { (0x410...0x44f).contains($0.value) || $0.value == 1025 || $0.value == 1105 }) ? ru : 0
                 let hasLatin = word.contains(where: { $0.isASCII && $0.isLetter })
                 let wordEn = latin || hasLatin ? en : 0
                 let styleDigits = wordRu != 0 || hasLatin
                 input.enumerateAttributes(in: token.range, options: .reverse) { attrs, range, _ in
-                    if attrs[ChatTextInputAttributes.customEmoji] != nil || attrs[ChatTextInputAttributes.textMention] != nil || attrs[ChatTextInputAttributes.textUrl] != nil || attrs[ChatTextInputAttributes.date] != nil || attrs[ChatTextInputAttributes.monospace] != nil { return }
-                    if let block = attrs[ChatTextInputAttributes.block] as? ChatTextInputTextQuoteAttribute, case .code = block.kind { return }
+                    guard editable(attrs) else { return }
                     let value = original.substring(with: range).map { c in
                         if !styleDigits && c.isNumber { return String(c) }
                         return ayuStyleCharacter(latin ? (ayuLatinTable[c] ?? c) : c, russian: wordRu, english: wordEn)
@@ -216,7 +247,13 @@ func ayuComposerProbe() -> [String: Bool] {
     source.addAttribute(ChatTextInputAttributes.block, value: ChatTextInputTextQuoteAttribute(kind: .code(language: "swift"), isCollapsed: false), range: NSRange(location: 10, length: 9))
     let styled = AyuComposerStyle.apply(source, latin: false, ru: 0, en: 5, replacementMode: 1, formatMode: 8)
     let pieces = chatComposerTextMessages(effectiveInputText: styled).pieces
+    let encoded = AyuComposerStyle.apply(source, latin: false, ru: 0, en: 0, replacementMode: 0, formatMode: 0, barcode: true)
+    let links = NSMutableAttributedString(string: "👋 https://vm.tiktok.com/A https://tiktok.com/B https://not.tiktok.com/C")
+    links.addAttribute(ChatTextInputAttributes.monospace, value: true, range: (links.string as NSString).range(of: "https://tiktok.com/B"))
+    let preview = AyuComposerStyle.apply(links, latin: false, ru: 0, en: 0, replacementMode: 0, formatMode: 0, proxy: 1)
     var checks = ["shortcuts": shortcuts, "link": false, "code": false, "quote": false, "bold": false,
+                  "barcode": encoded.string == "Illll 👋 Link\nlet x = 2",
+                  "preview": preview.string == "👋 https://tnktok.com/A https://tiktok.com/B https://not.tiktok.com/C",
                   "remap": ayuPluginProbeEntityRemapping(),
                   "disabled": AyuComposerStyle.apply(source, latin: false, ru: 0, en: 0, replacementMode: 0, formatMode: 0) === source]
     guard pieces.count == 1, let piece = pieces.first, piece.text.string == "𝐀 👋 Link\nlet x = 2" else { return checks }
@@ -238,22 +275,31 @@ extension ChatControllerImpl {
         let latin = AyuChatOption.enabled("LatRussLang") && AyuChatOption.flag("LatRussLang.latin_rus_on", true)
         let replacement = AyuChatOption.enabled("TextReplacement")
         let format = AyuChatOption.enabled("formatsend")
-        guard input.length > 0, latin || replacement || format else { return input }
+        let barcode = AyuChatOption.enabled("BarcodeLang")
+        let preview = AyuChatOption.enabled("itt")
+        guard input.length > 0, latin || replacement || format || barcode || preview else { return input }
         let override = format ? UserDefaults.standard.object(forKey: "ayu.chat.format." + self.ayuScope) as? Int : nil
         return AyuComposerStyle.apply(input, latin: latin,
             ru: replacement ? AyuChatOption.int("TextReplacement.russian_style", 0, 0...2) : 0,
             en: replacement ? AyuChatOption.int("TextReplacement.english_style", 0, 0...5) : 0,
             replacementMode: replacement ? AyuChatOption.int("TextReplacement.message_format", 0, 0...6) : 0,
-            formatMode: format ? (override ?? AyuChatOption.int("formatsend.mode", 0, 0...8)) : 0)
+            formatMode: format ? (override ?? AyuChatOption.int("formatsend.mode", 0, 0...8)) : 0,
+            barcode: barcode,
+            proxy: preview ? AyuChatOption.int("itt.proxy", 0, 0...2) : nil)
     }
 
     func ayuComposerActions() -> [AyuChatAction] {
         guard canSendMessagesToChat(self.presentationInterfaceState), self.presentationInterfaceState.interfaceState.editMessage == nil else { return [] }
         var actions: [AyuChatAction] = [
             ("formatsend", "Формат отправки", "textformat", { chat in
-                let key = "ayu.chat.format." + chat.ayuScope
-                var rows: [(String, () -> Void)] = [("Как в настройках", { UserDefaults.standard.removeObject(forKey: key) })]
-                for (index, name) in ayuFormats.enumerated() { rows.append((name, { UserDefaults.standard.set(index, forKey: key) })) }
+                let scope = chat.ayuScope
+                let key = "ayu.chat.format." + scope
+                let select: (Int?) -> Void = { [weak chat] mode in
+                    guard chat?.ayuScope == scope, AyuChatOption.enabled("formatsend") else { return }
+                    UserDefaults.standard.set(mode, forKey: key)
+                }
+                var rows: [(String, () -> Void)] = [("Как в настройках", { select(nil) })]
+                for (index, name) in ayuFormats.enumerated() { rows.append((name, { select(index) })) }
                 chat.ayuChoices("Формат для этого чата", rows: rows)
             }),
             ("draft_shelf", "Черновики", "doc.on.doc", { $0.ayuDraftMenu() }),

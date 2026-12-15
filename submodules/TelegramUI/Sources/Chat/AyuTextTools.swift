@@ -12,7 +12,7 @@ enum AyuTextTools {
         func flush() {
             guard let first = word.first else { return }
             defer { word = "" }
-            if word.contains("://") || word.count > 1 && "/@.#".contains(first) {
+            if word.contains("://") || word.contains("@") || word.count > 1 && "/.#$".contains(first) || word.range(of: #"[\p{L}\d-]+\.[\p{L}]{2,}"#, options: .regularExpression) != nil {
                 output += word
             } else if decode {
                 let parts = word.components(separatedBy: "|")
@@ -65,14 +65,19 @@ enum AyuTextTools {
         }.joined()
     }
 
-    static func tiktok(_ input: String, host: String) -> String {
-        input.replacingOccurrences(of: #"(?i)(?<![\w./])https?://(?:(?:vm|vt|www|m)\.)?tiktok\.com/"#, with: "https://" + host + "/", options: .regularExpression)
+    static func isBarcode(_ word: String) -> Bool {
+        let parts = word.components(separatedBy: "|")
+        return parts.count > 1 && parts.contains { reverse[$0] != nil } && parts.allSatisfy {
+            reverse[$0] != nil || $0 == "¦¦" || $0 == "¦0" || ($0.count == 1 && $0.first?.isLetter == false)
+        }
     }
 
+    static let tiktokPrefix = try? NSRegularExpression(pattern: #"(?i)(?:^|(?<=[\s(\[<«]))https?://(?:(?:vm|vt|www|m)\.)?tiktok\.com/"#)
+    static let previewHosts = ["kktiktok.com", "tnktok.com", "tiktokfix.com"]
+
     static func previewLinks(_ input: String, proxy: Int) -> String {
-        let hosts = ["kktiktok.com", "tnktok.com", "tiktokfix.com"]
-        guard hosts.indices.contains(proxy) else { return input }
-        return tiktok(input, host: hosts[proxy])
+        guard previewHosts.indices.contains(proxy), let tiktokPrefix else { return input }
+        return tiktokPrefix.stringByReplacingMatches(in: input, range: NSRange(location: 0, length: input.utf16.count), withTemplate: "https://" + previewHosts[proxy] + "/")
     }
 
     static func translation(_ input: String, language: String) -> (language: String, text: String)? {
@@ -112,9 +117,10 @@ enum AyuTextTools {
         text.split(whereSeparator: { !$0.isNumber }).contains(Substring(query))
     }
 
-    static func calculate(_ input: String) -> Double? {
+    static func calculate(_ input: String, defaults: UserDefaults = .standard) -> Double? {
         guard input.utf8.count <= 128 else { return nil }
-        let chars = Array(input.replacingOccurrences(of: ",", with: ".").filter { !$0.isWhitespace })
+        guard input.range(of: #"[\d.]\s+[\d.]"#, options: .regularExpression) == nil else { return nil }
+        let chars = Array(input.replacingOccurrences(of: ",", with: ".").replacingOccurrences(of: "×", with: "*").replacingOccurrences(of: "÷", with: "/").replacingOccurrences(of: "−", with: "-").filter { !$0.isWhitespace })
         var cursor = 0
         func consume(_ c: Character) -> Bool {
             guard cursor < chars.count, chars[cursor] == c else { return false }
@@ -148,6 +154,13 @@ enum AyuTextTools {
                     case "sin": value = sin(n)
                     case "cos": value = cos(n)
                     case "tan": value = tan(n)
+                    case "asin": value = asin(n)
+                    case "acos": value = acos(n)
+                    case "atan": value = atan(n)
+                    case "exp": value = exp(n)
+                    case "floor": value = floor(n)
+                    case "ceil": value = ceil(n)
+                    case "round": value = n.rounded()
                     default: return nil
                     }
                     guard value.isFinite else { return nil }
@@ -157,6 +170,10 @@ enum AyuTextTools {
                 while cursor < chars.count, chars[cursor].isNumber || chars[cursor] == "." { cursor += 1 }
                 guard let n = Double(String(chars[begin..<cursor])) else { return nil }
                 value = n
+            }
+            if consume("!") {
+                guard (0...170).contains(value), value.rounded() == value else { return nil }
+                value = (1 ..< (Int(value) + 1)).reduce(1.0) { $0 * Double($1) }
             }
             if consume("%") { value /= 100 }
             while cursor < chars.count {
@@ -177,6 +194,11 @@ enum AyuTextTools {
             return value
         }
         guard let result = term(1), cursor == chars.count, result.isFinite else { return nil }
-        return result
+        // Both draft entry points format a Double with up to 12 significant digits.
+        let key = "ayu.plugin.runtime.shareui_advcalc"
+        guard defaults.bool(forKey: key), let precision = defaults.object(forKey: key + ".precision") as? Int,
+              (1..<12).contains(precision) else { return result }
+        guard let rounded = Double(String(format: "%.*g", precision, result)), rounded.isFinite else { return nil }
+        return rounded
     }
 }

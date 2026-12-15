@@ -9,21 +9,50 @@ import AyuPluginTelegramAdapter
     __id__ = 'ayu_ci_probe'
     __name__ = 'Simulator hook probe'
     __version__ = '1.0'
-    from base_plugin import BasePlugin, HookResult, HookStrategy
-    from ui.settings import Input, Text
+    from base_plugin import BasePlugin, HookResult, HookStrategy, MenuItemData, MenuItemType
+    from ui.settings import Input, Switch, Text
     class Probe(BasePlugin):
+        active = False
+        def toggle(self, view, checked):
+            assert view is None and type(checked) is bool
+            self.active = checked
         def create_settings(self):
-            return [Text(text='Nested', create_sub_fragment=self.page)]
+            return [Text(text='Nested', create_sub_fragment=self.page),
+                    Switch(text='Live', get_value=lambda: self.active, on_change=self.toggle),
+                    Switch(text='Mirror', get_value=lambda: self.active)]
         def page(self):
             return [Input(key='label', text='Label', default='')]
         def on_plugin_load(self):
             self.add_on_send_message_hook(priority=10)
+            self.add_menu_item(MenuItemData(MenuItemType.CHAT_ACTION_MENU, 'Second', self.unexpected, item_id='second', priority=-1))
+            self.add_menu_item(MenuItemData(MenuItemType.CHAT_ACTION_MENU, 'Hidden', self.unexpected, item_id='hidden', condition=lambda ctx: False))
+            self.add_menu_item(MenuItemData(MenuItemType.CHAT_ACTION_MENU, 'Chat', self.chat_tap, item_id='chat', priority=9, condition='user != null && user.id == 77'))
+            self.add_menu_item(MenuItemData(MenuItemType.PROFILE_ACTION_MENU, 'Profile', self.unexpected, item_id='profile', on_long_click=self.profile_hold))
+        def unexpected(self, ctx):
+            self.set_setting('unexpected', True)
+        def chat_tap(self, ctx):
+            self.set_setting('chatTap', [ctx['account'], ctx['dialog_id'], ctx['userId']])
+        def profile_hold(self, ctx):
+            self.set_setting('profileHold', [ctx['account'], ctx['dialog_id'], ctx['userId']])
         def on_send_message_hook(self, account, params):
             if params.message == 'stop':
                 return HookResult(strategy=HookStrategy.CANCEL)
             params.message = params.message.upper()
             return HookResult(strategy=HookStrategy.MODIFY, params=params)
     """
+
+    private static func checkDynamicSwitch(_ service: AyuPluginService) async throws -> Bool {
+        let id = "ayu_ci_probe"
+        let root = try await service.settings(id)
+        guard root.count == 3, root[1].key == nil, root[1].value == .bool(false), root[2].value == .bool(false) else { return false }
+        do {
+            try await service.set(root[2], value: .bool(true), pluginID: id)
+            return false
+        } catch AyuPluginService.Failure.operation("SETTING_DISABLED") {}
+        try await service.set(root[1], value: .bool(true), pluginID: id)
+        let changed = try await service.settings(id)
+        return changed.count == 3 && changed[1].value == .bool(true) && changed[2].value == .bool(true)
+    }
 
     private static func checkSettingsRestart(_ service: AyuPluginService) async throws -> Bool {
         let id = "ayu_ci_probe"
@@ -151,7 +180,13 @@ import AyuPluginTelegramAdapter
                     let cancel = await send("stop")
                     report["stopResult"] = cancel.0 ?? "<nil>"
                     report["cancel"] = cancel.1
+                    try save("dynamicSwitch")
+                    report["dynamicSwitch"] = try await checkDynamicSwitch(service)
+                    try save("actionMenus")
+                    var menuChecks = await AyuActionMenuProbe.run()
                     try await service.disable("ayu_ci_probe")
+                    menuChecks["unloaded"] = AyuActionMenuProbe.unloaded
+                    report["actionMenus"] = menuChecks
                     let disabled = await send("hello")
                     report["legacyAfterDisable"] = service.hasSendHooks
                     report["registeredAfterDisable"] = bridge.hasSendMessageHooks

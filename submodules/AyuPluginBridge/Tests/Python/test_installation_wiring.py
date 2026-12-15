@@ -231,18 +231,21 @@ class InstallationWiringTests(unittest.TestCase):
     def test_settings_notifications_coalesce_and_recheck_queued_generation(self):
         settings = section(self.manager, "@MainActor final class AyuPluginSettingsViewController:",
                            "@MainActor final class AyuPluginPreviewViewController:")
-        reload = section(settings, "private func reload()", "private func finishRowOperation()")
+        reload = section(settings, "private func reload()", "private func finishRowOperation(")
         self.contains(reload, "guard !self.loading else { self.reloadRequested = true; return }")
         self.contains(reload, "if let generation = self.pendingReloadGeneration")
         self.contains(reload, "self.service.shouldReloadSettings(pluginID: self.plugin.id, generation: generation)")
         self.contains(reload, "self.pendingReloadGeneration = nil")
         self.contains(reload, "self.finishRowOperation()")
-        finish = section(settings, "private func finishRowOperation()", "override func tableView(")
+        finish = section(settings, "private func finishRowOperation(", "override func tableView(")
+        self.contains(finish, "if !awaitingGetter || !self.reloadRequested { self.filterRows() }")
         self.contains(finish, "if self.reloadRequested")
         self.assertLess(finish.index("self.loading = false"), finish.index("self.reload()"),
                         "Release the operation before draining the pending reload")
         self.assertLess(finish.index("self.reloadRequested = false"), finish.index("self.reload()"),
                         "Drain one coalesced reload, not one per notification")
+        self.assertLess(finish.index("self.reload()"), finish.index("self.tableView.isUserInteractionEnabled = !self.loading"),
+                        "Keep interaction disabled while the getter is reloading")
 
     def test_settings_save_finishes_before_pending_reload_can_replace_rows(self):
         settings = section(self.manager, "@MainActor final class AyuPluginSettingsViewController:",
@@ -252,7 +255,8 @@ class InstallationWiringTests(unittest.TestCase):
         self.contains(save, "self.loading = true; self.tableView.isUserInteractionEnabled = false")
         self.assertLess(save.index("try await self.service.set("), save.index("self.rows[index].value = value"),
                         "Finish persistence before applying the edited row")
-        self.assertLess(save.index("self.rows[index].value = value"), save.index("self.finishRowOperation()"),
+        self.contains(save, "if !row.isDynamicSwitch, self.rows.indices.contains(index) { self.rows[index].value = value }")
+        self.assertLess(save.index("self.rows[index].value = value"), save.index("self.finishRowOperation(awaitingGetter: row.isDynamicSwitch)"),
                         "Finish the edited row before draining notification reloads")
 
 

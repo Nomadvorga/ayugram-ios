@@ -1324,10 +1324,17 @@ public final class ChatListContainerNode: ASDisplayNode, ASGestureRecognizerDele
 
 final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
     private let ayuMediaOverlay = AyuListMediaOverlay()
+    private var ayuOverlayInsets = UIEdgeInsets.zero
 
     @objc private func ayuRefreshMediaOverlay() {
-        guard let layout = self.containerLayout else { return }
-        self.ayuMediaOverlay.update(host: self.view, context: self.context, size: layout.layout.size, top: layout.navigationBarHeight, bottom: layout.layout.intrinsicInsets.bottom) { [weak self] delta in
+        guard self.isNodeLoaded, let layout = self.containerLayout else { return }
+        guard self.isSearchDisplayControllerActive == nil, self.disappearingSearchDisplayController == nil,
+              !self.isReorderingFilters, self.toolbarData == nil, !self.isEditing, self.inlineStackContainerNode == nil,
+              self.controller?.isSideList != true else {
+            self.ayuMediaOverlay.suspend()
+            return
+        }
+        self.ayuMediaOverlay.update(host: self.view, controller: self.controller, context: self.context, size: layout.layout.size, insets: self.ayuOverlayInsets) { [weak self] delta in
             guard let self, self.isSearchDisplayControllerActive == nil, !self.mainContainerNode.currentItemNode.currentState.editing else { return }
             self.mainContainerNode.currentItemNode.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: [.Synchronous], scrollToItem: nil, additionalScrollDistance: delta, updateSizeAndInsets: nil, stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
         }
@@ -2271,7 +2278,6 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         storiesInset = navigationBarLayout.storiesInset
         
         self.containerLayout = (layout, navigationBarHeight, visualNavigationHeight, cleanNavigationBarHeight, storiesInset)
-        if self.isNodeLoaded { self.ayuRefreshMediaOverlay() }
 
         // MARK: AyuGram
         let sgComponentTransition = ComponentTransition(transition)
@@ -2414,6 +2420,8 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         if sgShouldDisplayBottomFolders && sgFoldersSize.height > 0.0 {
             insets.bottom += sgFoldersSize.height + 16.0 + 8.0
         }
+        self.ayuOverlayInsets = insets
+        self.ayuRefreshMediaOverlay()
         //
         
         var childrenLayout = layout
@@ -2601,6 +2609,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             }
             
             strongSelf.isSearchDisplayControllerActive = ChatListNavigationBar.ActiveSearch(isExternal: placeholderNode == nil)
+            strongSelf.ayuMediaOverlay.suspend()
             strongSelf.updateExteraPillVisibility()
             
             strongSelf.searchDisplayController?.containerLayoutUpdated(containerLayout, navigationBarHeight: cleanNavigationBarHeight, transition: .immediate)
@@ -2641,6 +2650,7 @@ final class ChatListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                     }
                     if self.disappearingSearchDisplayController === searchDisplayController {
                         self.disappearingSearchDisplayController = nil
+                        self.ayuRefreshMediaOverlay()
                     }
                 })
                 

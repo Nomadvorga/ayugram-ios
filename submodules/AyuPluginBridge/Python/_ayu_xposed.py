@@ -92,8 +92,9 @@ ACTIVITY_RESULT = Target("org.telegram.ui.LaunchActivity", "onActivityResult",
 # The existing app event is already ordered and bound to this generation. START is
 # plugin activation, which says nothing about creation of Android's main activity.
 ACTIVITY_LIFECYCLE = HookPoint("activity.lifecycle", "hooks.activity_context")
+_ACTIVITY_OBSERVER = Contract()
 ACTIVITY_EVENTS = {
-    event: Target(ACTIVITY_RESULT.class_name, method, (), "void", ACTIVITY_LIFECYCLE, contract=Contract())
+    event: Target(ACTIVITY_RESULT.class_name, method, (), "void", ACTIVITY_LIFECYCLE, contract=_ACTIVITY_OBSERVER)
     for event, method in (("RESUME", "onResume"), ("PAUSE", "onPause"), ("STOP", "onStop"))
 }
 
@@ -106,6 +107,14 @@ CHAT_EVENTS = {
     method: Target("org.telegram.ui.ChatActivity", method, (), "void", CHAT_LIFECYCLE, contract=_CHAT_OBSERVER)
     for method in ("onResume", "onBecomeFullyVisible", "onPause", "onBecomeFullyHidden")
 }
+
+# The global centre publishes only a completed account change. The event id is
+# a host constant, not a general notification stream or a writable method.
+ACCOUNT_CHANGE = HookPoint("account.changed", "java.proxy")
+ACCOUNT_NOTIFICATION = Target("org.telegram.messenger.NotificationCenter", "postNotificationName",
+                              ("int", "[Ljava.lang.Object;"), "void", ACCOUNT_CHANGE, contract=Contract())
+_NOTIFICATION_DELEGATE = ACCOUNT_NOTIFICATION.class_name + "$NotificationCenterDelegate"
+_NOTIFICATION_OPS = ("java.proxy", "java.member", "java.invoke")
 
 URL_OPEN_POINT = HookPoint("url.open", "hooks.url_open")
 _URL_SIGNATURE = ("android.content.Context", "java.lang.String")
@@ -209,7 +218,8 @@ UNVIEWED_DOWNLOADS = Target("org.telegram.messenger.DownloadController", "hasUnv
                             contract=Contract(constant=(True,)))
 
 TARGETS = {}
-for _target in (ACTIVITY_RESULT, *ACTIVITY_EVENTS.values(), *CHAT_EVENTS.values(), URL_OPEN, URL_OPEN_SYSTEM, SEND_MESSAGE, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
+for _target in (ACTIVITY_RESULT, *ACTIVITY_EVENTS.values(), *CHAT_EVENTS.values(), ACCOUNT_NOTIFICATION,
+                URL_OPEN, URL_OPEN_SYSTEM, SEND_MESSAGE, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
                 BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS, BROWSER_PAGE_SWIPE, CALL_ENTRY, CALL_START, GROUP_CALL_START, GROUP_CALL_CHECKED,
                 GROUP_CALL_ALERT, BOT_BUTTON_COLOR, UNVIEWED_DOWNLOADS):
     # Every overload Android declares under the name: ``hook_all_methods`` hooks them all.
@@ -298,6 +308,9 @@ def method_of(target):
     """The reflected ``Method`` of a target, as ``Class.getDeclaredMethod`` returns it; None without reflection."""
     from ayu_bridge import BridgeError, runtime
     lang = _lang()
+    if target is ACCOUNT_NOTIFICATION:
+        # A hook can describe this signature. The host does not expose a post method to invoke.
+        return _ayu_javalib.local_class("java.lang.reflect.Method")._of(target.class_name, target.method, False)
     try:
         return runtime.jclass(target.class_name).getClass().getDeclaredMethod(target.method, *target.parameters)
     except (BridgeError, AttributeError, lang.Throwable):
@@ -340,12 +353,12 @@ class MethodHookParam:
         return self._extra
 
 
-class _ActivityParam(MethodHookParam):
-    """A delivered lifecycle transition cannot be cancelled, even by a dynamically registered hook."""
+class _ObserverParam(MethodHookParam):
+    """Delivered events cannot be cancelled, even by a dynamically registered hook."""
 
     def setResult(self, result):
         from ayu_bridge import UnsupportedAPI
-        raise UnsupportedAPI("A lifecycle hook cannot suppress a transition")
+        raise UnsupportedAPI("An observer cannot suppress a delivered event")
 
     setThrowable = setResult
 
@@ -366,7 +379,10 @@ class Unhook:
         hook = self._hook
         point = hook.target.point
         routed = point in _DISPATCHERS
-        if hook.active and (point in (CHAT_LIFECYCLE, SEND_POINT) or routed):
+        if hook.active and _lang().active_scope() is not None and hook.store is not _store():
+            from ayu_bridge import BridgeError
+            raise BridgeError("OWNERSHIP", "Hook belongs to another plugin generation")
+        if hook.active and (point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or routed):
             from ayu_bridge import runtime
             import _ayu_threads
             if _ayu_threads.off_queue(runtime):
@@ -379,7 +395,10 @@ class Unhook:
             elif routed and hook.store is _store():
                 _route(point, hook.store, removing=hook)
             elif not routed and len(hook.store[hook.target]) == 1 and runtime.require().state != "unloading":
-                _unsubscribe_chat(hook.target)
+                if point is ACCOUNT_CHANGE:
+                    _unsubscribe_account()
+                else:
+                    _unsubscribe_chat(hook.target)
         if hook.active:
             hook.active = False
             installed = hook.store.get(hook.target, [])
@@ -564,7 +583,7 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     import _ayu_operations
     scope = runtime.require()
     point = targets[0].point
-    if point in (CHAT_LIFECYCLE, SEND_POINT) or point in _DISPATCHERS:
+    if point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or point in _DISPATCHERS:
         import _ayu_threads
         if _ayu_threads.off_queue(runtime):
             return _ayu_threads.marshal(runtime, _install, plugin, targets, xposed_hook, priority, before, after,
@@ -575,16 +594,20 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
         if target.point.operation is not None:
             _ayu_operations.require(target.point.operation, f"A hook on {target.label}")
     phases = _phases(plugin, xposed_hook, before, after, before_filters, after_filters,
-                     observer=point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE))
+                     observer=point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE, ACCOUNT_CHANGE))
     if phases is None:
         _log(f"Could not determine hook type for {type(xposed_hook).__name__}.")
         return None
     if point is SEND_POINT and phases[2] is not None:
         from ayu_bridge import UnsupportedAPI
         raise UnsupportedAPI("sendMessage only provides a before hook")
+    if point is ACCOUNT_CHANGE:
+        event = _account_filter(phases)
     priority = _ayu_javalib.unbox(priority)
     if priority is not None and type(priority) is not int:
         raise TypeError("priority must be an int")
+    if priority is not None and not -2 ** 31 <= priority < 2 ** 31:
+        raise ValueError("Hook priority must fit Int32")
     for target in targets:
         if _is_override(target):
             _require_constant(target, phases)
@@ -607,6 +630,8 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
         installed = store.setdefault(target, [])
         if target.point is CHAT_LIFECYCLE and not installed:
             _subscribe_chat(target)
+        elif target.point is ACCOUNT_CHANGE and not installed:
+            _subscribe_account(event)
         installed.append(hook)
         # Xposed runs the higher priority first; equal priorities keep the order they were added in.
         installed.sort(key=lambda item: (-item.priority, item.order))
@@ -690,6 +715,63 @@ def _sync_override(point, store):
         state["enabled"] = enabled
 
 
+def _account_filter(phases):
+    from ayu_bridge import UnsupportedAPI, runtime
+    import _ayu_operations
+    for operation in _NOTIFICATION_OPS:
+        _ayu_operations.require(operation, ACCOUNT_NOTIFICATION.label)
+    entry = runtime.capabilities.get("members", {}).get(ACCOUNT_NOTIFICATION.class_name)
+    if (not entry or "getGlobalInstance" not in entry["static_methods"] or "activeAccountChanged" not in entry["static_fields"]
+            or not {"addObserver", "removeObserver"}.issubset(entry["methods"])
+            or runtime.capabilities["proxy_interfaces"].get(_NOTIFICATION_DELEGATE) != ["didReceivedNotification"]):
+        raise UnsupportedAPI("Global account notifications are unavailable")
+    event = runtime.jclass(ACCOUNT_NOTIFICATION.class_name).activeAccountChanged
+    filters = phases[4]
+    if (phases[1] is not None or phases[2] is None or type(event) is not int or len(filters) != 1
+            or filters[0].filter_type != "argument_equal" or type(filters[0].arg_index) is not int
+            or filters[0].arg_index != 0 or type(filters[0].object) is not int or filters[0].object != event):
+        raise UnsupportedAPI("Only an after observer filtered to activeAccountChanged is available")
+    return event
+
+
+def _subscribe_account(event):
+    from ayu_bridge import ProtocolError, RemoteObject, runtime
+    from client_utils import account_scope
+    route = _lang().scoped_store("xposed_account_route")
+    center = runtime.jclass(ACCOUNT_NOTIFICATION.class_name).getGlobalInstance()
+    if not isinstance(center, RemoteObject) or center._class_name != ACCOUNT_NOTIFICATION.class_name:
+        raise ProtocolError("Invalid global notification center")
+
+    def changed(identifier, account, args):
+        runtime.require(callback.scope)
+        if (type(identifier) is not int or identifier != event or type(account) is not int
+                or not 0 <= account < 2 ** 63 or not isinstance(args, list) or args):
+            raise ProtocolError("Invalid active account change")
+        with account_scope(account):
+            fire(ACCOUNT_NOTIFICATION, center, [identifier, args])
+
+    # Keep the precise callback reference to revoke queued events on the last unhook.
+    callback = runtime.callback(changed)
+    try:
+        proxy = runtime.call("java.proxy", {"interfaces": [_NOTIFICATION_DELEGATE],
+                                           "callbacks": {"didReceivedNotification": callback}})
+        if not isinstance(proxy, RemoteObject) or proxy._class_name != _NOTIFICATION_DELEGATE:
+            raise ProtocolError("Invalid notification delegate")
+        center.addObserver(proxy, event)
+    except BaseException:
+        callback.scope.callbacks.pop(callback.callback_id, None)
+        raise
+    route.update(center=center, proxy=proxy, event=event, callback=callback)
+
+
+def _unsubscribe_account():
+    route = _lang().scoped_store("xposed_account_route")
+    route["center"].removeObserver(route["proxy"], route["event"])
+    callback = route["callback"]
+    callback.scope.callbacks.pop(callback.callback_id, None)
+    route.clear()
+
+
 def _subscribe_chat(target):
     """One revocable callback per observed method, shared by all its priorities."""
     from ayu_bridge import runtime
@@ -719,7 +801,7 @@ def _deliver_chat(target, identity, info):
     if (not isinstance(identity, str) or not 1 <= len(identity) <= 64 or not isinstance(info, dict)
             or set(info) != {"account", "dialog_id", "topic_id", "chat_mode"}
             or any(type(value) is not int for value in info.values())
-            or not 0 <= info["account"] < 2 ** 31 or info["dialog_id"] in (0, -2 ** 63)
+            or not 0 <= info["account"] < 2 ** 63 or not 0 < abs(info["dialog_id"]) < 2 ** 63
             or not -2 ** 31 <= info["topic_id"] < 2 ** 31 or info["chat_mode"] not in (0, 1, 2)):
         raise ProtocolError("Invalid chat visibility snapshot")
     screens = _lang().scoped_store("xposed_chat_screens")
@@ -813,7 +895,6 @@ def _route(point, store, *, adding=None, removing=None):
     priority = max(priorities)
     if removing is not None and priority >= removing.priority:
         return
-    priority = max(-2 ** 31, min(2 ** 31 - 1, priority))
     if route.get("priority") == priority:
         return
     previous = route.get("callback")
@@ -837,7 +918,7 @@ def hook_method(plugin, member, xposed_hook=None, priority=None, *, before=None,
     Reflection does not tell overloads apart, so every overload of the name is hooked.
     """
     targets = _reflected(member)
-    if targets is None:
+    if targets is None or ACCOUNT_NOTIFICATION in targets:
         return NotImplemented
     unhooks = _install(plugin, list(targets), xposed_hook, priority, before, after, before_filters, after_filters)
     return unhooks[0] if unhooks else None
@@ -878,7 +959,7 @@ def fire(target, this_object, args, original=None):
     without it has nothing to run between the phases. Returns the ``MethodHookParam``.
     """
     hooks = [hook for hook in _store().get(target, ()) if hook.active]
-    parameter = _ActivityParam if target.point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE) else MethodHookParam
+    parameter = _ObserverParam if target.point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE, ACCOUNT_CHANGE) else MethodHookParam
     param = parameter(method_of(target) if hooks else None, this_object, args)
     ran = 0
     for hook in hooks:
@@ -1672,8 +1753,14 @@ class _Inspector:
                     continue
                 return "rebinds the arguments"
             if isinstance(parent, ast.Subscript) and parent.value is node:
-                if contract is _CHAT_OBSERVER:
+                if contract is _CHAT_OBSERVER or contract is _ACTIVITY_OBSERVER:
                     return "indexes the empty argument list"
+                if contract is ACCOUNT_NOTIFICATION.contract:
+                    if (not isinstance(parent.slice, ast.Constant) or type(parent.slice.value) is not int
+                            or parent.slice.value not in (0, 1)):
+                        return "indexes an unknown notification argument"
+                    if parent.slice.value == 1 and isinstance(parents.get(id(parent)), ast.Subscript):
+                        return "indexes the empty notification payload"
                 if isinstance(parent.ctx, ast.Load):
                     continue
                 position = parent.slice.value if isinstance(parent.slice, ast.Constant) else None
@@ -1721,6 +1808,24 @@ class _Inspector:
             for index, text in enumerate(named)))
         return fitting or overloads
 
+    def _account_observer(self, api, call, arguments, callbacks):
+        # Require the actual SDK constant in the filter, not an integer that happens
+        # to match the current host's id. No other notification is delivered here.
+        filters = arguments.get("after_filters")
+        if (api != "hook_all_methods" or len(call.args) > 2 or "xposed_hook" in arguments or "after" not in arguments
+                or [phase for phase, _, _ in callbacks] != ["after"]
+                or not isinstance(filters, (ast.List, ast.Tuple)) or len(filters.elts) != 1):
+            return False
+        item = filters.elts[0]
+        if (not isinstance(item, ast.Call) or item.keywords or len(item.args) != 2
+                or not isinstance(item.func, ast.Attribute) or item.func.attr != "ArgumentEqual"
+                or self.value(item.func.value) != {("class", "base_plugin.HookFilter")}):
+            return False
+        index, event = item.args
+        return (isinstance(index, ast.Constant) and type(index.value) is int and index.value == 0
+                and isinstance(event, ast.Attribute) and event.attr == "activeAccountChanged"
+                and self.value(event.value) == {("class", ACCOUNT_NOTIFICATION.class_name)})
+
     def site(self, api, call):
         """Labels of the mapped targets one hook call names, or None when it names anything else.
 
@@ -1744,6 +1849,8 @@ class _Inspector:
                 if callbacks is None:
                     reasons.add("a callback inspection cannot read")
                     continue
+                if target is ACCOUNT_NOTIFICATION and not self._account_observer(api, call, arguments, callbacks):
+                    reasons.add("requires an after observer filtered to activeAccountChanged")
                 reasons.update(filter(None, (self.violation(phase, definition, index, target.contract)
                                              for phase, definition, index in callbacks)))
                 if target.contract.constant is not None and not all(
@@ -1772,7 +1879,8 @@ class _Inspector:
                     return None
                 if SEND_MESSAGE.label in found and (len(value) < 4 or value[3] is None):
                     return None
-                if value[1] == MESSAGE_CONTENT.class_name and value[2] in CHAT_EVENTS and len(value) > 3:
+                if (found.intersection(target.label for target in (*CHAT_EVENTS.values(), *ACTIVITY_EVENTS.values()))
+                        and len(value) > 3):
                     if value[3] not in ((), ("[]",), ("()",)):
                         return None
                 labels |= found
@@ -1841,6 +1949,8 @@ def requirement(label):
     """
     if ": " in label:
         return (("hooks.java_method",),)
+    if label == ACCOUNT_NOTIFICATION.label:
+        return (_NOTIFICATION_OPS,)
     class_name, _, method = label.rpartition(".")
     return tuple(dict.fromkeys((target.point.operation,) for target in TARGETS[(class_name, method)]
                                if target.point.operation is not None))

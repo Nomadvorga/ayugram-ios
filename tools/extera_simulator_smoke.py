@@ -79,7 +79,7 @@ def verify_features(rows):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 158:
+    if sum(r['result'] == 'settings' for r in rows) < 207:
         raise RuntimeError('Missing native settings coverage')
 
 
@@ -129,7 +129,7 @@ def verify_load(samples):
 
 
 def verify_composer(checks):
-    failed = [key for key in ('shortcuts', 'link', 'code', 'quote', 'bold', 'disabled', 'remap') if checks.get(key) is not True]
+    failed = [key for key in ('shortcuts', 'link', 'code', 'quote', 'bold', 'disabled', 'remap', 'barcode', 'preview') if checks.get(key) is not True]
     if failed:
         raise RuntimeError('Composer checks failed: ' + ', '.join(failed))
 
@@ -158,10 +158,18 @@ def verify_manager(report):
         raise RuntimeError('Manager cards or scroll endpoints failed verification')
 
 
+def verify_action_menus(checks):
+    required = ('chatRows', 'profileRows', 'chatTap', 'profileHold', 'foreignRow', 'dismissed', 'changedChat', 'unloaded')
+    failed = [key for key in required if not isinstance(checks, dict) or checks.get(key) is not True]
+    if failed:
+        raise RuntimeError('Action menu checks failed: ' + ', '.join(failed))
+
+
 def verify_plugin_reports(first, second):
     verify_inventory(first)
     batch = first.get('batch', {})
     verify_composer(first.get('composer', {}))
+    verify_action_menus(first.get('actionMenus'))
     verify_load(first.get('loadSamples', []))
     verify_features(first.get('featureProbes', []))
     if (first.get('phase') != 'done' or second.get('phase') != 'done'
@@ -170,7 +178,7 @@ def verify_plugin_reports(first, second):
             or first.get('active') != 0 or second.get('active') != 0
             or any(k not in first or first[k] != second.get(k) for k in ('ids', 'native', 'blocked'))
             or first.get('registeredAfterDisable') is not False or first.get('legacyAfterDisable') is not False
-            or not all(first.get(k) is True for k in ('registered', 'modify', 'cancel', 'unload', 'settingsRestart'))):
+            or not all(first.get(k) is True for k in ('registered', 'modify', 'cancel', 'unload', 'settingsRestart', 'dynamicSwitch'))):
         raise RuntimeError('Plugin verification failed, see import.json, restore.json and batch journal')
 
 

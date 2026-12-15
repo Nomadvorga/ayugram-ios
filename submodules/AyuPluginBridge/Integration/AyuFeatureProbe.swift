@@ -59,7 +59,48 @@ import Foundation
         "ios_overscroll": Change("intensity", .string("-1"), .string("1")),
         "ram_info_pill": Change("enable_pill", .bool(false)),
         "auto_scroll": Change("remember_speed", .bool(true)),
-        "custom_chats_title": Change("custom_chats_title", .string("Чаты ⭐️"))
+        "custom_chats_title": Change("custom_chats_title", .string("Чаты ⭐️")),
+        "mnd_global_sf_font": Change("family", .string("serif")),
+        "extera_rpc": Change("title", .string("Track")),
+        "voicer": Change("locale", .string("it-IT")),
+        "iphone_like_Portret": Change("radius", .string("55"), .string("50")),
+        "femboy_lyricsPP_plugin": Change("sync_offset_sec", .string("-0,125"), .string("-0.125")),
+        "ayu_lyrics_sources": Change("provider", .integer(2)),
+        "meow_reply": Change("trigger", .string("мур")),
+        "split_forwards": Change("size", .string("3")),
+        "translatica": Change("lang", .string("es")),
+        "Combined_Custom_Banner": Change("color", .string("#ABCDEF")),
+        "feel_rich": Change("balance", .string("4321")),
+        "tab_order": Change("order", .string("files music media")),
+        "rescue_call": Change("name", .string("Пример")),
+        "stars_unlock_rub": Change("kopecks", .string("110")),
+        "settings_wallpaper": Change("opacity", .string("20")),
+        "motion_blur_fx": Change("blur_intensity", .string("15")),
+        "fix_endpoint_gooey": Change("offset_y", .string("-31"), .string("-30")),
+        "killex": Change("blocked", .string("@example")),
+        "ndb": Change("opacity", .string("25")),
+        "steam": Change("steam_id", .string("76561198000000001")),
+        "account_hider": Change("hidden_ids", .string("123,456")),
+        "proxy_sub": Change("url", .string("https://example.org/list")),
+        "visual_ecstasy": Change("glass_color", .string("5588BB")),
+        "ios_like_selection": Change("animations_speed", .string("4")),
+        "all_chats_loader": Change("limit", .string("99"), .string("100")),
+        "channelstats": Change("limit", .string("500")),
+        "folder_control": Change("hidden_folder_ids", .string("3,4")),
+        "pacman_archive_chance": Change("chance_percent", .string("0")),
+        "status_adder": Change("templates", .string("Отошёл|Работаю")),
+        "voice_changer_rust": Change("custom_pitch", .string("7")),
+        "equalizer": Change("bass", .string("-4")),
+        "zwyVolumeNormalizer": Change("target", .string("25")),
+        "floating_rounds": Change("bubble_size_percent", .string("150")),
+        "tabCustom": Change("icon_size", .string("55")),
+        "plugins_command_scanner": Change("trigger_command", .string("!")),
+        "log_quote": Change("line_4", .string("36")),
+        "number_in_profile_randomizer_rn": Change("country_code", .string("44")),
+        "side_panel": Change("count_custom", .string("999"), .string("500")),
+        "notification_center": Change("close_after_clear", .bool(true)),
+        "gift_scheduler": Change("max_late_min", .string("0,5"), .string("0.5")),
+        "shareui_advcalc": Change("precision", .string("4"))
     ]
 
     // In addition to the hand-picked boundary cases, exercise a writable
@@ -102,31 +143,47 @@ import Foundation
         do {
             guard !defaults.bool(forKey: prefix) else { return "leaked" }
             try first.enable()
-            guard defaults.bool(forKey: prefix), defaults.persistentDomain(forName: suite)?[prefix] == nil else { return stage }
+            let generation = prefix + ".native_generation"
+            guard let firstGeneration = defaults.string(forKey: generation), !firstGeneration.isEmpty,
+                  defaults.persistentDomain(forName: suite)?[generation] == nil else { return "generation" }
+            let activeByDefault = item.id != "edit_mode" && item.id != "audio_router"
+            guard defaults.object(forKey: prefix) as? Bool == activeByDefault, defaults.persistentDomain(forName: suite)?[prefix] == nil else { return stage }
             let rows = try first.settings()
             guard Set(rows.compactMap(\.key)).count == rows.count else { return "schema" }
             guard let change = self.changes[item.id] ?? self.sample(rows) else {
+                guard rows.isEmpty else { return "missing_sample" }
                 first.disable()
-                return defaults.bool(forKey: prefix) ? "disable" : "lifecycle"
+                return !defaults.bool(forKey: prefix) && defaults.string(forKey: generation) == "" ? "lifecycle" : "disable"
             }
             stage = "change"
             guard let row = rows.first(where: { $0.key == change.key }), row.value != change.expected else { return stage }
             let field = prefix + "." + change.key
             try first.set(row, value: change.input)
             guard try first.settings().first(where: { $0.key == change.key })?.value == change.expected else { return stage }
-            switch change.expected {
-            case let .bool(flag) where (defaults.object(forKey: field) as? Bool) == flag: break
-            case let .integer(number) where defaults.integer(forKey: field) == Int(number) && defaults.object(forKey: field) != nil: break
-            case let .string(text) where defaults.string(forKey: field) == text: break
-            default: return "projection"
+            func projected() -> Bool {
+                switch change.expected {
+                case let .bool(flag): return defaults.object(forKey: field) as? Bool == flag
+                case let .integer(number): return defaults.object(forKey: field) as? Int == Int(number)
+                case let .string(text): return defaults.string(forKey: field) == text
+                default: return false
+                }
             }
+            let effect = defaults.bool(forKey: prefix)
+            guard projected(), defaults.persistentDomain(forName: suite)?[field] == nil else { return "projection" }
             first.disable()
-            guard !defaults.bool(forKey: prefix), defaults.string(forKey: field) == "" else { return "disable" }
+            func disabled() -> Bool {
+                !defaults.bool(forKey: prefix) && defaults.string(forKey: generation) == "" && rows.compactMap(\.key).allSatisfy { defaults.string(forKey: prefix + "." + $0) == "" }
+            }
+            guard disabled() else { return "disable" }
             stage = "restore"
             let second = item.make(defaults, reporter)
             defer { second.disable() }
+            guard disabled() else { return "auto_enable" }
             try second.enable()
-            guard try second.settings().first(where: { $0.key == change.key })?.value == change.expected else { return stage }
+            guard let secondGeneration = defaults.string(forKey: generation), !secondGeneration.isEmpty,
+                  secondGeneration != firstGeneration else { return "generation" }
+            guard try second.settings().first(where: { $0.key == change.key })?.value == change.expected,
+                  projected(), defaults.bool(forKey: prefix) == effect else { return stage }
             stage = "stale"
             do {
                 try second.set(row, value: row.value)
@@ -134,7 +191,8 @@ import Foundation
             } catch AyuPluginService.Failure.operation("STALE_SETTING") {
                 guard try second.settings().first(where: { $0.key == change.key })?.value == change.expected else { return stage }
             }
-            return "settings"
+            second.disable()
+            return disabled() ? "settings" : "disable"
         } catch {
             return stage
         }

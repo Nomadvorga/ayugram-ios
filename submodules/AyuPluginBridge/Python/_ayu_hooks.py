@@ -13,7 +13,7 @@ import uuid
 import _ayu_mvel
 import _ayu_operations
 import _ayu_threads
-from ayu_bridge import BridgeError, ProtocolError, Registration, UnsupportedAPI, runtime, void
+from ayu_bridge import BridgeError, DeliveryExpired, ProtocolError, Registration, UnsupportedAPI, runtime, void
 
 SEND_MESSAGE_HOOK = "send_message_hook"
 HOOKS = "telegram.hooks.set"
@@ -35,9 +35,10 @@ def _log(message):
 
 class _State:
     def __init__(self):
-        self.events = {}        # (name, match_substring) -> priority
+        self.events = {}        # (name, match_substring) -> (priority, resolved constructors)
         self.handles = {}
         self.references = None  # callback references of the four TL hook kinds
+        self.targets = {}       # last committed constructor sets
         self.send = None        # the exact send_message_hook record
         self.send_match = None  # (maximum substring priority, registration)
         self.send_method = None  # reflected sendMessage(SendMessageParams)
@@ -49,6 +50,20 @@ def _state(plugin):
     if state is None:
         state = plugin.__dict__["_ayu_hook_state"] = _State()
     return state
+
+
+class _SendRegistration(Registration):
+    """A refused unregister leaves the host token and its callback live for retry."""
+
+    def cancel(self):
+        if _ayu_threads.off_queue(runtime):
+            return _ayu_threads.marshal(runtime, self.cancel)
+        if not self.closed:
+            runtime.require(self.scope)
+            runtime.call("hooks.unregister", {"token": self.token})
+            self._forget()
+
+    unhook = dispose = cancel
 
 
 def _register(operation, config, kind):
@@ -65,7 +80,8 @@ def _register(operation, config, kind):
         token = runtime.call(operation, config)
         if not isinstance(token, str) or not token:
             raise ProtocolError("Expected registration token")
-        return Registration(runtime, scope, kind, token, set(scope.callbacks) - before)
+        registration = _SendRegistration if operation == SEND_HOOK else Registration
+        return registration(runtime, scope, kind, token, set(scope.callbacks) - before)
     except Exception:
         for callback_id in set(scope.callbacks) - before:
             scope.callbacks.pop(callback_id, None)
@@ -123,19 +139,66 @@ def _outcome(result, fields):
     return wire
 
 
+def _check_account(account):
+    if type(account) is not int or not 0 <= account < 2 ** 63:
+        raise ProtocolError("Invalid hook account index")
+
+
+def _hook_function(cls):
+    # Only functions of the main session. Keep the SDK's Java names in sync with
+    # AyuPluginTelegramRefusedFunctions, including the nested auth/account classes.
+    tl = _tl()
+    if not tl.is_function(cls):
+        return False
+    name = tl.simple_name(cls)
+    return not name.startswith(("TL_auth_", "TL_upload_", "TL_invoke")) and name not in (
+        "initPasskeyLogin", "finishPasskeyLogin", "TL_checkPaidAuth", "resetPassword",
+        "TL_account_deleteAccount", "updatePasswordSettings", "resetAuthorization")
+
+
+def _resolve(name, substring):
+    tl = _tl()
+    for cls in tl.classes_named(name, substring):
+        if _hook_function(cls):
+            kind = "requests"
+        elif issubclass(cls, tl.TLRPC.Update):
+            kind = "updates"
+        elif issubclass(cls, tl.TLRPC.Updates):
+            kind = "containers"
+        else:
+            continue
+        yield kind, cls.constructor & 0xFFFFFFFF
+
+
 def _callbacks(plugin):
     tl = _tl()
     root = tl.TLRPC
 
+    def check(account, kind, constructor=None):
+        plugin._scope()
+        _check_account(account)
+        # Swift selects and rechecks the original constructor. Earlier hooks can
+        # replace the object, so only on_response carries a stable request id.
+        active = _state(plugin).targets.get(kind)
+        if not active or (constructor is not None and constructor not in active):
+            raise DeliveryExpired("CALLBACK_EXPIRED", "Hook subscription was removed")
+
     def pre(account, request):
         value = tl.from_bridge(request)
+        if not _hook_function(type(value)):
+            raise ProtocolError("Expected a TL request")
+        check(account, "requests")
         result = _invoke(plugin, "pre_request_hook", account, (tl.simple_name(type(value)), account, value))
-        return _outcome(result, {"request": tl.TLObject})
+        wire = _outcome(result, {"request": tl.TLObject})
+        if not _hook_function(type(wire["request"])):
+            wire["request"] = None
+        return wire
 
     def post(account, constructor, response, error):
-        cls = tl.class_for(constructor) if type(constructor) is int else None
-        if cls is None or not tl.is_function(cls):
+        cls = tl.class_for(constructor) if type(constructor) is int and 0 <= constructor < 2 ** 32 else None
+        if not _hook_function(cls):
             raise ProtocolError("Host named an unknown request constructor")
+        check(account, "requests", constructor)
         value = tl.response_from_bridge(cls, response)
         failure = tl.from_bridge(error, root.TL_error)
         result = _invoke(plugin, "post_request_hook", account, (tl.simple_name(cls), account, value, failure))
@@ -147,36 +210,39 @@ def _callbacks(plugin):
 
     def update(account, value):
         value = tl.from_bridge(value, root.Update)
+        if value is None:
+            raise ProtocolError("Missing TL update")
+        check(account, "updates")
         result = _invoke(plugin, "on_update_hook", account, (tl.simple_name(type(value)), account, value))
         return _outcome(result, {"update": root.Update})
 
     def updates(account, value):
         value = tl.from_bridge(value, root.Updates)
+        if value is None:
+            raise ProtocolError("Missing TL container")
+        check(account, "containers")
         result = _invoke(plugin, "on_updates_hook", account, (tl.simple_name(type(value)), account, value))
         return _outcome(result, {"updates": root.Updates})
 
     return {"on_request": pre, "on_response": post, "on_update": update, "on_updates": updates}
 
 
+def _hook_config(targets):
+    return {kind: [[constructor, priority] for constructor, priority in sorted(items.items())]
+            for kind, items in targets.items()}
+
+
 def _sync(plugin, state):
     """Replace the generation's TL hook set: one priority per constructor, as Android's per-event maximum."""
-    tl = _tl()
-    root = tl.TLRPC
     targets = {"requests": {}, "updates": {}, "containers": {}}
-    for (name, substring), priority in state.events.items():
-        for cls in tl.classes_named(name, substring):
-            kind = ("requests" if tl.is_function(cls) else "updates" if issubclass(cls, root.Update)
-                    else "containers" if issubclass(cls, root.Updates) else None)
-            if kind is not None:
-                constructor = cls.constructor & 0xFFFFFFFF
-                targets[kind][constructor] = max(targets[kind].get(constructor, priority), priority)
+    for priority, constructors in state.events.values():
+        for kind, constructor in constructors:
+            targets[kind][constructor] = max(targets[kind].get(constructor, priority), priority)
     if sum(len(items) for items in targets.values()) > MAX_HOOK_CONSTRUCTORS:
         raise BridgeError("RESOURCE_LIMIT", "Hook names match too many TL constructors")
-    config = {kind: [[constructor, priority] for constructor, priority in sorted(items.items())]
-              for kind, items in targets.items()}
     # Reserve the substring send hook before committing the TL set. A rejected
     # registration must leave both of the previous subscriptions in place.
-    priority = max((p for (name, substring), p in state.events.items() if substring and name in SEND_MESSAGE_HOOK),
+    priority = max((p for (name, substring), (p, _) in state.events.items() if substring and name in SEND_MESSAGE_HOOK),
                    default=None)
     old = state.send_match
     new = old
@@ -187,8 +253,16 @@ def _sync(plugin, state):
                 references[name] = runtime.callback(function)
         if priority != (old[0] if old else None):
             new = None if priority is None else (priority, _register_send(plugin, priority))
-        config.update(state.references or references)
-        runtime.call(HOOKS, config)
+        changed = state.targets != targets
+        if changed:
+            runtime.call(HOOKS, {**_hook_config(targets), **(state.references or references)})
+        if old and old is not new:
+            try:
+                old[1].cancel()
+            except BaseException:
+                if changed:
+                    runtime.call(HOOKS, {**_hook_config(state.targets), **state.references})
+                raise
     except BaseException:
         for callback in references.values():
             callback.scope.callbacks.pop(callback.callback_id, None)
@@ -196,9 +270,8 @@ def _sync(plugin, state):
             new[1].cancel()
         raise
     state.references = state.references or references
+    state.targets = targets
     state.send_match = new
-    if old and old is not new:
-        old[1].cancel()
 
 
 class EventHook:
@@ -224,13 +297,20 @@ def typed_hooks():
 def add_hook(plugin, name, match_substring, priority):
     if _ayu_threads.off_queue(runtime):
         return _ayu_threads.marshal(runtime, add_hook, plugin, name, match_substring, priority)
-    if runtime.require().state == 'unloading':
+    if plugin._scope().state == 'unloading':
         raise BridgeError('PLUGIN_UNLOADING', 'Cannot register during unload')
     state = _state(plugin)
     key = (name, match_substring)
     # ``EventHookRecord`` equality ignores priority: registering the same name again changes nothing.
     if key not in state.events:
-        state.events[key] = priority
+        if len(state.events) >= 1024:
+            raise BridgeError("RESOURCE_LIMIT", "Hook subscription limit reached")
+        if not -2 ** 31 <= priority < 2 ** 31:
+            raise ValueError("Hook priority must fit Int32")
+        constructors = tuple(_resolve(name, match_substring))
+        if not constructors and not (match_substring and name in SEND_MESSAGE_HOOK):
+            raise UnsupportedAPI("No typed hook matches this event")
+        state.events[key] = (priority, constructors)
         try:
             _sync(plugin, state)
         except BaseException:
@@ -261,8 +341,8 @@ def remove_hook(plugin, name):
     if removed:
         _remove_events(plugin, state, removed)
     if name == SEND_MESSAGE_HOOK and state.send is not None:
-        registration, state.send = state.send, None
-        registration.cancel()
+        state.send.cancel()
+        state.send = None
 
 
 def typed_send_hook():
@@ -305,6 +385,7 @@ def _register_legacy_send(plugin, priority):
 
     def callback(account, params):
         plugin._scope()
+        _check_account(account)
         if not isinstance(params, dict):
             raise ProtocolError("Host sent invalid send-message parameters")
         value = _SendMessageParams(params)
@@ -452,12 +533,39 @@ def route_send_method(plugin, priority):
     old = state.send_method
     if priority == (old[0] if old else None):
         return
-    state.send_method = None if priority is None else (priority, _register_typed_send(plugin, priority))
-    if old:
-        old[1].cancel()
+    new = None if priority is None else (priority, _register_typed_send(plugin, priority))
+    try:
+        if old:
+            old[1].cancel()
+    except BaseException:
+        if new:
+            new[1].cancel()
+        raise
+    state.send_method = new
+
+
+def _check_send_params(params):
+    if (not isinstance(params, dict) or type(params.get("peer")) is not int
+            or not 0 < abs(params["peer"]) < 2 ** 63):
+        raise ProtocolError("Invalid outgoing message peer")
+    for key in ("message", "caption", "path"):
+        if params.get(key) is not None and not isinstance(params[key], str):
+            raise ProtocolError("Invalid outgoing message text or path")
+    for key in ("notify", "searchLinks", "invert_media", "hasMediaSpoilers"):
+        if key in params and type(params[key]) is not bool:
+            raise ProtocolError("Invalid outgoing message flag")
+    for key in ("scheduleDate", "scheduleRepeatPeriod", "quick_reply_shortcut_id", "effect_id", "monoForumPeer", "payStars"):
+        limit = 2 ** 63 if key in ("effect_id", "monoForumPeer", "payStars") else 2 ** 31
+        if key in params and (type(params[key]) is not int or not -limit <= params[key] < limit):
+            raise ProtocolError("Invalid outgoing message integer")
+    entities = params.get("entities")
+    if entities is not None and (not isinstance(entities, list) or any(item is None for item in entities)):
+        raise ProtocolError("Invalid outgoing message entities")
 
 
 def _register_typed_send(plugin, priority):
+    if not -2 ** 31 <= priority < 2 ** 31:
+        raise ValueError("Hook priority must fit Int32")
     params_class = runtime.jclass("org.telegram.messenger.SendMessagesHelper$SendMessageParams")
 
     replaced = ()
@@ -465,6 +573,9 @@ def _register_typed_send(plugin, priority):
     def callback(account, params):
         nonlocal replaced
         replaced = ()
+        plugin._scope()
+        _check_account(account)
+        _check_send_params(params)
         value = params_class._ayu_from_wire(params, account)
         before, entities = _send_baseline(value)
         try:

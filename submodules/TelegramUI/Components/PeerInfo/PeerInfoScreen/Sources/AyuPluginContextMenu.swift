@@ -30,20 +30,29 @@ public enum AyuPluginContextMenu {
     /// The native rows are published at once and unchanged. Plugin rows follow
     /// as a second value when the bridge has them: Telegram's cache and Python
     /// conditions are awaited off the menu, which never waits for them.
-    public static func appending(to signal: Signal<ContextController.Items, NoError>, request: AyuPluginMenuRequest, isPresented: @escaping @MainActor () -> Bool) -> Signal<ContextController.Items, NoError> {
+    public static func appending(to signal: Signal<ContextController.Items, NoError>, request: AyuPluginMenuRequest, waitForWindow: Bool = false, isPresented: @escaping @MainActor () -> Bool) -> Signal<ContextController.Items, NoError> {
         return signal |> mapToSignal { items in
             return Signal<ContextController.Items, NoError> { subscriber in
                 subscriber.putNext(items)
                 let task = Task { @MainActor in
+                    defer { subscriber.putCompletion() }
+                    if waitForWindow {
+                        // The overlay needs its native list before it can join a window.
+                        for _ in 0 ..< 60 {
+                            if isPresented() { break }
+                            if Task.isCancelled { return }
+                            try? await Task.sleep(nanoseconds: 16_000_000)
+                        }
+                    }
+                    guard !Task.isCancelled, isPresented() else { return }
                     let session = await AyuPluginMenuBridge.shared.open(request, isPresented: isPresented)
-                    if !Task.isCancelled, !session.entries.isEmpty, case var .list(existing) = items.content {
+                    if !Task.isCancelled, isPresented(), !session.entries.isEmpty, case var .list(existing) = items.content {
                         if !existing.isEmpty { existing.append(.separator) }
                         existing.append(contentsOf: session.entries.map { entry in AyuPluginContextMenu.item(entry, session: session) })
                         var updated = items
                         updated.content = .list(existing)
                         subscriber.putNext(updated)
                     }
-                    subscriber.putCompletion()
                 }
                 return ActionDisposable { task.cancel() }
             }
@@ -51,29 +60,7 @@ public enum AyuPluginContextMenu {
     }
 
     public static func appending(to signal: Signal<ContextController.Items, NoError>, request: AyuPluginMenuRequest, menu: AyuPluginContextMenuHandle) -> Signal<ContextController.Items, NoError> {
-        return signal |> mapToSignal { items in
-            Signal { subscriber in
-                subscriber.putNext(items)
-                let task = Task { @MainActor in
-                    defer { subscriber.putCompletion() }
-                    // The native list is needed to present the overlay. Wait for its window before querying plugins.
-                    for _ in 0 ..< 60 {
-                        if menu.isPresented { break }
-                        if Task.isCancelled { return }
-                        try? await Task.sleep(nanoseconds: 16_000_000)
-                    }
-                    guard menu.isPresented, !Task.isCancelled else { return }
-                    let session = await AyuPluginMenuBridge.shared.open(request, isPresented: { menu.isPresented })
-                    guard menu.isPresented, !Task.isCancelled, !session.entries.isEmpty, case var .list(rows) = items.content else { return }
-                    if !rows.isEmpty { rows.append(.separator) }
-                    rows.append(contentsOf: session.entries.map { self.item($0, session: session) })
-                    var updated = items
-                    updated.content = .list(rows)
-                    subscriber.putNext(updated)
-                }
-                return ActionDisposable { task.cancel() }
-            }
-        }
+        return self.appending(to: signal, request: request, waitForWindow: true, isPresented: { menu.isPresented })
     }
 
     private static func item(_ entry: AyuPluginMenuEntry, session: AyuPluginMenuSession) -> ContextMenuItem {
