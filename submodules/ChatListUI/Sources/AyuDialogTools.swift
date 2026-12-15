@@ -162,11 +162,12 @@ enum AyuDialogTools {
         if Tools.enabled("settings_wallpaper") {
             let url = wallpaperURL(account: host.context.account.peerId.toInt64())
             if FileManager.default.fileExists(atPath: url.path) {
-                add("settings_wallpaper", "Удалить обои списка чатов") {
+                add("settings_wallpaper", "Удалить обои списка чатов") { [weak weakHost = host] in
+                    guard let host = weakHost else { return }
                     let alert = UIAlertController(title: "Удалить обои этого аккаунта?", message: nil, preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-                    alert.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak host] _ in
-                        guard let host, !host.context.isFrozen, Tools.enabled("settings_wallpaper"), wallpaperURL(account: host.context.account.peerId.toInt64()) == url else { return }
+                    alert.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak weakHost] _ in
+                        guard let host = weakHost, !host.context.isFrozen, Tools.enabled("settings_wallpaper"), wallpaperURL(account: host.context.account.peerId.toInt64()) == url else { return }
                         do {
                             try FileManager.default.removeItem(at: url)
                             Tools.changed("settings_wallpaper")
