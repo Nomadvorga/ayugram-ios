@@ -196,7 +196,13 @@ import Foundation
         case "chat_colors": return [("enabled", .gate("Оттенки чатов"))]
         case "chat_glide": return [("enabled", .gate("Недавние чаты"))]
         case "chat_storage": return []
-        case "chatemojistickers": return []
+        case "chatemojistickers": return [
+            ("default_grid", .toggle("Показывать сеткой", false)),
+            ("pack_numbering", .toggle("Нумеровать наборы", true)),
+            ("default_sort", .choice("Сортировка", ["По дате", "По частоте", "По наборам"])),
+            ("animations", .toggle("Анимация открытия списка", true)),
+            ("scan_depth", .numeric("Глубина поиска в сообщениях", 3000, 100...5000))
+        ]
         case "doc_viewer": return [("enabled", .gate("Предпросмотр документов"))]
         case "edit_mode": return [("edit_mode_active", .gate("Настраивать кнопки прокрутки в чате", false))]
         case "favstickers": return []
@@ -237,7 +243,10 @@ import Foundation
         case "local_db_analysis": return []
         case "local_pin": return []
         case "melodic_piano_typing": return [("enabled", .gate("Мелодия при наборе"))]
-        case "meme_library": return []
+        case "meme_library": return [
+            ("lang", .choice("Язык библиотеки", ["Авто", "Русский", "English", "Қазақша", "Беларуская", "Українська"])),
+            ("show_in_drawer", .toggle("Показывать библиотеку в меню «Ещё»", true))
+        ]
         case "mention_avatars": return [("enabled", .gate("Аватары упоминаний"))]
         case "meow_reply": return [("trigger", .text("Входящее слово", "мяу", 128)),("answer", .text("Ответ", "Мяу!", 500))]
         case "message_cleaner": return []
@@ -258,7 +267,16 @@ import Foundation
         case "scam_base_writer": return []
         case "shadow_ban": return [("enabled", .gate("Скрывать сообщения выбранных авторов"))]
         case "shareui_advcalc": return [("precision", .numeric("Значащие цифры результата (1–12)", 12, 1...12))]
-        case "shikimori_search": return []
+        case "shikimori_search": return [
+            ("nickname", .text("Ник на Shikimori", "", 64)),
+            ("grid_view", .toggle("Показывать результаты сеткой", false)),
+            ("show_my_list", .toggle("Показывать «Мой список» в меню", true)),
+            ("cmd_search", .text("Поиск аниме", ".s", 32)),
+            ("cmd_manga", .text("Поиск манги", ".m", 32)),
+            ("cmd_schedule", .text("Расписание", ".c", 32)),
+            ("cmd_random", .text("Случайное аниме", ".r", 32)),
+            ("cmd_info", .text("Профиль", ".i", 32))
+        ]
         case "BarcodeLang": return [("barcode_on", .gate("Преобразование штрихкодов"))]
         case "smart_sender": return [("enabled", .gate("Отправка после прочтения"))]
         case "split_forwards": return [("size", .numeric("Размер партии", 5, 1...100))]

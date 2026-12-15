@@ -80,7 +80,98 @@ struct AyuLibraryContent {
     }
 }
 
+struct AyuMemeLabels {
+    let title: String
+    let add: String
+    let remove: String
+    let search: String
+    let empty: String
+    let next: String
+    let jump: String
+    let forward: String
+
+    static func labels(_ choice: Int, language: String) -> Self {
+        let automatic = ["ru": 1, "en": 2, "kk": 3, "be": 4, "uk": 5]
+        let code = String(language.lowercased().prefix(2))
+        switch choice == 0 ? automatic[code] ?? 2 : choice {
+        case 1: return Self(title: "Библиотека мемов", add: "Добавить в мемы", remove: "Убрать из мемов", search: "Поиск по подписям · пусто для всех", empty: "Добавляйте мемы долгим нажатием", next: "Далее", jump: "В истории", forward: "Переслать…")
+        case 3: return Self(title: "Мемдер жинағы", add: "Мемдерге қосу", remove: "Мемдерден алып тастау", search: "Мәтін бойынша іздеу · барлығы үшін бос қалдырыңыз", empty: "Мем қосу үшін хабарды басып тұрыңыз", next: "Келесі", jump: "Чатта көрсету", forward: "Жіберу…")
+        case 4: return Self(title: "Бібліятэка мемаў", add: "Дадаць у мемы", remove: "Выдаліць з мемаў", search: "Пошук па подпісах · пакіньце пустым для ўсіх", empty: "Утрымлівайце паведамленне, каб дадаць мем", next: "Далей", jump: "У гісторыі", forward: "Пераслаць…")
+        case 5: return Self(title: "Бібліотека мемів", add: "Додати до мемів", remove: "Вилучити з мемів", search: "Пошук за підписами · порожньо для всіх", empty: "Утримуйте повідомлення, щоб додати мем", next: "Далі", jump: "В історії", forward: "Переслати…")
+        default: return Self(title: "Meme library", add: "Save to memes", remove: "Remove from memes", search: "Search captions · leave blank for all", empty: "Touch and hold a message to add a meme", next: "Next", jump: "Show in chat", forward: "Forward…")
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    static func behaviorProbe() -> Bool {
+        Set((1...5).map { labels($0, language: "en").title }).count == 5 && labels(0, language: "uk-UA").next == "Далі" && labels(2, language: "ru").jump == "Show in chat"
+    }
+    #endif
+}
+
+struct AyuStickerIndex {
+    struct Entry {
+        let id: Int64
+        let message: Int32
+        let alt: String
+        let pack: Int?
+        var count: Int
+
+        func title(numbered: Bool) -> String {
+            let suffix = numbered ? pack.map { " · №\($0)" } ?? "" : ""
+            return (alt.isEmpty ? "#\(id)" : alt) + suffix + " · ×\(count)"
+        }
+    }
+
+    private var entries: [Entry] = []
+    private var positions: [Int64: Int] = [:]
+    private var lastMessage: [Int64: Int32] = [:]
+
+    mutating func record(id: Int64, message: Int32, alt: String, pack: Int?) {
+        guard lastMessage[id] != message else { return }
+        lastMessage[id] = message
+        if let index = positions[id] { entries[index].count += 1 }
+        else {
+            positions[id] = entries.count
+            entries.append(Entry(id: id, message: message, alt: String(alt.prefix(32)), pack: pack, count: 1))
+        }
+    }
+
+    func sorted(_ order: Int) -> [Entry] {
+        switch order {
+        case 1: return entries.sorted { $0.count > $1.count }
+        case 2: return entries.sorted { ($0.pack ?? .max) < ($1.pack ?? .max) }
+        default: return entries
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    static func behaviorProbe() -> Bool {
+        var index = Self()
+        index.record(id: 9007199254740993, message: 5, alt: "🌕", pack: nil)
+        index.record(id: 2, message: 4, alt: "⭐️", pack: 1)
+        index.record(id: 2, message: 4, alt: "⭐️", pack: 1)
+        index.record(id: 3, message: 3, alt: "", pack: 2)
+        index.record(id: 2, message: 2, alt: "⭐️", pack: 1)
+        return index.sorted(0).map(\.id) == [9007199254740993, 2, 3] && index.sorted(1).first?.message == 4 && index.sorted(2).map(\.id) == [2, 3, 9007199254740993] && index.sorted(1).first?.title(numbered: true) == "⭐️ · №1 · ×2" && index.sorted(1).first?.title(numbered: false) == "⭐️ · ×2"
+    }
+    #endif
+}
+
 extension ChatControllerImpl {
+    private var ayuMemeLabels: AyuMemeLabels {
+        .labels(AyuChatOption.int("meme_library.lang", 0, 0...5), language: self.presentationData.strings.baseLanguageCode)
+    }
+
+    private func ayuFindMemes() {
+        let scope = self.ayuScope
+        let generation = AyuChatOption.text("meme_library.native_generation")
+        self.ayuAsk(self.ayuMemeLabels.search) { [weak self] query in
+            guard let self, self.ayuScope == scope, generation == AyuChatOption.text("meme_library.native_generation") else { return }
+            self.ayuLoadLibrary("meme_library", search: query, page: 0)
+        }
+    }
+
     private func ayuLibraryKey(_ plugin: String) -> String {
         "ayu.chat.library.\(plugin)." + self.ayuScope
     }
@@ -101,13 +192,21 @@ extension ChatControllerImpl {
             let key = self.ayuLibraryKey(plugin)
             let value = String(m.id.id)
             let exists = defaults.stringArray(forKey: key)?.contains(value) == true
-            actions.append((plugin, (exists ? "Убрать из коллекции · " : "В коллекцию · ") + label, exists ? "star.slash" : "star", { chat in
-                guard chat.ayuLibraryKey(plugin) == key, AyuChatOption.enabled(plugin),
+            let generation = AyuChatOption.text(plugin + ".native_generation")
+            let title = plugin == "meme_library" ? (exists ? self.ayuMemeLabels.remove : self.ayuMemeLabels.add) : (exists ? "Убрать из коллекции · " : "В коллекцию · ") + label
+            actions.append((plugin, title, exists ? "star.slash" : "star", { chat in
+                guard chat.ayuLibraryKey(plugin) == key, AyuChatOption.enabled(plugin), generation == AyuChatOption.text(plugin + ".native_generation"),
                       let current = chat.chatDisplayNode.historyNode.messageInCurrentHistoryView(m.id)?._asMessage(),
                       current.stableVersion == m.stableVersion, chat.ayuReusable(current) else { return }
                 let ids = defaults.stringArray(forKey: key) ?? []
                 defaults.set(AyuLibraryContent.update(ids, value: value, adding: !exists), forKey: key)
             }))
+            if plugin == "meme_library" && !AyuChatOption.flag("meme_library.show_in_drawer", true) {
+                actions.append((plugin, self.ayuMemeLabels.title, "books.vertical", { chat in
+                    guard chat.ayuLibraryKey(plugin) == key, generation == AyuChatOption.text(plugin + ".native_generation") else { return }
+                    chat.ayuFindMemes()
+                }))
+            }
         }
         guard let file else { return actions }
         if file.isMusic {
@@ -198,54 +297,125 @@ extension ChatControllerImpl {
 
     func ayuLibraryActions() -> [AyuChatAction] {
         var actions: [AyuChatAction] = []
-        for (plugin, title) in [("favstickers", "Мои стикеры чата"), ("Unlimited_GIFs", "Мои GIF чата"), ("meme_library", "Библиотека мемов")] where AyuChatOption.enabled(plugin) {
+        for (plugin, title) in [("favstickers", "Мои стикеры чата"), ("Unlimited_GIFs", "Мои GIF чата"), ("meme_library", self.ayuMemeLabels.title)] where AyuChatOption.enabled(plugin) {
+            if plugin == "meme_library" && !AyuChatOption.flag("meme_library.show_in_drawer", true) { continue }
             actions.append((plugin, title, "star", { chat in
                 if plugin == "meme_library" {
-                    chat.ayuAsk("Поиск по подписям · пусто для всех") { [weak chat] in chat?.ayuLoadLibrary(plugin, search: $0, page: 0) }
+                    chat.ayuFindMemes()
                 } else { chat.ayuLoadLibrary(plugin, search: "", page: 0) }
             }))
         }
         actions.append(("chatemojistickers", "Эмодзи и стикеры в истории", "face.smiling", { chat in
-            let messages = chat.ayuCloudWindow.filter(chat.ayuReusable)
-            func matches(_ emoji: Bool) -> [Message] {
-                messages.filter { m in
-                    (m.media + Array(m.associatedMedia.values)).contains { media in
-                        guard let file = media as? TelegramMediaFile else { return false }
-                        return emoji ? file.isCustomEmoji : file.isSticker || file.isVideoSticker || file.isAnimatedSticker
+            let scope = chat.ayuScope
+            let generation = AyuChatOption.text("chatemojistickers.native_generation")
+            let depth = AyuChatOption.int("chatemojistickers.scan_depth", 3000, 100...5000)
+            chat.ayuChoices("Поиск по истории · до \(depth) сообщений", rows: [("Эмодзи", true), ("Стикеры", false)].map { title, emoji in
+                (title, { [weak chat] in
+                    guard let chat, chat.ayuScope == scope, generation == AyuChatOption.text("chatemojistickers.native_generation") else { return }
+                    chat.ayuReadHistory(plugin: "chatemojistickers", limit: depth) { owner, messages in
+                        owner.ayuIndexStickers(messages, emoji: emoji, title: title, generation: generation)
                     }
-                }
-            }
-            chat.ayuChoices("Перейти к сообщению", rows: [("Эмодзи", true), ("Стикеры", false)].map { title, emoji in
-                let found = matches(emoji)
-                return ("\(title) · \(found.count)", { [weak chat] in chat?.ayuShowMessages(title, found) })
+                })
             })
         }))
         actions.append(("local_chat_archive", "Архив текста чата", "archivebox", { $0.ayuTextArchive() }))
         return actions
     }
 
+    private func ayuIndexStickers(_ messages: [Message], emoji: Bool, title: String, generation: String) {
+        let scope = self.ayuScope
+        let request = self.ayuChatTools.extras.historyRequest
+        let order = AyuChatOption.int("chatemojistickers.default_sort", 0, 0...2)
+        let available = messages.filter(self.ayuReusable)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var index = AyuStickerIndex()
+            var packs: [StickerPackReference: Int] = [:]
+            for m in available.sorted(by: { $0.index > $1.index }) {
+                let files = (m.media + Array(m.associatedMedia.values)).compactMap { $0 as? TelegramMediaFile }.sorted { $0.fileId.id < $1.fileId.id }
+                for file in files where file.isCustomEmoji == emoji {
+                    for attribute in file.attributes {
+                        let text: String
+                        let reference: StickerPackReference?
+                        switch attribute {
+                        case let .Sticker(alt, pack, _) where !emoji: text = alt; reference = pack
+                        case let .CustomEmoji(_, _, alt, pack) where emoji: text = alt; reference = pack
+                        default: continue
+                        }
+                        if let reference, packs[reference] == nil { packs[reference] = packs.count + 1 }
+                        index.record(id: file.fileId.id, message: m.id.id, alt: text, pack: reference.flatMap { packs[$0] })
+                        break
+                    }
+                }
+            }
+            let rows = index.sorted(order)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.ayuScope == scope, request == self.ayuChatTools.extras.historyRequest else { return }
+                self.ayuStickerPage(rows, title: title, generation: generation, page: 0)
+            }
+        }
+    }
+
+    private func ayuStickerPage(_ rows: [AyuStickerIndex.Entry], title: String, generation: String, page: Int) {
+        let scope = self.ayuScope
+        let current: () -> ChatControllerImpl? = { [weak self] in
+            guard let self, self.ayuScope == scope, self.viewIfLoaded?.window != nil, !self.context.isFrozen, !self.presentationInterfaceState.isNotAccessible,
+                  !self.presentationInterfaceState.copyProtectionEnabled, !self.presentationInterfaceState.myCopyProtectionEnabled,
+                  AyuChatOption.enabled("chatemojistickers"), AyuChatOption.text("chatemojistickers.native_generation") == generation else { return nil }
+            return self
+        }
+        guard current() != nil, let peer = self.chatLocation.peerId else { return }
+        guard !rows.isEmpty else { self.ayuChoices(title, message: "Ничего не найдено"); return }
+        let animated = AyuChatOption.flag("chatemojistickers.animations", true) && !UIAccessibility.isReduceMotionEnabled
+        let numbered = AyuChatOption.flag("chatemojistickers.pack_numbering", true)
+        let slice = Array(rows.dropFirst(page * 60).prefix(60))
+        var labels = slice.map { $0.title(numbered: numbered) }
+        if page > 0 { labels.append("Назад") }
+        if rows.count > (page + 1) * 60 { labels.append("Далее") }
+        let screen = AyuResultGrid(title: "\(title) · \(rows.count)", rows: labels, grid: AyuChatOption.flag("chatemojistickers.default_grid", false), animated: animated) { index in
+            guard let chat = current() else { return }
+            if slice.indices.contains(index) {
+                chat.ayuJump(MessageId(peerId: peer, namespace: Namespaces.Message.Cloud, id: slice[index].message))
+            } else {
+                let next = page > 0 && index == slice.count ? page - 1 : page + 1
+                chat.ayuStickerPage(rows, title: title, generation: generation, page: next)
+            }
+        }
+        self.viewIfLoaded?.window?.rootViewController?.present(UINavigationController(rootViewController: screen), animated: animated)
+    }
+
     private func ayuLoadLibrary(_ plugin: String, search: String, page: Int) {
         guard let peer = self.chatLocation.peerId, AyuChatOption.enabled(plugin) else { return }
         let values = UserDefaults.standard.stringArray(forKey: self.ayuLibraryKey(plugin)) ?? []
         let ids = values.dropFirst(page * 30).prefix(30).compactMap { Int32($0) }.map { MessageId(peerId: peer, namespace: Namespaces.Message.Cloud, id: $0) }
-        guard !ids.isEmpty else { self.ayuChoices("Добавляйте сообщения через долгое нажатие"); return }
+        let labels = plugin == "meme_library" ? self.ayuMemeLabels : nil
+        guard !ids.isEmpty else { self.ayuChoices(labels?.empty ?? "Добавляйте сообщения через долгое нажатие"); return }
         let scope = self.ayuScope
+        let generation = AyuChatOption.text(plugin + ".native_generation")
+        func active(_ chat: ChatControllerImpl) -> Bool {
+            chat.ayuScope == scope && !chat.context.isFrozen && chat.viewIfLoaded?.window != nil && AyuChatOption.enabled(plugin) && generation == AyuChatOption.text(plugin + ".native_generation")
+        }
         self.ayuChatTools.extras.native.request.set((self.context.account.postbox.messagesAtIds(ids) |> take(1) |> deliverOnMainQueue).start(next: { [weak self] messages in
-            guard let self, self.ayuScope == scope, AyuChatOption.enabled(plugin) else { return }
+            guard let self, active(self) else { return }
             var rows: [(String, () -> Void)] = []
             for m in messages where self.ayuReusable(m) && (search.isEmpty || m.text.localizedCaseInsensitiveContains(search)) {
                 let file = m.media.first as? TelegramMediaFile
                 let title = "#\(m.id.id) " + (m.text.isEmpty ? file?.fileName ?? m.author?.debugDisplayTitle ?? "" : String(m.text.prefix(45)))
                 rows.append((title, { [weak self] in
-                    guard let self, self.ayuScope == scope, self.ayuReusable(m), AyuChatOption.enabled(plugin) else { return }
-                    self.ayuChoices(title, rows: [("В истории", { [weak self] in self?.ayuJump(m.id) }), ("Переслать…", { [weak self] in
-                        guard let self, self.ayuReusable(m), AyuChatOption.enabled(plugin), !self.context.isFrozen else { return }
+                    guard let self, active(self), self.ayuReusable(m) else { return }
+                    self.ayuChoices(title, rows: [(labels?.jump ?? "В истории", { [weak self] in
+                        guard let self, active(self), self.ayuReusable(m) else { return }
+                        self.ayuJump(m.id)
+                    }), (labels?.forward ?? "Переслать…", { [weak self] in
+                        guard let self, active(self), self.ayuReusable(m) else { return }
                         self.forwardMessages(messageIds: [m.id])
                     })])
                 }))
             }
-            if values.count > (page + 1) * 30 { rows.append(("Далее", { [weak self] in self?.ayuLoadLibrary(plugin, search: search, page: page + 1) })) }
-            self.ayuChoices("Коллекция · \(page + 1)", rows: rows)
+            if values.count > (page + 1) * 30 { rows.append((labels?.next ?? "Далее", { [weak self] in
+                guard let self, active(self) else { return }
+                self.ayuLoadLibrary(plugin, search: search, page: page + 1)
+            })) }
+            self.ayuChoices((labels?.title ?? "Коллекция") + " · \(page + 1)", rows: rows)
         }))
     }
 

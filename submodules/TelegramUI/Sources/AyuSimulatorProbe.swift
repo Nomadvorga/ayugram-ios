@@ -381,6 +381,8 @@ import AyuPluginTelegramAdapter
                 }
                 try save("todoEditor")
                 report["todoEditor"] = try await ayuTodoPreview(window)
+                try save("resultGrid")
+                report["resultGrid"] = try await AyuResultGrid.preview(window)
             }
             try save("done")
         } catch {

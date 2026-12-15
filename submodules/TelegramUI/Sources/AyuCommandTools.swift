@@ -170,8 +170,7 @@ private func ayuLocalCommandChecks() -> [String: Bool] {
     results["extera_clean"] = AyuCommandAdapter.inactiveDays(last: 1, now: 86401, threshold: 1) == 1 && AyuCommandAdapter.inactiveDays(last: 2, now: 86401, threshold: 1) == nil
     results["quantahut"] = AyuCommandAdapter.pluginRows([(true, "Ayu", "1"), (false, "Other", "2")], query: "AYU") == ["✓ Ayu · 1"]
     results["steam"] = AyuCommandAdapter.steamID(" 76561198000000000 ") == "76561198000000000" && AyuCommandAdapter.steamID("00000000000000000") == nil
-    let shows = AyuComposerAdapter.shows(Data(#"[{"id":7,"name":"Moon","russian":"Луна"},{"id":0,"name":"x"}]"#.utf8))
-    results["shikimori_search"] = shows?.count == 1 && shows?.first?.draft == "Луна https://shikimori.one/animes/7" && AyuComposerAdapter.animeURL("A+B & C")?.absoluteString.contains("A%2BB%20%26%20C") == true
+    results["shikimori_search"] = AyuShikimori.behaviorProbe()
     let values = ["itt.proxy": 1, "unknown": 42]
     let exported = AyuComposerAdapter.settingsJSON { values[$0] }.flatMap { try? JSONDecoder().decode([String: Int].self, from: Data($0.utf8)) }
     results["cactus_export"] = exported == ["itt.proxy": 1] && AyuComposerAdapter.settingsJSON(read: { _ in nil }) == nil
@@ -226,7 +225,6 @@ enum AyuCommandTools {
         }
         switch command {
         case ".anime" where enabled("shikimori_search"):
-            guard !argument.isEmpty else { show("Shikimori", ".anime название"); return true }
             parent.ayuAnime(argument, insert: insert)
             return true
         case ".tr" where enabled("translatica"):
@@ -335,6 +333,13 @@ enum AyuCommandTools {
             AyuSteam.load(id: id, command: command, argument: argument, parent: parent, insert: insert)
             return true
         default:
+            if enabled("shikimori_search"), let mode = AyuShikimori.mode(command, read: value) {
+                if mode == .profile && !argument.isEmpty { show("Shikimori", "Используйте \(command) без аргументов"); return true }
+                if mode != .schedule || argument.isEmpty {
+                    parent.ayuAnime(argument, mode: mode, insert: insert)
+                    return true
+                }
+            }
             guard enabled("EasyShortcuts") else { return false }
             let rules = AyuShortcuts.rules(value("EasyShortcuts.rules"))
             guard !rules.isEmpty else { return false }

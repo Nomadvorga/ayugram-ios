@@ -17,27 +17,6 @@ enum AyuComposerAdapter {
         return String(data: data, encoding: .utf8)
     }
 
-    static func animeURL(_ input: String) -> URL? {
-        let query = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty, var components = URLComponents(string: "https://shikimori.one/api/animes") else { return nil }
-        components.queryItems = [URLQueryItem(name: "search", value: query), URLQueryItem(name: "limit", value: "10")]
-        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-        return components.url
-    }
-
-    struct Show: Decodable {
-        let id: Int
-        let name: String
-        let russian: String?
-        var title: String { russian.flatMap { $0.isEmpty ? nil : $0 } ?? name }
-        var draft: String { "\(title) https://shikimori.one/animes/\(id)" }
-    }
-
-    static func shows(_ data: Data) -> [Show]? {
-        guard data.count <= 2_097_152, let results = try? JSONDecoder().decode([Show].self, from: data) else { return nil }
-        return Array(results.lazy.filter { $0.id > 0 && !$0.title.isEmpty }.prefix(10))
-    }
-
     static func proofreadText(_ text: String, plain: Bool, protected: Bool) -> String? {
         guard plain, !protected, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return text
@@ -101,8 +80,17 @@ extension ChatControllerImpl {
                 guard changed != text else { chat.ayuChoices("Вставьте ссылку TikTok в черновик"); return }
                 chat.ayuOfferReplacement(text, changed, plugin: "itt")
             }),
-            ("shikimori_search", "Поиск аниме · Shikimori", "magnifyingglass", { chat in
-                chat.ayuAsk("Поиск на shikimori.one") { [weak chat] input in chat?.ayuAnime(input) }
+            ("shikimori_search", "Shikimori", "magnifyingglass", { chat in
+                let scope = chat.ayuScope
+                let generation = AyuChatOption.text("shikimori_search.native_generation")
+                var actions: [(String, AyuShikimori.Mode)] = [("Найти аниме", .anime), ("Найти мангу", .manga), ("Расписание на неделю", .schedule), ("Случайное аниме", .random), ("Профиль", .profile)]
+                if AyuChatOption.flag("shikimori_search.show_my_list", true) { actions.append(("Мой список", .list)) }
+                chat.ayuChoices("Shikimori", rows: actions.map { title, mode in
+                    (title, { [weak chat] in
+                        guard let chat, chat.ayuScope == scope, generation == AyuChatOption.text("shikimori_search.native_generation") else { return }
+                        chat.ayuAnime("", mode: mode)
+                    })
+                })
             }),
             ("mikoto_nikki", "Дневник Микото", "book", { $0.ayuDiary(0) }),
             ("cactus_export", "Экспорт настроек чата", "square.and.arrow.up", { chat in
@@ -144,26 +132,55 @@ extension ChatControllerImpl {
         })])
     }
 
-    func ayuAnime(_ input: String, insert: ((String) -> Void)? = nil) {
-        guard AyuChatOption.enabled("shikimori_search"), let url = AyuComposerAdapter.animeURL(input) else { return }
-        var request = URLRequest(url: url, timeoutInterval: 12)
-        request.setValue("AyuGram-iOS-Chat", forHTTPHeaderField: "User-Agent")
+    func ayuAnime(_ input: String, mode: AyuShikimori.Mode = .anime, page: Int = 1, insert: ((String) -> Void)? = nil) {
+        let generation = AyuChatOption.text("shikimori_search.native_generation")
         let scope = self.ayuScope
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
-            let shows = (response as? HTTPURLResponse)?.statusCode == 200 ? data.flatMap(AyuComposerAdapter.shows) : nil
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.ayuScope == scope, AyuChatOption.enabled("shikimori_search") else { return }
-                guard let shows else { self.ayuChoices("Ошибка Shikimori"); return }
-                self.ayuChoices("В черновик · \(shows.count)", rows: shows.map { show in
-                    return (show.title, { [weak self] in
-                        guard let self, self.ayuScope == scope, AyuChatOption.enabled("shikimori_search") else { return }
-                        if let insert { insert(show.draft) } else { self.ayuInsert(show.draft) }
-                    })
-                })
+        let draft = self.presentationInterfaceState.interfaceState
+        let nickname = AyuChatOption.text("shikimori_search.nickname").trimmingCharacters(in: .whitespacesAndNewlines)
+        let current: () -> ChatControllerImpl? = { [weak self] in
+            guard let self, self.ayuScope == scope, self.viewIfLoaded?.window != nil, !self.context.isFrozen,
+                  !generation.isEmpty, AyuChatOption.enabled("shikimori_search"), generation == AyuChatOption.text("shikimori_search.native_generation") else { return nil }
+            let state = self.presentationInterfaceState
+            let now = state.interfaceState
+            guard !state.isNotAccessible, canSendMessagesToChat(state), now.editMessage == nil, now.forwardMessageIds == nil, now.mediaDraftState == nil,
+                  now.composeInputState == draft.composeInputState, now.replyMessageSubject == draft.replyMessageSubject else { return nil }
+            return self
+        }
+        guard current() != nil else { return }
+        if input.isEmpty && (mode == .anime || mode == .manga) {
+            self.ayuAsk(mode == .anime ? "Поиск аниме" : "Поиск манги") { query in
+                if !query.isEmpty { current()?.ayuAnime(query, mode: mode, insert: insert) }
+            }
+            return
+        }
+        let task = Task { @MainActor in
+            do {
+                let results = try await AyuShikimori.load(mode, input: input, nickname: nickname, page: page)
+                guard !Task.isCancelled, let chat = current() else { return }
+                guard !results.isEmpty else { chat.ayuChoices("Shikimori", message: "Ничего не найдено"); return }
+                var titles = results.map(\.title)
+                if mode == .list && results.count == 100 { titles.append("Следующая страница") }
+                if mode == .profile { titles.append("Список аниме") }
+                let grid = AyuResultGrid(title: "В черновик", rows: titles, grid: AyuChatOption.flag("shikimori_search.grid_view", false)) { index in
+                    guard let owner = current() else { return }
+                    if !results.indices.contains(index) {
+                        owner.ayuAnime("", mode: .list, page: mode == .profile ? 1 : page + 1, insert: insert)
+                    } else if let insert { insert(results[index].draft) }
+                    else { owner.ayuInsert(results[index].draft) }
+                }
+                chat.viewIfLoaded?.window?.rootViewController?.present(UINavigationController(rootViewController: grid), animated: true)
+            } catch {
+                guard !Task.isCancelled, let chat = current() else { return }
+                let message: String
+                switch error {
+                case AyuShikimori.Failure.nickname: message = "Укажите ник в настройках плагина."
+                case AyuShikimori.Failure.genre: message = "Укажите до трёх жанров или используйте «план» без жанров."
+                default: message = "Не удалось загрузить данные. Повторите запрос позже."
+                }
+                chat.ayuChoices("Shikimori", message: message)
             }
         }
         self.ayuChatTools.extras.native.request.set(ActionDisposable { task.cancel() })
-        task.resume()
     }
 
     private func ayuDiary(_ page: Int) {

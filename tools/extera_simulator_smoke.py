@@ -74,7 +74,7 @@ def feature_catalog():
 
 
 # One sorted id:sha256:fields line per adapter, including those without a page.
-FEATURE_FIELDS_SHA256 = '881352cd238ddab12fbd31a539255bda11c40a83fd5e38e920eb6788bd31bf9a'
+FEATURE_FIELDS_SHA256 = 'e9ac0a2d1fd409bfa3d62c5d8e8e9d29c439bd654c396e93e81590c0d97874b6'
 
 
 def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
@@ -84,7 +84,7 @@ def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 218:
+    if sum(r['result'] == 'settings' for r in rows) < 221:
         raise RuntimeError('Missing native settings coverage')
     lines = []
     for row in rows:
@@ -513,6 +513,8 @@ class Smoke:
         verify_chat_headers(second.get('chatHeaders'))
         if second.get('todoEditor') is not True:
             raise RuntimeError('Task list layout or status change failed')
+        if second.get('resultGrid') is not True:
+            raise RuntimeError('Result grid, list or large text layout failed')
         expected = json.loads(Path(__file__).with_name('extera_behavior.json').read_text(encoding='utf-8'))
         scenarios = verify_behavior(first, expected)
         self.report['behavior_scenarios'] = len(scenarios)

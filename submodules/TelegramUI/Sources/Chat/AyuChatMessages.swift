@@ -374,9 +374,13 @@ extension ChatControllerImpl {
         return messages.sorted { $0.index > $1.index }
     }
 
-    private func ayuReadHistory(plugin: String, limit: Int, since: Int32? = nil, completion: @escaping (ChatControllerImpl, [Message]) -> Void) {
+    func ayuReadHistory(plugin: String, limit: Int, since: Int32? = nil, completion: @escaping (ChatControllerImpl, [Message]) -> Void) {
         guard let peer = self.chatLocation.peerId, AyuChatOption.enabled(plugin) else { return }
         let scope = self.ayuScope
+        let generation = AyuChatOption.text(plugin + ".native_generation")
+        func active() -> Bool {
+            AyuChatOption.enabled(plugin) && AyuChatOption.text(plugin + ".native_generation") == generation
+        }
         let thread = self.chatLocation.threadId
         let local = { [weak self] in
             guard let self else { return }
@@ -388,10 +392,10 @@ extension ChatControllerImpl {
         let request = UUID()
         self.ayuChatTools.extras.historyRequest = request
         func page(_ state: SearchMessagesState?, previous: Int) {
-            guard let owner = selfRef(), owner.ayuChatTools.extras.historyRequest == request, owner.ayuScope == scope, AyuChatOption.enabled(plugin) else { return }
+            guard let owner = selfRef(), owner.ayuChatTools.extras.historyRequest == request, owner.ayuScope == scope, active(), !owner.context.isFrozen else { return }
             owner.ayuChatTools.extras.historyLoad.set((owner.context.engine.messages.searchMessages(location: location, query: "", state: state, limit: Int32(min(100, limit)))
             |> deliverOnMainQueue).start(next: { [weak owner] result, nextState in
-                guard let owner, owner.ayuChatTools.extras.historyRequest == request, owner.ayuScope == scope, owner.viewIfLoaded?.window != nil, AyuChatOption.enabled(plugin) else { return }
+                guard let owner, owner.ayuChatTools.extras.historyRequest == request, owner.ayuScope == scope, owner.viewIfLoaded?.window != nil, active(), !owner.context.isFrozen else { return }
                 let count = result.messages.count
                 if count == 0 { local(); return }
                 if !result.completed && count < limit && count > previous {
@@ -560,7 +564,8 @@ private extension TelegramChannelInfo {
     return [
         "favstickers": sticker.accepts("favstickers") && !gif.accepts("favstickers") && saved == ["7", "3"],
         "Unlimited_GIFs": gif.accepts("Unlimited_GIFs") && !sticker.accepts("Unlimited_GIFs") && AyuLibraryContent.update(saved, value: "7", adding: false) == ["3"],
-        "meme_library": caption.accepts("meme_library") && gif.accepts("meme_library") && !caption.accepts("favstickers"),
+        "meme_library": caption.accepts("meme_library") && gif.accepts("meme_library") && !caption.accepts("favstickers") && AyuMemeLabels.behaviorProbe(),
+        "chatemojistickers": AyuStickerIndex.behaviorProbe(),
         "quotify_plus": AyuQuotifyPlus.behaviorProbe(),
         "translatorplus": translation,
         "todo_list": AyuTodoText.behaviorProbe(),
