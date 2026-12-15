@@ -355,12 +355,19 @@ import Foundation
             ("show_refresh_rate", .toggle("Максимальная частота экрана", true))
         ]
         case "temp_sub": return [("drawer_button", .toggle("Временные подписки в меню чатов", false))]
-        case "bot_sponsor_manager", "etg_max", "mute_account", "QPSwipe": return []
+        case "QPSwipe": return [
+            ("show_banner", .toggle("Показывать ход проверки", true)),
+            ("confirm_count", .toggle("Указывать число сообщений в подтверждении", true)),
+            ("batch_size_idx", .choice("Сообщений в партии", (1...9).map { String($0 * 100) })),
+            ("max_attempts", .numeric("Попыток проверки после удаления (3–40)", 5, 3...40))
+        ]
+        case "bot_sponsor_manager", "etg_max", "mute_account": return []
         case "iconmover": return [("enabled", .gate("Перемещать кнопку создания")), ("position", .numeric("Позиция кнопки создания с нуля", 0, 0...10))]
         case "in_app_notifications": return [("notification_lines", .numeric("Строк текста", 3, 1...6)), ("notification_duration", .numeric("Длительность, с", 6, 1...30)), ("notify_only_private", .toggle("Только личные чаты", false))]
         case "rescue_call": return [("name", .text("Имя для имитации вызова", "Контакт", 64))]
         case "stars_unlock_rub": return [("kopecks", .numeric("Копеек за Star, 0 — без пересчёта", 0, 0...100000))]
-        case "pill_stack_to_header", "shareui_bettersearch", "sorter_plus", "wp", "zwyBirthdaysPill": return []
+        case "shareui_bettersearch": return [("debug_logs", .toggle("Диагностика поиска без текста запроса", false))]
+        case "pill_stack_to_header", "sorter_plus", "wp", "zwyBirthdaysPill": return []
         case "QPS": return [("show_disabled_plugins", .toggle("Показывать выключенные плагины", false))]
         case "settings_wallpaper": return [("opacity", .numeric("Непрозрачность фото, %", 12, 1...30))]
         case "GWS": return [("send_as_gif", .gate("Автоматически зацикливать короткие видео со звуком"))]

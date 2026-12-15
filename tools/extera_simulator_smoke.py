@@ -74,7 +74,7 @@ def feature_catalog():
 
 
 # One sorted id:sha256:fields line per adapter, including those without a page.
-FEATURE_FIELDS_SHA256 = 'c04d5e5d24c5c5cdd1ea981c5bca9477b95ed81a49f3264d6eef6ef85f656648'
+FEATURE_FIELDS_SHA256 = '4cc25cd530cf1bf0972fafd3be313825e9bda0631cdd679a5eee97dfedd53f0e'
 
 
 def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
@@ -84,7 +84,7 @@ def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 227:
+    if sum(r['result'] == 'settings' for r in rows) < 229:
         raise RuntimeError('Missing native settings coverage')
     lines = []
     for row in rows:

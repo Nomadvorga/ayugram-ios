@@ -183,6 +183,9 @@ struct AyuManagerCompatibility {
     private var placeholders: [String: UIImage?] = [:]
     private var iconGeneration = 0
     private let searchBar = UISearchBar()
+    private var focusPending = false
+    private var searchIndex: [AyuManagerSearch.Document] = []
+    private var betterSearch: Bool { UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.shareui_bettersearch") }
     private var searching = false
     private enum StatusFilter: String, CaseIterable {
         case all = "Все", enabled = "Включённые", disabled = "Выключенные", errors = "С ошибками"
@@ -239,11 +242,29 @@ struct AyuManagerCompatibility {
             catch { self.show(error) }
             self.prepared = true
             self.reloadList()
+            self.focusIfReady()
             self.pluginMenu.refresh()
         }
     }
     deinit { NotificationCenter.default.removeObserver(self) }
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        self.focusIfReady()
+    }
+    func requestSearchFocus() {
+        self.focusPending = true
+        self.focusIfReady()
+    }
+    private func focusIfReady() {
+        guard self.focusPending, self.prepared, self.viewIfLoaded?.window != nil,
+              self.navigationController?.topViewController === self else { return }
+        self.focusPending = false
+        guard self.betterSearch, self.tableView.tableHeaderView === self.searchBar, !self.batchRunning, !self.batchSelecting else { return }
+        self.tableView.setContentOffset(CGPoint(x: 0, y: -self.tableView.adjustedContentInset.top), animated: false)
+        self.searchBar.becomeFirstResponder()
+    }
     @objc private func serviceChanged(_ notification: Notification) {
+        self.searchIndex.removeAll()
         // Keep the displayed sections stable while only the progress row reloads.
         // Rebuilding the list and rereading the growing journal per file is quadratic.
         guard !self.batchRunning else { return }
@@ -252,6 +273,7 @@ struct AyuManagerCompatibility {
         self.pluginMenu.refresh()
     }
     private func updateSearchBar() {
+        self.searchBar.placeholder = self.betterSearch ? "Название, ID, автор или описание" : "Название или совместимость"
         if !self.filtersEnabled { self.statusFilter = .all }
         if !self.sorterEnabled { self.pluginOrder = .standard }
         self.searchBar.showsBookmarkButton = self.filtersEnabled && !self.batchRunning && !self.batchSelecting
@@ -430,26 +452,47 @@ struct AyuManagerCompatibility {
         let search = self.searching && (enhanced || (enabled && UserDefaults.standard.bool(forKey: key + ".search_author")))
         let query = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
         var candidates = self.service.plugins
+        var scores: [String: Int] = [:]
+        switch self.statusFilter {
+        case .all: break
+        case .enabled: candidates.removeAll { !$0.isEnabled }
+        case .disabled: candidates.removeAll { $0.isEnabled }
+        case .errors: candidates.removeAll { $0.error == nil && $0.blockers.isEmpty }
+        }
         if self.searching && !query.isEmpty {
             let needle = query.lowercased()
             let levels = needle.count < 3 ? [] : AyuManagerCompatibility.Level.allCases.filter { $0.matches(needle) }
-            let searchIDs = self.searchIDs
-            candidates = candidates.filter { plugin in
-                if !levels.isEmpty && levels.contains(AyuManagerCompatibility(plugin).level) { return true }
-                if !search {
-                    return plugin.name.lowercased().contains(needle) || (searchIDs && AyuPluginListOrder.matchesID(plugin.id, query: needle))
+            if self.betterSearch {
+                if self.searchIndex.isEmpty {
+                    self.searchIndex = self.service.plugins.map { .init($0.id, $0.name, $0.author ?? "", $0.description ?? "", $0.version) }
                 }
-                var fields = [plugin.name, plugin.id, plugin.author ?? ""]
-                if enhanced { fields += [plugin.description ?? "", plugin.version] }
-                return fields.joined(separator: " ").localizedCaseInsensitiveContains(query)
+                let eligible = Set(candidates.map(\.id))
+                let byLevel = candidates.filter { !levels.isEmpty && levels.contains(AyuManagerCompatibility($0).level) }.map(\.id)
+                scores = AyuManagerSearch.rank(self.searchIndex.filter { eligible.contains($0.id) }, query: query, includeVersion: enhanced, matchingStatus: byLevel)
+                candidates.removeAll { scores[$0.id] == nil }
+                if UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.shareui_bettersearch.debug_logs") {
+                    NSLog("[Better Search] candidates=%ld results=%ld", eligible.count, scores.count)
+                }
+            } else {
+                let searchIDs = self.searchIDs
+                candidates = candidates.filter { plugin in
+                    if !levels.isEmpty && levels.contains(AyuManagerCompatibility(plugin).level) { return true }
+                    if !search {
+                        return plugin.name.lowercased().contains(needle) || (searchIDs && AyuPluginListOrder.matchesID(plugin.id, query: needle))
+                    }
+                    var fields = [plugin.name, plugin.id, plugin.author ?? ""]
+                    if enhanced { fields += [plugin.description ?? "", plugin.version] }
+                    return fields.joined(separator: " ").localizedCaseInsensitiveContains(query)
+                }
             }
         }
         var all = AyuPluginListOrder.arrange(candidates, pinned: self.pins.ids)
-        switch self.statusFilter {
-        case .all: break
-        case .enabled: all.removeAll { !$0.isEnabled }
-        case .disabled: all.removeAll { $0.isEnabled }
-        case .errors: all.removeAll { $0.error == nil && $0.blockers.isEmpty }
+        if !scores.isEmpty {
+            let pinned = Set(self.pins.ids)
+            all.sort { lhs, rhs in
+                if pinned.contains(lhs.id) || pinned.contains(rhs.id) { return pinned.contains(lhs.id) && !pinned.contains(rhs.id) }
+                return scores[lhs.id, default: 0] > scores[rhs.id, default: 0]
+            }
         }
         if self.pluginOrder != .standard {
             let pinned = Set(self.pins.ids)
@@ -1107,12 +1150,87 @@ struct AyuManagerCompatibility {
 }
 
 private enum AyuManagerSearch {
+    private static func normalize(_ text: String) -> String {
+        text.precomposedStringWithCanonicalMapping.lowercased().replacingOccurrences(of: "ё", with: "е")
+    }
+
+    struct Document {
+        let id: String
+        let fields: [String]
+        init(_ id: String, _ name: String, _ author: String, _ description: String, _ version: String) {
+            self.id = id
+            self.fields = [id, name, author, description, version].map(AyuManagerSearch.normalize)
+        }
+    }
+
+    static func rank(_ documents: [Document], query: String, includeVersion: Bool, matchingStatus: [String]) -> [String: Int] {
+        let words = normalize(query).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard let last = words.last, words.count <= 32 else { return [:] }
+        let weights = [45, 40, 25, 10, 5]
+        func matches(_ terms: [String]) -> [String: Int] {
+            var result: [String: Int] = [:]
+            let phrase = terms.joined(separator: " ")
+            documents: for document in documents {
+                var total = 0
+                for word in terms {
+                    var best = 0
+                    for index in 0..<(includeVersion ? 5 : 4) {
+                        let field = document.fields[index]
+                        if field == word { best = max(best, weights[index] + (index < 2 ? 60 : 35)) }
+                        else if field.hasPrefix(word) { best = max(best, weights[index] + 25) }
+                        else if field.contains(word) { best = max(best, weights[index]) }
+                    }
+                    guard best != 0 else { continue documents }
+                    total += best
+                }
+                if document.fields[0] == phrase || document.fields[1] == phrase { total += 200 }
+                result[document.id] = total
+            }
+            return result
+        }
+        var scores = matches(words)
+        for id in matchingStatus where scores[id] == nil { scores[id] = 1 }
+        guard scores.isEmpty, last.count > 3 else { return scores }
+        // Only shorten the final term. Earlier terms must still match, even across different fields.
+        var low = 3, high = last.count - 1
+        while low <= high {
+            let length = (low + high) / 2
+            var terms = words
+            terms[terms.count - 1] = String(last.prefix(length))
+            let partial = matches(terms)
+            if partial.isEmpty { high = length - 1 }
+            else { scores = partial; low = length + 1 }
+        }
+        return scores
+    }
+
     static func enabled(_ option: String) -> Bool {
         let key = "ayu.plugin.runtime.quantahut"
         let defaults = UserDefaults.standard
         return defaults.bool(forKey: key) && (defaults.object(forKey: key + "." + option) as? Bool ?? true)
     }
 }
+
+#if targetEnvironment(simulator)
+extension AyuPluginManagerViewController {
+    public static func betterSearchProbe() -> Bool {
+        let documents: [AyuManagerSearch.Document] = [
+            .init("music", "Мой плеер", "Артём", "Звуковые эффекты", "9.81"),
+            .init("mix", "Музыка", "DJ", "Music", "1.0"),
+            .init("music_box", "Альбом", "Пётр", "Архив", "1.1")
+        ]
+        func search(_ query: String, enhanced: Bool = false, status: [String] = []) -> [String] {
+            AyuManagerSearch.rank(documents, query: query, includeVersion: enhanced, matchingStatus: status)
+                .sorted { $0.value > $1.value }.map(\.key)
+        }
+        return search("MUSIC") == ["music", "music_box", "mix"]
+            && search("АРТЕМ  эффекты") == ["music"] && search("музыкой") == ["mix"]
+            && search("dj плеер").isEmpty && search("муз") == ["mix"] && search("мущ").isEmpty
+            && search("9.81").isEmpty && search("9.81", enhanced: true) == ["music"]
+            && search("музыкой", status: ["music_box"]) == ["music_box"]
+    }
+}
+#endif
 
 @MainActor final class AyuPluginSettingsViewController: UITableViewController, UISearchBarDelegate {
     private let service: AyuPluginService

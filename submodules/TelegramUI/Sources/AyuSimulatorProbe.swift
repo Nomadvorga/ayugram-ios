@@ -269,7 +269,7 @@ import AyuPluginTelegramAdapter
                     "history": ayuHistoryBehaviorProbe(),
                     "messages": ayuMessageBehaviorProbe(),
                     "media": await ayuMediaBehaviorProbe(),
-                    "appearance": ayuAppearanceBehaviorProbe()
+                    "appearance": ayuAppearanceBehaviorProbe().merging(["shareui_bettersearch": AyuPluginManagerViewController.betterSearchProbe()]) { _, value in value }
                 ]
                 try save("specialAdapters")
                 report["specialAdapters"] = AyuSpecialAdapterProbe.run()

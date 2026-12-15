@@ -278,21 +278,24 @@ extension AyuPluginService {
     }
 
     /// The plugin list: the one already in the visible stack of plugin screens, else a new one over the application.
-    public func openManager() {
-        guard let presenter = Self.settingsPresenter() else { return }
-        if let navigation = presenter.navigationController, let manager = navigation.viewControllers.last(where: { $0 is AyuPluginManagerViewController }) {
+    public func openManager(focusSearch: Bool = false, from source: UIViewController? = nil) {
+        guard let presenter = source ?? Self.settingsPresenter(), presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return }
+        if let navigation = presenter.navigationController, let manager = navigation.viewControllers.compactMap({ $0 as? AyuPluginManagerViewController }).last {
+            if focusSearch { manager.requestSearchFocus() }
             if navigation.topViewController !== manager {
                 navigation.popToViewController(manager, animated: true)
             }
             return
         }
+        let manager = AyuPluginManagerViewController(service: self)
+        if focusSearch { manager.requestSearchFocus() }
         if let navigation = presenter.navigationController, navigation.viewControllers.contains(where: {
             $0 is AyuPluginDetailViewController || $0 is AyuPluginSettingsViewController
         }) {
-            navigation.pushViewController(AyuPluginManagerViewController(service: self), animated: true)
+            navigation.pushViewController(manager, animated: true)
             return
         }
-        let navigation = AyuPluginScreenNavigationController(rootViewController: AyuPluginManagerViewController(service: self))
+        let navigation = AyuPluginScreenNavigationController(rootViewController: manager)
         navigation.overrideUserInterfaceStyle = presenter.overrideUserInterfaceStyle
         presenter.present(navigation, animated: true)
     }

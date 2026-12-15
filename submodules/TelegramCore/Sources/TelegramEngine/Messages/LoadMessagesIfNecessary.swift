@@ -18,6 +18,46 @@ public enum GetMessagesError {
     case privateChannel
 }
 
+extension TelegramEngine.Messages {
+    /// Read-only check for a confirmed batch. Never infer absence from a cache miss or an incomplete response.
+    public func ayuUnavailableMessages(_ ids: [MessageId]) -> Signal<Set<MessageId>?, NoError> {
+        guard let peerId = ids.first?.peerId, ids.count <= 100, Set(ids).count == ids.count,
+              ids.allSatisfy({ $0.peerId == peerId && $0.namespace == Namespaces.Message.Cloud && $0.id > 0 }) else { return .single(nil) }
+        let account = self.account
+        let input = ids.map { Api.InputMessage.inputMessageID(.init(id: $0.id)) }
+        return account.postbox.transaction { transaction -> Api.InputChannel? in
+            guard let peer = transaction.getPeer(peerId) else { return nil }
+            return apiInputChannel(peer)
+        }
+        |> mapToSignal { channel -> Signal<Set<MessageId>?, NoError> in
+            let request: Signal<Api.messages.Messages, MTRpcError>
+            if peerId.namespace == Namespaces.Peer.CloudChannel, let channel {
+                request = account.network.request(Api.functions.channels.getMessages(channel: channel, id: input), automaticFloodWait: false)
+            } else if peerId.namespace == Namespaces.Peer.CloudGroup || peerId.namespace == Namespaces.Peer.CloudUser {
+                request = account.network.request(Api.functions.messages.getMessages(id: input), automaticFloodWait: false)
+            } else { return .single(nil) }
+            return request |> map { response -> Set<MessageId>? in
+                let messages: [Api.Message]
+                switch response {
+                case let .messages(data): messages = data.messages
+                case let .messagesSlice(data): messages = data.messages
+                case let .channelMessages(data): messages = data.messages
+                case .messagesNotModified: return nil
+                }
+                var pending = Set(ids)
+                var missing = Set<MessageId>()
+                for message in messages {
+                    let id = MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: message.rawId)
+                    guard pending.remove(id) != nil, message.id().map({ $0 == id }) ?? true else { return nil }
+                    if case .messageEmpty = message { missing.insert(id) }
+                }
+                return pending.isEmpty ? missing : nil
+            } |> `catch` { _ -> Signal<Set<MessageId>?, NoError> in .single(nil) }
+        }
+        |> timeout(15, queue: .mainQueue(), alternate: .single(nil))
+    }
+}
+
 func _internal_getMessagesLoadIfNecessary(_ messageIds: [MessageId], postbox: Postbox, network: Network, accountPeerId: PeerId, strategy: GetMessagesStrategy = .cloud(skipLocal: false)) -> Signal<GetMessagesResult, GetMessagesError> {
     let postboxSignal = postbox.transaction { transaction -> ([Message], Set<MessageId>, SimpleDictionary<PeerId, Peer>) in
         var ids = messageIds

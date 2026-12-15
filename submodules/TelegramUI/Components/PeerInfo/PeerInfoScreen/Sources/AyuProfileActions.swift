@@ -83,7 +83,31 @@ private func ayuSubscriptionDeadline(_ text: String, now: Int) -> Int? {
 }
 
 private func ayuOwnCloudMessage(author: EnginePeer.Id?, account: EnginePeer.Id, chat: EnginePeer.Id, id: EngineMessage.Id, incoming: Bool) -> Bool {
-    author == account && id.peerId == chat && !incoming && id.namespace == Namespaces.Message.Cloud
+    author == account && id.peerId == chat && !incoming && id.namespace == Namespaces.Message.Cloud && id.id > 0
+}
+
+private func ayuWipeSelection(_ ids: [EngineMessage.Id], indices: [Int]) -> [EngineMessage.Id] {
+    var seen = Set<EngineMessage.Id>()
+    return indices.compactMap { index in
+        guard ids.indices.contains(index), seen.insert(ids[index]).inserted else { return nil }
+        return ids[index]
+    }
+}
+
+private struct AyuWipeCheck {
+    let count: Int
+    private(set) var pending: [EngineMessage.Id]
+    var unavailable: Int { self.count - self.pending.count }
+
+    init(_ ids: [EngineMessage.Id]) {
+        self.count = ids.count
+        self.pending = ids
+    }
+
+    mutating func apply(_ replies: [Set<EngineMessage.Id>?]) {
+        let missing = replies.compactMap { $0 }.reduce(into: Set<EngineMessage.Id>()) { $0.formUnion($1) }
+        self.pending.removeAll { missing.contains($0) }
+    }
 }
 
 func ayuProfileActions(context: AccountContext, data: PeerInfoScreenData, peer: EnginePeer, isMyProfile: Bool, interaction: PeerInfoInteraction) -> [PeerInfoScreenItem] {
@@ -166,25 +190,83 @@ extension PeerInfoScreenNode {
         let current = Tools.value(id, account, peer.id)
         switch id {
         case "QPSwipe":
+            let generation = Tools.text(id, "native_generation")
+            guard !generation.isEmpty, !self.context.isFrozen, peer.id != account, !peer.id.isAnonymousSavedMessages,
+                  [Namespaces.Peer.CloudUser, Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel].contains(peer.id.namespace),
+                  host.presentedViewController == nil else { return }
             let list = AyuProfileList("Поиск своих сообщений…")
             list.show(host)
             let context = self.context
-            let query = context.engine.messages.searchMessages(location: .peer(peerId: peer.id, fromId: account, tags: nil, reactions: nil, threadId: nil, minDate: nil, maxDate: nil), query: "", state: nil, limit: 100)
-            list.request.set((query |> deliverOnMainQueue).start(next: { [weak list] result, _ in
-                guard let list, Tools.enabled(id), !context.isFrozen else { return }
-                let mine = result.messages.filter { ayuOwnCloudMessage(author: $0.author?.id, account: account, chat: peer.id, id: $0.id, incoming: $0.flags.contains(.Incoming)) }
+            let isCurrent: () -> Bool = { [weak self, weak list] in
+                guard let self, let list, let navigation = list.navigationController else { return false }
+                return navigation.presentingViewController != nil && !navigation.isBeingDismissed
+                    && self.peerId == peer.id && context.account.peerId == account && !context.isFrozen
+                    && Tools.enabled(id) && Tools.text(id, "native_generation") == generation
+            }
+            let pages = min(8, max(0, Tools.integer(id, "batch_size_idx"))) + 1
+            let location = SearchMessagesLocation.peer(peerId: peer.id, fromId: account, tags: nil, reactions: nil, threadId: nil, minDate: nil, maxDate: nil)
+            func load(_ state: SearchMessagesState?, remaining: Int) -> Signal<SearchMessagesResult, NoError> {
+                return context.engine.messages.searchMessages(location: location, query: "", state: state, limit: 100)
+                |> deliverOnMainQueue
+                |> mapToSignal { result, next -> Signal<SearchMessagesResult, NoError> in
+                    guard isCurrent() else { return .complete() }
+                    if remaining <= 1 || result.completed || next == state { return .single(result) }
+                    return load(next, remaining: remaining - 1)
+                }
+            }
+            let progress = Tools.flag(id, "show_banner")
+            let attempts = min(40, max(3, Tools.integer(id, "max_attempts", 5)))
+            weak var page = list
+            func verify(_ check: AyuWipeCheck, attempt: Int) {
+                guard isCurrent(), let list = page else { return }
+                if progress { list.title = "Проверка · \(attempt)/\(attempts)" }
+                let selected = check.pending
+                let chunks = stride(from: 0, to: selected.count, by: 100).map { index in
+                    context.engine.messages.ayuUnavailableMessages(Array(selected[index..<min(index + 100, selected.count)]))
+                }
+                let signal = Signal<Void, NoError>.single(()) |> delay(min(10.0, Double(attempt + 1)), queue: .mainQueue())
+                |> mapToSignal { _ -> Signal<[Set<EngineMessage.Id>?], NoError> in
+                    guard isCurrent() else { return .complete() }
+                    return combineLatest(chunks)
+                }
+                list.request.set((signal |> deliverOnMainQueue).start(next: { replies in
+                    guard isCurrent(), let list = page else { return }
+                    var updated = check
+                    updated.apply(replies)
+                    if !updated.pending.isEmpty && attempt < attempts && !replies.contains(where: { $0 == nil }) {
+                        verify(updated, attempt: attempt + 1)
+                    } else {
+                        list.title = updated.pending.isEmpty ? "Проверка завершена" : "Проверка не завершена"
+                        list.rows = [.init("Недоступны в текущем аккаунте: \(updated.unavailable)", "Без подтверждения: \(updated.pending.count)")]
+                    }
+                }))
+            }
+            list.request.set((load(nil, remaining: pages) |> deliverOnMainQueue).start(next: { [weak list] result in
+                guard isCurrent(), let list else { return }
+                let mine = Array(result.messages.lazy.filter { ayuOwnCloudMessage(author: $0.author?.id, account: account, chat: peer.id, id: $0.id, incoming: $0.flags.contains(.Incoming)) }.prefix(pages * 100))
                 list.rows = mine.map { .init($0.text.isEmpty ? "#\($0.id.id)" : String($0.text.prefix(120)), ayuProfileDate($0.timestamp)) }
                 list.title = "Мои сообщения · \(mine.count)"
                 guard !mine.isEmpty else { return }
-                list.button("Удалить") { [weak list] in
-                    let alert = UIAlertController(title: "Удалить показанную партию у всех?", message: "\(peer.compactDisplayTitle) · \(mine.count)", preferredStyle: .alert)
+                let ids = mine.map(\.id)
+                list.button("Удалить") { [weak weakList = list] in
+                    guard isCurrent(), let list = weakList else { return }
+                    let confirmed = ayuWipeSelection(ids, indices: list.filteredIndices)
+                    guard !confirmed.isEmpty else { return }
+                    let count = Tools.flag(id, "confirm_count") ? " · \(confirmed.count)" : ""
+                    let alert = UIAlertController(title: "Удалить сообщения из результатов у всех?", message: peer.compactDisplayTitle + count, preferredStyle: .alert)
                     alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
-                    alert.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak list] _ in
-                        guard Tools.enabled(id), !context.isFrozen, context.account.peerId == account, list?.viewIfLoaded?.window != nil else { return }
-                        let _ = context.engine.messages.deleteMessagesInteractively(messageIds: mine.map { $0.id }, type: .forEveryone).startStandalone()
-                        list?.navigationController?.dismiss(animated: true)
+                    alert.addAction(UIAlertAction(title: "Удалить", style: .destructive) { [weak weakList] _ in
+                        guard isCurrent(), let list = weakList, list.viewIfLoaded?.window != nil,
+                              ayuWipeSelection(ids, indices: list.filteredIndices) == confirmed else { return }
+                        list.clearButton()
+                        list.title = "Удаление запрошено"
+                        list.finishSearch()
+                        list.rows = [.init("Проверяем доступность сообщений в Telegram…")]
+                        let _ = context.engine.messages.deleteMessagesInteractively(messageIds: confirmed, type: .forEveryone).startStandalone(completed: {
+                            Queue.mainQueue().async { verify(AyuWipeCheck(confirmed), attempt: 1) }
+                        })
                     })
-                    list?.present(alert, animated: true)
+                    list.presentOverSearch(alert)
                 }
             }))
         case "bot_sponsor_manager":
@@ -392,10 +474,23 @@ extension PeerInfoScreenNode {
     let account = EnginePeer.Id(1)
     let chat = EnginePeer.Id(2)
     let message = EngineMessage.Id(peerId: chat, namespace: Namespaces.Message.Cloud, id: 10)
+    let second = EngineMessage.Id(peerId: chat, namespace: Namespaces.Message.Cloud, id: 11)
+    let ids = [message, second]
+    let rows = [AyuProfileList.Row("Текст", "вчера"), AyuProfileList.Row("Текст", "сегодня")]
+    let selected = ayuWipeSelection(ids, indices: AyuProfileList.matchingIndices(rows, query: "сегодня ТЕКСТ"))
+    var check = AyuWipeCheck(ids)
+    check.apply([[message]])
+    check.apply([nil, []])
+    let partial = check.unavailable == 1 && check.pending == [second]
+    check.apply([[second]])
     var result = [
         "user_info_saver": fields == ["Страна номера": "US", "Регистрация": "2024"],
         "temp_sub": ayuSubscriptionDeadline(" 60 ", now: 100) == 3700 && ayuSubscriptionDeadline("525601", now: 100) == nil,
-        "QPSwipe": ayuOwnCloudMessage(author: account, account: account, chat: chat, id: message, incoming: false) && !ayuOwnCloudMessage(author: account, account: account, chat: chat, id: message, incoming: true) && !ayuOwnCloudMessage(author: chat, account: account, chat: chat, id: message, incoming: false),
+        "QPSwipe": selected == [second] && partial && check.unavailable == 2 && check.pending.isEmpty
+            && ayuWipeSelection(ids, indices: [0, 0, -1, 2]) == [message] && ayuWipeSelection(ids, indices: []).isEmpty
+            && ayuOwnCloudMessage(author: account, account: account, chat: chat, id: message, incoming: false)
+            && !ayuOwnCloudMessage(author: account, account: account, chat: chat, id: message, incoming: true)
+            && !ayuOwnCloudMessage(author: chat, account: account, chat: chat, id: message, incoming: false),
         "profile_photo_remover": AyuPhotoList.removalOrder(selected: [1, 4, 0], count: 5) == [4, 1, 0] && AyuPhotoList.removalOrder(selected: [2, 5], count: 5) == nil,
         "profile_info": ayuProfileQuery(" https://t.me/User_42/ ") == "User_42" && ayuProfileQuery("@name") == "name" && ayuProfileQuery("t.me/a/42") == nil,
         "custom_emoji_nick": ayuEmojiFileId(" 9007199254740993 ") == 9007199254740993 && ayuEmojiFileId("-1") == nil && ayuEmojiFileId("9223372036854775808") == nil,

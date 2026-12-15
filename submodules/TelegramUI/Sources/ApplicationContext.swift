@@ -876,8 +876,12 @@ final class AuthorizedApplicationContext {
             guard let self, let host = event.object as? UIViewController, let mode = event.userInfo?["mode"] as? String,
                   event.userInfo?["account"] as? Int64 == self.context.account.peerId.toInt64(), AyuProfileTools.enabled(mode) else { return }
             Task { @MainActor [weak host] in
-                guard let host, host.presentedViewController == nil else { return }
+                guard let host, host.presentedViewController == nil, host.viewIfLoaded?.window != nil, AyuProfileTools.enabled(mode) else { return }
                 let service = AyuPluginService.shared
+                if mode == "shareui_bettersearch" {
+                    service.openManager(focusSearch: true, from: host)
+                    return
+                }
                 let list = AyuProfileList(mode == "QPS" ? "Быстрое меню" : "Плагины")
                 list.show(host)
                 list.button("Управление") { [weak list] in

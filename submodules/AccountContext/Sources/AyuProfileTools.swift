@@ -192,6 +192,7 @@ public final class AyuProfileList: UITableViewController, UISearchResultsUpdatin
     }
     private let search = UISearchController(searchResultsController: nil)
     private var filtered: [Row] = []
+    public private(set) var filteredIndices: [Int] = []
     private var source: [Row] = []
     private var extra: (() -> Void)?
     public let request = MetaDisposable()
@@ -235,8 +236,23 @@ public final class AyuProfileList: UITableViewController, UISearchResultsUpdatin
         controller.present(UINavigationController(rootViewController: self), animated: true)
     }
     public func button(_ title: String, action: @escaping () -> Void) {
+        self.search.hidesNavigationBarDuringPresentation = false
         self.extra = action
         self.navigationItem.rightBarButtonItem = UIBarButtonItem(title: title, style: .plain, target: self, action: #selector(performExtra))
+    }
+    public func clearButton() {
+        self.extra = nil
+        self.navigationItem.rightBarButtonItem = nil
+    }
+    public func presentOverSearch(_ alert: UIAlertController) {
+        let presenter: UIViewController = self.search.isActive ? self.search : self
+        guard presenter.presentedViewController == nil else { return }
+        presenter.present(alert, animated: true)
+    }
+    public func finishSearch() {
+        self.search.searchBar.text = nil
+        self.search.isActive = false
+        self.navigationItem.searchController = nil
     }
     @objc private func performExtra() { self.extra?() }
     @objc private func close() { self.navigationController?.dismiss(animated: true) }
@@ -245,9 +261,16 @@ public final class AyuProfileList: UITableViewController, UISearchResultsUpdatin
         let row = self.filtered[index.row]
         if let hold = row.hold { hold() } else { UIPasteboard.general.string = row.title + "\n" + row.detail }
     }
+    public static func matchingIndices(_ rows: [Row], query: String) -> [Int] {
+        let words = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return rows.indices.filter { i in
+            let text = rows[i].title + " " + rows[i].detail
+            return words.allSatisfy { text.localizedCaseInsensitiveContains($0) }
+        }
+    }
     public func updateSearchResults(for searchController: UISearchController) {
-        let words = (searchController.searchBar.text ?? "").split(separator: " ")
-        self.filtered = self.source.filter { row in words.allSatisfy { (row.title + " " + row.detail).localizedCaseInsensitiveContains(String($0)) } }
+        self.filteredIndices = Self.matchingIndices(self.source, query: searchController.searchBar.text ?? "")
+        self.filtered = self.filteredIndices.map { self.source[$0] }
         self.tableView.reloadData()
         let label = UILabel()
         label.textAlignment = .center
