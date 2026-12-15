@@ -22,7 +22,7 @@
     "Integration/AyuAtmosphericRendering.swift": "f4c7d160312fabbfa7dcd433040571cdf73de4b8d4f8878f81e3ec88acd4bfbb",
     "Integration/AyuBallAdapter.swift": "156c56678847713a4f4682daedf76259fceb185c9525ade6ad845b90a3fb3118",
     "Integration/AyuBridgeMessageAdapter.swift": "57990857774f2e71295e4ddd3e2be9a1585bd090f295e204a41b1b415e56fab6",
-    "Integration/AyuFeatureAdapter.swift": "2834d695825b24cc00fd5e58c27a3500b03cd1609e3e73413f0a06c644c548ae",
+    "Integration/AyuFeatureAdapter.swift": "da3c572f60d8839c942536e9379aab08fbea8aa4db1d77e01a4ee59249586118",
     "Integration/AyuFeatureCatalog.swift": "a325d4921711a0e622c2c4e4afe4e569119943aca6a8e67d856ab015ab906347",
     "Integration/AyuFeatureProbe.swift": "68165a01a7b73662bef48d6fb0d7fcbd17b3d5155f3b374c71ef6d7b43c8a778",
     "Integration/AyuGroupMentionsAdapter.swift": "56c54a4dee5d1147d5cb0e10b2e939c97f7a27854b21acd5803a3807b42ccbd9",

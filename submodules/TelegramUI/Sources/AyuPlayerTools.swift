@@ -3,10 +3,47 @@ import UIKit
 import AVFoundation
 import TelegramCore
 #if targetEnvironment(simulator)
+import ChatMessageInteractiveFileNode
 import MediaPlayer
 import UniversalMediaPlayer
 import PeerMessagesMediaPlaylist
 #endif
+
+private struct AyuTrackInfo: Equatable {
+    let generation: String
+    let language: String
+    let tags: Bool
+    let estimate: Bool
+
+    init(_ defaults: UserDefaults = .standard, system: String = Locale.preferredLanguages.first ?? "en") {
+        let prefix = "ayu.plugin.runtime.femboyaudioscope."
+        self.generation = defaults.string(forKey: prefix + "native_generation") ?? ""
+        self.tags = defaults.object(forKey: prefix + "include_tags") as? Bool ?? true
+        self.estimate = defaults.object(forKey: prefix + "estimate_bitrate") as? Bool ?? true
+        switch defaults.integer(forKey: prefix + "language") {
+        case 1: self.language = "en"
+        case 2: self.language = "ru"
+        case 3: self.language = "uk"
+        default: self.language = String(system.lowercased().prefix(2))
+        }
+    }
+
+    private func text(_ en: String, _ ru: String, _ uk: String) -> String {
+        return self.language == "ru" ? ru : self.language == "uk" ? uk : en
+    }
+
+    var title: String { self.text("Track information", "Информация о треке", "Інформація про трек") }
+    var assetKeys: [String] { self.tags ? ["tracks", "commonMetadata"] : ["tracks"] }
+
+    func details(name: String?, mime: String, bytes: Int64?, duration: Double, streamRate: Double?) -> [String] {
+        var lines = [name, mime].compactMap { $0 }.filter { !$0.isEmpty }
+        if let bytes { lines.append(self.text("Size", "Размер", "Розмір") + " · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) }
+        if duration.isFinite && duration > 0 { lines.append(self.text("Duration", "Длительность", "Тривалість") + String(format: " · %.1f s", duration)) }
+        let quality = AyuAudioQuality.label(name: name, mime: mime, bytes: self.estimate ? bytes : nil, duration: duration, streamRate: streamRate)
+        lines.append(self.text("Format", "Формат", "Формат") + " · " + quality)
+        return lines
+    }
+}
 
 enum AyuTrackAdapter {
     static func clock(position: Double, duration: Double) -> String? {
@@ -42,6 +79,7 @@ enum AyuTrackAdapter {
     guard let defaults = UserDefaults(suiteName: suite) else { return [:] }
     defer { defaults.removePersistentDomain(forName: suite) }
     var checks = ayuPlaybackDSPProbe(defaults: defaults)
+    checks["second_voice"] = ayuVoiceTimesProbe()
     checks["aj_music_plus"] = ayuMusicQueueProbe()
     let prefix = "ayu.plugin.runtime."
     let library = prefix + "voice_collector.library.local"
@@ -70,7 +108,18 @@ enum AyuTrackAdapter {
     let marks = AyuPlaybackAdapter.chapters([10, 2, 2, -1], adding: 5)
     checks["voice_chapters"] = marks == [2, 5, 10] && AyuPlaybackAdapter.chapters(marks, removing: 5) == [2, 10]
     checks["audio_quality_chip"] = AyuAudioQuality.label(name: "a.flac", mime: "audio/flac", bytes: 320000, duration: 10, streamRate: .nan) == "FLAC • 256 kbps"
-    checks["femboyaudioscope"] = AyuAudioQuality.label(name: nil, mime: "audio/aac; codecs=mp4a", bytes: 240000, duration: 10, streamRate: nil) == "AAC • 192 kbps"
+    let infoKey = prefix + "femboyaudioscope."
+    let initial = AyuTrackInfo(defaults, system: "uk-UA")
+    defaults.set(2, forKey: infoKey + "language")
+    defaults.set(false, forKey: infoKey + "include_tags")
+    defaults.set(false, forKey: infoKey + "estimate_bitrate")
+    let minimal = AyuTrackInfo(defaults)
+    func audioFormat(_ info: AyuTrackInfo, _ rate: Double? = nil) -> String? {
+        info.details(name: nil, mime: "audio/aac; codecs=mp4a", bytes: 240000, duration: 10, streamRate: rate).last
+    }
+    checks["femboyaudioscope"] = initial.title == "Інформація про трек" && initial.assetKeys.contains("commonMetadata")
+        && audioFormat(initial) == "Формат · AAC • 192 kbps" && minimal.title == "Информация о треке"
+        && minimal.assetKeys == ["tracks"] && audioFormat(minimal) == "Формат · AAC" && audioFormat(minimal, 128000) == "Формат · AAC • 128 kbps"
     checks["nowMediaRn"] = AyuTrackAdapter.clock(position: 67.9, duration: 182) == "1:07 / 3:02" && AyuTrackAdapter.clock(position: .infinity, duration: 20) == nil
     let genius = AyuTrackAdapter.genius("A+B & C")
     checks["lyrics_genius"] = genius?.host == "genius.com" && genius?.absoluteString.contains("A%2BB%20%26%20C") == true
@@ -81,7 +130,7 @@ enum AyuTrackAdapter {
     checks["femboy_lyricsPP_plugin"] = lyrics?.lines.first?.words.count == 2 && lyrics?.lines.first?.words.last?.start == 2
     checks["whyfantiq_lyricsplus_plugin"] = AyuLyricsAdapter.seek(2, offset: -500, duration: 10) == 1.5 && AyuLyricsAdapter.seek(10, offset: 500, duration: 10) == 10
     let entry = AyuMusicEntry(title: " ", artist: " Café ", filename: "Track 2.mp3")
-    checks["music_tab"] = entry.label == "Café — Track 2.mp3"
+    checks["music_tab"] = entry.label == "Café — Track 2.mp3" && AyuMusicSource.probe(defaults)
     checks["music_dl"] = entry.matches("track cafe", performer: nil) && !entry.matches("track 3", performer: nil)
     checks["soundgram"] = AyuMusicEntry.artists([entry, AyuMusicEntry(title: "Other", artist: "CAFÉ", filename: nil)]) == ["Café"] && entry.matches("", performer: "café")
     checks["telegram_jam"] = AyuChatMedia.jamInvite("♫ Jam 12 130", sent: 100)?.id == 12 && AyuChatMedia.jamInvite("♫ Jam 12 161", sent: 100) == nil
@@ -531,9 +580,10 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
             }
         }
         if defaults.bool(forKey: "ayu.plugin.runtime.femboyaudioscope"), let file {
-            add(self.russian ? "Информация о треке" : "Track information") { tools in
-                guard defaults.bool(forKey: "ayu.plugin.runtime.femboyaudioscope") else { return }
-                tools.inspect(file: file, path: path, duration: duration)
+            let info = AyuTrackInfo(defaults)
+            add(info.title) { tools in
+                guard defaults.bool(forKey: "ayu.plugin.runtime.femboyaudioscope"), info == AyuTrackInfo(defaults) else { return }
+                tools.inspect(file: file, path: path, duration: duration, info: info)
             }
         }
         if self.canExport && defaults.bool(forKey: "ayu.plugin.runtime.music_editor"), duration > 0, duration.isFinite, position.isFinite {
@@ -594,16 +644,16 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
         }
     }
 
-    private func inspect(file: TelegramMediaFile, path: String?, duration: Double) {
-        var fields = [file.fileName ?? "", file.mimeType]
-        if let size = file.size { fields.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
-        if duration.isFinite && duration > 0 { fields.append(String(format: "%.1f s", duration)) }
-        fields.append(AyuAudioQuality.label(name: file.fileName, mime: file.mimeType, bytes: file.size, duration: duration, streamRate: nil))
-        guard let path else { self.message(fields.joined(separator: "\n")); return }
+    private func inspect(file: TelegramMediaFile, path: String?, duration: Double, info: AyuTrackInfo) {
+        guard let path else {
+            self.message(info.details(name: file.fileName, mime: file.mimeType, bytes: file.size, duration: duration, streamRate: nil).joined(separator: "\n"))
+            return
+        }
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-        asset.loadValuesAsynchronously(forKeys: ["tracks", "commonMetadata"]) { [weak self] in
-            var result = fields
-            if let track = asset.tracks(withMediaType: .audio).first, let format = track.formatDescriptions.first {
+        asset.loadValuesAsynchronously(forKeys: info.assetKeys) { [weak self] in
+            let track = asset.tracks(withMediaType: .audio).first
+            var result = info.details(name: file.fileName, mime: file.mimeType, bytes: file.size, duration: duration, streamRate: track.map { Double($0.estimatedDataRate) })
+            if let format = track?.formatDescriptions.first {
                 let description = format as! CMAudioFormatDescription
                 if let audio = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee {
                     var codec = audio.mFormatID.bigEndian
@@ -612,12 +662,15 @@ final class AyuTrackTools: NSObject, UIDocumentPickerDelegate {
                     if audio.mBitsPerChannel > 0 { result.append("\(audio.mBitsPerChannel) bit") }
                 }
             }
-            for item in asset.commonMetadata.prefix(16) {
-                if let key = item.commonKey, let text = item.stringValue { result.append("\(key.rawValue) · \(text.prefix(128))") }
+            if info.tags {
+                for item in asset.commonMetadata.prefix(16) {
+                    if let key = item.commonKey, let text = item.stringValue { result.append("\(key.rawValue) · \(text.prefix(128))") }
+                }
             }
             let text = result.joined(separator: "\n")
             DispatchQueue.main.async {
-                guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboyaudioscope") else { return }
+                guard UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.femboyaudioscope"), info == AyuTrackInfo(),
+                      let parent = self?.parent, parent.viewIfLoaded?.window != nil, parent.presentedViewController == nil else { return }
                 self?.message(text)
             }
         }

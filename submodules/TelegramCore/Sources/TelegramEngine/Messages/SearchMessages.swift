@@ -305,6 +305,31 @@ func _internal_getSearchMessageCount(account: Account, location: SearchMessagesL
     }
 }
 
+extension TelegramEngine.Messages {
+    /// Music Tab only needs one end of the server's music history, including uncached tracks.
+    public func ayuMusicTrack(peerId: PeerId, oldest: Bool) -> Signal<Message?, NoError> {
+        let account = self.account
+        return account.postbox.transaction { transaction -> Api.InputPeer? in
+            guard let peer = transaction.getPeer(peerId) else { return nil }
+            return apiInputPeer(peer)
+        }
+        |> mapToSignal { peer -> Signal<Message?, NoError> in
+            guard let peer else { return .single(nil) }
+            return account.network.request(Api.functions.messages.search(flags: 0, peer: peer, q: "", fromId: nil, savedPeerId: nil, savedReaction: nil, topMsgId: nil, filter: .inputMessagesFilterMusic, minDate: 0, maxDate: 0, offsetId: oldest ? 1 : 0, addOffset: oldest ? -1 : 0, limit: 1, maxId: 0, minId: 0, hash: 0))
+            |> map { Optional($0) }
+            |> `catch` { _ -> Signal<Api.messages.Messages?, NoError> in .single(nil) }
+            |> mapToSignal { result -> Signal<Message?, NoError> in
+                return account.postbox.transaction { transaction -> Message? in
+                    let state = mergedState(transaction: transaction, seedConfiguration: account.postbox.seedConfiguration, accountPeerId: account.peerId, state: nil, result: result)
+                    guard let message = state?.messages.first, message.id.peerId == peerId,
+                          message.media.contains(where: { ($0 as? TelegramMediaFile)?.isMusic == true }) else { return nil }
+                    return message
+                }
+            }
+        }
+    }
+}
+
 func _internal_searchMessages(account: Account, location: SearchMessagesLocation, query: String, state: SearchMessagesState?, centerId: MessageId?, limit: Int32 = 100, forceLocal: Bool = false) -> Signal<(SearchMessagesResult, SearchMessagesState), NoError> {
     if case let .peer(peerId, fromId, tags, reactions, threadId, minDate, maxDate) = location, fromId == nil, tags == nil, peerId == account.peerId, let reactions, let reaction = reactions.first, (minDate == nil || minDate == 0), (maxDate == nil || maxDate == 0) {
         return account.postbox.transaction { transaction -> (SearchMessagesResult, SearchMessagesState) in

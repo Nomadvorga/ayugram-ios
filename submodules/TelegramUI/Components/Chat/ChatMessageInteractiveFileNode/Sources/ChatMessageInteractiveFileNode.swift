@@ -44,6 +44,25 @@ private struct FetchControls {
     let cancel: () -> Void
 }
 
+private func ayuVoiceTimes(position: Double, duration: Double, inverted: Bool) -> (expanded: String, compact: String)? {
+    guard position.isFinite, duration.isFinite, duration > 0, duration <= Double(Int32.max) else { return nil }
+    let elapsed = stringForDuration(Int32(max(0, min(position, duration))))
+    let total = stringForDuration(Int32(duration))
+    return (inverted ? total + " / " + elapsed : elapsed + " / " + total, elapsed)
+}
+
+#if targetEnvironment(simulator)
+public func ayuVoiceTimesProbe() -> Bool {
+    let normal = ayuVoiceTimes(position: 8.7, duration: 75, inverted: false)
+    let reverse = ayuVoiceTimes(position: 8.7, duration: 75, inverted: true)
+    return normal?.expanded == stringForDuration(8) + " / " + stringForDuration(75)
+        && reverse?.expanded == stringForDuration(75) + " / " + stringForDuration(8)
+        && reverse?.compact == normal?.compact && normal?.compact == stringForDuration(8)
+        && ayuVoiceTimes(position: 80, duration: 75, inverted: true)?.compact == stringForDuration(75)
+        && ayuVoiceTimes(position: .nan, duration: 75, inverted: false) == nil
+}
+#endif
+
 public final class ChatMessageInteractiveFileNode: ASDisplayNode {
     public final class Arguments {
         public let context: AccountContext
@@ -1793,14 +1812,15 @@ public final class ChatMessageInteractiveFileNode: ASDisplayNode {
                 
                 let effectiveDuration = playerDuration > 0 ? playerDuration : Double(audioDuration ?? 0)
                 
-                let durationString: String
-                if isVoice, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.second_voice"), let playerPosition {
-                    durationString = stringForDuration(Int32(max(0, min(playerPosition, effectiveDuration)))) + " / " + stringForDuration(Int32(effectiveDuration))
-                } else {
-                    durationString = stringForDuration(Int32(effectiveDuration), position: playerPosition.flatMap { Int32($0) })
-                }
                 let durationFont = Font.regular(floor(presentationData.fontSize.baseDisplaySize * 11.0 / 17.0))
-                downloadingStrings = (durationString, durationString, durationFont)
+                if !isViewOnceMessage, UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.second_voice"), let playerPosition,
+                   let times = ayuVoiceTimes(position: playerPosition, duration: effectiveDuration, inverted: UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.second_voice.invert_order")) {
+                    downloadingStrings = (times.expanded, times.compact, durationFont)
+                } else if effectiveDuration.isFinite, effectiveDuration >= 0, effectiveDuration <= Double(Int32.max) {
+                    let position = playerPosition.flatMap { $0.isFinite ? Int32(min(effectiveDuration, max(0, $0))) : nil }
+                    let durationString = stringForDuration(Int32(effectiveDuration), position: position)
+                    downloadingStrings = (durationString, durationString, durationFont)
+                }
                 
                 playbackState = (playerStatus.timestamp, playerDuration, playerStatus.generationTimestamp)
             }

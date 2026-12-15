@@ -9,6 +9,7 @@ import SwiftSignalKit
 import Postbox
 import TelegramCore
 import AccountContext
+import PeerMessagesMediaPlaylist
 import ContextUI
 import ChatInterfaceState
 import ChatPresentationInterfaceState
@@ -21,6 +22,70 @@ import Display
 import MediaEditorScreen
 import VideoMessageCameraScreen
 import Vision
+
+struct AyuMusicSource: Equatable {
+    let generation: String
+    let profile: Bool
+    let customId: String?
+    let oldest: Bool
+
+    static func current(_ defaults: UserDefaults = .standard) -> Self {
+        let prefix = "ayu.plugin.runtime.music_tab."
+        let profile = defaults.integer(forKey: prefix + "music_source") == 1
+        let custom = defaults.integer(forKey: prefix + "chat_source") == 1
+        return Self(generation: defaults.string(forKey: prefix + "native_generation") ?? "", profile: profile,
+                    customId: custom ? (defaults.string(forKey: prefix + "chat_id") ?? "") : nil,
+                    oldest: !profile && defaults.integer(forKey: prefix + "music_order") == 1)
+    }
+
+    var actionTitle: String {
+        if self.profile { return self.customId == nil ? "Включить музыку моего профиля" : "Включить музыку профиля" }
+        let order = self.oldest ? "Первый трек" : "Последний трек"
+        return order + (self.customId == nil ? " из Избранного" : " из выбранного чата")
+    }
+
+    func candidates(account: PeerId) -> [PeerId] {
+        guard let customId else { return [account] }
+        let raw = customId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let channel = raw.hasPrefix("-100") && raw.count > 4
+        let negative = raw.hasPrefix("-")
+        let digits = raw.dropFirst(channel ? 4 : (negative ? 1 : 0))
+        guard digits.utf8.allSatisfy({ (48...57).contains($0) }), let value = Int64(digits), value > 0, value <= 0x00ff_ffff_ffff_ffff else { return [] }
+        let id = PeerId.Id._internalFromInt64Value(value)
+        let user = PeerId(namespace: Namespaces.Peer.CloudUser, id: id)
+        if self.profile { return negative ? [] : [user] }
+        let broadcast = PeerId(namespace: Namespaces.Peer.CloudChannel, id: id)
+        if channel { return [broadcast] }
+        let group = PeerId(namespace: Namespaces.Peer.CloudGroup, id: id)
+        return negative ? [group, broadcast] : [user, group, broadcast]
+    }
+
+    #if targetEnvironment(simulator)
+    static func probe(_ defaults: UserDefaults) -> Bool {
+        let prefix = "ayu.plugin.runtime.music_tab."
+        let account = PeerId(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(12))
+        let initial = Self.current(defaults)
+        guard initial.candidates(account: account) == [account], !initial.oldest, !initial.profile else { return false }
+        defaults.set(1, forKey: prefix + "music_order")
+        defaults.set(1, forKey: prefix + "chat_source")
+        defaults.set(" -1004294967312 ", forKey: prefix + "chat_id")
+        let chat = Self.current(defaults)
+        guard chat.oldest, chat.candidates(account: account) == [PeerId(namespace: Namespaces.Peer.CloudChannel, id: ._internalFromInt64Value(4294967312))] else { return false }
+        defaults.set(1, forKey: prefix + "music_source")
+        guard Self.current(defaults).candidates(account: account).isEmpty else { return false }
+        defaults.set("9007199254740993", forKey: prefix + "chat_id")
+        let profile = Self.current(defaults)
+        guard profile.profile, !profile.oldest, profile.candidates(account: account) == [PeerId(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(9007199254740993))] else { return false }
+        defaults.set("reloaded", forKey: prefix + "native_generation")
+        guard profile != Self.current(defaults) else { return false }
+        for invalid in ["", "0", "1.5", "9223372036854775807", "-9223372036854775808"] {
+            defaults.set(invalid, forKey: prefix + "chat_id")
+            if !Self.current(defaults).candidates(account: account).isEmpty { return false }
+        }
+        return true
+    }
+    #endif
+}
 
 struct AyuMusicEntry {
     let artist: String
@@ -131,6 +196,44 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
         guard token == self.token, let chat, chat.ayuScope == self.scope, chat.viewIfLoaded?.window != nil, AyuChatOption.enabled(self.plugin), UIApplication.shared.applicationState == .active else { return nil }
         guard self.draftStillCurrent?() != false else { return nil }
         return chat
+    }
+
+    func playMusic(_ source: AyuMusicSource) {
+        let token = self.token
+        guard let chat = self.current(token), source == AyuMusicSource.current() else { return }
+        let context = chat.context
+        let ids = source.candidates(account: context.account.peerId)
+        guard !ids.isEmpty else { chat.ayuChoices(source.profile ? "Укажите ID пользователя" : "Проверьте ID чата"); return }
+        let request = context.engine.data.get(EngineDataList(ids.map(TelegramEngine.EngineData.Item.Peer.Peer.init(id:))))
+        |> deliverOnMainQueue
+        |> mapToSignal { [weak self] peers -> Signal<PeerMessagesPlaylistLocation?, NoError> in
+            guard self?.current(token) != nil, source == AyuMusicSource.current(), let peer = peers.compactMap({ $0 }).first else { return .single(nil) }
+            if source.profile {
+                let music = ProfileSavedMusicContext(account: context.account, peerId: peer.id)
+                return music.state
+                |> filter { state in if case .ready = state.dataState { return true }; return false }
+                |> take(1)
+                |> map { state -> PeerMessagesPlaylistLocation? in
+                    guard let file = state.files.first else { return nil }
+                    let index = Int32(clamping: file.fileId.id % Int64(Int32.max))
+                    return .savedMusic(context: music, at: index, canReorder: peer.id == context.account.peerId)
+                }
+            }
+            return context.engine.messages.ayuMusicTrack(peerId: peer.id, oldest: source.oldest)
+            |> map { message -> PeerMessagesPlaylistLocation? in
+                guard let message else { return nil }
+                return .custom(messages: .single(([message], 1, false)), canReorder: false, at: message.id, loadMore: nil, hidePanel: false)
+            }
+        }
+        |> timeout(15.0, queue: .mainQueue(), alternate: .single(nil))
+        |> take(1)
+        |> deliverOnMainQueue
+        self.conversion.set(request.start(next: { [weak self] location in
+            guard let chat = self?.current(token), source == AyuMusicSource.current() else { return }
+            guard let location else { chat.ayuChoices(source.profile ? "Музыка профиля недоступна" : "Не удалось найти трек в чате"); return }
+            let playlist = PeerMessagesMediaPlaylist(context: context, location: location, chatLocationContextHolder: nil)
+            context.sharedContext.mediaManager.setPlaylist((context, playlist), type: .music, control: .playback(.play))
+        }))
     }
 
     private func temp(_ ext: String) -> URL {
@@ -822,7 +925,17 @@ extension ChatControllerImpl {
                     if let url = page?.url { UIApplication.shared.open(url) }
                 }
             }),
-            ("music_tab", "Музыка чата", "music.note.list", { $0.ayuMusicList("music_tab") }),
+            ("music_tab", "Музыка", "music.note.list", { chat in
+                let source = AyuMusicSource.current()
+                let scope = chat.ayuScope
+                chat.ayuChoices("Music Tab", rows: [(source.actionTitle, { [weak chat] in
+                    guard let chat, chat.ayuScope == scope, AyuChatOption.enabled("music_tab"), source == AyuMusicSource.current() else { return }
+                    chat.ayuChatTools.extras.media.begin(chat, "music_tab").playMusic(source)
+                }), ("Список треков этого чата", { [weak chat] in
+                    guard let chat, chat.ayuScope == scope, source == AyuMusicSource.current() else { return }
+                    chat.ayuMusicList("music_tab")
+                })])
+            }),
             ("aj_music_plus", "Очередь музыки", "list.bullet", { $0.ayuMusicList("aj_music_plus") }),
             ("soundgram", "Музыка по исполнителям", "music.mic", { $0.ayuMusicList("soundgram") }),
             ("music_dl", "Поиск музыки в чате", "magnifyingglass", { chat in chat.ayuAsk("Название или исполнитель") { [weak chat] query in chat?.ayuMusicList("music_dl", query: query) } }),

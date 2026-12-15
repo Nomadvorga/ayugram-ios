@@ -146,13 +146,25 @@ import Foundation
         // media compatibility settings
         case "qr_gallery": return [("enabled", .gate("Галерея в сканере QR"))]
         case "voice_relay": return [("enabled", .gate("Отключать прямые P2P-звонки"))]
-        case "second_voice", "lyrics", "whyfantiq_lyricsplus_plugin": return []
+        case "second_voice": return [("invert_order", .toggle("Показывать общее время первым", false))]
+        case "lyrics", "whyfantiq_lyricsplus_plugin": return []
+        case "femboyaudioscope": return [
+            ("language", .choice("Язык сведений о треке", ["Системный", "English", "Русский", "Українська"])),
+            ("include_tags", .toggle("Показывать теги аудиофайла", true)),
+            ("estimate_bitrate", .toggle("Оценивать битрейт по размеру файла", true))
+        ]
         case "femboys_music_stats": return [("enabled", .gate("Вести статистику прослушиваний"))]
         case "ok_playlists": return [("reset_progress", .gate("Начинать следующий трек с начала"))]
         case "nowfy", "nowMediaRn", "lyrics_genius": return []
         case "edge_tts_voiceover": return [("rate", .text("Темп относительно обычного, от -60% до +40%", "+0%", 5))]
         case "groq_transcriber_dop", "n0transcriber", "voicer": return [("locale", .text("Язык распознавания", "ru-RU", 32))]
-        case "music_tab", "aj_music_plus", "soundgram", "music_dl", "media_folders", "google_photo_picker": return []
+        case "music_tab": return [
+            ("music_source", .choice("Где искать", ["В чате", "В профиле"])),
+            ("chat_source", .choice("Источник", ["Избранное или мой профиль", "По ID"])),
+            ("chat_id", .text("ID чата или пользователя", "", 24)),
+            ("music_order", .choice("Трек в чате", ["Последний", "Первый"]))
+        ]
+        case "aj_music_plus", "soundgram", "music_dl", "media_folders", "google_photo_picker": return []
         case "ayu_soundpad": return [("volume", .numeric("Громкость наложения, %", 40, 1...100))]
         case "voice_soundpad": return [("plugin_enabled", .gate("Накладывать звук на голосовые")), ("volume_pct", .numeric("Громкость наложения, %", 40, 1...100))]
         case "unlimited_rounds": return [("enabled", .gate("Длинные кружки"))]
@@ -577,7 +589,7 @@ import Foundation
         case "miniapp_devtools": return [("enabled", .gate("Инструменты разработчика мини-приложений"))]
         case "hook_inspector": return [("inspector_enabled", .gate("Инспектор иерархии интерфейса"))]
         case "player_resume": return [("minimize_on_close", .gate("Сворачивать плеер при закрытии"))]
-        case "fast_crop", "femboyaudioscope", "my_wave", "voice_collector", "shareui_dkta", "shareui_dkta_fixed", "send_as_round_video": return []
+        case "fast_crop", "my_wave", "voice_collector", "shareui_dkta", "shareui_dkta_fixed", "send_as_round_video": return []
         case "jpeg_quality": return [("quality", .numeric("Качество JPEG (1–100)", 85, 1...100))]
         case "tabCustom": return [("icon_size", .numeric("Размер иконок (1–88)", 44, 1...88))]
         case "in_chat_sound": return [

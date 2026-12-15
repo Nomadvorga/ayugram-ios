@@ -115,7 +115,7 @@ class FeatureProbeTests(unittest.TestCase):
 
     def setUp(self):
         self.rows = [dict(id=name, sha256=digest, result='settings', fields='mode') for name, digest in sorted(feature_catalog())]
-        for row in self.rows[209:]:
+        for row in self.rows[212:]:
             row.update(result='lifecycle', fields='')
         self.digest = hashlib.sha256('\n'.join(f"{r['id']}:{r['sha256']}:{r['fields']}" for r in self.rows).encode()).hexdigest()
 
@@ -132,7 +132,7 @@ class FeatureProbeTests(unittest.TestCase):
             verify_features(self.rows)
         self.rows[0]['result'] = 'settings'
         verify_features(self.rows, self.digest)
-        self.rows[208]['result'] = 'lifecycle'
+        self.rows[211]['result'] = 'lifecycle'
         with self.assertRaisesRegex(RuntimeError, 'coverage'):
             verify_features(self.rows)
 
