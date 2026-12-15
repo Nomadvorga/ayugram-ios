@@ -5,6 +5,7 @@ import SwiftSignalKit
 
 public protocol DownloadedMediaStoreManager: AnyObject {
     func store(_ media: AnyMediaReference, timestamp: Int32, peerId: EnginePeer.Id)
+    func storeChatDownload(_ media: AnyMediaReference)
 }
 
 public func storeDownloadedMedia(storeManager: DownloadedMediaStoreManager?, media: AnyMediaReference, peerId: EnginePeer.Id) -> Signal<Never, NoError> {

@@ -5,6 +5,75 @@ import Postbox
 import Photos
 import TelegramUIPreferences
 import AccountContext
+import PlatformRestrictionMatching
+
+extension AyuChatStorage {
+    struct Page {
+        var next: MessageIndex?
+        var scanned = 0
+        var copied = 0
+        var failed = 0
+        var stopped = false
+    }
+
+    private static let worker = Queue(queue: AyuChatStorage.queue)
+
+    func copyPage(postbox: Postbox, peerId: PeerId, settings: ContentSettings, before: MessageIndex? = nil,
+                  download: (MessageId, MediaId)? = nil, active: @escaping () -> Bool) -> Signal<Page, NoError> {
+        typealias File = (id: MediaId, resource: MediaResourceId, name: String)
+        return postbox.transaction { transaction -> (Page, [File]) in
+            var page = Page()
+            let cached = transaction.getPeerCachedData(peerId: peerId)
+            let user = cached as? CachedUserData
+            guard peerId.namespace != Namespaces.Peer.SecretChat, let peer = transaction.getPeer(peerId),
+                  !peer.isCopyProtectionEnabled, peer.restrictionText(platform: "ios", contentSettings: settings) == nil,
+                  user?.flags.contains(.copyProtectionEnabled) != true, user?.flags.contains(.myCopyProtectionEnabled) != true,
+                  (cached as? CachedChannelData)?.isNotAccessible != true else {
+                page.stopped = true
+                return (page, [])
+            }
+            let messages: [Message]
+            if let (id, _) = download {
+                guard id.peerId == peerId, let item = transaction.getMessage(id), item.flags.contains(.Incoming) else { return (page, []) }
+                messages = [item]
+            } else {
+                let indices = transaction.earlierMessageIndices(peerId: peerId, threadId: nil, namespace: Namespaces.Message.Cloud, before: before, limit: 32)
+                page.next = indices.count == 32 ? indices.last : nil
+                page.scanned = indices.count
+                messages = indices.compactMap { transaction.getMessage(at: $0) }
+            }
+            var files: [File] = []
+            for message in messages where message.id.peerId == peerId && message.id.namespace == Namespaces.Message.Cloud {
+                guard !message.isSelfExpiring, message.minAutoremoveOrClearTimeout == nil, message.autoremoveAttribute == nil,
+                      ayuMayCopyContent(message, settings: settings) else { continue }
+                for item in message.media {
+                    guard let id = item.id, download == nil || download?.1 == id else { continue }
+                    if let file = item as? TelegramMediaFile {
+                        let ext = file.isVideo ? "mp4" : (file.isVoice ? "ogg" : "bin")
+                        files.append((id, file.resource.id, file.fileName ?? "file-\(id.id).\(ext)"))
+                    } else if let image = item as? TelegramMediaImage, let rep = largestImageRepresentation(image.representations) {
+                        files.append((id, rep.resource.id, "photo-\(id.id).jpg"))
+                    }
+                }
+            }
+            return (page, files)
+        } |> deliverOn(Self.worker) |> map { initial, files -> Page in
+            var page = initial
+            for file in files {
+                guard active() else { page.stopped = true; break }
+                guard let path = postbox.mediaBox.completedResourcePath(id: file.resource) else { continue }
+                do {
+                    let key = Self.mediaKey(namespace: file.id.namespace, id: file.id.id)
+                    if try self.copy(URL(fileURLWithPath: path), name: file.name, key: key, active: active) != nil { page.copied += 1 }
+                } catch {
+                    page.failed += 1
+                    if (error as NSError).code == NSFileWriteOutOfSpaceError { page.stopped = true; break }
+                }
+            }
+            return page
+        }
+    }
+}
 
 private func appSpecificAssetCollection() -> Signal<PHAssetCollection, NoError> {
     return Signal { subscriber in
@@ -211,7 +280,7 @@ private final class DownloadedMediaStoreContext {
                 }
                 
                 completed()
-            })
+            }, completed: completed)
         } else {
             completed()
         }
@@ -279,7 +348,15 @@ final class DownloadedMediaStoreManagerImpl: DownloadedMediaStoreManager {
     private let postbox: Postbox
     private let impl: QueueLocalObject<DownloadedMediaStoreManagerPrivateImpl>
     
-    init(postbox: Postbox, accountManager: AccountManager<TelegramAccountManagerTypes>) {
+    private let base: URL
+    private let accountId: Int64
+    private let settings: Atomic<ContentSettings>
+
+    init(account: Account, accountManager: AccountManager<TelegramAccountManagerTypes>, settings: Atomic<ContentSettings>) {
+        let postbox = account.postbox
+        self.base = URL(fileURLWithPath: account.basePath, isDirectory: true)
+        self.accountId = account.id.int64
+        self.settings = settings
         let queue = self.queue
         self.postbox = postbox
         self.impl = QueueLocalObject(queue: queue, generate: {
@@ -288,9 +365,31 @@ final class DownloadedMediaStoreManagerImpl: DownloadedMediaStoreManager {
     }
     
     func store(_ media: AnyMediaReference, timestamp: Int32, peerId: EnginePeer.Id) {
+        storeChatDownload(media)
         self.impl.with { impl in
             impl.store(media, timestamp: timestamp, peerId: peerId)
         }
+    }
+
+    func storeChatDownload(_ media: AnyMediaReference) {
+        guard case let .message(reference, item) = media, reference.isIncoming == true, reference.isSecret == false,
+              let id = reference.id, id.namespace == Namespaces.Message.Cloud, id.peerId.namespace != Namespaces.Peer.SecretChat,
+              let mediaId = item.id, AyuChatOption.enabled("chat_storage") else { return }
+        let key = AyuChatStorage.autoKey(account: accountId, peer: id.peerId.toInt64())
+        guard let token = UserDefaults.standard.string(forKey: key) else { return }
+        let generation = AyuChatOption.text("chat_storage.native_generation")
+        let current = settings.with { $0 }
+        let storage = AyuChatStorage(base: base, peer: id.peerId.toInt64())
+        let active = { [weak self] in
+            self?.settings.with({ $0 }) == current && AyuChatOption.enabled("chat_storage")
+                && generation == AyuChatOption.text("chat_storage.native_generation") && UserDefaults.standard.string(forKey: key) == token
+        }
+        let _ = storage.copyPage(postbox: postbox, peerId: id.peerId, settings: current, download: (id, mediaId), active: active).startStandalone()
+    }
+
+    func copyCachedChatPage(peer: EnginePeer.Id, before: EngineMessage.Index?, settings: ContentSettings, active: @escaping () -> Bool) -> Signal<AyuChatStorage.Page, NoError> {
+        let storage = AyuChatStorage(base: base, peer: peer.toInt64())
+        return storage.copyPage(postbox: postbox, peerId: peer, settings: settings, before: before, active: active)
     }
     
     func runTasks() {
@@ -304,7 +403,7 @@ final class DownloadedMediaStoreManagerImpl: DownloadedMediaStoreManager {
             for item in items {
                 for media in item.message.effectiveMedia {
                     if let id = media.id, id == item.mediaId {
-                        self.store(.standalone(media: media), timestamp: item.message.timestamp, peerId: item.message.id.peerId)
+                    self.store(.message(message: MessageReference(item.message), media: media), timestamp: item.message.timestamp, peerId: item.message.id.peerId)
                         break
                     }
                 }

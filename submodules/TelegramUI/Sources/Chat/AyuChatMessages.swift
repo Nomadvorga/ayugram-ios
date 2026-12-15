@@ -3,6 +3,7 @@ import UIKit
 import Display
 import Postbox
 import TelegramCore
+import PlatformRestrictionMatching
 import AccountContext
 import ChatControllerInteraction
 import ChatPresentationInterfaceState
@@ -11,6 +12,12 @@ import ContextUI
 import SwiftSignalKit
 import TelegramPresentationData
 import TranslateUI
+
+func ayuMayCopyContent(_ message: Message, settings: ContentSettings) -> Bool {
+    return !message.isCopyProtected() && !message.containsSecretMedia && message.id.peerId.namespace != Namespaces.Peer.SecretChat && !Namespaces.Message.allEphemeral.contains(message.id.namespace)
+        && !message.isRestricted(platform: "ios", contentSettings: settings)
+        && !message.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaExpiredContent })
+}
 
 final class AyuMenuTranslation {
     private var token: UUID?
@@ -139,9 +146,7 @@ extension ChatControllerImpl {
 
     func ayuMayCopy(_ message: Message) -> Bool {
         let state = self.presentationInterfaceState
-        return !state.copyProtectionEnabled && !state.myCopyProtectionEnabled && !message.isCopyProtected() && !message.containsSecretMedia && message.id.peerId.namespace != Namespaces.Peer.SecretChat && !Namespaces.Message.allEphemeral.contains(message.id.namespace)
-            && !message.isRestricted(platform: "ios", contentSettings: self.context.currentContentSettings.with { $0 })
-            && !message.media.contains(where: { $0 is TelegramMediaPaidContent || $0 is TelegramMediaExpiredContent })
+        return !state.copyProtectionEnabled && !state.myCopyProtectionEnabled && ayuMayCopyContent(message, settings: self.context.currentContentSettings.with { $0 })
     }
 
     private func ayuFormattedCopy(_ message: Message) -> String? {
@@ -566,6 +571,7 @@ private extension TelegramChannelInfo {
         "Unlimited_GIFs": gif.accepts("Unlimited_GIFs") && !sticker.accepts("Unlimited_GIFs") && AyuLibraryContent.update(saved, value: "7", adding: false) == ["3"],
         "meme_library": caption.accepts("meme_library") && gif.accepts("meme_library") && !caption.accepts("favstickers") && AyuMemeLabels.behaviorProbe(),
         "chatemojistickers": AyuStickerIndex.behaviorProbe(),
+        "chat_storage": AyuChatStorage.probe(),
         "quotify_plus": AyuQuotifyPlus.behaviorProbe(),
         "translatorplus": translation,
         "todo_list": AyuTodoText.behaviorProbe(),

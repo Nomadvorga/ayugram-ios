@@ -1193,6 +1193,24 @@ public final class Transaction {
         }
     }
     
+    // Walk the ordered keys without decoding media, peers and associated messages.
+    public func earlierMessageIndices(peerId: PeerId, threadId: Int64?, namespace: MessageId.Namespace, before: MessageIndex?, limit: Int) -> [MessageIndex] {
+        assert(!self.disposed)
+        guard let postbox = self.postbox, limit > 0 else { return [] }
+        if let before, before.id.peerId != peerId || before.id.namespace != namespace { return [] }
+        let count = min(1000, limit)
+        if let threadId {
+            return postbox.messageHistoryThreadsTable.earlierIndices(threadId: threadId, peerId: peerId, namespace: namespace, index: before, includeFrom: false, count: count)
+        }
+        return postbox.messageHistoryTable.earlierMessageIndices(peerId: peerId, namespace: namespace, before: before, limit: count)
+    }
+
+    public func getMessage(at index: MessageIndex) -> Message? {
+        assert(!self.disposed)
+        guard let postbox = self.postbox, let message = postbox.messageHistoryTable.getMessage(index) else { return nil }
+        return postbox.renderIntermediateMessage(message)
+    }
+
     public func getMessages(peerId: PeerId, namespace: MessageId.Namespace, from: MessageIndex, includeFrom: Bool, to: MessageIndex, limit: Int) -> [Message] {
         assert(!self.disposed)
         guard let postbox = self.postbox else {

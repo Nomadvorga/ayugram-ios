@@ -78,6 +78,28 @@ final class TransactionMessageRangeReadTests: XCTestCase {
 
     // MARK: - messageIndicesWithTag(range:)
 
+    func testHistoryKeysResumeWithoutNewArrivalsAndResolveInReverse() {
+        self.store([(90, 800, self.tag), (4, 900, self.tag), (5, 900, self.otherTag), (7, 902, self.tag)])
+        self.store(peer: self.otherPeer, [(8, 901, self.tag)])
+        let peer = self.peerId(self.peer)
+        func page(_ id: PeerId, before: MessageIndex? = nil) -> [MessageIndex] {
+            self.fixture.transaction { transaction in
+                transaction.earlierMessageIndices(peerId: id, threadId: nil, namespace: PostboxFixture.messageNamespace, before: before, limit: 2)
+            } ?? []
+        }
+        let first = page(peer)
+        XCTAssertEqual(first.map { $0.id.id }, [7, 5])
+        self.store([(10, 903, self.tag)])
+        let second = page(peer, before: first.last)
+        XCTAssertEqual(second.map { $0.id.id }, [4, 90])
+        XCTAssertTrue(page(peer, before: second.last).isEmpty)
+        XCTAssertTrue(page(self.peerId(self.otherPeer), before: first.last).isEmpty)
+        let resolved = self.fixture.transaction { transaction in
+            (first + second).reversed().compactMap { transaction.getMessage(at: $0)?.id.id }
+        }
+        XCTAssertEqual(resolved, [90, 4, 5, 7])
+    }
+
     func testTaggedCursorResumesAcrossEqualDatesAndImportedMessages() {
         self.store([(90, 800, self.tag), (4, 900, self.tag), (5, 900, self.tag), (6, 901, self.otherTag), (7, 902, self.tag)])
         self.store(peer: self.otherPeer, [(8, 901, self.tag)])

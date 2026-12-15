@@ -31,6 +31,7 @@ final class AyuNativeChatState: NSObject, UIGestureRecognizerDelegate {
     var recognizer: UITapGestureRecognizer?
     var preview: UIDocumentInteractionController?
     weak var previewHost: UIViewController?
+    var storageTransfer: AyuStorageTransfer?
     private var voice: AVSpeechSynthesizer?
     private var tone: AVAudioPlayer?
     private var previousLength: Int?
@@ -53,6 +54,12 @@ final class AyuNativeChatState: NSObject, UIGestureRecognizerDelegate {
         waiting = nil
         request.set(nil)
         cancelHistorySearch()
+        storageTransfer?.cancel()
+        storageTransfer = nil
+        preview?.dismissPreview(animated: false)
+        preview?.delegate = nil
+        preview = nil
+        previewHost = nil
         wallpaper?.removeFromSuperview()
         wallpaper = nil
         pet?.removeFromSuperview()

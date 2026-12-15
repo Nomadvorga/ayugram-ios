@@ -3124,6 +3124,16 @@ final class MessageHistoryTable: Table {
         return messageIds
     }
     
+    func earlierMessageIndices(peerId: PeerId, namespace: MessageId.Namespace, before: MessageIndex?, limit: Int) -> [MessageIndex] {
+        let start = before.map { self.key($0) } ?? self.upperBound(peerId: peerId, namespace: namespace)
+        var result: [MessageIndex] = []
+        self.valueBox.range(self.table, start: start, end: self.lowerBound(peerId: peerId, namespace: namespace), keys: { key in
+            result.append(extractKey(key))
+            return true
+        }, limit: limit)
+        return result
+    }
+
     func allMessageIndices(peerId: PeerId, namespace: MessageId.Namespace? = nil) -> [MessageIndex] {
         var messages: [MessageIndex] = []
         let start: ValueBoxKey

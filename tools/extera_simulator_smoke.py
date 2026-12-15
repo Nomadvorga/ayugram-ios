@@ -74,7 +74,7 @@ def feature_catalog():
 
 
 # One sorted id:sha256:fields line per adapter, including those without a page.
-FEATURE_FIELDS_SHA256 = '8bf7dc713697e78395cdfb81a71e1df8324d8d0a6aee984478238fde210240ce'
+FEATURE_FIELDS_SHA256 = 'ff7282da3c4de8cb8a73f4a4778e6fbdd3a3ef2a46d3a608bee686780f769ff3'
 
 
 def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
@@ -84,7 +84,7 @@ def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 230:
+    if sum(r['result'] == 'settings' for r in rows) < 232:
         raise RuntimeError('Missing native settings coverage')
     lines = []
     for row in rows:
@@ -105,6 +105,14 @@ def special_catalog():
     if len(pins) != 6 or len(set(dict(pins).values())) != 6:
         raise RuntimeError('Missing specialized adapter pins')
     return set(pins)
+
+
+def verify_local_scan(scan):
+    expected = dict(rows=20000, batches=313, ordered=1, released=1, cancelled=1, background=1)
+    if not isinstance(scan, dict) or any(type(scan.get(k)) is not int or scan[k] != v for k, v in expected.items()):
+        raise RuntimeError('Local search lost rows, ran on main or retained its worker')
+    if any(type(scan.get(k)) is not int or scan[k] <= 0 for k in ('elapsedMs', 'ticks', 'maxGapUs')):
+        raise RuntimeError('Missing main queue timing during local search')
 
 
 def verify_behavior(report, expected):
@@ -509,6 +517,8 @@ class Smoke:
             for log in (data / "Library/Application Support/AyuPlugins/BatchLogs").glob("batch-*.jsonl"):
                 shutil.copyfile(log, self.output / log.name)
         verify_plugin_reports(first, second)
+        verify_local_scan(first.get('localScan'))
+        scan = self.report['localScan'] = first['localScan']
         verify_manager(second)
         verify_chat_headers(second.get('chatHeaders'))
         if second.get('todoEditor') is not True:
@@ -536,6 +546,7 @@ class Smoke:
         if os.environ.get('GITHUB_STEP_SUMMARY'):
             with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
                 print('### Plugin scenarios on iOS Simulator\n', file=summary)
+                print(f"Synthetic local search of 20,000 messages took {scan['elapsedMs']} ms. Longest main queue timer gap was {scan['maxGapUs'] / 1000:.2f} ms at an 8 ms interval. Both workers released.\n", file=summary)
                 print('Chat header: measured button targets and title bounds before, during and after selection in both themes at two widths.\n', file=summary)
                 print(f"Checked {self.report['settings_fields']} native fields across {len(pages)} adapter versions for writes, restoration and stale edits.\n", file=summary)
                 print('Each check covers one adapter scenario. Full plugin parity is not assessed.\n', file=summary)

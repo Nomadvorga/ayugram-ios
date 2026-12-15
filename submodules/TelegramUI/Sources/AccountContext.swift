@@ -327,7 +327,9 @@ public final class AccountContextImpl: AccountContext {
         self.isPremium = false
         self.isFrozen = false
         
-        self.downloadedMediaStoreManager = DownloadedMediaStoreManagerImpl(postbox: account.postbox, accountManager: sharedContext.accountManager)
+        let currentContentSettings = Atomic(value: contentSettings)
+        self.currentContentSettings = currentContentSettings
+        self.downloadedMediaStoreManager = DownloadedMediaStoreManagerImpl(account: account, accountManager: sharedContext.accountManager, settings: currentContentSettings)
         
         if let locationManager = self.sharedContextImpl.locationManager {
             self.liveLocationManager = LiveLocationManagerImpl(engine: self.engine, locationManager: locationManager, inForeground: sharedContext.applicationBindings.applicationInForeground)
@@ -409,10 +411,8 @@ public final class AccountContextImpl: AccountContext {
         })
         
         let updatedContentSettings = getContentSettings(postbox: account.postbox)
-        self.currentContentSettings = Atomic(value: contentSettings)
         self._contentSettings.set(.single(contentSettings) |> then(updatedContentSettings))
         
-        let currentContentSettings = self.currentContentSettings
         self.contentSettingsDisposable = (self._contentSettings.get()
         |> deliverOnMainQueue).start(next: { value in
             let _ = currentContentSettings.swap(value)

@@ -898,6 +898,25 @@ public extension TelegramEngine {
             }
         }
 
+        public func ayuLocalHistoryPage(peerId: EnginePeer.Id, threadId: Int64?, before: MessageIndex?, limit: Int) -> Signal<[MessageIndex], NoError> {
+            guard peerId.namespace != Namespaces.Peer.SecretChat, limit > 0 else { return .single([]) }
+            return self.account.postbox.transaction { transaction in
+                transaction.earlierMessageIndices(peerId: peerId, threadId: threadId, namespace: Namespaces.Message.Cloud, before: before, limit: min(limit, 512))
+            }
+        }
+
+        public func ayuLocalHistorySnapshot(peerId: EnginePeer.Id, threadId: Int64?, indices: [MessageIndex]) -> Signal<[EngineRawMessage], NoError> {
+            guard peerId.namespace != Namespaces.Peer.SecretChat, indices.count <= 64 else { return .single([]) }
+            return self.account.postbox.transaction { transaction -> [Message] in
+                indices.reversed().compactMap { index -> Message? in
+                    guard index.id.peerId == peerId, index.id.namespace == Namespaces.Message.Cloud,
+                          let item = transaction.getMessage(at: index), item.index == index,
+                          threadId == nil || item.threadId == threadId else { return nil }
+                    return item
+                }
+            }
+        }
+
         public func sparseMessageList(peerId: EnginePeer.Id, threadId: Int64?, tag: EngineMessage.Tags, initialMessageIndex: MessageIndex? = nil) -> SparseMessageList {
             return SparseMessageList(account: self.account, peerId: peerId, threadId: threadId, messageTag: tag, initialMessageIndex: initialMessageIndex)
         }

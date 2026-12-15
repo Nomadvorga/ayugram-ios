@@ -266,6 +266,9 @@ private final class FetchManagerCategoryContext {
                             let _ = addRecentDownloadItem(postbox: postbox, item: RecentDownloadItem(messageId: messageId, resourceId: entry.resourceReference.resource.id.stringRepresentation, timestamp: Int32(Date().timeIntervalSince1970), isSeen: false)).start()
                         }
                         
+                        if entry.storeToDownloadsPeerId == nil, case .remote = type, let media = entry.mediaReference {
+                            storeManager?.storeChatDownload(media)
+                        }
                         if let storeManager = storeManager, let mediaReference = entry.mediaReference, case .remote = type, let peerId = entry.storeToDownloadsPeerId {
                             return storeDownloadedMedia(storeManager: storeManager, media: mediaReference, peerId: peerId)
                             |> castError(FetchResourceError.self)
@@ -431,6 +434,9 @@ private final class FetchManagerCategoryContext {
                                 let _ = addRecentDownloadItem(postbox: postbox, item: RecentDownloadItem(messageId: messageId, resourceId: entry.resourceReference.resource.id.stringRepresentation, timestamp: Int32(Date().timeIntervalSince1970), isSeen: false)).start()
                             }
                             
+                            if entry.storeToDownloadsPeerId == nil, case .remote = type, let media = entry.mediaReference {
+                                storeManager?.storeChatDownload(media)
+                            }
                             if let storeManager = storeManager, let mediaReference = entry.mediaReference, case .remote = type, let peerId = entry.storeToDownloadsPeerId {
                                 return storeDownloadedMedia(storeManager: storeManager, media: mediaReference, peerId: peerId)
                                 |> castError(FetchResourceError.self)

@@ -56,6 +56,10 @@ extension ChatControllerImpl {
         if self.ayuChatTools.observer == nil {
             self.ayuChatTools.observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
                 self?.ayuChatTools.extras.native.cancelHistorySearch()
+                if (event.object as? String) == "chat_storage" || event.object == nil {
+                    self?.ayuChatTools.extras.native.storageTransfer?.cancel()
+                    self?.ayuChatTools.extras.native.storageTransfer = nil
+                }
                 self?.refreshAyuChatTools()
                 self?.refreshAyuExtras(event.object as? String)
             }

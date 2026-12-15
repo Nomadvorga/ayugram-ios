@@ -272,6 +272,8 @@ import AyuPluginTelegramAdapter
                     "media": await ayuMediaBehaviorProbe(),
                     "appearance": ayuAppearanceBehaviorProbe().merging(["shareui_bettersearch": AyuPluginManagerViewController.betterSearchProbe()]) { _, value in value }
                 ]
+                try save("localScan")
+                report["localScan"] = await ayuScanLoadProbe()
                 try save("specialAdapters")
                 report["specialAdapters"] = AyuSpecialAdapterProbe.run()
                 let file = dir.appendingPathComponent("probe.plugin")

@@ -5,10 +5,20 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_chat_headers, verify_composer, verify_features, verify_inventory, verify_load, verify_manager
+from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_chat_headers, verify_composer, verify_features, verify_inventory, verify_load, verify_local_scan, verify_manager
 
 
 class FeatureProbeTests(unittest.TestCase):
+    def test_search_requires_all_results_background_work_and_release(self):
+        scan = dict(rows=20000, batches=313, ordered=1, released=1, cancelled=1, background=1,
+                    elapsedMs=350, ticks=39, maxGapUs=14500)
+        verify_local_scan(scan)
+        for key in scan:
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                verify_local_scan({**scan, key: 0})
+        with self.assertRaises(RuntimeError):
+            verify_local_scan(dict(scan, rows=100))
+
     def test_behavior_requires_specific_versions_and_true_results(self):
         pins = sorted(digest for name, digest in feature_catalog() if name == 'custom_fab')
         expected = {'appearance': {'custom_fab': pins[0]}}
@@ -121,7 +131,7 @@ class FeatureProbeTests(unittest.TestCase):
 
     def setUp(self):
         self.rows = [dict(id=name, sha256=digest, result='settings', fields='mode') for name, digest in sorted(feature_catalog())]
-        for row in self.rows[230:]:
+        for row in self.rows[232:]:
             row.update(result='lifecycle', fields='')
         self.digest = hashlib.sha256('\n'.join(f"{r['id']}:{r['sha256']}:{r['fields']}" for r in self.rows).encode()).hexdigest()
 
@@ -138,7 +148,7 @@ class FeatureProbeTests(unittest.TestCase):
             verify_features(self.rows)
         self.rows[0]['result'] = 'settings'
         verify_features(self.rows, self.digest)
-        self.rows[229]['result'] = 'lifecycle'
+        self.rows[231]['result'] = 'lifecycle'
         with self.assertRaisesRegex(RuntimeError, 'coverage'):
             verify_features(self.rows)
 

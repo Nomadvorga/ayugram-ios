@@ -53,6 +53,13 @@ private enum AyuSpectrum {
 }
 
 extension AyuNativeChatState: UIDocumentInteractionControllerDelegate {
+    func documentInteractionControllerDidEndPreview(_ controller: UIDocumentInteractionController) {
+        guard preview === controller else { return }
+        controller.delegate = nil
+        preview = nil
+        previewHost = nil
+    }
+
     func documentInteractionControllerViewControllerForPreview(_ controller: UIDocumentInteractionController) -> UIViewController {
         return previewHost ?? UIViewController()
     }
@@ -256,12 +263,20 @@ extension ChatControllerImpl {
             native.previewHost = root
             native.preview = preview
             preview.delegate = native
-            if !preview.presentPreview(animated: true) { chat.ayuChoices("Формат не поддерживается Quick Look") }
+            if !preview.presentPreview(animated: true) {
+                native.documentInteractionControllerDidEndPreview(preview)
+                chat.ayuChoices("Формат не поддерживается Quick Look")
+            }
         }))
-        actions.append(("chat_storage", "Сохранить файл чата в Файлы", "folder", { chat in
-            guard let url = chat.ayuCachedURL(file, message: m) else { return }
-            let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
-            chat.view.window?.rootViewController?.present(picker, animated: true)
+        let inApp = AyuChatOption.int("chat_storage.storage_kind", 0, 0...1) == 0
+        actions.append(("chat_storage", inApp ? "Сохранить в папке чата" : "Сохранить в «Файлы»", "folder", { chat in
+            let valid: (ChatControllerImpl) -> Bool = { owner in
+                guard let current = owner.chatDisplayNode.historyNode.messageInCurrentHistoryView(m.id)?._asMessage() else { return false }
+                return current.stableVersion == m.stableVersion && owner.ayuReusable(current)
+            }
+            guard valid(chat), let url = chat.ayuCachedURL(file, message: m) else { return }
+            if inApp { chat.ayuStorageAction(source: url, name: file.fileName, stillValid: valid) }
+            else { chat.view.window?.rootViewController?.present(UIDocumentPickerViewController(forExporting: [url], asCopy: true), animated: true) }
         }))
         if !file.isPremiumSticker && !file.isCustomEmoji && (sticker || gif || m.attributes.contains(where: { $0 is InlineBotMessageAttribute })) {
             let plugin = sticker ? "unlinked_stickers" : (gif ? "gifs_unlocker" : "anti_via_bot")
@@ -318,6 +333,9 @@ extension ChatControllerImpl {
                 })
             })
         }))
+        if let peer = self.chatLocation.peerId, peer.namespace != Namespaces.Peer.SecretChat {
+            actions.append(("chat_storage", "Файлы чата", "folder", { $0.ayuStorageAction() }))
+        }
         actions.append(("local_chat_archive", "Архив текста чата", "archivebox", { $0.ayuTextArchive() }))
         return actions
     }

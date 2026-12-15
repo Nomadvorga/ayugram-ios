@@ -216,7 +216,9 @@ import Foundation
         case "channel_autoread": return [("enabled", .gate("Автопрочтение выбранных каналов"))]
         case "chat_colors": return [("enabled", .gate("Оттенки чатов"))]
         case "chat_glide": return [("enabled", .gate("Недавние чаты"))]
-        case "chat_storage": return []
+        case "chat_storage": return [
+            ("storage_kind", .choice("Сохранять файлы", ["В папке чата в приложении", "В «Файлы» с выбором места"]))
+        ]
         case "chatemojistickers": return [
             ("default_grid", .toggle("Показывать сеткой", false)),
             ("pack_numbering", .toggle("Нумеровать наборы", true)),
@@ -261,7 +263,11 @@ import Foundation
         case "latex_plugin": return []
         case "live_wallpaper": return []
         case "local_chat_archive": return []
-        case "local_db_analysis": return []
+        case "local_db_analysis": return [
+            ("max_msgs", .numeric("Последних сообщений в локальной базе", 5000, 1...20000)),
+            ("scan_mode", .choice("Авторы по локальным данным", ["Предположительно удалённые", "Активные", "Все"], 2)),
+            ("auto_export", .toggle("Предлагать экспорт полного отчёта после сканирования", false))
+        ]
         case "local_pin": return []
         case "melodic_piano_typing": return [("enabled", .gate("Мелодия при наборе"))]
         case "meme_library": return [

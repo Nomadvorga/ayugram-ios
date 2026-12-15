@@ -99,6 +99,12 @@ private enum AyuHistorySelection {
 }
 
 #if targetEnvironment(simulator)
+func ayuScanFixture(_ number: Int32) -> Message {
+    let peer = PeerId(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(17))
+    let id = MessageId(peerId: peer, namespace: Namespaces.Message.Cloud, id: number)
+    return Message(stableId: UInt32(number), stableVersion: 0, id: id, globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 1709208000 + number, flags: [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: nil, text: number.isMultiple(of: 2) ? "тест \(number) 👋" : "\(number) SEARCH", attributes: [], media: [], peers: SimpleDictionary<PeerId, Peer>(), associatedMessages: SimpleDictionary<MessageId, Message>(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
+}
+
 @MainActor func ayuHistoryBehaviorProbe() -> [String: Bool] {
     var checks: [String: Bool] = [:]
     func user(_ id: Int64) -> TelegramUser {
@@ -158,7 +164,6 @@ private enum AyuHistorySelection {
     checks["tg-streaks"] = AyuHistorySelection.streak(entries, now: now) == 1 && AyuHistorySelection.streak([last], now: now) == 0
     let counts = AyuHistorySelection.counts(entries)
     checks["chat_stats"] = counts.first?.0 == sender.id && counts.first?.1 == 3 && counts.last?.1 == 1
-    checks["local_db_analysis"] = counts.count == 2 && AyuHistorySelection.counts([first, reply]).count == 1
     let grouped = AyuHistorySelection.batches([item(8, "", album: 8), item(7, "", album: 8), first], limit: 5, splitAlbums: true)
     checks["split_forwards"] = grouped.map { $0.count } == [1, 2] && grouped.last?.first?.id.id == 7
     let large = (1...101).map { item(Int32($0), "x") }
@@ -218,6 +223,18 @@ private enum AyuHistorySelection {
     check("antispam", [first, reply, last, item(20, "alpha")], [reply, last])
     let echo = item(10, "alpha")
     check("spam_collapse", [first, reply, echo, last], [reply, echo])
+    defaults.set(true, forKey: AyuChatOption.key("spam_collapse"))
+    let filter = AyuHistoryFilter(account: account)
+    let scan = AyuLocalSummary(query: "X")
+    func collect(_ message: Message, _ hidden: Bool) {
+        if !hidden { scan.add(message, cached: { _ in false }) }
+    }
+    for page in [Array(large.prefix(2)), Array(large[2..<66]), Array(large.suffix(35)), [first, reply]] {
+        for message in page { filter.append(message, emit: collect) }
+    }
+    filter.finish(emit: collect)
+    checks["local_db_analysis"] = scan.total == 3 && scan.matches == 1 && scan.hits.first?.0 == large.first?.id
+        && scan.rows(mode: 1).count == 1 && scan.rows(mode: 0).isEmpty && AyuLocalSummary.probe()
     return checks
 }
 #endif
@@ -526,11 +543,7 @@ extension ChatControllerImpl {
             })
         }))
         result.append(("local_db_analysis", "Анализ локальной истории", "chart.bar", { chat in
-            let messages = chat.ayuCloudWindow
-            let files = messages.flatMap { $0.media }.compactMap { $0 as? TelegramMediaFile }
-            let cached = files.filter { chat.context.engine.resources.completedResourcePath(id: EngineMediaResource.Id($0.resource.id)) != nil }
-            let bytes = cached.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
-            chat.ayuChoices("В загруженной истории", message: "Сообщений: \(messages.count)\nАвторов: \(AyuHistorySelection.counts(messages).count)\nФайлов в кеше: \(cached.count)/\(files.count)\n\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+            chat.ayuLocalDB("scan", insert: nil)
         }))
         result.append(("owed_plugin", "Кому я не ответил", "arrowshape.turn.up.left", { chat in
             let latest = AyuHistorySelection.unanswered(chat.ayuCloudWindow)

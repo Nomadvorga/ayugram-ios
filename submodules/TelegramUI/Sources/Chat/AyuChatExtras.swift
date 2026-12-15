@@ -66,34 +66,56 @@ final class AyuChatExtras {
     }
 }
 
-func ayuFilteredMessageIds(account: Int64, _ messages: @autoclosure () -> [Message]) -> Set<MessageId> {
-    let filter = AyuChatOption.enabled("KWFilter")
-    let collapse = AyuChatOption.enabled("spam_collapse")
-    let native = AyuHistoryRules(account: account)
-    guard filter || collapse || native.active else { return [] }
-    let terms = filter ? Array(AyuChatOption.lines("KWFilter.keywords_list").prefix(100)) : []
-    let options: String.CompareOptions = AyuChatOption.flag("KWFilter.case_insensitive", true) ? [.caseInsensitive] : []
-    let own = AyuChatOption.enabled("KWFilter.filter_own_messages")
-    let minimum = AyuChatOption.int("spam_collapse.min_count", 3, 2...20)
-    var hidden = Set<MessageId>()
-    var run: [MessageId] = []
-    var previous = ""
-    for message in messages() {
-        if native.active && native.hides(message) { hidden.insert(message.id) }
+final class AyuHistoryFilter {
+    private let collapse = AyuChatOption.enabled("spam_collapse")
+    private let native: AyuHistoryRules
+    private let terms = AyuChatOption.enabled("KWFilter") ? Array(AyuChatOption.lines("KWFilter.keywords_list").prefix(100)) : []
+    private lazy var options: String.CompareOptions = AyuChatOption.flag("KWFilter.case_insensitive", true) ? [.caseInsensitive] : []
+    private lazy var own = AyuChatOption.enabled("KWFilter.filter_own_messages")
+    private lazy var minimum = AyuChatOption.int("spam_collapse.min_count", 3, 2...20)
+    private var pending: [Message] = []
+    private var repeated = 0
+    private var previous = ""
+    var active: Bool { !terms.isEmpty || collapse || native.active }
+
+    init(account: Int64) { self.native = AyuHistoryRules(account: account) }
+
+    // Only duplicates awaiting the threshold can change visibility on the next page.
+    func append(_ message: Message, emit: (Message, Bool) -> Void) {
+        if !collapse && terms.isEmpty { emit(message, native.active && native.hides(message)); return }
         let incoming = message.flags.contains(.Incoming)
         let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !terms.isEmpty, incoming || own, terms.contains(where: { text.range(of: $0, options: options) != nil }) {
-            hidden.insert(message.id)
+        let hidden = (native.active && native.hides(message)) || ((incoming || own) && terms.contains(where: { text.range(of: $0, options: options) != nil }))
+        let eligible = collapse && incoming && !text.isEmpty && message.media.isEmpty
+        if !eligible || previous != text { finish(emit: emit) }
+        if eligible {
+            previous = text
+            repeated += 1
+            if repeated == minimum {
+                for item in pending { emit(item, true) }
+                pending.removeAll(keepingCapacity: true)
+            } else if repeated > 1 && repeated < minimum && !hidden {
+                pending.append(message)
+                return
+            }
         }
-        guard collapse, incoming, !text.isEmpty, message.media.isEmpty else {
-            run.removeAll(keepingCapacity: true)
-            continue
-        }
-        if previous != text { run.removeAll(keepingCapacity: true) }
-        previous = text
-        run.append(message.id)
-        if run.count == minimum { hidden.formUnion(run.dropFirst()) }
-        if run.count > minimum { hidden.insert(message.id) }
+        emit(message, hidden || (eligible && repeated >= minimum))
+    }
+
+    func finish(emit: (Message, Bool) -> Void) {
+        for item in pending { emit(item, false) }
+        pending.removeAll(keepingCapacity: true)
+        repeated = 0
+        previous = ""
+    }
+}
+
+func ayuFilteredMessageIds(account: Int64, _ messages: @autoclosure () -> [Message]) -> Set<MessageId> {
+    let filter = AyuHistoryFilter(account: account)
+    guard filter.active else { return [] }
+    var hidden = Set<MessageId>()
+    for message in messages() {
+        filter.append(message) { item, hide in if hide { hidden.insert(item.id) } }
     }
     return hidden
 }

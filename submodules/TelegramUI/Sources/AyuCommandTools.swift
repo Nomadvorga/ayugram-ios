@@ -224,6 +224,9 @@ enum AyuCommandTools {
             return true
         }
         switch command {
+        case ".localdb" where enabled("local_db_analysis"):
+            parent.ayuLocalDB(argument, insert: insert)
+            return true
         case ".gs" where enabled("voice_collector") && (argument.isEmpty || argument == "add"):
             let reply = parent.presentationInterfaceState.interfaceState.replyMessageSubject
             let scope = parent.ayuScope
