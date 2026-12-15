@@ -62,6 +62,7 @@ public final class LegacyJoinLinkPreviewController: ViewController {
             self?.dismiss()
         }
         self.controllerNode.join = { [weak self] in
+            self?.controllerNode.inspectorButton.bind(nil)
             self?.join()
         }
         self.displayNodeDidLoad()
@@ -79,6 +80,10 @@ public final class LegacyJoinLinkPreviewController: ViewController {
                 strongSelf.resolvedState = result
                 switch result {
                     case let .invite(invite):
+                        strongSelf.controllerNode.inspectorButton.bind { [weak self] inspector in
+                            guard let self, case let .invite(current)? = self.resolvedState else { return }
+                            inspector.showInvite(current, link: self.link, from: self)
+                        }
                         if invite.flags.requestNeeded {
                             strongSelf.isRequest = true
                             strongSelf.isGroup = !invite.flags.isBroadcast
@@ -224,7 +229,8 @@ public func JoinLinkPreviewController(
             title: invite.title,
             about: invite.about,
             memberCount: invite.participantsCount,
-            members: invite.participants ?? []
+            members: invite.participants ?? [],
+            invite: invite
         )))
     } else {
         return LegacyJoinLinkPreviewController(context: context, link: link, navigateToPeer: navigateToPeer, parentNavigationController: parentNavigationController, resolvedState: resolvedState)

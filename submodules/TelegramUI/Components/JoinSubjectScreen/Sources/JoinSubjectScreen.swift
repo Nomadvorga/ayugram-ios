@@ -47,6 +47,7 @@ private final class JoinSubjectSheetContentComponent: Component {
 
     final class View: UIView {
         private let closeButton = ComponentView<Empty>()
+        private let inspectorButton = AyuInviteInfoButton(frame: .zero)
 
         private let peerAvatar = ComponentView<Empty>()
 
@@ -80,6 +81,12 @@ private final class JoinSubjectSheetContentComponent: Component {
 
         override init(frame: CGRect) {
             super.init(frame: frame)
+            self.addSubview(self.inspectorButton)
+            self.inspectorButton.bind { [weak self] inspector in
+                guard let self, !self.isJoining, case let .group(group)? = self.component?.mode, let invite = group.invite,
+                      let host = self.environment?.controller() else { return }
+                inspector.showInvite(invite, link: group.link, from: host)
+            }
         }
 
         required init?(coder: NSCoder) {
@@ -274,6 +281,16 @@ private final class JoinSubjectSheetContentComponent: Component {
                     self.addSubview(closeButtonView)
                 }
                 transition.setFrame(view: closeButtonView, frame: closeButtonFrame)
+            }
+            var reportFrame: CGRect?
+            if case let .group(group) = component.mode, group.invite != nil, !self.isJoining {
+                let card = CGRect(x: 0, y: 0, width: availableSize.width, height: 100)
+                let band = card.inset(by: UIEdgeInsets(top: 0, left: environment.safeInsets.left, bottom: 0, right: environment.safeInsets.right))
+                reportFrame = AyuChannelInspector.buttonFrame(card: card, band: band, close: closeButtonFrame, leading: false)
+            }
+            self.inspectorButton.tintColor = environment.theme.list.itemAccentColor
+            self.inspectorButton.updatePlacement(reportFrame) { frame in
+                transition.setFrame(view: self.inspectorButton, frame: frame)
             }
 
             let titleString: String

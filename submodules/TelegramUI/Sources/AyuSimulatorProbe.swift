@@ -391,6 +391,8 @@ import AyuPluginTelegramAdapter
                 report["subtitleOverlay"] = try await AyuSubtitleOverlay.preview(window)
                 try save("pickerPeek")
                 report["pickerPeek"] = try await ayuPickerPeekPreview(window)
+                try save("inviteReport")
+                report["inviteReport"] = try await AyuInviteInfoButton.preview(window)
             }
             try save("done")
         } catch {

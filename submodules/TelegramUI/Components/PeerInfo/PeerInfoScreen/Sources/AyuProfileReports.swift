@@ -66,16 +66,17 @@ func ayuReportBehaviorProbe() -> [String: Bool] {
     return [
         "gift_stats": total.count == 3 && total.stars == 100 && total.kinds[7]?.count == 2 && total.kinds[7]?.amount == 40,
         "channelstats": views.total == 103 && views.average == 51 && views.count == 2,
-        "channel_inspector": ayuNextMemberPage(offset: 100, count: 100, fresh: 2) == 200 && ayuNextMemberPage(offset: 100, count: 100, fresh: 0) == nil,
+        "channel_inspector": AyuChannelInspector.behaviorProbe() && ayuNextMemberPage(offset: 100, count: 100, fresh: 2) == 200 && ayuNextMemberPage(offset: 100, count: 100, fresh: 0) == nil,
         "participants_channels": ayuNewParticipants([1, 0, 3, 3, 2, 4], excluding: [1], limit: 3, id: { $0 == 0 ? nil : $0 }) == [3, 2]
     ]
 }
 #endif
 
 extension PeerInfoScreenNode {
-    private func ayuOpen(_ peer: EnginePeer, from list: AyuProfileList, profile: Bool) {
+    private func ayuOpen(_ peer: EnginePeer, from list: AyuProfileList, profile: Bool, inspector: AyuChannelInspector? = nil) {
+        let source = self.peerId
         list.navigationController?.dismiss(animated: true) { [weak self] in
-            guard let self, let nav = self.controller?.navigationController as? NavigationController else { return }
+            guard let self, self.peerId == source, inspector?.isCurrent != false, let nav = self.controller?.navigationController as? NavigationController else { return }
             if profile {
                 if let info = self.context.sharedContext.makePeerInfoController(context: self.context, updatedPresentationData: nil, peer: peer, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) { nav.pushViewController(info) }
             } else {
@@ -84,64 +85,103 @@ extension PeerInfoScreenNode {
         }
     }
 
-    private func ayuMembers(_ peer: EnginePeer, offset: Int32, limit: Int32) -> Signal<[EnginePeer], NoError> {
+    private func ayuMembers(_ peer: EnginePeer, offset: Int32, limit: Int32) -> Signal<[EnginePeer]?, NoError> {
         if case .channel = peer {
-            return self.context.engine.peers.channelMembers(peerId: peer.id, offset: offset, limit: limit) |> map { members in (members ?? []).map { $0.peer } }
+            return self.context.engine.peers.channelMembers(peerId: peer.id, offset: offset, limit: limit) |> map { members in members?.map { $0.peer } }
         }
         if let context = self.data?.members?.membersContext {
             return context.state |> filter { state in
                 if case .loading(true) = state.dataState { return false }
                 return true
-            } |> take(1) |> map { state in state.members.dropFirst(Int(offset)).prefix(Int(limit)).map { $0.peer } }
+            } |> take(1) |> map { state in Optional(state.members.dropFirst(Int(offset)).prefix(Int(limit)).map { $0.peer }) }
         }
-        return .single([])
+        return .single(nil)
     }
 
     func ayuInspectChat(_ peer: EnginePeer, data: PeerInfoScreenData) {
-        guard let host = self.controller else { return }
+        guard let host = self.controller, self.peerId == peer.id, let inspector = AyuChannelInspector() else { return }
         let list = AyuProfileList(peer.debugDisplayTitle)
-        var rows: [AyuProfileList.Row] = [.init("ID", String(peer.id.id._internalGetInt64Value())), .init("Доступ", peer.addressName.map { "https://t.me/" + $0 } ?? "Закрытый")]
+        var rows: [AyuProfileList.Row] = []
+        inspector.add("s_idnote", "ID", String(peer.id.id._internalGetInt64Value()), to: &rows)
+        inspector.add("s_link", "Ссылка", peer.addressName.map { "https://t.me/" + $0 }, to: &rows)
+        inspector.add("s_flags", "Метки", AyuChannelInspector.labels(verified: peer.isVerified, scam: peer.isScam, fake: peer.isFake), to: &rows)
         if case let .channel(channel) = peer {
+            let kind: String
+            if case .broadcast = channel.info { kind = "Канал" } else { kind = channel.flags.contains(.isForum) ? "Форум" : "Супергруппа" }
+            inspector.add("s_type", "Тип", kind + (peer.addressName == nil ? " · Закрытый" : " · Публичный"), to: &rows)
+            inspector.add("s_join", "Вступление", channel.flags.contains(.requestToJoin) ? "По заявке" : (peer.addressName == nil ? "По приглашению" : "Без заявки"), to: &rows)
+            if let until = channel.subscriptionUntilDate {
+                inspector.add("s_price", "Подписка до", DateFormatter.localizedString(from: Date(timeIntervalSince1970: TimeInterval(until)), dateStyle: .long, timeStyle: .none), to: &rows)
+            }
+            inspector.add("s_color", "Цвет профиля", (channel.profileColor ?? channel.nameColor).map { String($0.rawValue) }, to: &rows)
+            inspector.add("s_color", "Фоновый эмодзи", (channel.profileBackgroundEmojiId ?? channel.backgroundEmojiId).map { String($0) }, to: &rows)
+            let verification = (data.cachedData as? CachedChannelData)?.verification?.description
+            inspector.add("s_botver", "Верификация ботом", verification ?? channel.verificationIconFileId.map { _ in "Есть" }, to: &rows)
             rows.append(.init("Дата создания", DateFormatter.localizedString(from: Date(timeIntervalSince1970: TimeInterval(channel.creationDate)), dateStyle: .long, timeStyle: .none)))
             if let cached = data.cachedData as? CachedChannelData {
                 if let text = cached.about { rows.append(.init("Описание", text)) }
                 let counts = cached.participantsSummary
-                for (name, value) in [("Участников", counts.memberCount), ("Администраторов", counts.adminCount), ("Ограничено", counts.bannedCount), ("Исключено", counts.kickedCount)] {
-                    if let value { rows.append(.init(name, String(value))) }
+                inspector.add("c_admins", "Администраторов", counts.adminCount.map { String($0) }, to: &rows)
+                for (name, value) in [("Всего участников", counts.memberCount), ("Ограничено", counts.bannedCount), ("Исключено", counts.kickedCount)] {
+                    inspector.add("s_count", name, value.map { String($0) }, to: &rows)
                 }
             }
         } else if case let .legacyGroup(group) = peer {
-            rows.append(.init("Участников", String(group.participantCount)))
+            inspector.add("s_type", "Тип", "Закрытая группа", to: &rows)
+            inspector.add("s_join", "Вступление", "По приглашению", to: &rows)
+            inspector.add("s_count", "Всего участников", String(group.participantCount), to: &rows)
+            if let about = (data.cachedData as? CachedGroupData)?.about { rows.append(.init("Описание", about)) }
+        }
+        if let photo = peer.largeProfileImage { rows += inspector.photoRows(photo) }
+        let galleryIndex = inspector.shows("b_gallery") ? rows.count : nil
+        if galleryIndex != nil {
+            rows.append(.init("Просмотреть фотографии", action: { [weak self, weak list] in
+                guard let list, let self, inspector.isCurrent, self.peerId == peer.id else { return }
+                let photos = AyuPhotoList(context: self.context, peerId: peer.id, removable: false)
+                list.navigationController?.pushViewController(photos, animated: true)
+            }))
         }
         if let linked = data.linkedDiscussionPeer {
             rows.append(.init("Связанный чат", linked.debugDisplayTitle, action: { [weak self, weak list] in
-                if let list { self?.ayuOpen(linked, from: list, profile: false) }
+                if let list, inspector.isCurrent, self?.peerId == peer.id { self?.ayuOpen(linked, from: list, profile: false, inspector: inspector) }
             }))
         }
         list.rows = rows
+        inspector.configure(list, galleryIndex: galleryIndex)
         list.show(host)
-        list.button("Фото") { [weak self, weak list] in
-            guard let list, let self else { return }
-            let photos = AyuPhotoList(context: self.context, peerId: peer.id, removable: false)
-            list.navigationController?.pushViewController(photos, animated: true)
+        if inspector.readsMembers {
+            self.ayuInspectorPage(peer, inspector: inspector, list: list, offset: 0, seen: [], summaryIndex: rows.count)
         }
-        self.ayuInspectorPage(peer, list: list, offset: 0, seen: [])
     }
 
-    private func ayuInspectorPage(_ peer: EnginePeer, list: AyuProfileList, offset: Int32, seen: Set<EnginePeer.Id>) {
+    private func ayuInspectorPage(_ peer: EnginePeer, inspector: AyuChannelInspector, list: AyuProfileList, offset: Int32, seen: Set<EnginePeer.Id>, summaryIndex: Int) {
+        guard inspector.isCurrent, self.peerId == peer.id else { return }
         list.request.set((self.ayuMembers(peer, offset: offset, limit: 100) |> deliverOnMainQueue).start(next: { [weak self, weak list] members in
-            guard let list, AyuProfileTools.enabled("channel_inspector") else { return }
+            guard self?.peerId == peer.id, let report = list, inspector.isCurrent else { return }
+            report.nextPage = nil
+            var rows = report.rows
+            guard let members else {
+                inspector.add("s_limits", "Участники", seen.isEmpty ? "Список недоступен" : "Следующая страница недоступна", to: &rows)
+                report.rows = rows
+                return
+            }
             var ids = seen
             let fresh = members.filter { ids.insert($0.id).inserted }
-            list.rows += fresh.map { member in
-                AyuProfileList.Row(member.debugDisplayTitle, member.addressName.map { "@" + $0 } ?? "Участник", action: { [weak self, weak list] in
-                    if let list { self?.ayuOpen(member, from: list, profile: true) }
-                })
+            if inspector.shows("s_usersummary") {
+                let summary = AyuProfileList.Row("Загружено участников", String(ids.count))
+                if rows.indices.contains(summaryIndex) { rows[summaryIndex] = summary } else { rows.append(summary) }
             }
-            list.nextPage = nil
+            if inspector.shows("s_users") {
+                rows += fresh.map { member in
+                    AyuProfileList.Row(member.debugDisplayTitle, inspector.memberDetail(member), action: { [weak self, weak list] in
+                        if let list, inspector.isCurrent, self?.peerId == peer.id { self?.ayuOpen(member, from: list, profile: true, inspector: inspector) }
+                    })
+                }
+            }
+            report.rows = rows
             if let next = ayuNextMemberPage(offset: offset, count: members.count, fresh: fresh.count) {
-                list.nextPage = { [weak self, weak list, ids] in
-                    if let list { self?.ayuInspectorPage(peer, list: list, offset: next, seen: ids) }
+                report.nextPage = { [weak self, weak list, ids] in
+                    if let list { self?.ayuInspectorPage(peer, inspector: inspector, list: list, offset: next, seen: ids, summaryIndex: summaryIndex) }
                 }
             }
         }))
@@ -156,7 +196,7 @@ extension PeerInfoScreenNode {
     }
 
     private func ayuParticipantsPage(_ peer: EnginePeer, list: AyuProfileList, limit: Int, offset: Int32?, cursor: SearchMessagesState?, people: [EnginePeer], history: Bool) {
-        let members = offset.map { self.ayuMembers(peer, offset: $0, limit: 100) } ?? .single([])
+        let members = offset.map { self.ayuMembers(peer, offset: $0, limit: 100) |> map { $0 ?? [] } } ?? .single([])
         let recent: Signal<(SearchMessagesResult, SearchMessagesState)?, NoError>
         let historyLimit = min(5000, max(1, AyuProfileTools.integer("participants_channels", "history_limit", 100)))
         if history {

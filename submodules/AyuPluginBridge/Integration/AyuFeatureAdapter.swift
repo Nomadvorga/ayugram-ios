@@ -553,7 +553,34 @@ import Foundation
             ("contact_time_message_time_v1", .toggle("Время сообщений по часовому поясу контакта", false)),
             ("contact_time_last_seen_time_v1", .toggle("Последний визит по часовому поясу контакта", false))
         ]
-        case "channel_inspector", "custom_support", "gift_search", "hide_empty_stories", "profile_info", "profile_photo_remover", "save_selected_files", "user_info_saver": return []
+        case "channel_inspector": return [
+            ("inject_sheet", .toggle("Отчёт в окне приглашения", true)),
+            ("b_gallery", .toggle("Просмотр фотографий в отчёте чата", true)),
+            ("b_report", .toggle("Кнопка копирования отчёта", true)),
+            ("s_type", .toggle("Тип и доступность чата", true)),
+            ("s_join", .toggle("Условия вступления", true)),
+            ("s_count", .toggle("Количество участников", true)),
+            ("s_flags", .toggle("Верификация и предупреждения", true)),
+            ("s_price", .toggle("Условия платной подписки", true)),
+            ("s_botver", .toggle("Верификация ботом", true)),
+            ("s_color", .toggle("Цвет и фоновый эмодзи", true)),
+            ("s_idnote", .toggle("ID чата и его доступность", true)),
+            ("s_limits", .toggle("Пояснения об ограничениях данных", true)),
+            ("s_pdc", .toggle("Дата-центр фотографии", true)),
+            ("s_pid", .toggle("ID фотографии", true)),
+            ("s_psizes", .toggle("Размеры фотографий", true)),
+            ("s_panim", .toggle("Анимация фотографии", true)),
+            ("s_link", .toggle("Ссылка на чат или приглашение", true)),
+            ("s_users", .toggle("Список доступных участников", true)),
+            ("su_ids", .toggle("ID и имена пользователей", true)),
+            ("su_flags", .toggle("Метки участников и ботов", true)),
+            ("su_dc", .toggle("Дата-центры фотографий участников", false)),
+            ("su_photo", .toggle("Фотографии участников и их размеры", true)),
+            ("su_extra", .toggle("Признак эмодзи-статуса", true)),
+            ("s_usersummary", .toggle("Сводка по доступным участникам", true)),
+            ("c_admins", .toggle("Число администраторов", true))
+        ]
+        case "custom_support", "gift_search", "hide_empty_stories", "profile_info", "profile_photo_remover", "save_selected_files", "user_info_saver": return []
         case "camera_enhancer": return [
             ("enable_double_tap_switch", .toggle("Смена камеры двойным касанием", true)),
             ("lock_fps_30", .toggle("Ограничить съёмку до 30 кадров/с", false)),

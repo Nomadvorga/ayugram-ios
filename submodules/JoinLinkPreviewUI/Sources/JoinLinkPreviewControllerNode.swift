@@ -56,6 +56,7 @@ final class JoinLinkPreviewControllerNode: ViewControllerTracingNode, ASScrollVi
     private var animateContentNodeOffsetFromBackgroundOffset: CGFloat?
     
     private let cancelButton: HighlightableButtonNode
+    let inspectorButton = AyuInviteInfoButton(frame: .zero)
     
     var dismiss: (() -> Void)?
     var cancel: (() -> Void)?
@@ -122,6 +123,8 @@ final class JoinLinkPreviewControllerNode: ViewControllerTracingNode, ASScrollVi
         self.wrappingScrollNode.addSubnode(self.backgroundNode)
         self.wrappingScrollNode.addSubnode(self.contentContainerNode)
         self.wrappingScrollNode.addSubnode(self.cancelButton)
+        self.inspectorButton.tintColor = self.presentationData.theme.actionSheet.controlAccentColor
+        self.wrappingScrollNode.view.addSubview(self.inspectorButton)
         
         self.transitionToContentNode(JoinLinkPreviewLoadingContainerNode(theme: self.presentationData.theme))
                 
@@ -284,6 +287,11 @@ final class JoinLinkPreviewControllerNode: ViewControllerTracingNode, ASScrollVi
             let cancelStripOverlap = max(0.0, layout.safeInsets.right - (layout.size.width - backgroundFrame.maxX))
             cancelFrame.origin.x -= statusIslandTrailingShift(rowMinY: cancelFrame.minY, rowHeight: cancelFrame.height, islandHeight: layout.reservedCorners.topRight?.height ?? 0.0, inset: cancelStripOverlap)
             transition.updateFrame(node: self.cancelButton, frame: cancelFrame)
+            let band = backgroundFrame.intersection(CGRect(x: layout.safeInsets.left, y: 0, width: layout.size.width - layout.safeInsets.left - layout.safeInsets.right, height: layout.size.height))
+            let placementFrame = AyuChannelInspector.buttonFrame(card: backgroundFrame, band: band, close: cancelFrame, leading: true)
+            self.inspectorButton.updatePlacement(placementFrame.flatMap { $0.maxX <= backgroundFrame.midX - 58 && band.contains($0) ? $0 : nil }) { frame in
+                transition.updateFrame(view: self.inspectorButton, frame: frame)
+            }
             
             if let animateContentNodeOffsetFromBackgroundOffset = self.animateContentNodeOffsetFromBackgroundOffset {
                 self.animateContentNodeOffsetFromBackgroundOffset = nil

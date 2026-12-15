@@ -1296,8 +1296,9 @@ public enum JoinSubjectScreenMode {
         public let about: String?
         public let memberCount: Int32
         public let members: [EnginePeer]
+        public let invite: ExternalJoiningChatState.Invite?
         
-        public init(link: String, isGroup: Bool, isPublic: Bool, isRequest: Bool, verificationStatus: VerificationStatus?, nameColor: PeerNameColor?, image: TelegramMediaImageRepresentation?, title: String, about: String?, memberCount: Int32, members: [EnginePeer]) {
+        public init(link: String, isGroup: Bool, isPublic: Bool, isRequest: Bool, verificationStatus: VerificationStatus?, nameColor: PeerNameColor?, image: TelegramMediaImageRepresentation?, title: String, about: String?, memberCount: Int32, members: [EnginePeer], invite: ExternalJoiningChatState.Invite? = nil) {
             self.link = link
             self.isGroup = isGroup
             self.isPublic = isPublic
@@ -1309,6 +1310,7 @@ public enum JoinSubjectScreenMode {
             self.about = about
             self.memberCount = memberCount
             self.members = members
+            self.invite = invite
         }
     }
     
