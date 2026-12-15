@@ -87,6 +87,8 @@ public final class ContextGesture: UIGestureRecognizer, UIGestureRecognizerDeleg
     public var activated: ((ContextGesture, CGPoint) -> Void)?
     public var externalUpdated: ((UIView?, CGPoint) -> Void)?
     public var externalEnded: (((UIView?, CGPoint)?) -> Void)?
+    /// Called on reset if the touch sequence never reached touchesEnded.
+    public var externalCancelled: (() -> Void)?
     public var activatedAfterCompletion: ((CGPoint, Bool) -> Void)?
     public var cancelGesturesOnActivation: (() -> Void)?
     
@@ -107,6 +109,9 @@ public final class ContextGesture: UIGestureRecognizer, UIGestureRecognizerDeleg
         self.isValidated = false
         self.externalUpdated = nil
         self.externalEnded = nil
+        let cancelled = self.externalCancelled
+        self.externalCancelled = nil
+        cancelled?()
         self.animator?.invalidate()
         self.animator = nil
         self.wasActivated = false
@@ -203,6 +208,7 @@ public final class ContextGesture: UIGestureRecognizer, UIGestureRecognizerDeleg
                 }
             }
             
+            self.externalCancelled = nil
             self.externalEnded?((self.view, touch.location(in: self.view)))
         }
         

@@ -366,7 +366,8 @@ import Foundation
         case "GWS": return [("send_as_gif", .gate("Автоматически зацикливать короткие видео со звуком"))]
         case "gift_scheduler": return [("max_late_min", .text("Допустимое опоздание, мин (0–525600)", "360", 16))]
         case "QuickCloseButton": return [("drawer_button_enabled", .gate("Показывать блокировку в меню чатов"))]
-        case "story_scheduler", "rounder", "IPhonePeek", "spekgram": return []
+        case "IPhonePeek": return [("close_on_release", .toggle("Закрывать просмотр при отпускании", true))]
+        case "story_scheduler", "rounder", "spekgram": return []
         // End profile settings
         // ui compatibility settings
         case "expressive_tab": return [("labels", .toggle("Подписи вкладок", false)), ("haptic_feedback", .toggle("Вибрация при выборе", true))]

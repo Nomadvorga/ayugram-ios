@@ -316,6 +316,7 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
     private var profileWallpaper: AyuProfileWallpaper?
     private let batchSearch = MetaDisposable()
     let ayuProfileRequest = MetaDisposable()
+    fileprivate var ayuPeek: AyuMediaPeek?
     var ayuTimeTimer: Foundation.Timer?
     var ayuExport: AyuProfileExport?
     private var atmosphericVisible = false
@@ -421,7 +422,14 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
         isEditingBirthDate: false,
         updatingBirthDate: nil,
         personalChannels: nil
-    )
+    ) {
+        didSet {
+            if self.ayuPeek != nil, oldValue.selectedMessageIds != self.state.selectedMessageIds {
+                self.ayuPeek?.cancel()
+                self.ayuPeek = nil
+            }
+        }
+    }
     var forceIsContactPromise = ValuePromise<Bool>(false)
     let reactionSourceMessageId: EngineMessage.Id?
     let sourceMessageId: EngineMessage.Id?
@@ -1057,6 +1065,21 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                 gesture?.cancel()
                 return
             }
+            strongSelf.ayuPeek?.cancel()
+            strongSelf.ayuPeek = nil
+            if let gesture, let peek = AyuMediaPeek.begin(in: strongSelf, message: message, gesture: gesture) {
+                strongSelf.ayuPeek = peek
+                let location = strongSelf.sharedMediaChatLocation
+                let preview = chatMediaListPreviewControllerData(context: strongSelf.context, chatLocation: location.chatLocation, chatFilterTag: nil, chatLocationContextHolder: location.chatLocationContextHolder, message: message, standalone: true, reverseMessageGalleryOrder: false, navigationController: strongSelf.controller?.navigationController as? NavigationController)
+                peek.request.set((preview |> take(1) |> deliverOnMainQueue).start(next: { [weak self, weak node, weak peek] result in
+                    guard let self, let node, let peek, self.ayuPeek === peek, case let .gallery(gallery)? = result else {
+                        peek?.cancel()
+                        return
+                    }
+                    peek.present(gallery, from: self, node: node, rect: rect)
+                }))
+                return
+            }
             
             // Preview within the chat the panes list: the message's own peer is a deactivated basic
             // group for a supergroup's pre-migration history, and the whole channel for a thread of
@@ -1482,6 +1505,8 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
             guard let strongSelf = self else {
                 return
             }
+            strongSelf.ayuPeek?.cancel()
+            strongSelf.ayuPeek = nil
 
             if let (layout, navigationHeight) = strongSelf.validLayout {
                 if strongSelf.headerNode.isAvatarExpanded {
@@ -1641,8 +1666,13 @@ final class PeerInfoScreenNode: ViewControllerTracingNode, PeerInfoScreenNodePro
                 self.profileWallpaper?.choose(from: controller)
             }
         }
+        self.profileRuntimeObservers.append(NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.ayuPeek?.cancel()
+            self?.ayuPeek = nil
+        })
         for name in ["AyuPluginRuntimeChanged", "AyuProfileNumberChanged"] {
-            self.profileRuntimeObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+            self.profileRuntimeObservers.append(NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] event in
+                if event.object as? String == "IPhonePeek" { self?.ayuPeek?.cancel() }
                 guard let self, let (layout, height) = self.validLayout else { return }
                 self.profileWallpaper?.invalidate()
                 self.ayuConfigureClock()
@@ -7385,6 +7415,7 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
     override public func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         self.updateAtmosphericSurfaceVisibility(false)
+        self.controllerNode.ayuPeek?.cancel()
 
         self.controllerNode.logoutConfirmationDisposable.set(nil)
         

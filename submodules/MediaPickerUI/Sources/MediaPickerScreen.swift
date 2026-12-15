@@ -41,6 +41,153 @@ import MultilineTextComponent
 import MediaGrid
 import MediaGridPhotoLibrary
 
+private final class AyuPickerPreview: UIImageView {
+    init(image: UIImage, window: UIWindow) {
+        super.init(frame: window.bounds)
+        self.image = image
+        self.backgroundColor = UIColor.black.withAlphaComponent(0.83)
+        self.contentMode = .scaleAspectFit
+        self.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        self.isUserInteractionEnabled = true
+        self.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.close)))
+        window.addSubview(self)
+    }
+
+    required init?(coder: NSCoder) { return nil }
+
+    func released(closeOnRelease: Bool) {
+        if closeOnRelease { self.close() }
+    }
+
+    @objc func close() { self.removeFromSuperview() }
+}
+
+#if targetEnvironment(simulator)
+@MainActor public func ayuPickerPeekPreview(_ window: UIWindow) async throws -> Bool {
+    let page = UIViewController()
+    window.rootViewController = page
+    page.view.backgroundColor = .systemBackground
+    window.layoutIfNeeded()
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 160)).image { context in
+        UIColor.systemIndigo.setFill()
+        context.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
+        UIColor.systemYellow.setFill()
+        context.cgContext.fillEllipse(in: CGRect(x: 136, y: 22, width: 66, height: 66))
+        UIColor.systemTeal.setFill()
+        context.fill(CGRect(x: 0, y: 107, width: 240, height: 53))
+    }
+    let side = floor((window.bounds.width - 8) / 3)
+    let grid = UIView(frame: CGRect(x: 0, y: window.bounds.midY - side, width: window.bounds.width, height: side * 2 + 2))
+    page.view.addSubview(grid)
+    for index in 0 ..< 6 {
+        let tile = UIImageView(frame: CGRect(x: 2 + CGFloat(index % 3) * (side + 2), y: CGFloat(index / 3) * (side + 2), width: side, height: side))
+        tile.backgroundColor = .secondarySystemFill
+        if index == 1 { tile.image = image; tile.contentMode = .scaleAspectFit }
+        grid.addSubview(tile)
+    }
+    let check = UIImageView(image: UIImage(systemName: "checkmark.circle.fill"))
+    check.frame = CGRect(x: side * 2 - 26, y: 6, width: 24, height: 24)
+    grid.addSubview(check)
+    let frame = check.convert(check.bounds, to: window)
+    let point = frame.origin
+    try await Task.sleep(nanoseconds: 350_000_000)
+    for close in [true, false] {
+        guard window.hitTest(point, with: nil) === grid else { return false }
+        let preview = AyuPickerPreview(image: image, window: window)
+        defer { preview.close() }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        guard preview.frame == window.bounds, window.hitTest(point, with: nil) === preview else { return false }
+        preview.released(closeOnRelease: close)
+        if !close {
+            try await Task.sleep(nanoseconds: 450_000_000)
+            guard window.hitTest(point, with: nil) === preview else { return false }
+            preview.close()
+        }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        guard preview.superview == nil, window.hitTest(point, with: nil) === grid, check.convert(check.bounds, to: window) == frame else { return false }
+    }
+    return true
+}
+#endif
+
+private final class AyuPickerPeek: NSObject, UIGestureRecognizerDelegate {
+    private weak var grid: MediaPickerGridHost?
+    private weak var interaction: MediaPickerInteraction?
+    private weak var overlay: AyuPickerPreview?
+    private let press = UILongPressGestureRecognizer()
+    private var candidate: (id: String, generation: String)?
+
+    init(grid: MediaPickerGridHost, interaction: MediaPickerInteraction) {
+        self.grid = grid
+        self.interaction = interaction
+        super.init()
+        self.press.addTarget(self, action: #selector(self.handlePress))
+        self.press.delegate = self
+        self.press.isEnabled = AyuProfileTools.enabled("IPhonePeek") && !AyuProfileTools.enabled("higal")
+        grid.view.addGestureRecognizer(self.press)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.runtimeChanged(_:)), name: Notification.Name("AyuPluginRuntimeChanged"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(self.dismiss), name: UIApplication.willResignActiveNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        self.press.view?.removeGestureRecognizer(self.press)
+        self.dismiss()
+    }
+
+    @objc private func runtimeChanged(_ event: Notification) {
+        guard let id = event.object as? String, id == "IPhonePeek" || id == "higal" else { return }
+        self.dismiss()
+        self.press.isEnabled = AyuProfileTools.enabled("IPhonePeek") && !AyuProfileTools.enabled("higal")
+    }
+
+    private func eligibleItem(at point: CGPoint) -> MediaPickerGridHostItem? {
+        guard let grid, !grid.isDragging, !grid.isDecelerating, !grid.isHidden,
+              let interaction, interaction.hiddenMediaId == nil, let item = grid.item(at: point),
+              let selectable = item.selectableItem, let editable = selectable as? TGMediaEditableItem,
+              interaction.selectionState?.isIdentifierSelected(selectable.uniqueIdentifier) == true,
+              !interaction.editingState.spoiler(for: editable), interaction.editingState.price(for: editable) == nil else { return nil }
+        return item
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        self.candidate = nil
+        let generation = AyuProfileTools.text("IPhonePeek", "native_generation")
+        guard !generation.isEmpty, let item = self.eligibleItem(at: touch.location(in: gestureRecognizer.view)) else { return false }
+        self.candidate = (item.identifier, generation)
+        return true
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let candidate, candidate.generation == AyuProfileTools.text("IPhonePeek", "native_generation"),
+              let item = self.eligibleItem(at: gestureRecognizer.location(in: gestureRecognizer.view)), item.identifier == candidate.id else { return false }
+        return true
+    }
+
+    @objc private func handlePress() {
+        switch self.press.state {
+        case .began:
+            guard let window = self.press.view?.window, let candidate,
+                  let item = self.eligibleItem(at: self.press.location(in: self.press.view)), item.identifier == candidate.id,
+                  let image = item.transitionImage() else { return }
+            self.overlay = AyuPickerPreview(image: image, window: window)
+        case .ended:
+            self.candidate = nil
+            self.overlay?.released(closeOnRelease: AyuProfileTools.flag("IPhonePeek", "close_on_release"))
+        case .cancelled, .failed:
+            self.dismiss()
+        default:
+            break
+        }
+    }
+
+    @objc func dismiss() {
+        self.candidate = nil
+        self.overlay?.close()
+        self.overlay = nil
+    }
+}
+
 final class MediaPickerInteraction {
     let downloadManager: AssetDownloadManager
     let openMedia: (PHFetchResult<PHAsset>, Int, UIImage?) -> Void
@@ -467,6 +614,7 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
         private let gridContentNode: ASDisplayNode
         private let warpView: WarpView?
         fileprivate let gridHost: MediaPickerGridHost
+        private var ayuPeek: AyuPickerPeek?
         fileprivate let topEdgeEffectView: EdgeEffectView
         fileprivate let bottomEdgeEffectView: EdgeEffectView
         
@@ -739,6 +887,7 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
                 self.selectionChangedDisposable = (selectionChangedSignal(selectionState: selectionState)
                 |> deliverOnMainQueue).start(next: { [weak self] animated in
                     if let self {
+                        self.ayuPeek?.dismiss()
                         self.updateSelectionState(animated: animated)
                     }
                 })
@@ -822,6 +971,11 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
             }
         }
         
+        override func didExitHierarchy() {
+            self.ayuPeek?.dismiss()
+            super.didExitHierarchy()
+        }
+
         override func didLoad() {
             super.didLoad()
             
@@ -830,6 +984,9 @@ public final class MediaPickerScreenImpl: ViewController, MediaPickerScreen, Att
             }
             
             self.gridHost.hostDidLoad()
+            if let interaction = controller.interaction, interaction.selectionState != nil {
+                self.ayuPeek = AyuPickerPeek(grid: self.gridHost, interaction: interaction)
+            }
             
             self.setupSelectionGesture(force: controller.explicitMultipleSelection)
             

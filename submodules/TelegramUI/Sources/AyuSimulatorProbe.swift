@@ -6,6 +6,7 @@ import Display
 import NavigationBarNode
 import ChatAvatarNavigationNode
 import MoreHeaderButton
+import MediaPickerUI
 import AccountContext
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
@@ -388,6 +389,8 @@ import AyuPluginTelegramAdapter
                 report["recordingProgress"] = try await AyuRecordingProgress.preview(window)
                 try save("subtitleOverlay")
                 report["subtitleOverlay"] = try await AyuSubtitleOverlay.preview(window)
+                try save("pickerPeek")
+                report["pickerPeek"] = try await ayuPickerPeekPreview(window)
             }
             try save("done")
         } catch {

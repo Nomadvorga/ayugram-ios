@@ -146,22 +146,6 @@ final class MediaPickerGridItemNode: GridItemNode {
     private let progressDisposable = MetaDisposable()
     
     private var currentIsPreviewing = false
-    private weak var ayuPeek: UIImageView?
-
-    @objc private func ayuPeekGesture(_ gesture: UILongPressGestureRecognizer) {
-        if gesture.state == .began, AyuProfileTools.enabled("IPhonePeek"), self.interaction?.selectionState?.isIdentifierSelected(self.identifier) == true,
-           !UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.higal"), self.spoilerNode == nil, self.priceNode == nil, let image = self.imageNode.image, let window = self.view.window {
-            let peek = UIImageView(image: image)
-            peek.backgroundColor = UIColor.black.withAlphaComponent(0.83)
-            peek.contentMode = .scaleAspectFit
-            peek.frame = window.bounds
-            peek.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            window.addSubview(peek)
-            self.ayuPeek = peek
-        } else if gesture.state != .changed {
-            self.ayuPeek?.removeFromSuperview()
-        }
-    }
             
     var selected: (() -> Void)?
         
@@ -216,7 +200,6 @@ final class MediaPickerGridItemNode: GridItemNode {
     }
     
     deinit {
-        self.ayuPeek?.removeFromSuperview()
         self.spoilerDisposable.dispose()
     }
 
@@ -329,9 +312,6 @@ final class MediaPickerGridItemNode: GridItemNode {
         super.didLoad()
         
         self.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.imageNodeTap(_:))))
-        if AyuProfileTools.enabled("IPhonePeek") {
-            self.view.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(self.ayuPeekGesture(_:))))
-        }
     }
     
     func updateProgress(_ value: Float?, animated: Bool) {
