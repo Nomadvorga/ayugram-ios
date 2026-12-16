@@ -216,9 +216,9 @@ extension PeerInfoScreenNode {
             }
             let progress = Tools.flag(id, "show_banner")
             let attempts = min(40, max(3, Tools.integer(id, "max_attempts", 5)))
-            weak var page = list
+            let page: () -> AyuProfileList? = { [weak list] in list }
             func verify(_ check: AyuWipeCheck, attempt: Int) {
-                guard isCurrent(), let list = page else { return }
+                guard isCurrent(), let list = page() else { return }
                 if progress { list.title = "Проверка · \(attempt)/\(attempts)" }
                 let selected = check.pending
                 let chunks = stride(from: 0, to: selected.count, by: 100).map { index in
@@ -230,7 +230,7 @@ extension PeerInfoScreenNode {
                     return combineLatest(chunks)
                 }
                 list.request.set((signal |> deliverOnMainQueue).start(next: { replies in
-                    guard isCurrent(), let list = page else { return }
+                    guard isCurrent(), let list = page() else { return }
                     var updated = check
                     updated.apply(replies)
                     if !updated.pending.isEmpty && attempt < attempts && !replies.contains(where: { $0 == nil }) {
