@@ -91,9 +91,11 @@ private final class AyuPickerPreview: UIImageView {
     let frame = check.convert(check.bounds, to: window)
     let point = frame.origin
     try await Task.sleep(nanoseconds: 350_000_000)
+    weak var previous: AyuPickerPreview?
     for close in [true, false] {
-        guard window.hitTest(point, with: nil) === grid else { return false }
+        guard previous == nil, window.hitTest(point, with: nil) === grid else { return false }
         let preview = AyuPickerPreview(image: image, window: window)
+        previous = preview
         defer { preview.close() }
         try await Task.sleep(nanoseconds: 500_000_000)
         guard preview.frame == window.bounds, window.hitTest(point, with: nil) === preview else { return false }
@@ -106,7 +108,7 @@ private final class AyuPickerPreview: UIImageView {
         try await Task.sleep(nanoseconds: 350_000_000)
         guard preview.superview == nil, window.hitTest(point, with: nil) === grid, check.convert(check.bounds, to: window) == frame else { return false }
     }
-    return true
+    return previous == nil
 }
 #endif
 
@@ -170,7 +172,8 @@ private final class AyuPickerPeek: NSObject, UIGestureRecognizerDelegate {
             guard let window = self.press.view?.window, let candidate,
                   let item = self.eligibleItem(at: self.press.location(in: self.press.view)), item.identifier == candidate.id,
                   let image = item.transitionImage() else { return }
-            self.overlay = AyuPickerPreview(image: image, window: window)
+            let preview = AyuPickerPreview(image: image, window: window)
+            self.overlay = preview
         case .ended:
             self.candidate = nil
             self.overlay?.released(closeOnRelease: AyuProfileTools.flag("IPhonePeek", "close_on_release"))
