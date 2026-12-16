@@ -49,6 +49,8 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
     /// band inside them, while the background spans the strip.
     let sideStrips: (left: CGFloat, right: CGFloat)
     let displayBackground: EntityKeyboardComponent.DisplayTopPanelBackground
+    let mediaFolders: AyuMediaFoldersKeyboardConfiguration?
+    let folderSideInsets: (left: CGFloat, right: CGFloat)
     
     init(
         theme: PresentationTheme,
@@ -56,7 +58,9 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
         topInset: CGFloat,
         height: CGFloat,
         sideStrips: (left: CGFloat, right: CGFloat),
-        displayBackground: EntityKeyboardComponent.DisplayTopPanelBackground
+        displayBackground: EntityKeyboardComponent.DisplayTopPanelBackground,
+        mediaFolders: AyuMediaFoldersKeyboardConfiguration? = nil,
+        folderSideInsets: (left: CGFloat, right: CGFloat) = (0.0, 0.0)
     ) {
         self.theme = theme
         self.overflowHeight = overflowHeight
@@ -64,6 +68,8 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
         self.height = height
         self.sideStrips = sideStrips
         self.displayBackground = displayBackground
+        self.mediaFolders = mediaFolders
+        self.folderSideInsets = folderSideInsets
     }
     
     static func ==(lhs: EntityKeyboardTopContainerPanelComponent, rhs: EntityKeyboardTopContainerPanelComponent) -> Bool {
@@ -83,6 +89,9 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
             return false
         }
         if lhs.displayBackground != rhs.displayBackground {
+            return false
+        }
+        if lhs.mediaFolders != rhs.mediaFolders || lhs.folderSideInsets != rhs.folderSideInsets {
             return false
         }
         
@@ -107,6 +116,12 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
         private weak var state: EmptyComponentState?
         
         private var visibilityFraction: CGFloat = 1.0
+        private var folderBar: AyuMediaFoldersBarView?
+        private var folderClipView: UIView?
+        private var folderSubtabBar: AyuMediaFoldersBarView?
+        private var folderContentView: UIView?
+        private var totalPanelHeight: CGFloat = 0.0
+        private var folderFrame: CGRect = .zero
         
         public let tintContentMask: UIView
         
@@ -124,10 +139,15 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
         }
         
         func update(component: EntityKeyboardTopContainerPanelComponent, availableSize: CGSize, state: EmptyComponentState, environment: Environment<EnvironmentType>, transition: ComponentTransition) -> CGSize {
-            let intrinsicHeight: CGFloat = component.height
-            let height = intrinsicHeight + component.topInset
-            
             let panelEnvironment = environment[PagerComponentPanelEnvironment.self].value
+            let contentId = panelEnvironment.activeContentId?.base as? String
+            let hasFolders = contentId.flatMap { component.mediaFolders?.bars[$0] } != nil
+            let isGifPanel = contentId == "gifs"
+            let intrinsicHeight: CGFloat = isGifPanel ? 0.0 : component.height
+            let folderHeight = contentId.flatMap { component.mediaFolders?.bars[$0]?.height } ?? 0.0
+            let topInset = isGifPanel && !hasFolders ? 0.0 : component.topInset
+            let height = intrinsicHeight + topInset + folderHeight
+            self.totalPanelHeight = height
             
             var transitionOffsetFraction: CGFloat = 0.0
             if case .none = transition.animation {
@@ -152,7 +172,7 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
                     let panel = panelEnvironment.contentTopPanels[index]
                     let indexOffset = index - centralIndex
                     
-                    let panelFrame = CGRect(origin: CGPoint(x: CGFloat(indexOffset) * availableSize.width + component.sideStrips.left, y: component.topInset - component.overflowHeight), size: CGSize(width: availableSize.width - component.sideStrips.left - component.sideStrips.right, height: intrinsicHeight + component.overflowHeight))
+                    let panelFrame = CGRect(origin: CGPoint(x: CGFloat(indexOffset) * availableSize.width + component.sideStrips.left, y: topInset - component.overflowHeight), size: CGSize(width: availableSize.width - component.sideStrips.left - component.sideStrips.right, height: intrinsicHeight + component.overflowHeight))
                     
                     let isInBounds = visibleBounds.intersects(panelFrame)
                     let isPartOfTransition: Bool
@@ -228,6 +248,52 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
             for id in removedPanelIds {
                 self.panelViews.removeValue(forKey: id)
             }
+
+            if hasFolders, let configuration = component.mediaFolders, let contentId {
+                let clipView: UIView
+                let folderBar: AyuMediaFoldersBarView
+                if let current = self.folderClipView, let currentBar = self.folderBar {
+                    clipView = current
+                    folderBar = currentBar
+                } else {
+                    clipView = UIView()
+                    clipView.clipsToBounds = true
+                    let contentView = UIView()
+                    folderBar = AyuMediaFoldersBarView(frame: .zero)
+                    contentView.addSubview(folderBar)
+                    clipView.addSubview(contentView)
+                    self.addSubview(clipView)
+                    self.folderClipView = clipView
+                    self.folderBar = folderBar
+                    self.folderContentView = contentView
+                }
+                self.folderFrame = CGRect(x: 0.0, y: topInset + intrinsicHeight, width: availableSize.width, height: folderHeight)
+                transition.setFrame(view: folderBar, frame: CGRect(x: 0.0, y: 0.0, width: availableSize.width, height: AyuMediaFoldersBarView.height))
+                folderBar.update(configuration: configuration, contentId: contentId, theme: component.theme, sideInsets: component.folderSideInsets)
+                if configuration.bars[contentId]?.hasSubtabs == true {
+                    let subtabBar: AyuMediaFoldersBarView
+                    if let current = self.folderSubtabBar {
+                        subtabBar = current
+                    } else {
+                        subtabBar = AyuMediaFoldersBarView(frame: .zero, isSubtab: true)
+                        self.folderContentView?.addSubview(subtabBar)
+                        self.folderSubtabBar = subtabBar
+                    }
+                    transition.setFrame(view: subtabBar, frame: CGRect(x: 0.0, y: AyuMediaFoldersBarView.height, width: availableSize.width, height: AyuMediaFoldersBarView.height))
+                    subtabBar.update(configuration: configuration, contentId: contentId, theme: component.theme, sideInsets: component.folderSideInsets)
+                } else {
+                    self.folderSubtabBar?.removeFromSuperview()
+                    self.folderSubtabBar = nil
+                }
+                self.updateFolderVisibility(transition: transition)
+            } else {
+                self.folderClipView?.removeFromSuperview()
+                self.folderClipView = nil
+                self.folderBar = nil
+                self.folderSubtabBar = nil
+                self.folderContentView = nil
+                self.folderFrame = .zero
+            }
             
             environment[PagerComponentPanelEnvironment.self].value.visibilityFractionUpdated.connect { [weak self] (fraction, transition) in
                 guard let strongSelf = self else {
@@ -287,19 +353,30 @@ final class EntityKeyboardTopContainerPanelComponent: Component {
                 self.backgroundColor = component.theme.chat.inputMediaPanel.backgroundColor
             }
             
+            self.updateVisibilityFraction(value: self.visibilityFraction, transition: transition)
             return CGSize(width: availableSize.width, height: height)
         }
         
         private func updateVisibilityFraction(value: CGFloat, transition: ComponentTransition) {
-            if self.visibilityFraction == value {
-                return
-            }
-            
             self.visibilityFraction = value
             for (_, panelView) in self.panelViews {
                 panelView.visibilityFractionUpdated.invoke((value, transition))
-                transition.setSublayerTransform(view: panelView.view, transform: CATransform3DMakeTranslation(0.0, -panelView.view.bounds.height / 2.0 * (1.0 - value), 0.0))
+                let travel = self.folderBar == nil ? panelView.view.bounds.height / 2.0 : self.totalPanelHeight / 2.0
+                transition.setSublayerTransform(view: panelView.view, transform: CATransform3DMakeTranslation(0.0, -travel * (1.0 - value), 0.0))
             }
+            self.updateFolderVisibility(transition: transition)
+        }
+
+        private func updateFolderVisibility(transition: ComponentTransition) {
+            guard let clipView = self.folderClipView, let contentView = self.folderContentView else { return }
+            let fraction = max(0.0, min(1.0, self.visibilityFraction))
+            // The native pager shrinks its external panel. Clip the folder row to the same visible
+            // height, using its transition, without requesting another component or chat layout.
+            let frames = ayuMediaFoldersVisibleFrames(totalHeight: self.totalPanelHeight, folderFrame: self.folderFrame, visibility: fraction)
+            transition.setFrame(view: clipView, frame: frames.clip)
+            transition.setFrame(view: contentView, frame: frames.content)
+            transition.setAlpha(view: contentView, alpha: fraction)
+            clipView.isUserInteractionEnabled = fraction > 0.99
         }
         
         private func panelIsExpandedUpdated(id: AnyHashable, isExpanded: Bool, transition: ComponentTransition) {

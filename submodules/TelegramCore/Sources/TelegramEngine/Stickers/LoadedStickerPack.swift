@@ -130,7 +130,7 @@ func updatedRemoteStickerPack(postbox: Postbox, network: Network, reference: Sti
 }
 
 func _internal_loadedStickerPack(postbox: Postbox, network: Network, reference: StickerPackReference, forceActualized: Bool, ignoreCache: Bool = false) -> Signal<LoadedStickerPack, NoError> {
-    return _internal_cachedStickerPack(postbox: postbox, network: network, reference: reference, forceRemote: forceActualized)
+    return _internal_cachedStickerPack(postbox: postbox, network: network, reference: reference, forceRemote: forceActualized, ignoreCache: ignoreCache)
     |> map { result -> LoadedStickerPack in
         switch result {
             case .none:

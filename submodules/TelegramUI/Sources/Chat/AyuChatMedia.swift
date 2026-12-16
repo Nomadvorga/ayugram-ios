@@ -142,20 +142,81 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     private var selected: ((URL) -> Void)?
     private var draftStillCurrent: (() -> Bool)?
     private var observer: NSObjectProtocol?
-    var folders: [String: Set<MessageId>] = [:]
+    private var folderInactivityObserver: NSObjectProtocol?
+    private var folderRuntimeObserver: NSObjectProtocol?
+    private var folderModel: (account: String, generation: String, value: AyuMediaFolders)?
+    private var folderTask: Task<Void, Never>?
+    private var folderTaskGeneration: String?
+    private var folderLoadToken = UUID()
+    let folderRequest = MetaDisposable()
+
+    func cancelMediaFolderRequests() {
+        self.folderLoadToken = UUID()
+        self.folderTask?.cancel()
+        self.folderTask = nil
+        self.folderTaskGeneration = nil
+        self.folderRequest.set(nil)
+    }
+
+    func loadMediaFolders(context: AccountContext, isCurrent: @escaping () -> Bool, completion: @escaping (AyuMediaFolders) -> Void) {
+        let account = String(context.account.id.int64)
+        let generation = AyuChatOption.text("media_folders.native_generation")
+        self.folderTask?.cancel()
+        self.folderTask = nil
+        self.folderTaskGeneration = nil
+        let token = UUID()
+        self.folderLoadToken = token
+        if self.folderModel.map({ $0.account != account || $0.generation != generation }) == true
+            || generation.isEmpty || !AyuChatOption.enabled("media_folders") {
+            self.folderModel = nil
+        }
+        guard isCurrent(), !generation.isEmpty, AyuChatOption.enabled("media_folders") else { return }
+        if let folderModel, folderModel.account == account, folderModel.generation == generation {
+            completion(folderModel.value)
+            return
+        }
+        self.folderModel = nil
+        self.folderTaskGeneration = generation
+        self.folderTask = Task { @MainActor [weak self] in
+            let value = await AyuMediaFolders.load(account: account)
+            guard let self, self.folderLoadToken == token else { return }
+            self.folderTask = nil
+            self.folderTaskGeneration = nil
+            guard !Task.isCancelled, isCurrent(), AyuChatOption.enabled("media_folders"),
+                  AyuChatOption.text("media_folders.native_generation") == generation else { return }
+            self.folderModel = (account, generation, value)
+            completion(value)
+        }
+    }
 
     override init() {
         super.init()
         self.observer = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in self?.stop() }
+        self.folderInactivityObserver = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.cancelMediaFolderRequests() }
+        self.folderRuntimeObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginRuntimeChanged"), object: nil, queue: .main) { [weak self] event in
+            guard let self, event.object == nil || event.object as? String == "media_folders" else { return }
+            let generation = AyuChatOption.text("media_folders.native_generation")
+            if !AyuChatOption.enabled("media_folders") || generation.isEmpty
+                || self.folderModel.map({ $0.generation != generation }) == true
+                || self.folderTaskGeneration.map({ $0 != generation }) == true {
+                self.cancelMediaFolderRequests()
+                self.folderModel = nil
+            }
+        }
     }
 
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
+        if let folderInactivityObserver { NotificationCenter.default.removeObserver(folderInactivityObserver) }
+        if let folderRuntimeObserver { NotificationCenter.default.removeObserver(folderRuntimeObserver) }
         self.stop()
+        self.folderRequest.dispose()
     }
 
     func stop() {
         self.token = UUID()
+        self.cancelMediaFolderRequests()
+        self.folderModel = nil
         self.plugin = ""
         self.selected = nil
         self.draftStillCurrent = nil
@@ -1016,6 +1077,11 @@ extension ChatControllerImpl {
                 })
             }
         }
+        if AyuChatOption.enabled("media_folders"), ayuHasMediaFolderContent(message) {
+            result.append(self.ayuMenuItem("media_folders", "В папку медиа…", "folder.badge.plus") { chat in
+                chat.ayuChooseMediaFolder(message.id)
+            })
+        }
         guard let file = message.media.compactMap({ $0 as? TelegramMediaFile }).first else { return result }
         if AyuChatOption.enabled("voice_collector"), AyuVoiceLibrary.audio(message, context: self.context)?.fileId == file.fileId {
             let saved = AyuVoiceLibrary(context: self.context).entries.contains { $0.id == message.id }
@@ -1057,15 +1123,6 @@ extension ChatControllerImpl {
                 result.append(self.ayuMenuItem(id, label, "waveform") { chat in chat.ayuChatTools.extras.media.begin(chat, id).transcribe(message, file: file) })
             }
         }
-        if AyuChatOption.enabled("media_folders"), file.isSticker || file.isAnimated || file.isCustomEmoji {
-            result.append(self.ayuMenuItem("media_folders", "В папку медиа", "folder.badge.plus") { chat in
-                chat.ayuAsk("Название папки") { [weak chat] name in
-                    guard let chat, !name.isEmpty, chat.ayuMediaReadable(message), AyuChatOption.enabled("media_folders") else { return }
-                    let media = chat.ayuChatTools.extras.media
-                    if media.folders[name]?.contains(message.id) == true { media.folders[name]?.remove(message.id) } else { media.folders[name, default: []].insert(message.id) }
-                }
-            })
-        }
         return result
     }
 
@@ -1102,15 +1159,7 @@ extension ChatControllerImpl {
             ("aj_music_plus", "Очередь музыки", "list.bullet", { $0.ayuMusicList("aj_music_plus") }),
             ("soundgram", "Музыка по исполнителям", "music.mic", { $0.ayuMusicList("soundgram") }),
             ("music_dl", "Поиск музыки в чате", "magnifyingglass", { chat in chat.ayuAsk("Название или исполнитель") { [weak chat] query in chat?.ayuMusicList("music_dl", query: query) } }),
-            ("media_folders", "Папки медиа", "folder", { chat in
-                let folders = chat.ayuChatTools.extras.media.folders
-                chat.ayuChoices("Папки медиа", message: folders.isEmpty ? "Добавьте стикер или GIF через меню сообщения" : nil, rows: folders.keys.sorted().map { name in
-                    (name, { [weak chat] in
-                        guard let chat, AyuChatOption.enabled("media_folders") else { return }
-                        chat.ayuShowMessages(name, chat.ayuHistory().filter { folders[name]?.contains($0.id) == true && chat.ayuMediaReadable($0) })
-                    })
-                })
-            })
+            ("media_folders", "Папки медиа", "folder", { $0.ayuManageMediaFolders() })
         ]
         if self.ayuMediaAllowed(video: nil) {
             if #available(iOS 15.0, *) {

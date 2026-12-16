@@ -127,6 +127,7 @@ public final class EntityKeyboardComponent: Component {
     public let hidePanels: Bool
     public let customTintColor: UIColor?
     public let alwaysShowsTopPanel: Bool
+    public let mediaFolders: AyuMediaFoldersKeyboardConfiguration?
     
     public init(
         theme: PresentationTheme,
@@ -163,7 +164,8 @@ public final class EntityKeyboardComponent: Component {
         useExternalSearchContainer: Bool,
         hidePanels: Bool = false,
         customTintColor: UIColor? = nil,
-        alwaysShowsTopPanel: Bool = false
+        alwaysShowsTopPanel: Bool = false,
+        mediaFolders: AyuMediaFoldersKeyboardConfiguration? = nil
     ) {
         self.theme = theme
         self.strings = strings
@@ -200,6 +202,7 @@ public final class EntityKeyboardComponent: Component {
         self.hidePanels = hidePanels
         self.customTintColor = customTintColor
         self.alwaysShowsTopPanel = alwaysShowsTopPanel
+        self.mediaFolders = mediaFolders
     }
     
     public static func ==(lhs: EntityKeyboardComponent, rhs: EntityKeyboardComponent) -> Bool {
@@ -270,6 +273,9 @@ public final class EntityKeyboardComponent: Component {
             return false
         }
         if lhs.customTintColor != rhs.customTintColor {
+            return false
+        }
+        if lhs.mediaFolders != rhs.mediaFolders {
             return false
         }
         return true
@@ -434,6 +440,9 @@ public final class EntityKeyboardComponent: Component {
             
             if let gifContent = component.gifContent {
                 contents.append(AnyComponentWithIdentity(id: "gifs", component: AnyComponent(gifContent)))
+                if component.mediaFolders != nil {
+                    contentTopPanels.append(AnyComponentWithIdentity(id: "gifs", component: AnyComponent(AyuMediaFoldersEmptyPanelComponent())))
+                }
                 contentIcons.append(PagerComponentContentIcon(id: "gifs", imageName: "Chat/Input/Media/EntityInputGifsIcon", title: component.strings.EmojiInput_TabGifs))
                 if let addImage = component.stickerContent?.inputInteractionHolder.inputInteraction?.addImage {
                     contentAccessoryLeftButtons.append(AnyComponentWithIdentity(id: "gifs", component: AnyComponent(EntityKeyboardBottomPanelButton(
@@ -709,16 +718,7 @@ public final class EntityKeyboardComponent: Component {
                 ))))
             }
             
-            let panelHideBehavior: PagerComponentPanelHideBehavior
-            if self.searchComponent != nil {
-                panelHideBehavior = .hide
-            } else if component.hidePanels {
-                panelHideBehavior = .disable
-            } else if component.isExpanded || component.alwaysShowsTopPanel {
-                panelHideBehavior = .show
-            } else {
-                panelHideBehavior = .hideOnScroll
-            }
+            let panelHideBehavior = entityKeyboardPanelHideBehavior(isSearching: self.searchComponent != nil, hidePanels: component.hidePanels, isExpanded: component.isExpanded, alwaysShowsTopPanel: component.alwaysShowsTopPanel, mediaFolders: component.mediaFolders)
             
             var forceUpdate = false
             if let _ = transition.userData(PagerComponentForceUpdate.self) {
@@ -744,13 +744,13 @@ public final class EntityKeyboardComponent: Component {
                     contentAccessoryRightButtons: contentAccessoryRightButtons,
                     defaultId: component.defaultToEmojiTab ? "emoji" : "stickers",
                     contentBackground: nil,
-                    topPanel: AnyComponent(EntityKeyboardTopContainerPanelComponent(
+                    topPanel: AnyComponent(EntityKeyboardTopContainerPanelComponent.keyboardPanel(
                         theme: component.theme,
                         overflowHeight: component.hiddenInputHeight,
-                        topInset: component.externalTopPanelContainer == nil ? 8.0 : 0.0,
-                        height: component.externalTopPanelContainer == nil ? 40.0 : 34.0,
-                        sideStrips: sideStrips,
-                        displayBackground: component.externalTopPanelContainer != nil ? .none : component.displayTopPanelBackground
+                        hasExternalContainer: component.externalTopPanelContainer != nil,
+                        displayBackground: component.displayTopPanelBackground,
+                        containerInsets: component.containerInsets,
+                        mediaFolders: component.mediaFolders
                     )),
                     externalTopPanelContainer: component.externalTopPanelContainer,
                     bottomPanel: component.displayBottomPanel ? AnyComponent(EntityKeyboardBottomPanelComponent(

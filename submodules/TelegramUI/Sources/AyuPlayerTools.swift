@@ -3,6 +3,7 @@ import UIKit
 import AVFoundation
 import TelegramCore
 #if targetEnvironment(simulator)
+import AccountContext
 import ChatMessageInteractiveFileNode
 import MediaPlayer
 import UniversalMediaPlayer
@@ -82,6 +83,9 @@ enum AyuTrackAdapter {
     checks["second_voice"] = ayuVoiceTimesProbe()
     checks["subtitles_plus"] = AyuSubtitles.probe(defaults)
     checks["aj_music_plus"] = ayuMusicQueueProbe()
+    checks["media_folders"] = await Task.detached(priority: .utility) {
+        AyuMediaFolders.behaviorProbe() && AyuMediaFolders.backupBehaviorProbe()
+    }.value
     let prefix = "ayu.plugin.runtime."
     let library = prefix + "voice_collector.library.local"
     defaults.set(true, forKey: prefix + "voice_collector")

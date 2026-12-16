@@ -164,7 +164,21 @@ import Foundation
             ("chat_id", .text("ID чата или пользователя", "", 24)),
             ("music_order", .choice("Трек в чате", ["Последний", "Первый"]))
         ]
-        case "aj_music_plus", "soundgram", "music_dl", "media_folders", "google_photo_picker": return []
+        case "aj_music_plus", "soundgram", "music_dl", "google_photo_picker": return []
+        case "media_folders": return [
+            ("folders_enabled_gif", .toggle("Папки GIF", true)),
+            ("folders_enabled_sticker", .toggle("Папки стикеров", true)),
+            ("folders_enabled_emoji", .toggle("Папки эмодзи", true)),
+            ("tab_bg_color", .text("Фон выбранной папки (#RRGGBB)", "", 9)),
+            ("tab_text_color", .text("Название выбранной папки (#RRGGBB)", "", 9)),
+            ("subtab_bg_color", .text("Фон набора в папке (#RRGGBB)", "", 9)),
+            ("subtab_text_color", .text("Название набора (#RRGGBB)", "", 9)),
+            ("glass_enabled", .toggle("Стеклянная панель папок", true)),
+            ("glass_tabs", .toggle("Стеклянные вкладки", true)),
+            ("glass_alpha", .text("Непрозрачность стекла (0.1–1.0)", "0.75", 8)),
+            ("hide_trending_gifs", .toggle("Скрывать популярные GIF", false)),
+            ("collapse_on_scroll", .toggle("Сворачивать при прокрутке", true))
+        ]
         case "ayu_soundpad": return [("volume", .numeric("Громкость наложения, %", 40, 1...100))]
         case "voice_soundpad": return [("plugin_enabled", .gate("Накладывать звук на голосовые")), ("volume_pct", .numeric("Громкость наложения, %", 40, 1...100))]
         case "unlimited_rounds": return [("enabled", .gate("Длинные кружки"))]

@@ -74,7 +74,7 @@ def feature_catalog():
 
 
 # One sorted id:sha256:fields line per adapter, including those without a page.
-FEATURE_FIELDS_SHA256 = 'ff7282da3c4de8cb8a73f4a4778e6fbdd3a3ef2a46d3a608bee686780f769ff3'
+FEATURE_FIELDS_SHA256 = '0792c728417a25527b2272efdc0332f4ae6c4093c787aea5d744d879e90b76ae'
 
 
 def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
@@ -84,7 +84,7 @@ def verify_features(rows, fields_digest=FEATURE_FIELDS_SHA256):
     failed = [r['id'] for r in rows if r.get('result') not in ('lifecycle', 'settings')]
     if failed:
         raise RuntimeError('Native adapter probe failed for ' + ', '.join(failed))
-    if sum(r['result'] == 'settings' for r in rows) < 232:
+    if sum(r['result'] == 'settings' for r in rows) < 233:
         raise RuntimeError('Missing native settings coverage')
     lines = []
     for row in rows:
@@ -516,6 +516,9 @@ class Smoke:
         finally:
             for log in (data / "Library/Application Support/AyuPlugins/BatchLogs").glob("batch-*.jsonl"):
                 shutil.copyfile(log, self.output / log.name)
+            layout_evidence = data / "Documents/media-folders-layout.json"
+            if layout_evidence.is_file():
+                shutil.copyfile(layout_evidence, self.output / layout_evidence.name)
         verify_plugin_reports(first, second)
         verify_local_scan(first.get('localScan'))
         scan = self.report['localScan'] = first['localScan']
@@ -535,6 +538,11 @@ class Smoke:
             raise RuntimeError('Invitation report layout, hit testing or disable failed')
         if second.get('pillHeader') is not True:
             raise RuntimeError('Chat list widget placement, title restoration or hit testing failed')
+        if second.get('mediaFolders') is not True:
+            raise RuntimeError('Media folder tabs, collapse, filtering or hit testing failed')
+        layout = json.loads((self.output / 'media-folders-layout.json').read_text(encoding='utf-8'))
+        if layout.get('status') != 'passed' or not layout.get('samples'):
+            raise RuntimeError('Media folder layout evidence is missing or failed')
         expected = json.loads(Path(__file__).with_name('extera_behavior.json').read_text(encoding='utf-8'))
         scenarios = verify_behavior(first, expected)
         self.report['behavior_scenarios'] = len(scenarios)

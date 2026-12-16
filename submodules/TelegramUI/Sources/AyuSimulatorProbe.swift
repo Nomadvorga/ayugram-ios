@@ -8,6 +8,7 @@ import ChatAvatarNavigationNode
 import MoreHeaderButton
 import MediaPickerUI
 import ChatListUI
+import ChatEntityKeyboardInputNode
 import AccountContext
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
@@ -398,6 +399,8 @@ import AyuPluginTelegramAdapter
                 report["inviteReport"] = try await AyuInviteInfoButton.preview(window)
                 try save("pillHeader")
                 report["pillHeader"] = try await ayuPillHeaderPreview(window)
+                try save("mediaFolders")
+                report["mediaFolders"] = try await ayuMediaFoldersKeyboardPreview(window)
             }
             try save("done")
         } catch {

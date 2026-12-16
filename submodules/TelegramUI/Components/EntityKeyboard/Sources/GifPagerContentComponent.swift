@@ -61,10 +61,12 @@ public final class GifPagerContentComponent: Component {
     public final class Item: Equatable {
         public let file: FileMediaReference
         public let contextResult: (ChatContextResultCollection, ChatContextResult)?
+        public let mediaAction: EntityKeyboardMediaAction?
         
-        public init(file: FileMediaReference, contextResult: (ChatContextResultCollection, ChatContextResult)?) {
+        public init(file: FileMediaReference, contextResult: (ChatContextResultCollection, ChatContextResult)?, mediaAction: EntityKeyboardMediaAction? = nil) {
             self.file = file
             self.contextResult = contextResult
+            self.mediaAction = mediaAction
         }
         
         public static func ==(lhs: Item, rhs: Item) -> Bool {
@@ -72,6 +74,9 @@ public final class GifPagerContentComponent: Component {
                 return true
             }
             if lhs.file.media.fileId != rhs.file.media.fileId {
+                return false
+            }
+            if lhs.mediaAction !== rhs.mediaAction {
                 return false
             }
             if (lhs.contextResult == nil) != (rhs.contextResult != nil) {

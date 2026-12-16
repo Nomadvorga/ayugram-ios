@@ -15,6 +15,7 @@ swift_library(
         "//submodules/Display:Display",
         "//submodules/Postbox:Postbox",
         "//submodules/TelegramCore:TelegramCore",
+        "//submodules/PlatformRestrictionMatching:PlatformRestrictionMatching",
         "//submodules/AccountContext:AccountContext",
         "//submodules/ChatPresentationInterfaceState:ChatPresentationInterfaceState",
         "//submodules/TelegramUI/Components/ButtonComponent",

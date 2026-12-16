@@ -371,6 +371,8 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
     private let opaqueTopPanelBackground: Bool
     private let useOpaqueTheme: Bool
     private let displayBottomPanel: Bool
+    private var ayuMediaFolders: AyuMediaFoldersKeyboardSupport?
+    private var ayuHideTrendingGifs: Bool = false
 
     private struct EmojiSearchResult {
         var groups: [EmojiPagerContentComponent.ItemGroup]
@@ -505,6 +507,47 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
         self.entityKeyboardView = ComponentView()
 
         super.init()
+
+        let mediaFolders = AyuMediaFoldersKeyboardSupport(context: context)
+        self.ayuMediaFolders = mediaFolders
+        self.ayuHideTrendingGifs = mediaFolders.hideTrendingGifs
+        mediaFolders.canSend = { [weak self] kind in
+            return self?.ayuCanSendMedia(kind) ?? false
+        }
+        mediaFolders.captureDestination = { [weak self] in
+            guard let state = self?.currentState else { return nil }
+            let location = state.interfaceState.chatLocation
+            let subject = state.interfaceState.subject
+            return { [weak self] in
+                guard let live = self?.currentState else { return false }
+                return live.interfaceState.chatLocation == location && live.interfaceState.subject == subject
+            }
+        }
+        mediaFolders.unavailable = { [weak self] in
+            guard let self else { return }
+            let data = self.context.sharedContext.currentPresentationData.with { $0 }
+            self.interaction?.presentController(UndoOverlayController(presentationData: data, content: .info(title: nil, text: "The source message is unavailable or protected.", timeout: nil, customUndoText: nil), elevatedLayout: false, animateInAsReplacement: false, action: { _ in false }), nil)
+        }
+        mediaFolders.selectedFolderUpdated = { [weak self] kind in
+            guard let self else { return }
+            switch kind {
+            case .gif: self.gifMode = .recent
+            case .sticker: self.stickerInputInteraction?.updateSearchQuery(nil)
+            case .emoji: self.emojiInputInteraction?.updateSearchQuery(nil)
+            }
+        }
+        mediaFolders.updated = { [weak self] in
+            guard let self else { return }
+            let hidden = self.ayuMediaFolders?.hideTrendingGifs ?? false
+            if hidden != self.ayuHideTrendingGifs {
+                self.ayuHideTrendingGifs = hidden
+                self.updateTrendingGifs()
+            }
+            if hidden || self.ayuMediaFolders?.hasSelectedGifFolder == true, case .trending = self.gifMode {
+                self.gifMode = .recent
+            }
+            self.performLayout(transition: ComponentTransition(animation: .curve(duration: 0.2, curve: .easeInOut)))
+        }
 
         self.currentInputData = self.processInputData(inputData: self.currentInputData)
 
@@ -648,6 +691,10 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
             )
         }
 
+        stickerPeekBehavior?.ayuMediaFoldersMenuItem = { [weak self] file, mediaAction in
+            return self?.ayuMediaFoldersMenuItem(file: file, mediaAction: mediaAction)
+        }
+
         var premiumToastCounter = 0
         self.emojiInputInteraction = EmojiPagerContentComponent.InputInteraction(
             performItemAction: { [weak self, weak interaction] groupId, item, _, _, _, _ in
@@ -661,6 +708,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                     guard let strongSelf = self, let interaction else {
                         return
                     }
+                    guard item.mediaAction?.isCurrent != false else { return }
 
                     if groupId == AnyHashable("featuredTop"), let file = item.itemFile {
                         let viewKey = PostboxViewKey.orderedItemList(id: Namespaces.OrderedItemList.CloudFeaturedEmojiPacks)
@@ -795,9 +843,18 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                         }
 
                         if let emojiAttribute = emojiAttribute {
-                            AudioServicesPlaySystemSound(0x450)
-                            interaction.insertText(NSAttributedString(string: text, attributes: [ChatTextInputAttributes.customEmoji: emojiAttribute]))
-                            (strongSelf.entityKeyboardView.view as? EntityKeyboardComponent.View)?.revealHiddenPanels()
+                            let insert: (FileMediaReference) -> Void = { [weak self, weak interaction] reference in
+                                guard let self, let interaction else { return }
+                                let attribute = ChatTextInputTextCustomEmojiAttribute(interactivelySelectedFromPackId: emojiAttribute.interactivelySelectedFromPackId, fileId: reference.media.fileId.id, file: reference.media)
+                                AudioServicesPlaySystemSound(0x450)
+                                interaction.insertText(NSAttributedString(string: text, attributes: [ChatTextInputAttributes.customEmoji: attribute]))
+                                (self.entityKeyboardView.view as? EntityKeyboardComponent.View)?.revealHiddenPanels()
+                            }
+                            if let mediaAction = item.mediaAction {
+                                mediaAction.perform(insert)
+                            } else {
+                                insert(.customEmoji(media: file))
+                            }
                         }
                     } else if case let .staticEmoji(staticEmoji) = item.content {
                         AudioServicesPlaySystemSound(0x450)
@@ -1230,6 +1287,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                     guard let interaction else {
                         return
                     }
+                    guard item.mediaAction?.isCurrent != false else { return }
                     guard let file = item.itemFile?._parse() else {
                         if case .icon(.add) = item.content {
                             interaction.openStickerEditor()
@@ -1286,7 +1344,14 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                         } else {
                             reference = .standalone(media: file)
                         }
-                        let _ = interaction.sendSticker(reference, false, false, nil, false, view, rect, layer, bubbleUpEmojiOrStickersets)
+                        let send: (FileMediaReference) -> Void = { [weak interaction] live in
+                            let _ = interaction?.sendSticker(live, false, false, nil, false, view, rect, layer, bubbleUpEmojiOrStickersets)
+                        }
+                        if let mediaAction = item.mediaAction {
+                            mediaAction.perform(send)
+                        } else {
+                            send(reference)
+                        }
                     }
                 })
             },
@@ -1564,6 +1629,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
             }
             var inputData = inputData
             inputData.gifs = gifs
+            strongSelf.ayuMediaFolders?.updateSources(emoji: inputData.emoji, sticker: strongSelf.displayBottomPanel ? inputData.stickers : nil, gif: strongSelf.displayBottomPanel ? gifs?.component : nil)
 
             let presentationData = context.sharedContext.currentPresentationData.with { $0 }
 
@@ -1651,15 +1717,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
             }
         )
 
-        self.trendingGifsPromise.set(.single(nil))
-        self.trendingGifsPromise.set(paneGifSearchForQuery(context: context, query: "", offset: nil, incompleteResults: true, delayRequest: false, updateActivity: nil)
-        |> map { items -> ChatMediaInputGifPaneTrendingState? in
-            if let items = items {
-                return ChatMediaInputGifPaneTrendingState(files: items.files, nextOffset: items.nextOffset)
-            } else {
-                return nil
-            }
-        })
+        self.updateTrendingGifs()
 
         self.gifInputInteraction = GifPagerContentComponent.InputInteraction(
             performItemAction: { [weak interaction] item, view, rect in
@@ -1670,14 +1728,21 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                 if let (collection, result) = item.contextResult {
                     let _ = interaction.sendBotContextResultAsGif(collection, result, view, rect, false, false)
                 } else {
-                    let _ = interaction.sendGif(item.file, view, rect, false, false)
+                    let send: (FileMediaReference) -> Void = { [weak interaction] reference in
+                        let _ = interaction?.sendGif(reference, view, rect, false, false)
+                    }
+                    if let mediaAction = item.mediaAction {
+                        mediaAction.perform(send)
+                    } else {
+                        send(item.file)
+                    }
                 }
             },
             openGifContextMenu: { [weak self] item, sourceView, sourceRect, gesture, isSaved in
                 guard let strongSelf = self else {
                     return
                 }
-                strongSelf.openGifContextMenu(file: item.file, contextResult: item.contextResult, sourceView: sourceView, sourceRect: sourceRect, gesture: gesture, isSaved: isSaved)
+                strongSelf.openGifContextMenu(file: item.file, contextResult: item.contextResult, sourceView: sourceView, sourceRect: sourceRect, gesture: gesture, isSaved: isSaved, mediaAction: item.mediaAction)
             },
             loadMore: { [weak self] token in
                 guard let strongSelf = self, let gifContext = strongSelf.gifContext else {
@@ -1723,11 +1788,11 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                 }
 
                 if let gifMode = strongSelf.gifMode {
-                    if !hasRecentGifs, case .recent = gifMode {
+                    if !hasRecentGifs, !strongSelf.ayuHideTrendingGifs, strongSelf.ayuMediaFolders?.hasSelectedGifFolder != true, case .recent = gifMode {
                         strongSelf.gifMode = .trending
                     }
                 } else {
-                    strongSelf.gifMode = hasRecentGifs ? .recent : .trending
+                    strongSelf.gifMode = hasRecentGifs || strongSelf.ayuHideTrendingGifs || strongSelf.ayuMediaFolders?.hasSelectedGifFolder == true ? .recent : .trending
                 }
             })
         }
@@ -1738,6 +1803,36 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                 self.interaction?.updateChoosingSticker(value)
             }
         })
+        self.ayuMediaFolders?.updateSources(emoji: self.currentInputData.emoji, sticker: self.currentInputData.stickers, gif: self.currentInputData.gifs?.component)
+    }
+
+    public override func didEnterHierarchy() {
+        super.didEnterHierarchy()
+        self.ayuMediaFolders?.setInHierarchy(true)
+    }
+
+    public override func didExitHierarchy() {
+        self.ayuMediaFolders?.setInHierarchy(false)
+        super.didExitHierarchy()
+    }
+
+    private func ayuCanSendMedia(_ kind: AyuMediaFolders.Kind) -> Bool {
+        guard let state = self.currentState, state.isVisible, self.view.window != nil, UIApplication.shared.applicationState == .active else { return false }
+        let interfaceState = state.interfaceState
+        guard !interfaceState.isNotAccessible else { return false }
+        if kind != .emoji {
+            guard self.displayBottomPanel else { return false }
+            guard interfaceState.interfaceState.editMessage == nil else { return false }
+            if case let .customChatContents(contents) = interfaceState.subject, case .businessLinkSetup = contents.kind { return false }
+        }
+        if kind == .emoji, interfaceState.interfaceState.editMessage != nil { return true }
+        if let peer = interfaceState.renderedPeer?.peer as? TelegramChannel {
+            if let boosts = interfaceState.boostsToUnrestrict, boosts > 0 { return true }
+            return peer.hasBannedPermission(kind == .emoji ? .banSendText : .banSendStickers) == nil
+        } else if let peer = interfaceState.renderedPeer?.peer as? TelegramGroup {
+            return !peer.hasBannedPermission(kind == .emoji ? .banSendText : .banSendStickers)
+        }
+        return true
     }
 
     deinit {
@@ -1752,6 +1847,15 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
         if let gifInputInteraction = self.gifInputInteraction, let gifMode = self.gifMode {
             self.gifContext = GifContext(context: self.context, subject: gifMode, gifInputInteraction: gifInputInteraction, trendingGifs: self.trendingGifsPromise.get())
         }
+    }
+
+    private func updateTrendingGifs() {
+        self.trendingGifsPromise.set(.single(nil))
+        guard !self.ayuHideTrendingGifs else { return }
+        self.trendingGifsPromise.set(paneGifSearchForQuery(context: self.context, query: "", offset: nil, incompleteResults: true, delayRequest: false, updateActivity: nil)
+        |> map { items -> ChatMediaInputGifPaneTrendingState? in
+            return items.map { ChatMediaInputGifPaneTrendingState(files: $0.files, nextOffset: $0.nextOffset) }
+        })
     }
 
     public func markInputCollapsed() {
@@ -1795,6 +1899,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
     }
 
     public override func updateLayout(width: CGFloat, leftInset: CGFloat, rightInset: CGFloat, bottomInset: CGFloat, standardInputHeight: CGFloat, inputHeight: CGFloat, maximumHeight: CGFloat, inputPanelHeight: CGFloat, transition: ContainedViewLayoutTransition, interfaceState: ChatPresentationInterfaceState, layoutMetrics: LayoutMetrics, deviceMetrics: DeviceMetrics, isVisible: Bool, isExpanded: Bool) -> (CGFloat, CGFloat) {
+        let destinationChanged = self.currentState.map { $0.interfaceState.chatLocation != interfaceState.chatLocation || $0.interfaceState.subject != interfaceState.subject } ?? false
         self.currentState = (width, leftInset, rightInset, bottomInset, standardInputHeight, inputHeight, maximumHeight, inputPanelHeight, interfaceState, layoutMetrics, deviceMetrics, isVisible, isExpanded)
 
         let innerTransition: ComponentTransition
@@ -1881,6 +1986,20 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
             self.scrollingStickersGridPromise.set(stickerInputInteraction.scrollingStickersGridPromise.get())
         }
 
+        var folderSearchKinds = Set<AyuMediaFolders.Kind>()
+        if self.isEmojiSearchActive || self.emojiSearchStateValue.result != nil || self.emojiSearchStateValue.isSearching { folderSearchKinds.insert(.emoji) }
+        if self.isEmojiSearchActive || self.stickerSearchStateValue.result != nil || self.stickerSearchStateValue.isSearching { folderSearchKinds.insert(.sticker) }
+        if self.isEmojiSearchActive { folderSearchKinds.insert(.gif) }
+        if case .emojiSearch? = self.gifMode { folderSearchKinds.insert(.gif) }
+        self.ayuMediaFolders?.presentationUpdated(visible: isVisible, emoji: emojiContent != nil, sticker: stickerContent != nil, gif: gifContent != nil, searching: folderSearchKinds, destinationChanged: destinationChanged)
+        let mediaFoldersConfiguration = self.ayuMediaFolders?.configuration(emoji: emojiContent != nil, sticker: stickerContent != nil, gif: gifContent != nil)
+        if let folders = self.ayuMediaFolders {
+            emojiContent = folders.filter(emojiContent, kind: .emoji, searching: self.isEmojiSearchActive || self.emojiSearchStateValue.result != nil || self.emojiSearchStateValue.isSearching)
+            stickerContent = folders.filter(stickerContent, kind: .sticker, searching: self.isEmojiSearchActive || self.stickerSearchStateValue.result != nil || self.stickerSearchStateValue.isSearching)
+        }
+        let filteredGifContent: GifPagerContentComponent?
+        if let folders = self.ayuMediaFolders { filteredGifContent = folders.filter(gifContent?.component) } else { filteredGifContent = gifContent?.component }
+
         let startTime = CFAbsoluteTimeGetCurrent()
 
         var keyboardBottomInset = bottomInset
@@ -1898,7 +2017,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                 emojiContent: emojiContent,
                 stickerContent: stickerContent,
                 maskContent: nil,
-                gifContent: gifContent?.component,
+                gifContent: filteredGifContent,
                 hasRecentGifs: gifContent?.hasRecentGifs ?? false,
                 availableGifSearchEmojies: self.currentInputData.availableGifSearchEmojies,
                 defaultToEmojiTab: self.defaultToEmojiTab,
@@ -1940,7 +2059,11 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                     guard let strongSelf = self else {
                         return
                     }
-                    strongSelf.gifMode = subject
+                    if strongSelf.ayuHideTrendingGifs || strongSelf.ayuMediaFolders?.hasSelectedGifFolder == true, case .trending = subject {
+                        strongSelf.gifMode = .recent
+                    } else {
+                        strongSelf.gifMode = subject
+                    }
                 },
                 reorderItems: { [weak self] category, items in
                     guard let strongSelf = self else {
@@ -1983,14 +2106,15 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
 
                     return searchContainerNode
                 },
-                contentIdUpdated: { _ in },
+                contentIdUpdated: { [weak self] id in self?.ayuMediaFolders?.contentIdUpdated(id) },
                 deviceMetrics: deviceMetrics,
                 hiddenInputHeight: hiddenInputHeight,
                 inputHeight: inputHeight,
                 displayBottomPanel: true,
                 isExpanded: isExpanded && !self.isEmojiSearchActive,
                 clipContentToTopPanel: self.clipContentToTopPanel,
-                useExternalSearchContainer: self.useExternalSearchContainer
+                useExternalSearchContainer: self.useExternalSearchContainer,
+                mediaFolders: mediaFoldersConfiguration
             )),
             environment: {},
             containerSize: CGSize(width: width, height: expandedHeight)
@@ -2198,7 +2322,18 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
         }
     }
 
-    private func openGifContextMenu(file: FileMediaReference, contextResult: (ChatContextResultCollection, ChatContextResult)?, sourceView: UIView, sourceRect: CGRect, gesture: ContextGesture, isSaved: Bool) {
+    private func openGifContextMenu(file: FileMediaReference, contextResult: (ChatContextResultCollection, ChatContextResult)?, sourceView: UIView, sourceRect: CGRect, gesture: ContextGesture, isSaved: Bool, mediaAction: EntityKeyboardMediaAction? = nil) {
+        let folderAction = mediaAction
+        let isSaved = isSaved && folderAction == nil
+        let performFile: (@escaping (FileMediaReference) -> Void) -> Void = { action in
+            if let folderAction { folderAction.perform(action) } else { action(file) }
+        }
+        let sendFile: (Bool, Bool) -> Void = { [weak self] silent, schedule in
+            let send: (FileMediaReference) -> Void = { [weak self] reference in
+                let _ = self?.interaction?.sendGif(reference, sourceView, sourceRect, silent, schedule)
+            }
+            performFile(send)
+        }
         let canSaveGif: Bool
         if file.media.fileId.namespace == Namespaces.Media.CloudFile {
             canSaveGif = true
@@ -2211,6 +2346,7 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
             guard let strongSelf = self else {
                 return
             }
+            guard folderAction?.isCurrent != false else { return }
             var isGifSaved = isGifSaved
             if !canSaveGif {
                 isGifSaved = false
@@ -2227,8 +2363,8 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
             }, action: { [weak self] _, f in
                 f(.default)
                 if let self {
-                    if isSaved {
-                        let _ = self.interaction?.sendGif(file, sourceView, sourceRect, false, false)
+                    if isSaved || folderAction != nil {
+                        sendFile(false, false)
                     } else if let (collection, result) = contextResult {
                         let _ = self.interaction?.sendBotContextResultAsGif(collection, result, sourceView, sourceRect, false, false)
                     }
@@ -2250,8 +2386,8 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                             }, action: { [weak self] _, f in
                                 f(.default)
                                 if let self {
-                                    if isSaved {
-                                        let _ = self.interaction?.sendGif(file, sourceView, sourceRect, true, false)
+                                    if isSaved || folderAction != nil {
+                                        sendFile(true, false)
                                     } else if let (collection, result) = contextResult {
                                         let _ = self.interaction?.sendBotContextResultAsGif(collection, result, sourceView, sourceRect, true, false)
                                     }
@@ -2259,13 +2395,13 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                             })))
                         }
 
-                        if isSaved && interfaceState.sendPaidMessageStars == nil {
+                        if (isSaved || folderAction != nil) && interfaceState.sendPaidMessageStars == nil {
                             items.append(.action(ContextMenuActionItem(text: presentationData.strings.Conversation_SendMessage_ScheduleMessage, icon: { theme in
                                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Input/Menu/ScheduleIcon"), color: theme.actionSheet.primaryTextColor)
                             }, action: { [weak self] _, f in
                                 f(.default)
-                                if let self {
-                                    let _ = self.interaction?.sendGif(file, sourceView, sourceRect, false, true)
+                                if self != nil {
+                                    sendFile(false, true)
                                 }
                             })))
                         }
@@ -2277,8 +2413,8 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/AddCaption"), color: theme.actionSheet.primaryTextColor)
             }, action: { [weak self] _, f in
                 f(.default)
-                if let self {
-                    let _ = self.interaction?.editGif(file, true)
+                performFile { [weak self] reference in
+                    let _ = self?.interaction?.editGif(reference, true)
                 }
             })))
 
@@ -2286,8 +2422,8 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Draw"), color: theme.actionSheet.primaryTextColor)
             }, action: { [weak self] _, f in
                 f(.default)
-                if let self {
-                    let _ = self.interaction?.editGif(file, false)
+                performFile { [weak self] reference in
+                    let _ = self?.interaction?.editGif(reference, false)
                 }
             })))
 
@@ -2313,42 +2449,61 @@ public final class ChatEntityKeyboardInputNode: ChatInputNode {
 
                     let context = strongSelf.context
                     let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-                    let _ = (toggleGifSaved(account: context.account, fileReference: file, saved: true)
-                    |> deliverOnMainQueue).start(next: { [weak self]  result in
-                        guard let strongSelf = self else {
-                            return
-                        }
-                        switch result {
-                            case .generic:
-                                strongSelf.interaction?.presentController(UndoOverlayController(presentationData: presentationData, content: .universal(animation: "anim_gif", scale: 0.075, colors: [:], title: nil, text: presentationData.strings.Gallery_GifSaved, customUndoText: nil, timeout: nil), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), nil)
-                            case let .limitExceeded(limit, premiumLimit):
-                                let premiumConfiguration = PremiumConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
-                                let text: String
-                                if limit == premiumLimit || premiumConfiguration.isPremiumDisabled {
-                                    text = presentationData.strings.Premium_MaxSavedGifsFinalText
-                                } else {
-                                    text = presentationData.strings.Premium_MaxSavedGifsText("\(premiumLimit)").string
-                                }
-                                strongSelf.interaction?.presentController(UndoOverlayController(presentationData: presentationData, content: .universal(animation: "anim_gif", scale: 0.075, colors: [:], title: presentationData.strings.Premium_MaxSavedGifsTitle("\(limit)").string, text: text, customUndoText: nil, timeout: nil), elevatedLayout: false, animateInAsReplacement: false, action: { action in
-                                    guard let strongSelf = self else {
-                                        return false
+                    performFile { [weak self] reference in
+                        let _ = (toggleGifSaved(account: context.account, fileReference: reference, saved: true)
+                        |> deliverOnMainQueue).start(next: { [weak self] result in
+                            guard let strongSelf = self else {
+                                return
+                            }
+                            switch result {
+                                case .generic:
+                                    strongSelf.interaction?.presentController(UndoOverlayController(presentationData: presentationData, content: .universal(animation: "anim_gif", scale: 0.075, colors: [:], title: nil, text: presentationData.strings.Gallery_GifSaved, customUndoText: nil, timeout: nil), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), nil)
+                                case let .limitExceeded(limit, premiumLimit):
+                                    let premiumConfiguration = PremiumConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
+                                    let text: String
+                                    if limit == premiumLimit || premiumConfiguration.isPremiumDisabled {
+                                        text = presentationData.strings.Premium_MaxSavedGifsFinalText
+                                    } else {
+                                        text = presentationData.strings.Premium_MaxSavedGifsText("\(premiumLimit)").string
                                     }
+                                    strongSelf.interaction?.presentController(UndoOverlayController(presentationData: presentationData, content: .universal(animation: "anim_gif", scale: 0.075, colors: [:], title: presentationData.strings.Premium_MaxSavedGifsTitle("\(limit)").string, text: text, customUndoText: nil, timeout: nil), elevatedLayout: false, animateInAsReplacement: false, action: { action in
+                                        guard let strongSelf = self else {
+                                            return false
+                                        }
 
-                                    if case .info = action {
-                                        let controller = PremiumIntroScreen(context: context, source: .savedGifs)
-                                        strongSelf.interaction?.getNavigationController()?.pushViewController(controller)
-                                        return true
-                                    }
-                                    return false
-                                }), nil)
-                        }
-                    })
+                                        if case .info = action {
+                                            let controller = PremiumIntroScreen(context: context, source: .savedGifs)
+                                            strongSelf.interaction?.getNavigationController()?.pushViewController(controller)
+                                            return true
+                                        }
+                                        return false
+                                    }), nil)
+                            }
+                        })
+                    }
                 })))
             }
 
+            if let folderItem = strongSelf.ayuMediaFoldersMenuItem(file: file.media, mediaAction: mediaAction) {
+                items.append(folderItem)
+            }
             let contextController = makeContextController(presentationData: presentationData, source: .controller(ContextControllerContentSourceImpl(controller: gallery, sourceView: sourceView, sourceRect: sourceRect)), items: .single(ContextController.Items(content: .list(items))), gesture: gesture)
             strongSelf.interaction?.presentGlobalOverlayController(contextController, nil)
         })
+    }
+
+    private func ayuMediaFoldersMenuItem(file: TelegramMediaFile, mediaAction: EntityKeyboardMediaAction?) -> ContextMenuItem? {
+        guard mediaAction?.isCurrent != false, let kind = AyuMediaFolders.kind(file), self.ayuMediaFolders?.canManage(kind) == true else { return nil }
+        let current = self.ayuMediaFolders?.managementCurrent(kind)
+        return .action(ContextMenuActionItem(text: "Media folders", icon: { theme in
+            return UIImage(systemName: "folder")?.withTintColor(theme.contextMenu.primaryColor, renderingMode: .alwaysOriginal)
+        }, action: { [weak self] _, completion in
+            completion(.default)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, current?() == true, mediaAction?.isCurrent != false else { return }
+                self.ayuMediaFolders?.presentMembership(file: file, mediaAction: mediaAction, source: self.view)
+            }
+        }))
     }
 
     public func scrollToGroupEmoji() {
@@ -2697,6 +2852,7 @@ public final class EntityInputView: UIInputView, LegacyMessageInputPanelInputVie
 }
 
 public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
+    var ayuMediaFoldersMenuItem: ((TelegramMediaFile, EntityKeyboardMediaAction?) -> ContextMenuItem?)?
     public class Interaction {
         public let sendSticker: (FileMediaReference, Bool, Bool, String?, Bool, UIView?, CGRect?, CALayer?, [ItemCollectionId]) -> Bool
         public let sendEmoji: (TelegramMediaFile) -> Void
@@ -2811,6 +2967,13 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
     }
 
     public func setGestureRecognizerEnabled(view: UIView, isEnabled: Bool, itemAtPoint: @escaping (CGPoint) -> (AnyHashable, CALayer, TelegramMediaFile)?) {
+        self.setGestureRecognizerEnabled(view: view, isEnabled: isEnabled, mediaItemAtPoint: { point in
+            guard let (group, layer, file) = itemAtPoint(point) else { return nil }
+            return (group, layer, file, nil)
+        })
+    }
+
+    public func setGestureRecognizerEnabled(view: UIView, isEnabled: Bool, mediaItemAtPoint: @escaping (CGPoint) -> (AnyHashable, CALayer, TelegramMediaFile, EntityKeyboardMediaAction?)?) {
         self.viewRecords = self.viewRecords.filter({ $0.view != nil })
 
         let viewRecord = self.viewRecords.first(where: { $0.view === view })
@@ -2822,7 +2985,7 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                 guard let strongSelf = self else {
                     return nil
                 }
-                guard let (groupId, itemLayer, file) = itemAtPoint(point) else {
+                guard let (groupId, itemLayer, file, folderAction) = mediaItemAtPoint(point) else {
                     return nil
                 }
 
@@ -2851,6 +3014,7 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                         guard let strongSelf = self, let itemLayer = itemLayer else {
                             return nil
                         }
+                        guard folderAction?.isCurrent != false else { return nil }
 
                         var menuItems: [ContextMenuItem] = []
 
@@ -2865,13 +3029,25 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
 
                         if let interaction = strongSelf.interaction {
                             let sendEmoji: (TelegramMediaFile) -> Void = { file in
-                                interaction.sendEmoji(file)
+                                if let folderAction {
+                                    folderAction.perform { reference in interaction.sendEmoji(reference.media) }
+                                } else {
+                                    interaction.sendEmoji(file)
+                                }
                             }
                             let setStatus: (TelegramMediaFile) -> Void = { file in
-                                interaction.setStatus(file)
+                                if let folderAction {
+                                    folderAction.perform { reference in interaction.setStatus(reference.media) }
+                                } else {
+                                    interaction.setStatus(file)
+                                }
                             }
                             let copyEmoji: (TelegramMediaFile) -> Void = { file in
-                                interaction.copyEmoji(file)
+                                if let folderAction {
+                                    folderAction.perform { reference in interaction.copyEmoji(reference.media) }
+                                } else {
+                                    interaction.copyEmoji(file)
+                                }
                             }
 
                             if let _ = strongSelf.chatPeerId {
@@ -2925,6 +3101,10 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                             }
                         }
 
+                        if let folderItem = strongSelf.ayuMediaFoldersMenuItem?(file, folderAction) {
+                            menuItems.append(folderItem)
+                        }
+
                         if menuItems.isEmpty {
                             return nil
                         }
@@ -2964,6 +3144,7 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                         guard let strongSelf = self, let itemLayer = itemLayer else {
                             return nil
                         }
+                        guard folderAction?.isCurrent != false else { return nil }
                         var menuItems: [ContextMenuItem] = []
 
                         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
@@ -2971,7 +3152,14 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
 
                         if let interaction = strongSelf.interaction {
                             let sendSticker: (FileMediaReference, Bool, Bool, String?, Bool, UIView?, CGRect?, CALayer?) -> Void = { fileReference, silentPosting, schedule, query, clearInput, sourceView, sourceRect, sourceLayer in
-                                let _ = interaction.sendSticker(fileReference, silentPosting, schedule, query, clearInput, sourceView, sourceRect, sourceLayer, bubbleUpEmojiOrStickersets)
+                                let send: (FileMediaReference) -> Void = { reference in
+                                    let _ = interaction.sendSticker(reference, silentPosting, schedule, query, clearInput, sourceView, sourceRect, sourceLayer, bubbleUpEmojiOrStickersets)
+                                }
+                                if let folderAction, fileReference.media.fileId == file.fileId {
+                                    folderAction.perform(send)
+                                } else {
+                                    send(fileReference)
+                                }
                             }
 
                             if let chatPeerId = strongSelf.chatPeerId, !isLocked {
@@ -3010,30 +3198,38 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                                 .action(ContextMenuActionItem(text: isStarred ? presentationData.strings.Stickers_RemoveFromFavorites : presentationData.strings.Stickers_AddToFavorites, icon: { theme in generateTintedImage(image: isStarred ? UIImage(bundleImageName: "Chat/Context Menu/Unfave") : UIImage(bundleImageName: "Chat/Context Menu/Fave"), color: theme.contextMenu.primaryColor) }, action: { _, f in
                                     f(.default)
 
-                                    let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-                                    let _ = (context.engine.stickers.toggleStickerSaved(file: file, saved: !isStarred)
-                                    |> deliverOnMainQueue).start(next: { result in
-                                        switch result {
-                                        case .generic:
-                                            interaction.presentGlobalOverlayController(UndoOverlayController(presentationData: presentationData, content: .sticker(context: context, file: file, loop: true, title: nil, text: !isStarred ? presentationData.strings.Conversation_StickerAddedToFavorites : presentationData.strings.Conversation_StickerRemovedFromFavorites, undoText: nil, customAction: nil), elevatedLayout: false, action: { _ in return false }), nil)
-                                        case let .limitExceeded(limit, premiumLimit):
-                                            let premiumConfiguration = PremiumConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
-                                            let text: String
-                                            if limit == premiumLimit || premiumConfiguration.isPremiumDisabled {
-                                                text = presentationData.strings.Premium_MaxFavedStickersFinalText
-                                            } else {
-                                                text = presentationData.strings.Premium_MaxFavedStickersText("\(premiumLimit)").string
-                                            }
-                                            interaction.presentGlobalOverlayController(UndoOverlayController(presentationData: presentationData, content: .sticker(context: context, file: file, loop: true, title: presentationData.strings.Premium_MaxFavedStickersTitle("\(limit)").string, text: text, undoText: nil, customAction: nil), elevatedLayout: false, action: { action in
-                                                if case .info = action {
-                                                    let controller = PremiumIntroScreen(context: context, source: .savedStickers)
-                                                    interaction.navigationController()?.pushViewController(controller)
-                                                    return true
+                                    let toggleSaved: (FileMediaReference) -> Void = { reference in
+                                        let file = reference.media
+                                        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+                                        let _ = (context.engine.stickers.toggleStickerSaved(file: file, saved: !isStarred)
+                                        |> deliverOnMainQueue).start(next: { result in
+                                            switch result {
+                                            case .generic:
+                                                interaction.presentGlobalOverlayController(UndoOverlayController(presentationData: presentationData, content: .sticker(context: context, file: file, loop: true, title: nil, text: !isStarred ? presentationData.strings.Conversation_StickerAddedToFavorites : presentationData.strings.Conversation_StickerRemovedFromFavorites, undoText: nil, customAction: nil), elevatedLayout: false, action: { _ in return false }), nil)
+                                            case let .limitExceeded(limit, premiumLimit):
+                                                let premiumConfiguration = PremiumConfiguration.with(appConfiguration: context.currentAppConfiguration.with { $0 })
+                                                let text: String
+                                                if limit == premiumLimit || premiumConfiguration.isPremiumDisabled {
+                                                    text = presentationData.strings.Premium_MaxFavedStickersFinalText
+                                                } else {
+                                                    text = presentationData.strings.Premium_MaxFavedStickersText("\(premiumLimit)").string
                                                 }
-                                                return false
-                                            }), nil)
-                                        }
-                                    })
+                                                interaction.presentGlobalOverlayController(UndoOverlayController(presentationData: presentationData, content: .sticker(context: context, file: file, loop: true, title: presentationData.strings.Premium_MaxFavedStickersTitle("\(limit)").string, text: text, undoText: nil, customAction: nil), elevatedLayout: false, action: { action in
+                                                    if case .info = action {
+                                                        let controller = PremiumIntroScreen(context: context, source: .savedStickers)
+                                                        interaction.navigationController()?.pushViewController(controller)
+                                                        return true
+                                                    }
+                                                    return false
+                                                }), nil)
+                                            }
+                                        })
+                                    }
+                                    if let folderAction {
+                                        folderAction.perform(toggleSaved)
+                                    } else {
+                                        toggleSaved(.standalone(media: file))
+                                    }
                                 }))
                             )
 
@@ -3041,25 +3237,33 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                                 menuItems.append(.action(ContextMenuActionItem(text: presentationData.strings.Stickers_EditSticker, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Draw"), color: theme.contextMenu.primaryColor) }, action: { [weak self] _, f in
                                     f(.default)
 
-                                    var emoji: [String] = []
-                                    for attribute in file.attributes {
-                                        if case let .Sticker(displayText, _, _) = attribute {
-                                            emoji = [displayText]
+                                    let edit: (FileMediaReference) -> Void = { [weak self] reference in
+                                        let file = reference.media
+                                        var emoji: [String] = []
+                                        for attribute in file.attributes {
+                                            if case let .Sticker(displayText, _, _) = attribute {
+                                                emoji = [displayText]
+                                            }
                                         }
-                                    }
 
-                                    let controller = context.sharedContext.makeStickerEditorScreen(
-                                        context: context,
-                                        source: (file, emoji),
-                                        mode: .generic(canSend: self?.chatPeerId != nil),
-                                        transitionArguments: nil,
-                                        completion: { file, _, commit in
-                                            commit()
-                                            sendSticker(.standalone(media: file), false, false, nil, false, nil, .zero, nil)
-                                        },
-                                        cancelled: {}
-                                    )
-                                    interaction.navigationController()?.pushViewController(controller)
+                                        let controller = context.sharedContext.makeStickerEditorScreen(
+                                            context: context,
+                                            source: (file, emoji),
+                                            mode: .generic(canSend: self?.chatPeerId != nil),
+                                            transitionArguments: nil,
+                                            completion: { file, _, commit in
+                                                commit()
+                                                let _ = interaction.sendSticker(.standalone(media: file), false, false, nil, false, nil, .zero, nil, bubbleUpEmojiOrStickersets)
+                                            },
+                                            cancelled: {}
+                                        )
+                                        interaction.navigationController()?.pushViewController(controller)
+                                    }
+                                    if let folderAction {
+                                        folderAction.perform(edit)
+                                    } else {
+                                        edit(.standalone(media: file))
+                                    }
                                 })))
                             }
 
@@ -3073,12 +3277,12 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                                             }, action: { _, f in
                                                 f(.default)
 
-                                                guard let strongSelf = self else {
+                                                guard let strongSelf = self, folderAction?.isCurrent != false else {
                                                     return
                                                 }
 
                                                 let controller = strongSelf.context.sharedContext.makeStickerPackScreen(context: context, updatedPresentationData: nil, mainStickerPack: packReference, stickerPacks: [packReference], loadedStickerPacks: [], actionTitle: nil, isEditing: false, expandIfNeeded: false, parentNavigationController: interaction.navigationController(), sendSticker: { file, sourceView, sourceRect in
-                                                    sendSticker(file, false, false, nil, false, sourceView, sourceRect, nil)
+                                                    let _ = interaction.sendSticker(file, false, false, nil, false, sourceView, sourceRect, nil, bubbleUpEmojiOrStickersets)
                                                     return true
                                                 }, actionPerformed: { [weak self] actions in
                                                     guard let self else {
@@ -3122,6 +3326,9 @@ public final class EmojiContentPeekBehaviorImpl: EmojiContentPeekBehavior {
                             return nil
                         }
 
+                        if let folderItem = strongSelf.ayuMediaFoldersMenuItem?(file, folderAction) {
+                            menuItems.append(folderItem)
+                        }
                         return (view, itemLayer.convert(itemLayer.bounds, to: view.layer), StickerPreviewPeekContent(context: context, theme: presentationData.theme, strings: presentationData.strings, item: .pack(file), isLocked: isLocked && !isStarred, menu: menuItems, openPremiumIntro: {
                             guard let strongSelf = self, let interaction = strongSelf.interaction else {
                                 return

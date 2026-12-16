@@ -167,8 +167,42 @@ public final class EntityKeyboardAnimationData: Equatable {
     }
 }
 
+/// Keeps a resolved file's authorization with the displayed item, including while a menu or a
+/// premium check is pending. Native items leave this nil and keep their usual send path.
+public final class EntityKeyboardMediaAction {
+    public let reference: FileMediaReference
+    public let sourceMessageId: EngineMessage.Id?
+    private let current: () -> Bool
+    private let action: (@escaping (FileMediaReference) -> Void) -> Void
+
+    public init(reference: FileMediaReference, sourceMessageId: EngineMessage.Id?, current: @escaping () -> Bool, action: @escaping (@escaping (FileMediaReference) -> Void) -> Void) {
+        self.reference = reference
+        self.sourceMessageId = sourceMessageId
+        self.current = current
+        self.action = action
+    }
+
+    /// Read on main, including after a native premium check or asynchronous menu preparation.
+    public var isCurrent: Bool { self.current() }
+
+    public func perform(_ action: @escaping (FileMediaReference) -> Void) {
+        guard self.isCurrent else { return }
+        self.action(action)
+    }
+}
+
 public protocol EmojiContentPeekBehavior: AnyObject {
     func setGestureRecognizerEnabled(view: UIView, isEnabled: Bool, itemAtPoint: @escaping (CGPoint) -> (AnyHashable, CALayer, TelegramMediaFile)?)
+    func setGestureRecognizerEnabled(view: UIView, isEnabled: Bool, mediaItemAtPoint: @escaping (CGPoint) -> (AnyHashable, CALayer, TelegramMediaFile, EntityKeyboardMediaAction?)?)
+}
+
+public extension EmojiContentPeekBehavior {
+    func setGestureRecognizerEnabled(view: UIView, isEnabled: Bool, mediaItemAtPoint: @escaping (CGPoint) -> (AnyHashable, CALayer, TelegramMediaFile, EntityKeyboardMediaAction?)?) {
+        self.setGestureRecognizerEnabled(view: view, isEnabled: isEnabled, itemAtPoint: { point in
+            guard let (group, layer, file, _) = mediaItemAtPoint(point) else { return nil }
+            return (group, layer, file)
+        })
+    }
 }
 
 public protocol EmojiCustomContentView: UIView {
@@ -414,6 +448,7 @@ public final class EmojiPagerContentComponent: Component {
         public let content: ItemContent
         public let itemFile: TelegramMediaFile.Accessor?
         public let itemGift: StarGift.UniqueGift?
+        public let mediaAction: EntityKeyboardMediaAction?
         public let subgroupId: Int32?
         public let icon: Icon
         public let tintMode: TintMode
@@ -423,6 +458,7 @@ public final class EmojiPagerContentComponent: Component {
             content: ItemContent,
             itemFile: TelegramMediaFile.Accessor?,
             itemGift: StarGift.UniqueGift? = nil,
+            mediaAction: EntityKeyboardMediaAction? = nil,
             subgroupId: Int32?,
             icon: Icon,
             tintMode: TintMode
@@ -431,6 +467,7 @@ public final class EmojiPagerContentComponent: Component {
             self.content = content
             self.itemFile = itemFile
             self.itemGift = itemGift
+            self.mediaAction = mediaAction
             self.subgroupId = subgroupId
             self.icon = icon
             self.tintMode = tintMode
@@ -450,6 +487,9 @@ public final class EmojiPagerContentComponent: Component {
                 return false
             }
             if lhs.itemGift?.id != rhs.itemGift?.id {
+                return false
+            }
+            if lhs.mediaAction !== rhs.mediaAction {
                 return false
             }
             if lhs.subgroupId != rhs.subgroupId {
@@ -4656,7 +4696,7 @@ public final class EmojiPagerContentComponent: Component {
                 self.isSearchActivated = true
             }
             
-            component.inputInteractionHolder.inputInteraction?.peekBehavior?.setGestureRecognizerEnabled(view: self, isEnabled: true, itemAtPoint: { [weak self] point in
+            component.inputInteractionHolder.inputInteraction?.peekBehavior?.setGestureRecognizerEnabled(view: self, isEnabled: true, mediaItemAtPoint: { [weak self] point in
                 guard let strongSelf = self else {
                     return nil
                 }
@@ -4669,7 +4709,7 @@ public final class EmojiPagerContentComponent: Component {
                 if itemLayer.displayPlaceholder {
                     return nil
                 }
-                return (item.1.groupId, itemLayer, file._parse())
+                return (item.1.groupId, itemLayer, file._parse(), item.0.mediaAction)
             })
             
             let keyboardChildEnvironment = environment[EntityKeyboardChildEnvironment.self].value
