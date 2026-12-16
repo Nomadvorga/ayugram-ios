@@ -783,7 +783,7 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
     }
 
     #if targetEnvironment(simulator)
-    static func probeRecordingCodec() -> Bool {
+    nonisolated static func probeRecordingCodec() -> Bool {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("ogg")
         defer { try? FileManager.default.removeItem(at: url) }
         var previousSize = 0

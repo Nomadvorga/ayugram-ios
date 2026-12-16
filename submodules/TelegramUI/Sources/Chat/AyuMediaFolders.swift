@@ -862,8 +862,7 @@ extension ChatControllerImpl {
         let scope = self.ayuScope
         let account = String(self.context.account.id.int64)
         let generation = AyuChatOption.text("media_folders.native_generation")
-        weak var window = self.viewIfLoaded?.window
-        return { [weak self] in
+        return { [weak self, weak window = self.viewIfLoaded?.window] in
             guard let self, let window else { return false }
             // UIKit may remove the presenting chat's view during a full-screen adaptation.
             // Only this manager in the originating window may stand in for its window check.
