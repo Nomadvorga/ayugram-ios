@@ -100,8 +100,10 @@ private func ayuResolveMediaFolderSource(context: AccountContext, id: EngineMess
             |> map { value, peer, protected, myProtected -> AyuMediaFolderSource? in
                 guard let value, let peer, !protected, !myProtected else { return nil }
                 let live = value._asMessage()
+                let contentSettings = context.currentContentSettings.with { $0 }
                 guard live.id == id, !live.isSelfExpiring, live.minAutoremoveOrClearTimeout == nil, live.paidContent == nil,
-                      ayuMayCopyContent(live, settings: context.currentContentSettings.with { $0 }) else { return nil }
+                      peer.restrictionText(platform: "ios", contentSettings: contentSettings) == nil,
+                      ayuMayCopyContent(live, settings: contentSettings) else { return nil }
                 switch peer {
                 case let .channel(channel):
                     if channel.participationStatus == .kicked || (channel.participationStatus == .left && channel.username == nil && channel.usernames.isEmpty) { return nil }

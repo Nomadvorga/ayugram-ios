@@ -89,11 +89,13 @@ enum AyuMediaFoldersKeyboardResolver {
     }
 
     private static func readable(_ message: EngineRawMessage, peer: EnginePeer, context: AccountContext) -> Bool {
+        let contentSettings = context.currentContentSettings.with { $0 }
         guard message.id.namespace == Namespaces.Message.Cloud, message.id.id > 0,
               message.id.peerId.namespace != Namespaces.Peer.SecretChat,
               !message.isCopyProtected(), !message.containsSecretMedia, !message.isSelfExpiring,
               message.minAutoremoveOrClearTimeout == nil, message.paidContent == nil,
-              !message.isRestricted(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }),
+              !message.isRestricted(platform: "ios", contentSettings: contentSettings),
+              peer.restrictionText(platform: "ios", contentSettings: contentSettings) == nil,
               !message.media.contains(where: { $0 is TelegramMediaExpiredContent || $0 is TelegramMediaPaidContent }) else { return false }
         switch peer {
         case let .channel(channel):
@@ -310,7 +312,7 @@ enum AyuMediaFoldersKeyboardResolver {
             let start = min(items.count, index * self.packPageSize)
             let reference = StickerPackReference.id(id: info.id.id, accessHash: info.accessHash)
             let files = items[start ..< min(items.count, start + self.packPageSize)].map {
-                Item(reference: .stickerPack(stickerPack: reference, media: $0.file), source: source, anchor: anchor, pack: reference)
+                Item(reference: .stickerPack(stickerPack: reference, media: $0.file._parse()), source: source, anchor: anchor, pack: reference)
             }
             return Page(items: files, index: index, count: count, packTitle: info._parse().title, packCollectionId: info.id)
         }
@@ -323,7 +325,7 @@ enum AyuMediaFoldersKeyboardResolver {
             return self.loadedPack(context: context, reference: pack, refresh: true, gate: gate)
             |> map { value in
                 guard gate.isActive, case let .result(info, files, _) = value, self.matchesPack(info.id, kind: kind, id: id),
-                      let file = files.first(where: { $0.file.fileId == item.reference.media.fileId })?.file, AyuMediaFolders.kind(file) == kind else { return nil }
+                      let file = files.first(where: { $0.file.fileId == item.reference.media.fileId })?.file._parse(), AyuMediaFolders.kind(file) == kind else { return nil }
                 return .stickerPack(stickerPack: .id(id: info.id.id, accessHash: info.accessHash), media: file)
             }
         }
