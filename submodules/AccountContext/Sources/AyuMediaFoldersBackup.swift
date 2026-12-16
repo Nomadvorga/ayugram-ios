@@ -542,7 +542,7 @@ extension AyuMediaFolders {
 
 // Async persistence is allowed to finish after the probe returns. Keep its writes in a locked
 // in-memory suite, so no late writer can recreate a removed persistent test domain.
-private final class AyuMediaFoldersBackupProbeDefaults: UserDefaults, @unchecked Sendable {
+private final class AyuMediaFoldersBackupProbeDefaults: UserDefaults {
     private let probeLock = NSLock()
     private var values: [String: Any] = [:]
 
