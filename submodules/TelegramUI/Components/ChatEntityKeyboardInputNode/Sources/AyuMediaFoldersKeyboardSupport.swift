@@ -525,7 +525,7 @@ final class AyuMediaFoldersKeyboardSupport {
         let management = self.managementLifetime
         let gate = page.lifecycle.gate
         let queue = self.mutationQueue
-        queue.async {
+        queue.async { [weak self, weak presenter, weak page] in
             // A busy utility queue can outlive its page. Revalidate on main without making a
             // worker wait synchronously for UIKit, then enter the store with flags only.
             DispatchQueue.main.async { [weak self, weak presenter, weak page] in
