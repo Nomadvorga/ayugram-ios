@@ -871,6 +871,15 @@ public final class NavigationBarNode: ASDisplayNode, NavigationBar, NavigationBa
         return self.rowView?.rightButtonViews[AnyHashable(ObjectIdentifier(item))]
     }
 
+    /// Runs after the row's glass springs restore their final frames and transforms.
+    public func afterInPlaceAnimations(_ action: @escaping () -> Void) {
+        if let rowView = self.rowView {
+            rowView.afterInPlaceAnimations(action)
+        } else {
+            action()
+        }
+    }
+
     /// The glass capsule a right button sits in (a right pill, or one of iPhone Duo's side column capsules, which are
     /// wider than the button), and the press UIKit draws or has just drawn on it.
     public func rightButtonCapsule(for item: UIBarButtonItem) -> (container: UIView, pressScale: CGFloat)? {
@@ -1134,4 +1143,3 @@ public final class NavigationBarNode: ASDisplayNode, NavigationBar, NavigationBa
         }
     }
 }
-

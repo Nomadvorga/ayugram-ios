@@ -14,6 +14,20 @@ import AyuPluginBridge
 import AyuPluginTelegramAdapter
 
 @MainActor enum AyuSimulatorProbe {
+    private final class HeaderCompletion {
+        private var continuation: CheckedContinuation<Bool, Never>?
+
+        init(_ continuation: CheckedContinuation<Bool, Never>) {
+            self.continuation = continuation
+        }
+
+        func finish(_ settled: Bool) {
+            guard let continuation = self.continuation else { return }
+            self.continuation = nil
+            continuation.resume(returning: settled)
+        }
+    }
+
     private static func chatHeader(window: UIWindow, width: CGFloat, dark: Bool) async throws -> [String: Any] {
         let page = UIViewController()
         window.overrideUserInterfaceStyle = dark ? .dark : .light
@@ -98,22 +112,35 @@ import AyuPluginTelegramAdapter
             let visible = !title.isHidden && title.window === window && title.intrinsicContentSize.width > title.bounds.width
             let image = avatarNode.avatarNode.view
             let picture = items.contains(where: { $0 === avatar }) ? rect(image.convert(image.bounds, to: bar.view)) : []
-            return ["frames": frames, "hits": hits, "truncated": visible,
+            return ["frames": frames, "hits": hits, "truncated": visible, "settled": true,
                 "avatar": picture,
                 "removed": hidden.allSatisfy { bar.rightButtonView(for: $0) == nil }]
         }
-        try await Task.sleep(nanoseconds: 650_000_000)
-        let before = snapshot([avatar, more])
+        func settledSnapshot(_ items: [UIBarButtonItem], minimumDelay: UInt64) async throws -> [String: Any] {
+            // Keep the visual hold, then wait for the actual glass springs rather than measuring
+            // their residual scale at a fixed deadline. A stuck animation fails the fixture.
+            try await Task.sleep(nanoseconds: minimumDelay)
+            let settled = await withCheckedContinuation { continuation in
+                let completion = HeaderCompletion(continuation)
+                bar.afterInPlaceAnimations { completion.finish(true) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak completion] in
+                    completion?.finish(false)
+                }
+            }
+            guard settled else { throw AyuPluginService.Failure.protocolError }
+            try Task.checkCancellation()
+            return snapshot(items)
+        }
+        let before = try await settledSnapshot([avatar, more], minimumDelay: 650_000_000)
         updateMessageAvatar(48)
         item.setRightBarButtonItems(ayuChatHeaderItems([cancel], avatar: avatar, more: more, searching: false, selecting: true), animated: true)
         bar.view.layoutIfNeeded()
-        try await Task.sleep(nanoseconds: 800_000_000)
-        let selection = snapshot([cancel])
+        let selection = try await settledSnapshot([cancel], minimumDelay: 800_000_000)
         updateMessageAvatar(-48)
         item.setRightBarButtonItems(buttons, animated: true)
         bar.view.layoutIfNeeded()
-        try await Task.sleep(nanoseconds: 800_000_000)
-        return ["width": width, "dark": dark, "before": before, "selection": selection, "after": snapshot([avatar, more])]
+        let after = try await settledSnapshot([avatar, more], minimumDelay: 800_000_000)
+        return ["width": width, "dark": dark, "before": before, "selection": selection, "after": after]
     }
 
     private static let fixture = """
@@ -394,7 +421,9 @@ import AyuPluginTelegramAdapter
                 try save("subtitleOverlay")
                 report["subtitleOverlay"] = try await AyuSubtitleOverlay.preview(window)
                 try save("pickerPeek")
-                report["pickerPeek"] = try await ayuPickerPeekPreview(window)
+                let pickerChecks = try await ayuPickerPeekPreview(window)
+                report["pickerPeekChecks"] = pickerChecks
+                report["pickerPeek"] = !pickerChecks.isEmpty && pickerChecks.values.allSatisfy { $0 }
                 try save("inviteReport")
                 report["inviteReport"] = try await AyuInviteInfoButton.preview(window)
                 try save("pillHeader")

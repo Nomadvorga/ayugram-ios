@@ -191,6 +191,8 @@ def verify_chat_headers(rows):
         for phase, count in [('before', 2), ('selection', 1), ('after', 2)]:
             label = f'Chat header {width} dark={dark} {phase}'
             state = row.get(phase, {})
+            if state.get('settled') is not True:
+                raise RuntimeError(f'{label}: animation did not settle')
             frames, hits = state.get('frames', []), state.get('hits', [])
             if (len(frames) != count + 2 or len(hits) != count * 3 or not all(hit is True for hit in hits)
                     or state.get('removed') is not True or state.get('truncated') is not True):
@@ -228,6 +230,15 @@ def verify_action_menus(checks):
     failed = [key for key in required if not isinstance(checks, dict) or checks.get(key) is not True]
     if failed:
         raise RuntimeError('Action menu checks failed: ' + ', '.join(failed))
+
+
+def verify_picker_peek(checks):
+    required = [f'{mode}.{stage}' for mode in ('automatic', 'manual') for stage in (
+        'previousReleased', 'gridHit', 'fullWindow', 'previewHit', 'removed', 'restoredGridHit', 'checkmarkUnchanged')]
+    required += ['manual.persistsAfterRelease', 'released']
+    failed = [key for key in required if not isinstance(checks, dict) or checks.get(key) is not True]
+    if failed:
+        raise RuntimeError('Attachment preview checks failed: ' + ', '.join(failed))
 
 
 def verify_plugin_reports(first, second):
@@ -532,6 +543,7 @@ class Smoke:
             raise RuntimeError('Recording progress layout or cancellation failed')
         if second.get('subtitleOverlay') is not True:
             raise RuntimeError('Subtitle layout or clearing failed')
+        verify_picker_peek(second.get('pickerPeekChecks'))
         if second.get('pickerPeek') is not True:
             raise RuntimeError('Attachment preview release, dismissal or hit testing failed')
         if second.get('inviteReport') is not True:

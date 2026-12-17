@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_chat_headers, verify_composer, verify_features, verify_inventory, verify_load, verify_local_scan, verify_manager
+from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_chat_headers, verify_composer, verify_features, verify_inventory, verify_load, verify_local_scan, verify_manager, verify_picker_peek
 
 
 class FeatureProbeTests(unittest.TestCase):
@@ -49,11 +49,11 @@ class FeatureProbeTests(unittest.TestCase):
             buttons = [[width - 96, 10, 80, 44]] if selected else [[width - 104, 10, 44, 44], [width - 60, 10, 44, 44]]
             return dict(frames=[[16, 10, 44, 44], [70, 2, width - 184, 60], *buttons],
                         avatar=[] if selected else [width - 82 - diameter / 2, 32 - diameter / 2, diameter, diameter],
-                        hits=[True] * (3 * len(buttons)), removed=True, truncated=True)
+                        hits=[True] * (3 * len(buttons)), removed=True, truncated=True, settled=True)
         rows = [dict(width=w, dark=d, before=state(w, d), selection=state(w, d, True), after=state(w, d))
                 for w in (320, 402) for d in (False, True)]
         verify_chat_headers(rows)
-        for change in ('overlap', 'hit', 'stale', 'shift', 'duplicate', 'clipped', 'title', 'center', 'diameter'):
+        for change in ('overlap', 'hit', 'stale', 'shift', 'duplicate', 'clipped', 'title', 'center', 'diameter', 'animating', 'undersized'):
             bad = deepcopy(rows)
             if change == 'overlap':
                 bad[0]['before']['frames'][2][0] += 1
@@ -71,6 +71,10 @@ class FeatureProbeTests(unittest.TestCase):
                 bad[0]['after']['avatar'][0] += 1
             elif change == 'diameter':
                 bad[1]['before']['avatar'][2] = 38
+            elif change == 'animating':
+                bad[0]['selection']['settled'] = False
+            elif change == 'undersized':
+                bad[0]['selection']['frames'][-1][3] = 43.991917836127826
             else:
                 bad[0]['selection']['truncated'] = False
             with self.subTest(change=change), self.assertRaises(RuntimeError):
@@ -91,6 +95,24 @@ class FeatureProbeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'app exited'):
                     Smoke.wait_for_probe(smoke, 'import', source)
                 self.assertEqual(saved.read_text(), '{"phase":"loadProbe"}')
+
+    def test_picker_requires_both_modes_geometry_hits_and_release(self):
+        checks = {f'{mode}.{stage}': True for mode in ('automatic', 'manual') for stage in (
+            'previousReleased', 'gridHit', 'fullWindow', 'previewHit', 'removed', 'restoredGridHit', 'checkmarkUnchanged')}
+        checks.update({'manual.persistsAfterRelease': True, 'released': True})
+        verify_picker_peek(checks)
+        for key in checks:
+            for value in (False, 1, None):
+                bad = dict(checks)
+                if value is None:
+                    del bad[key]
+                else:
+                    bad[key] = value
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(RuntimeError, key):
+                    verify_picker_peek(bad)
+        for invalid in (None, [], True):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                verify_picker_peek(invalid)
 
     def test_swapped_routes_with_unchanged_counts(self):
         report = dict(ids=['beta', 'alpha'], native=['alpha'], blocked=['beta'])
