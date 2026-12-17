@@ -533,7 +533,8 @@ final class AyuChatMedia: NSObject, UIDocumentPickerDelegate {
             if let timeline {
                 controller.loadViewIfNeeded()
                 guard let host = controller.contentOverlayView else { self.current(token)?.ayuChoices("Не удалось показать субтитры"); return }
-                AyuSubtitleOverlay(host: host, scale: settings.scale).follow(player, timeline: timeline)
+                let overlay = AyuSubtitleOverlay(host: host, scale: settings.scale)
+                overlay.follow(player, timeline: timeline)
             }
             self.subtitlePlayer = controller
             root.present(controller, animated: true) { [weak owner = self] in

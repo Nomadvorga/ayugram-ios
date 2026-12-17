@@ -177,7 +177,23 @@ final class AyuSubtitleOverlay: UIView {
     }
 
     #if targetEnvironment(simulator)
+    private static func playerLifetime(_ window: UIWindow) -> Bool {
+        guard let timeline = AyuSubtitles.Timeline(Data("[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:01.00,Проверка".utf8)) else { return false }
+        let player = AVPlayer()
+        weak var attached: AyuSubtitleOverlay?
+        let observed = autoreleasepool { () -> Bool in
+            let overlay = AyuSubtitleOverlay(host: window, scale: 1)
+            overlay.follow(player, timeline: timeline)
+            attached = overlay
+            return overlay.observation != nil && overlay.player === player
+        }
+        let retained = attached?.superview === window
+        autoreleasepool { attached?.removeFromSuperview() }
+        return withExtendedLifetime(player) { observed && retained && attached == nil }
+    }
+
     static func preview(_ window: UIWindow) async throws -> Bool {
+        guard Self.playerLifetime(window) else { return false }
         let overlay = AyuSubtitleOverlay(host: window, scale: 1.5)
         defer { overlay.removeFromSuperview() }
         overlay.display("Вечерний поезд\nприбывает в 20:15")
