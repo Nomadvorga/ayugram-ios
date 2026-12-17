@@ -97,24 +97,30 @@ private final class AyuPickerPreview: UIImageView {
     let point = frame.origin
     try await Task.sleep(nanoseconds: 350_000_000)
     weak var previous: AyuPickerPreview?
-    for close in [true, false] {
+    // End each preview's async scope before the cleanup hold and weak release checks.
+    func showPreview(closeOnRelease close: Bool) async throws -> Bool {
         let mode = close ? "automatic" : "manual"
-        guard recordCheck(mode + ".previousReleased", previous == nil),
-              recordCheck(mode + ".gridHit", window.hitTest(point, with: nil) === grid) else { return checks }
         let preview = AyuPickerPreview(image: image, window: window)
         previous = preview
         defer { preview.close() }
         try await Task.sleep(nanoseconds: 500_000_000)
         guard recordCheck(mode + ".fullWindow", preview.frame == window.bounds),
-              recordCheck(mode + ".previewHit", window.hitTest(point, with: nil) === preview) else { return checks }
+              recordCheck(mode + ".previewHit", window.hitTest(point, with: nil) === preview) else { return false }
         preview.released(closeOnRelease: close)
         if !close {
             try await Task.sleep(nanoseconds: 450_000_000)
-            guard recordCheck(mode + ".persistsAfterRelease", window.hitTest(point, with: nil) === preview) else { return checks }
+            guard recordCheck(mode + ".persistsAfterRelease", window.hitTest(point, with: nil) === preview) else { return false }
             preview.close()
         }
+        return true
+    }
+    for close in [true, false] {
+        let mode = close ? "automatic" : "manual"
+        guard recordCheck(mode + ".previousReleased", previous == nil),
+              recordCheck(mode + ".gridHit", window.hitTest(point, with: nil) === grid),
+              try await showPreview(closeOnRelease: close) else { return checks }
         try await Task.sleep(nanoseconds: 350_000_000)
-        guard recordCheck(mode + ".removed", preview.superview == nil),
+        guard recordCheck(mode + ".removed", previous?.superview == nil),
               recordCheck(mode + ".restoredGridHit", window.hitTest(point, with: nil) === grid),
               recordCheck(mode + ".checkmarkUnchanged", check.convert(check.bounds, to: window) == frame) else { return checks }
     }
