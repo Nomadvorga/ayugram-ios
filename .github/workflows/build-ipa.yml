@@ -190,7 +190,7 @@ jobs:
             test \
             --configurationPath=build-input/ci-configuration.json \
             --codesigningInformationPath=build-system/fake-codesigning \
-            --target //submodules/AyuPluginBridge:AyuPluginBridgeTests \
+            --target //submodules/AyuPluginBridge:AyuPluginBridgeCITests \
             2>&1 | tee build/simulator-validation/bridge-tests.log
 
       - name: Upload simulator evidence

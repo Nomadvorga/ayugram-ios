@@ -65,3 +65,17 @@ ios_unit_test(
     runner = ":AyuPluginBridgeTestRunner",
     deps = [":AyuPluginBridgeTestsLib"],
 )
+
+# The hosted xcode-27 image has iOS 27.2, but does not install the local 26.5 runtime.
+ios_test_runner(
+    name = "AyuPluginBridgeCITestRunner",
+    device_type = "iPhone 17",
+    os_version = "27.2",
+)
+
+ios_unit_test(
+    name = "AyuPluginBridgeCITests",
+    minimum_os_version = "15.0",
+    runner = ":AyuPluginBridgeCITestRunner",
+    deps = [":AyuPluginBridgeTestsLib"],
+)
