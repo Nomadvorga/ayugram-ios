@@ -653,6 +653,113 @@ private func notificationsAndSoundsEntries(authorizationStatus: AccessType, warn
     return entries
 }
 
+private final class AyuPluginNotificationsAndSoundsController: ItemListController {
+    let context: AccountContext
+    private let pluginNotificationsIdentity = UUID()
+    private let pluginNotificationsAccountKey: Int64
+    private var pluginNotificationsDidAppear = false
+    private var pluginNotificationsWasObserved = false
+    private var pluginNotificationsTransitionRevision: UInt64 = 0
+
+    init(context: AccountContext, state: Signal<(ItemListControllerState, (ItemListNodeState, Any)), NoError>) {
+        self.context = context
+        self.pluginNotificationsAccountKey = context.account.id.int64
+
+        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+        super.init(presentationData: ItemListPresentationData(presentationData), updatedPresentationData: context.sharedContext.presentationData |> map(ItemListPresentationData.init(_:)), state: state, tabBarItem: nil)
+    }
+
+    required init(coder aDecoder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if self.pluginNotificationsWasObserved {
+            let identity = self.pluginNotificationsIdentity
+            let accountKey = self.pluginNotificationsAccountKey
+            // Destroy is a value-only lifetime event. The binding owns the
+            // authenticated account/generations; this closure never captures self.
+            let notifyDestroyed = {
+                NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: nil, userInfo: [
+                    "kind": "notification_settings", "phase": "destroyed", "identity": identity,
+                    "account_key": accountKey
+                ])
+            }
+            if Thread.isMainThread {
+                notifyDestroyed()
+            } else {
+                Queue.mainQueue().async(notifyDestroyed)
+            }
+        }
+    }
+
+    func pluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.context === account, self.pluginNotificationsDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginNotificationsVisibility("appeared")
+    }
+
+    private func pluginNotificationsVisibility(_ phase: String) {
+        let shared = self.context.sharedContext
+        guard Thread.isMainThread, self.isNodeLoaded, shared.applicationBindings.isMainApp,
+              phase == "appeared" || self.pluginNotificationsWasObserved else { return }
+        var permitted = false
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked,
+                       shared.applicationBindings.applicationInForeground, shared.applicationBindings.applicationIsActive)
+        |> take(1)).start(next: { accounts, locked, foreground, active in
+            permitted = !locked && foreground && active && accounts.primary === self.context
+        }).dispose()
+        guard permitted else { return }
+        if phase == "appeared" { self.pluginNotificationsWasObserved = true }
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "notification_settings", "phase": phase, "identity": self.pluginNotificationsIdentity,
+            "account_key": self.pluginNotificationsAccountKey
+        ])
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.pluginNotificationsTransitionRevision &+= 1
+        self.pluginNotificationsDidAppear = false
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.pluginNotificationsTransitionRevision
+        super.viewDidAppear(animated)
+        guard revision == self.pluginNotificationsTransitionRevision else { return }
+        self.pluginNotificationsDidAppear = true
+        // Keep ItemListController's existing lifecycle handlers, then observe
+        // onResume and onBecomeFullyVisible as separate AFTER-only void() targets.
+        self.pluginNotificationsVisibility("appeared")
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.pluginNotificationsTransitionRevision &+= 1
+        self.pluginNotificationsDidAppear = false
+        super.viewWillDisappear(animated)
+        self.pluginNotificationsVisibility("leaving")
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.pluginNotificationsTransitionRevision &+= 1
+        self.pluginNotificationsDidAppear = false
+        super.viewDidDisappear(animated)
+        self.pluginNotificationsVisibility("disappeared")
+    }
+}
+
+/// Resolves only the root notification settings controller, including focused entries.
+@MainActor public func ayuPluginNotificationsAndSoundsContext(_ controller: UIViewController) -> AccountContext? {
+    return (controller as? AyuPluginNotificationsAndSoundsController)?.context
+}
+
+/// Re-observes an already appeared, settled notification settings controller.
+@MainActor public func ayuPluginRecaptureNotificationsAndSoundsAppearance(_ controller: UIViewController, account: AccountContext) {
+    (controller as? AyuPluginNotificationsAndSoundsController)?.pluginRecaptureVisibleAppearance(account: account)
+}
+
 public func notificationsAndSoundsController(context: AccountContext, exceptionsList: NotificationExceptionsList?, focusOnItemTag: NotificationsAndSoundsEntryTag? = nil) -> ViewController {
     var presentControllerImpl: ((ViewController, ViewControllerPresentationArguments?) -> Void)?
     var pushControllerImpl: ((ViewController) -> Void)?
@@ -914,7 +1021,7 @@ public func notificationsAndSoundsController(context: AccountContext, exceptions
             return (controllerState, (listState, arguments))
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuPluginNotificationsAndSoundsController(context: context, state: signal)
     presentControllerImpl = { [weak controller] c, a in
         controller?.present(c, in: .window(.root), with: a)
     }

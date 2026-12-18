@@ -62,7 +62,7 @@ class Contract:
     """What a point can honour of a callback; static preflight refuses a hook that does anything else.
 
     ``writable`` are the argument indices a callback may assign, ``result`` whether it may set the
-    result (which also means it may skip the original), ``after`` whether an after phase can be
+    result (which also means it may skip the original), ``before``/``after`` whether each phase can be
     served. A callback outside the contract keeps the hook a ``hooks.java_method`` blocker: the
     point would otherwise accept a write and drop it.
 
@@ -84,6 +84,7 @@ class Contract:
     neutral_conditions: tuple = ()
     receiver_reads: tuple = None
     empty_args: bool = False
+    before: bool = True
 
 
 @dataclass(frozen=True)
@@ -685,6 +686,9 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     if priority is not None and not -2 ** 31 <= priority < 2 ** 31:
         raise ValueError("Hook priority must fit Int32")
     for target in targets:
+        if target.contract is not None and not target.contract.before and phases[1] is not None:
+            from ayu_bridge import UnsupportedAPI
+            raise UnsupportedAPI(f"{target.method} only provides an after observer")
         if _is_override(target):
             _require_constant(target, phases)
         elif target.contract is not None and not target.contract.after and phases[2] is not None:
@@ -1857,6 +1861,8 @@ class _Inspector:
             return self._constant_violation(phase, definition, index, contract)
         if phase == "replace" and not contract.result:
             return "replaces the method"
+        if phase == "before" and not contract.before:
+            return "runs before the method"
         if phase == "after" and not contract.after:
             return "runs after the method"
         parameters = definition.args.posonlyargs + definition.args.args

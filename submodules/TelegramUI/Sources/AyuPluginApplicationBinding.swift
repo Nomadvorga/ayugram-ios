@@ -3,7 +3,9 @@ import AppLock
 import AudioWaveform
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
+import CallListUI
 import ChatListUI
+import ContactListUI
 import Display
 import Foundation
 import GalleryUI
@@ -12,6 +14,7 @@ import OpusBinding
 import PeerAvatarGalleryUI
 import PeerInfoScreen
 import PeerMessagesMediaPlaylist
+import SettingsUI
 import StickerPackPreviewUI
 import SwiftSignalKit
 import TabBarUI
@@ -106,16 +109,18 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
             )
         }
         let screenObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginScreenVisibility"), object: nil, queue: nil) { [weak self] notification in
-            guard Thread.isMainThread else { return }
-            MainActor.assumeIsolated {
-                AyuPluginService.shared.screenVisibility(notification) { [weak self] accountKey, controller, appearing in
-                    guard let self, self.active, !self.locked,
-                          let id = self.pluginMenuAccountID(accountKey), id == self.primaryID,
-                          self.root()?.0 == id, let slot = self.slots[id],
-                          let identity = self.identities[id], let snapshot = self.accountSnapshots[id] else { return nil }
-                    if appearing && self.visibleController()?.1 !== controller { return nil }
-                    return AyuPluginTelegramAccount(index: slot, identity: identity, userID: snapshot.userID)
-                }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.receiveScreenVisibility(notification) }
+                return
+            }
+            // deinit may run off main. Cross the queue with values only: never a
+            // controller, Notification, or untyped userInfo dictionary.
+            guard notification.object == nil, let info = notification.userInfo,
+                  info["phase"] as? String == "destroyed", let identity = info["identity"] as? UUID,
+                  let kind = info["kind"] as? String, let accountKey = info["account_key"] as? Int64 else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.receiveScreenVisibility(Notification(name: Notification.Name("AyuPluginScreenVisibility"), object: nil,
+                    userInfo: ["identity": identity, "kind": kind, "phase": "destroyed", "account_key": accountKey]))
             }
         }
         self.disposables.add(ActionDisposable { NotificationCenter.default.removeObserver(screenObserver) })
@@ -553,10 +558,20 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
         return location.isCurrent(screen: self.screen(), accountIdentity: self.identities[accountID])
     }
 
+    private func receiveScreenVisibility(_ notification: Notification) {
+        AyuPluginService.shared.screenVisibility(notification) { [weak self] accountKey, controller, appearing in
+            guard let self, self.active, !self.locked,
+                  let id = self.pluginMenuAccountID(accountKey), id == self.primaryID,
+                  self.root()?.0 == id, let slot = self.slots[id],
+                  let identity = self.identities[id], let snapshot = self.accountSnapshots[id] else { return nil }
+            if appearing && self.visibleController()?.1 !== controller { return nil }
+            return AyuPluginTelegramAccount(index: slot, identity: identity, userID: snapshot.userID)
+        }
+    }
+
     /// State transitions may leave the same controller onscreen without another
-    /// UIKit appearance. The typed emitters require an earlier completed native
-    /// appearance, current context, loaded/window-present view and no transition.
-    /// Plugin activation or callback registration never invokes this path.
+    /// UIKit appearance. Emitters require a completed appearance, matching account,
+    /// loaded/window-present view and no transition. Registration never recaptures.
     private func recaptureVisibleScreen() {
         guard let id = self.primaryID, let account = self.accountContexts[id],
               let (_, controller) = self.visibleController() else { return }
@@ -564,6 +579,19 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
             dialogs.ayuPluginRecaptureVisibleAppearance(account: account)
         } else if let profile = controller as? PeerInfoScreenImpl {
             profile.ayuPluginRecaptureVisibleAppearance(account: account)
+        } else if let contacts = controller as? ContactsController {
+            contacts.ayuPluginRecaptureVisibleAppearance(account: account)
+        } else if let calls = controller as? CallListController {
+            calls.ayuPluginRecaptureVisibleAppearance(account: account)
+        } else if let invite = controller as? InviteContactsController {
+            invite.ayuPluginRecaptureVisibleAppearance(account: account)
+        } else if let blocked = controller as? AyuPluginBlockedPeersController {
+            blocked.ayuPluginRecaptureVisibleAppearance(account: account)
+        } else {
+            ayuPluginRecaptureRecentSessionsAppearance(controller, account: account)
+            ayuPluginRecaptureDataAndStorageAppearance(controller, account: account)
+            ayuPluginRecaptureLocalizationListAppearance(controller, account: account)
+            ayuPluginRecaptureNotificationsAndSoundsAppearance(controller, account: account)
         }
     }
 

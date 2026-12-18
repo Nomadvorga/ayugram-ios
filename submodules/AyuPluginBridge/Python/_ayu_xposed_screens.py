@@ -1,4 +1,4 @@
-"""Observers of native chat-list and profile visibility, with emitting-screen snapshots.
+"""Observers of native screen lifecycles, with emitting-screen snapshots.
 
 The central Xposed table owns Target/HookPoint/Contract. It calls ``targets`` once,
 then ``subscribe`` on the first hook of a target and ``unsubscribe`` on its last.
@@ -13,23 +13,29 @@ from types import MappingProxyType
 OPERATION = "telegram.hooks.screen_lifecycle"
 METHODS = ("onResume", "onBecomeFullyVisible", "onPause", "onBecomeFullyHidden")
 CLASSES = {"dialogs": "org.telegram.ui.DialogsActivity", "profile": "org.telegram.ui.ProfileActivity"}
+CLASSES.update({"contacts": "org.telegram.ui.ContactsActivity", "calls": "org.telegram.ui.CallLogActivity",
+                "invite_contacts": "org.telegram.ui.InviteContactsActivity", "blocked_users": "org.telegram.ui.PrivacyUsersActivity",
+                "sessions": "org.telegram.ui.SessionsActivity", "data_settings": "org.telegram.ui.DataSettingsActivity",
+                "language": "org.telegram.ui.LanguageSelectActivity", "notification_settings": "org.telegram.ui.NotificationsSettingsActivity"})
+LEGACY_KINDS = frozenset(("dialogs", "profile"))
+METHODS_BY_KIND = {kind: METHODS if kind in LEGACY_KINDS else METHODS + ("onFragmentDestroy",) for kind in CLASSES}
 _BASE_READS = ("getClass", "getCurrentAccount", "getUserConfig", "getMessagesController", "getConnectionsManager",
                "getSendMessagesHelper", "getMessagesStorage", "getAccountInstance")
-RECEIVER_READS = {"dialogs": _BASE_READS, "profile": _BASE_READS + ("getDialogId",)}
+RECEIVER_READS = {kind: _BASE_READS + (("getDialogId",) if kind == "profile" else ()) for kind in CLASSES}
 MAX_RECEIVERS = 256
 
 
 def targets(Target, HookPoint, Contract):
-    """Eight exact ``void()`` signatures, each gated on the native observer operation."""
+    """48 exact ``void()`` signatures; the 40 new observers only run after native events."""
     point = HookPoint("screen.visibility", OPERATION)
     return tuple(Target(class_name, method, (), "void", point,
-                        contract=Contract(receiver_reads=RECEIVER_READS[kind], empty_args=True))
-                 for kind, class_name in CLASSES.items() for method in METHODS)
+                        contract=Contract(receiver_reads=RECEIVER_READS[kind], empty_args=True, before=kind in LEGACY_KINDS))
+                 for kind, class_name in CLASSES.items() for method in METHODS_BY_KIND[kind])
 
 
 def handles(target):
-    return (target.point.operation == OPERATION and target.class_name in CLASSES.values()
-            and target.method in METHODS and target.parameters == () and target.result == "void")
+    return (target.point.operation == OPERATION and target.parameters == () and target.result == "void"
+            and any(target.class_name == name and target.method in METHODS_BY_KIND[kind] for kind, name in CLASSES.items()))
 
 
 def _kind(target):
@@ -89,7 +95,7 @@ def unsubscribe(target):
 def deliver(target, identity, info):
     """Dispatch an immutable receiver snapshot without consulting whichever screen is now on top."""
     from ayu_bridge import ProtocolError, runtime
-    from _ayu_javalib.telegram_ui import DialogsActivity, ProfileActivity
+    from _ayu_javalib.telegram_ui import SCREEN_CLASSES
     from client_utils import account_scope
     kind = _kind(target)
     runtime.require()
@@ -109,7 +115,7 @@ def deliver(target, identity, info):
         if len(screens["live"]) >= MAX_RECEIVERS:
             from ayu_bridge import BridgeError
             raise BridgeError("RESOURCE_LIMIT", "Retained screen snapshot limit reached")
-        receiver = (DialogsActivity if kind == "dialogs" else ProfileActivity)()
+        receiver = SCREEN_CLASSES[kind]()
         receiver._info = MappingProxyType(dict(info, kind=kind))
         screens["live"][key] = receiver
     import _ayu_xposed
@@ -121,7 +127,7 @@ def fire_local(kind, method, receiver):
     """An explicit facade call runs only this plugin's observers, as ChatActivity does."""
     from ayu_bridge import UnsupportedAPI
     import _ayu_xposed
-    if kind not in CLASSES or method not in METHODS:
+    if kind not in CLASSES or method not in METHODS_BY_KIND[kind]:
         raise UnsupportedAPI("This screen method has no native visibility event")
     overloads = _ayu_xposed.TARGETS.get((CLASSES[kind], method))
     if not overloads or not handles(overloads[0]):

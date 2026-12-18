@@ -532,6 +532,74 @@ class DialogsActivity(BaseFragment):
     onBecomeFullyVisible.__ayu_java_signature__ = onBecomeFullyHidden.__ayu_java_signature__ = ((), "void")
 
 
+class _ObservedScreen(BaseFragment):
+    """A native controller's account snapshot, with no Android view or navigation handle."""
+
+    def onResume(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local(self._ayu_kind, "onResume", self)
+
+    def onBecomeFullyVisible(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local(self._ayu_kind, "onBecomeFullyVisible", self)
+
+    def onPause(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local(self._ayu_kind, "onPause", self)
+
+    def onBecomeFullyHidden(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local(self._ayu_kind, "onBecomeFullyHidden", self)
+
+    def onFragmentDestroy(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local(self._ayu_kind, "onFragmentDestroy", self)
+
+    onResume.__ayu_java_signature__ = onBecomeFullyVisible.__ayu_java_signature__ = ((), "void")
+    onPause.__ayu_java_signature__ = onBecomeFullyHidden.__ayu_java_signature__ = ((), "void")
+    onFragmentDestroy.__ayu_java_signature__ = ((), "void")
+
+
+class ContactsActivity(_ObservedScreen):
+    _ayu_kind = "contacts"
+
+
+class CallLogActivity(_ObservedScreen):
+    _ayu_kind = "calls"
+
+
+class InviteContactsActivity(_ObservedScreen):
+    _ayu_kind = "invite_contacts"
+
+
+class PrivacyUsersActivity(_ObservedScreen):
+    """Only the native blocked-users screen maps to this observer class."""
+    _ayu_kind = "blocked_users"
+
+
+class SessionsActivity(_ObservedScreen):
+    _ayu_kind = "sessions"
+
+
+class DataSettingsActivity(_ObservedScreen):
+    _ayu_kind = "data_settings"
+
+
+class LanguageSelectActivity(_ObservedScreen):
+    """Authenticated language settings; the authorization chooser is excluded."""
+    _ayu_kind = "language"
+
+
+class NotificationsSettingsActivity(_ObservedScreen):
+    _ayu_kind = "notification_settings"
+
+
+SCREEN_CLASSES = {"dialogs": DialogsActivity, "profile": ProfileActivity, "contacts": ContactsActivity,
+                  "calls": CallLogActivity, "invite_contacts": InviteContactsActivity, "blocked_users": PrivacyUsersActivity,
+                  "sessions": SessionsActivity, "data_settings": DataSettingsActivity, "language": LanguageSelectActivity,
+                  "notification_settings": NotificationsSettingsActivity}
+
+
 @requires("client.call", "telegram.screen")
 def _activity_present_fragment(fragment, *options):
     """``LaunchActivity.presentFragment(fragment, ...)`` on the activity context: the screen on top presents it."""
@@ -1888,6 +1956,14 @@ CLASSES = {
     PACKAGE + "ChatActivity": ChatActivity,
     PACKAGE + "ProfileActivity": ProfileActivity,
     PACKAGE + "DialogsActivity": DialogsActivity,
+    PACKAGE + "ContactsActivity": ContactsActivity,
+    PACKAGE + "CallLogActivity": CallLogActivity,
+    PACKAGE + "InviteContactsActivity": InviteContactsActivity,
+    PACKAGE + "PrivacyUsersActivity": PrivacyUsersActivity,
+    PACKAGE + "SessionsActivity": SessionsActivity,
+    PACKAGE + "DataSettingsActivity": DataSettingsActivity,
+    PACKAGE + "LanguageSelectActivity": LanguageSelectActivity,
+    PACKAGE + "NotificationsSettingsActivity": NotificationsSettingsActivity,
     PACKAGE + "ActionBar.AlertDialog": AlertDialog,
     PACKAGE + "ActionBar.AlertDialog$Builder": _AlertDialogBuilder,
     PACKAGE + "ActionBar.AlertDialog$OnButtonClickListener": _OnButtonClickListener,

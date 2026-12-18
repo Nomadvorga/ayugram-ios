@@ -195,23 +195,42 @@ or `MessagesController` Xposed methods; those targets remain unsupported.
 
 ### `telegram.hooks.screen_lifecycle`
 
-Observers of the native chat-list and profile controllers, available only with the bound screen/navigation/peer
-backend. This operation serves exactly `DialogsActivity` and `ProfileActivity` methods `onResume()`,
-`onBecomeFullyVisible()`, `onPause()` and `onBecomeFullyHidden()`, all returning `void`.
+Observers of ten native screen kinds, available only with the bound screen/navigation/peer backend.
+`DialogsActivity` and `ProfileActivity` retain their four existing `void()` targets: `onResume`,
+`onBecomeFullyVisible`, `onPause` and `onBecomeFullyHidden`. The following eight screens add **40 targets**:
+those four methods and `onFragmentDestroy`, all zero-argument `void()` observers that accept **after only**.
+
+| Kind | Android class in `org.telegram.ui` | Native screen and scope |
+|---|---|---|
+| `contacts` | `ContactsActivity` | `ContactsController` |
+| `calls` | `CallLogActivity` | `CallListController` |
+| `invite_contacts` | `InviteContactsActivity` | `InviteContactsController` |
+| `blocked_users` | `PrivacyUsersActivity` | Blocked-users controller; no other privacy-list modes |
+| `sessions` | `SessionsActivity` | Recent devices and web sessions |
+| `data_settings` | `DataSettingsActivity` | Data and storage settings |
+| `language` | `LanguageSelectActivity` | Authenticated language settings; no authorization chooser |
+| `notification_settings` | `NotificationsSettingsActivity` | Notifications and sounds settings |
 
 | | |
 |---|---|
-| Arguments | `{kind:"dialogs"|"profile", method:<one of the four names>, callback:$callback|null}`; exactly these keys |
+| Arguments | `{kind:<one of the ten kinds>, method:<supported name for that kind>, callback:$callback|null}`; exactly these keys |
 | Result | `null`. Replaces this generation's subscription for that kind/method; `null` removes it |
-| Callback | `(controller_identity, {account, account_identity, dialog_id?})`; profile requires `dialog_id`, dialogs omits it; IDs remain signed Int64 numbers |
+| Callback | `(controller_identity, {account, account_identity, dialog_id?})`; only profile requires `dialog_id`, all other kinds omit it; IDs remain signed Int64 numbers |
 
 `viewDidAppear` publishes resume then fully-visible; `viewWillDisappear` publishes pause and `viewDidDisappear`
-publishes fully-hidden. Delivery is asynchronous on the bounded generation-owned callback path and never suspends
-navigation. Both Python phases are observers; they cannot suppress navigation, change a result, throw into UIKit or
-rewrite arguments. `thisObject` is an immutable account/profile snapshot of the emitting controller, without views or
-a live fragment handle. It is never identified by looking up whichever screen has since become visible.
+publishes fully-hidden. For the eight new kinds, actual controller `deinit` publishes fragment-destroy after a
+verified appearance. iOS resume therefore observes a settled appearance, and destruction may occur later than removal
+from navigation. These mappings do not reproduce Android lifecycle timing. Delivery is asynchronous on the bounded
+generation-owned callback path and never suspends navigation. The original two kinds retain before/after observers;
+the new kinds reject before callbacks and replacements during static preflight and runtime installation. No observer
+can suppress navigation, change a result, throw into UIKit or rewrite arguments. `thisObject` is an immutable
+account/profile snapshot of the emitting controller, without views or a live fragment handle. It is never identified
+by looking up whichever screen has since become visible.
 
-The host weakly tracks at most 64 verified appearances while subscriptions exist, including exit-only subscriptions.
+The host weakly tracks at most 64 verified controller lifetimes while subscriptions exist, including exit-only and
+destroy-only subscriptions. Hidden lifetimes for the eight new kinds retain only their pinned values and a weak
+controller reference until destruction, context reset or generation expiry. Destroy notifications contain values
+only, with no controller object; the binding moves off-main destruction to main using those values.
 An appearance captures only published SDK generations with a matching callback subscription at that time. Deduplication
 compares the native controller, stable controller UUID, phase, kind, account identity, profile peer and captured
 generations, so a fresh verified appearance after reload can establish the new generation. Every exit must match that
@@ -224,12 +243,12 @@ the old context while preserving subscriptions. Each callback carries a thread-s
 epoch through `AyuBridgeNativeCallback.send(_:ifCurrent:)`; both must remain current until the delivery queue hands it
 to the interpreter (see "Delivery queue" in `protocol.md`). Replacement, unsubscription and detach revoke that
 subscription's pending callbacks. Repeating the same callback subscription preserves its epoch. Ordinary disappearance
-only removes the appearance capture: it keeps the legitimate queued resume/fully-visible/pause/fully-hidden chain
+removes the legacy kinds' capture and preserves the new kinds' lifetime capture. It keeps the legitimate queued phase chain
 current. Revocation cannot recall a callback already handed to the interpreter, which still checks its own callback
 and plugin-generation lifetime.
 
 On reactivation, unlock or primary-account/context rebinding, the application binding uses its existing authorized
-`visibleController` lookup to request a typed native recapture from the dialogs/profile controller. The emitter reuses
+`visibleController` lookup to request a typed native recapture from the matching controller. The emitter reuses
 its UUID and requires the current account-context object, a completed native `viewDidAppear`, a loaded visible view in
 a window and no appearance/navigation transition. It posts the same appearance notification, producing resume then
 fully-visible and establishing a fresh capture; it never loads a view or calls UIKit lifecycle methods. Rebinding
@@ -237,9 +256,11 @@ publishes the new account identities before recapture. A controller that is stil
 is left untracked until a verified appearance. Equivalent account signals preserve an existing capture. Recapture is
 not triggered by loading a plugin or registering a callback.
 
-Preview, side/forum lists, settings, Saved Messages' media browser, secret/local peers and non-primary accounts are
-excluded. Unload releases native callbacks, and old callback IDs cannot deliver into a later subscription or generation.
-No creation, destruction, `createView` or transition-argument method is served.
+Preview, side/forum lists, unlisted settings screens, Saved Messages' media browser, secret/local peers and non-primary
+accounts are excluded. Unload releases native callbacks, and old callback IDs cannot deliver into a later subscription
+or generation. No creation, `createView` or transition-argument method is served; destruction is available only for
+the eight new kinds. The Python tests exercise synthetic host delivery; native compilation and controller execution
+require separate iOS validation.
 
 ### `telegram.hooks.send_message`
 

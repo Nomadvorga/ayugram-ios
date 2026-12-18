@@ -97,6 +97,9 @@ public final class CallListController: TelegramBaseController {
     }
     
     private let context: AccountContext
+    private let pluginCallsIdentity = UUID()
+    private var pluginCallsDidAppear = false
+    private var pluginCallsWasObserved = false
     private let mode: CallListControllerMode
     private let focusOnItemTag: CallListEntryTag?
     
@@ -198,6 +201,15 @@ public final class CallListController: TelegramBaseController {
         self.peerViewDisposable.dispose()
         self.clearDisposable.dispose()
         self.createConferenceCallDisposable?.dispose()
+        if self.pluginCallsWasObserved {
+            // Deallocation is the native onFragmentDestroy observer point. Never
+            // expose or retain the dying controller; the binding validates the
+            // account/generations pinned at its authenticated appearance.
+            NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: nil, userInfo: [
+                "kind": "calls", "phase": "destroyed", "identity": self.pluginCallsIdentity,
+                "account_key": self.context.account.id.int64
+            ])
+        }
     }
     
     private func updateUIIconTab() {
@@ -467,6 +479,60 @@ public final class CallListController: TelegramBaseController {
         }
     }
     
+    /// Re-observe a settled native screen after app/lock/account invalidation.
+    /// This never loads a view or invokes a UIKit lifecycle method.
+    @MainActor public func ayuPluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.context === account, self.pluginCallsDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginCallsVisibility("appeared")
+    }
+
+    private func pluginCallsVisibility(_ phase: String) {
+        let shared = self.context.sharedContext
+        guard self.isNodeLoaded, shared.applicationBindings.isMainApp else { return }
+        var permitted = false
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked,
+                       shared.applicationBindings.applicationInForeground, shared.applicationBindings.applicationIsActive)
+        |> take(1)).start(next: { accounts, locked, foreground, active in
+            permitted = !locked && foreground && active && accounts.primary === self.context
+        }).dispose()
+        guard permitted else { return }
+        if phase == "appeared" { self.pluginCallsWasObserved = true }
+        // A value notification keeps CallListUI independent of the plugin
+        // module. The binding authenticates the emitter and exact account key.
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "calls", "phase": phase, "identity": self.pluginCallsIdentity,
+            "account_key": self.context.account.id.int64
+        ])
+    }
+
+    override public func viewWillAppear(_ animated: Bool) {
+        self.pluginCallsDidAppear = false
+        super.viewWillAppear(animated)
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        self.pluginCallsDidAppear = true
+        // Both onResume and onBecomeFullyVisible observe this settled native
+        // appearance, as distinct AFTER-only void() observers.
+        self.pluginCallsVisibility("appeared")
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        self.pluginCallsDidAppear = false
+        super.viewWillDisappear(animated)
+        self.pluginCallsVisibility("leaving")
+    }
+
+    override public func viewDidDisappear(_ animated: Bool) {
+        self.pluginCallsDidAppear = false
+        super.viewDidDisappear(animated)
+        self.pluginCallsVisibility("disappeared")
+    }
+
     override public var navigationEdgeEffectExtension: CGFloat {
         return self.controllerNode.navigationEdgeEffectExtension
     }

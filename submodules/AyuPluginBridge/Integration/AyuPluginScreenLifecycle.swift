@@ -1,16 +1,22 @@
 import Foundation
 import UIKit
 
-/// Observers of the real chat-list/profile controllers. Their modules post one
+/// Observers of real native controllers. Their modules post one
 /// synchronous native notification per UIKit transition or verified recapture,
 /// never per drawn frame.
 /// The application binding resolves the emitting controller's account; the service
 /// supplies only its current SDK generations. Native senders use the bounded relay.
 final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost, AyuPluginOverlayHost, AyuPluginWindowSnapshotHost, @unchecked Sendable {
     static let operation = "telegram.hooks.screen_lifecycle"
-    enum Kind: String, CaseIterable { case dialogs, profile }
-    enum Method: String, CaseIterable { case onResume, onBecomeFullyVisible, onPause, onBecomeFullyHidden }
-    enum Phase: String { case appeared, leaving, disappeared }
+    enum Kind: String, CaseIterable {
+        case dialogs, profile, contacts, calls, invite_contacts, blocked_users
+        case sessions, data_settings, language, notification_settings
+
+        var supportsDestruction: Bool { self != .dialogs && self != .profile }
+        var methods: [Method] { Method.allCases.filter { $0 != .onFragmentDestroy || self.supportsDestruction } }
+    }
+    enum Method: String, CaseIterable { case onResume, onBecomeFullyVisible, onPause, onBecomeFullyHidden, onFragmentDestroy }
+    enum Phase: String { case appeared, leaving, disappeared, destroyed }
     private struct Key: Hashable { let kind: Kind; let method: Method }
     /// Snapshots travel to the host worker and its delivery queue. Revocation must
     /// remain readable there without touching main or retaining a controller.
@@ -37,11 +43,13 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
         weak var controller: UIViewController?
         let kind: Kind
         let account: AyuPluginTelegramAccount
+        let accountKey: Int64
         let dialogID: Int64?
         let generations: [String: String]
         var phase: Phase = .appeared
-        init(controller: UIViewController, kind: Kind, account: AyuPluginTelegramAccount, dialogID: Int64?, generations: [String: String]) {
+        init(controller: UIViewController, kind: Kind, account: AyuPluginTelegramAccount, accountKey: Int64, dialogID: Int64?, generations: [String: String]) {
             self.controller = controller; self.kind = kind; self.account = account
+            self.accountKey = accountKey
             self.dialogID = dialogID; self.generations = generations
         }
     }
@@ -67,6 +75,7 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
         guard !Thread.isMainThread, context.pluginID == pluginID, Set(arguments.keys) == ["kind", "method", "callback"],
               let kindName = arguments["kind"]?.string, let kind = Kind(rawValue: kindName),
               let methodName = arguments["method"]?.string, let method = Method(rawValue: methodName),
+              kind.methods.contains(method),
               let reference = arguments["callback"], reference == .null || reference["$callback"].string != nil else {
             throw AyuBridgeFailure("invalid_arguments", "Invalid screen visibility subscription")
         }
@@ -104,15 +113,23 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
 
     /// The resolver checks active/unlocked/primary-account state on every phase.
     /// Only appearance checks the current presenter: on exit it may be the next
-    /// screen. The payload always belongs to `notification.object`, the emitter.
+    /// screen. A destruction carries only values and must match a lifetime pinned
+    /// at verified appearance; it never retains or resurrects its dying controller.
     @MainActor func receive(_ notification: Notification, generations: [String: String],
-                            resolve: (Int64, UIViewController, Bool) -> AyuPluginTelegramAccount?) {
+                            resolve: (Int64, UIViewController?, Bool) -> AyuPluginTelegramAccount?) {
         guard notification.name == Notification.Name("AyuPluginScreenVisibility"),
-              let controller = notification.object as? UIViewController, let info = notification.userInfo,
+              let info = notification.userInfo,
               let identity = info["identity"] as? UUID, let kindName = info["kind"] as? String, let kind = Kind(rawValue: kindName),
               let phaseName = info["phase"] as? String, let phase = Phase(rawValue: phaseName),
               let accountKey = info["account_key"] as? Int64 else { return }
-        self.tracked = self.tracked.filter { $0.value.controller != nil }
+        let controller = notification.object as? UIViewController
+        guard phase == .destroyed ? kind.supportsDestruction && notification.object == nil : controller != nil else { return }
+        // A weak reference can already be nil during deinit, or while a value-only
+        // destruction is en route to main. Those lifetimes remain bounded by 64.
+        self.tracked = self.tracked.filter { _, state in
+            (state.kind.supportsDestruction || state.controller != nil)
+                && state.generations.contains { generations[$0.key] == $0.value }
+        }
         let snapshot = self.snapshot(kind)
         let subscriptions = snapshot.observers
         guard !subscriptions.isEmpty, let account = resolve(accountKey, controller, phase == .appeared), account.index >= 0,
@@ -121,33 +138,41 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
             return
         }
         let dialogID = info["dialog_id"] as? Int64
-        guard kind == .dialogs && dialogID == nil || kind == .profile && dialogID != nil && dialogID != 0 && dialogID != Int64.min else { return }
+        guard kind != .profile && dialogID == nil || kind == .profile && dialogID != nil && dialogID != 0 && dialogID != Int64.min else { return }
         let state: Tracked
         let methods: [Method]
         switch phase {
         case .appeared:
+            guard let controller else { return }
             // An exit-only observer still needs to see a verified native appearance.
             let eligible = generations.filter { owner, generation in
                 subscriptions.values.contains { $0[owner]?.callback.id.hasPrefix(generation + ":") == true }
             }
             if let previous = self.tracked[identity], previous.controller === controller, previous.phase == .appeared,
-               previous.account == account, previous.kind == kind, previous.dialogID == dialogID,
+               previous.account == account, previous.accountKey == accountKey, previous.kind == kind, previous.dialogID == dialogID,
                previous.generations == eligible { return }
             guard !eligible.isEmpty, self.tracked[identity] != nil || self.tracked.count < 64 else { return }
-            state = Tracked(controller: controller, kind: kind, account: account, dialogID: dialogID, generations: eligible)
+            state = Tracked(controller: controller, kind: kind, account: account, accountKey: accountKey, dialogID: dialogID, generations: eligible)
             self.tracked[identity] = state
             methods = [.onResume, .onBecomeFullyVisible]
         case .leaving, .disappeared:
-            guard let previous = self.tracked[identity], previous.controller === controller, previous.account == account,
+            guard let controller, let previous = self.tracked[identity], previous.controller === controller, previous.account == account,
+                  previous.accountKey == accountKey,
                   previous.kind == kind, previous.dialogID == dialogID else {
                 self.tracked.removeValue(forKey: identity)
                 return
             }
             if phase == .leaving && previous.phase != .appeared { return }
+            if phase == .disappeared && previous.phase == .disappeared { return }
             state = previous
             state.phase = phase
-            if phase == .disappeared { self.tracked.removeValue(forKey: identity) }
+            if phase == .disappeared && !kind.supportsDestruction { self.tracked.removeValue(forKey: identity) }
             methods = phase == .leaving ? [.onPause] : [.onBecomeFullyHidden]
+        case .destroyed:
+            guard let previous = self.tracked.removeValue(forKey: identity), previous.account == account,
+                  previous.accountKey == accountKey, previous.kind == kind, previous.dialogID == dialogID else { return }
+            state = previous
+            methods = [.onFragmentDestroy]
         }
         var payload: [String: AyuBridgeValue] = ["account": .integer(account.index), "account_identity": .string(account.identity.uuidString)]
         if let dialogID { payload["dialog_id"] = .integer(dialogID) }

@@ -1170,7 +1170,7 @@ public struct AyuPluginImportPreview: Sendable {
     /// Native visibility notifications carry the emitting controller. Resolution
     /// stays synchronous on main; callback delivery never waits for Python.
     public func screenVisibility(_ notification: Notification,
-        resolve: (Int64, UIViewController, Bool) -> AyuPluginTelegramAccount?) {
+        resolve: (Int64, UIViewController?, Bool) -> AyuPluginTelegramAccount?) {
         guard self.appIsActive, self.appInForeground else {
             self.invalidateScreenVisibility()
             return

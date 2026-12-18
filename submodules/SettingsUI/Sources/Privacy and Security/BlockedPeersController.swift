@@ -202,6 +202,95 @@ private func blockedPeersControllerEntries(presentationData: PresentationData, s
     return entries
 }
 
+/// Native lifecycle source for PrivacyUsersActivity's blocked-user mode only.
+/// The factory keeps its existing API; the binding can recapture this exact type.
+public final class AyuPluginBlockedPeersController: ItemListController {
+    private let pluginContext: AccountContext
+    private let pluginBlockedUsersIdentity = UUID()
+    private var pluginBlockedUsersDidAppear = false
+    private var pluginBlockedUsersWasObserved = false
+    private var pluginBlockedUsersTransitionRevision: UInt64 = 0
+
+    fileprivate init(context: AccountContext, state: Signal<(ItemListControllerState, (ItemListNodeState, Any)), NoError>) {
+        self.pluginContext = context
+        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+        super.init(presentationData: ItemListPresentationData(presentationData), updatedPresentationData: context.sharedContext.presentationData |> map(ItemListPresentationData.init(_:)), state: state, tabBarItem: nil)
+    }
+
+    required public init(coder aDecoder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if self.pluginBlockedUsersWasObserved {
+            // Post from actual deallocation without making the dying controller
+            // a notification object or capturing it in an escaping closure.
+            NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: nil, userInfo: [
+                "kind": "blocked_users", "phase": "destroyed", "identity": self.pluginBlockedUsersIdentity,
+                "account_key": self.pluginContext.account.id.int64
+            ])
+        }
+    }
+
+    /// Re-observe an earlier completed native appearance after app, lock or
+    /// account invalidation. This never loads a view or synthesizes a transition.
+    @MainActor public func ayuPluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.pluginContext === account, self.pluginBlockedUsersDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginBlockedUsersVisibility("appeared")
+    }
+
+    private func pluginBlockedUsersVisibility(_ phase: String) {
+        let shared = self.pluginContext.sharedContext
+        guard self.isNodeLoaded, shared.applicationBindings.isMainApp,
+              phase == "appeared" || self.pluginBlockedUsersWasObserved else { return }
+        var permitted = false
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked,
+                       shared.applicationBindings.applicationInForeground, shared.applicationBindings.applicationIsActive)
+        |> take(1)).start(next: { accounts, locked, foreground, active in
+            permitted = !locked && foreground && active && accounts.primary === self.pluginContext
+        }).dispose()
+        guard permitted else { return }
+        if phase == "appeared" { self.pluginBlockedUsersWasObserved = true }
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "blocked_users", "phase": phase, "identity": self.pluginBlockedUsersIdentity,
+            "account_key": self.pluginContext.account.id.int64
+        ])
+    }
+
+    override public func viewWillAppear(_ animated: Bool) {
+        self.pluginBlockedUsersTransitionRevision &+= 1
+        self.pluginBlockedUsersDidAppear = false
+        super.viewWillAppear(animated)
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        let revision = self.pluginBlockedUsersTransitionRevision
+        super.viewDidAppear(animated)
+        guard revision == self.pluginBlockedUsersTransitionRevision else { return }
+        self.pluginBlockedUsersDidAppear = true
+        // onResume and onBecomeFullyVisible are distinct AFTER-only void()
+        // observers of the same settled native appearance.
+        self.pluginBlockedUsersVisibility("appeared")
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        self.pluginBlockedUsersTransitionRevision &+= 1
+        self.pluginBlockedUsersDidAppear = false
+        super.viewWillDisappear(animated)
+        self.pluginBlockedUsersVisibility("leaving")
+    }
+
+    override public func viewDidDisappear(_ animated: Bool) {
+        self.pluginBlockedUsersTransitionRevision &+= 1
+        self.pluginBlockedUsersDidAppear = false
+        super.viewDidDisappear(animated)
+        self.pluginBlockedUsersVisibility("disappeared")
+    }
+}
+
 public func blockedPeersController(context: AccountContext, blockedPeersContext: BlockedPeersContext, forceEdit: Bool = false) -> ViewController {
     let statePromise = ValuePromise(BlockedPeersControllerState(), ignoreRepeated: true)
     let stateValue = Atomic(value: BlockedPeersControllerState())
@@ -310,7 +399,7 @@ public func blockedPeersController(context: AccountContext, blockedPeersContext:
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuPluginBlockedPeersController(context: context, state: signal)
     pushControllerImpl = { [weak controller] c in
         if let controller = controller {
             (controller.navigationController as? NavigationController)?.pushViewController(c)

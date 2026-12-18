@@ -14,6 +14,9 @@ import SearchUI
 
 public class InviteContactsController: ViewController, MFMessageComposeViewControllerDelegate, UINavigationControllerDelegate {
     private let context: AccountContext
+    private let pluginInviteContactsIdentity = UUID()
+    private var pluginInviteContactsDidAppear = false
+    private var pluginInviteContactsWasObserved = false
     
     private var contactsNode: InviteContactsControllerNode {
         return self.displayNode as! InviteContactsControllerNode
@@ -83,6 +86,14 @@ public class InviteContactsController: ViewController, MFMessageComposeViewContr
     
     deinit {
         self.presentationDataDisposable?.dispose()
+        if self.pluginInviteContactsWasObserved {
+            // The controller's actual deallocation is the destruction observer
+            // point. Only values escape; never expose or retain the dying self.
+            NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: nil, userInfo: [
+                "kind": "invite_contacts", "phase": "destroyed", "identity": self.pluginInviteContactsIdentity,
+                "account_key": self.context.account.id.int64
+            ])
+        }
     }
     
     private func updateThemeAndStrings() {
@@ -187,12 +198,57 @@ public class InviteContactsController: ViewController, MFMessageComposeViewContr
         self.displayNodeDidLoad()
     }
     
+    /// Re-observe only an already settled native appearance after app, lock or
+    /// account invalidation, without loading a view or invoking lifecycle methods.
+    @MainActor public func ayuPluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.context === account, self.pluginInviteContactsDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginInviteContactsVisibility("appeared")
+    }
+
+    private func pluginInviteContactsVisibility(_ phase: String) {
+        let shared = self.context.sharedContext
+        guard self.isNodeLoaded, shared.applicationBindings.isMainApp,
+              phase == "appeared" || self.pluginInviteContactsWasObserved else { return }
+        var permitted = false
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked,
+                       shared.applicationBindings.applicationInForeground, shared.applicationBindings.applicationIsActive)
+        |> take(1)).start(next: { accounts, locked, foreground, active in
+            permitted = !locked && foreground && active && accounts.primary === self.context
+        }).dispose()
+        guard permitted else { return }
+        if phase == "appeared" { self.pluginInviteContactsWasObserved = true }
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "invite_contacts", "phase": phase, "identity": self.pluginInviteContactsIdentity,
+            "account_key": self.context.account.id.int64
+        ])
+    }
+
     override public func viewWillAppear(_ animated: Bool) {
+        self.pluginInviteContactsDidAppear = false
         super.viewWillAppear(animated)
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        self.pluginInviteContactsDidAppear = true
+        // The existing screen contract maps this settled native appearance to
+        // onResume and onBecomeFullyVisible: separate AFTER-only void() observers.
+        self.pluginInviteContactsVisibility("appeared")
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        self.pluginInviteContactsDidAppear = false
+        super.viewWillDisappear(animated)
+        self.pluginInviteContactsVisibility("leaving")
     }
     
     override public func viewDidDisappear(_ animated: Bool) {
+        self.pluginInviteContactsDidAppear = false
         super.viewDidDisappear(animated)
+        self.pluginInviteContactsVisibility("disappeared")
     }
     
     override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {

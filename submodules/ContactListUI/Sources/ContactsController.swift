@@ -43,6 +43,10 @@ private final class HeaderContextReferenceContentSource: ContextReferenceContent
 
 public class ContactsController: ViewController {
     private let context: AccountContext
+    private let pluginContactsIdentity = UUID()
+    private var pluginContactsDidAppear = false
+    private var pluginContactsWasObserved = false
+    private var pluginContactsTransitionRevision: UInt64 = 0
     // MARK: AyuGram
     let sgIsTabMode: Bool
     public var sgSwitchToChatsController: (() -> Void)?
@@ -146,6 +150,15 @@ public class ContactsController: ViewController {
         self.presentationDataDisposable?.dispose()
         self.actionDisposable.dispose()
         self.selectionDisposable?.dispose()
+        if self.pluginContactsWasObserved {
+            // Deallocation is the native onFragmentDestroy observer point. Never
+            // expose or retain the dying controller; the binding validates the
+            // account/generations pinned at its authenticated appearance.
+            NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: nil, userInfo: [
+                "kind": "contacts", "phase": "destroyed", "identity": self.pluginContactsIdentity,
+                "account_key": self.context.account.id.int64
+            ])
+        }
     }
     
     private func updateThemeAndStrings() {
@@ -401,7 +414,39 @@ public class ContactsController: ViewController {
         self.requestDeleteContacts(peerIds: peerIds)
     }
     
+    /// Re-observe a settled native screen after app/lock/account invalidation.
+    /// This never loads a view or invokes a UIKit lifecycle method.
+    @MainActor public func ayuPluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.context === account, self.pluginContactsDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginContactsVisibility("appeared")
+    }
+
+    private func pluginContactsVisibility(_ phase: String) {
+        let shared = self.context.sharedContext
+        guard self.isNodeLoaded, shared.applicationBindings.isMainApp,
+              phase == "appeared" || self.pluginContactsWasObserved else { return }
+        var permitted = false
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked,
+                       shared.applicationBindings.applicationInForeground, shared.applicationBindings.applicationIsActive)
+        |> take(1)).start(next: { accounts, locked, foreground, active in
+            permitted = !locked && foreground && active && accounts.primary === self.context
+        }).dispose()
+        guard permitted else { return }
+        if phase == "appeared" { self.pluginContactsWasObserved = true }
+        // A value notification keeps ContactListUI independent of the plugin
+        // module. The binding authenticates the emitter and exact account key.
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "contacts", "phase": phase, "identity": self.pluginContactsIdentity,
+            "account_key": self.context.account.id.int64
+        ])
+    }
+
     override public func viewWillAppear(_ animated: Bool) {
+        self.pluginContactsTransitionRevision &+= 1
+        self.pluginContactsDidAppear = false
         super.viewWillAppear(animated)
         
         self.contactsNode.didAppear = true
@@ -409,6 +454,7 @@ public class ContactsController: ViewController {
     }
     
     override public func viewDidAppear(_ animated: Bool) {
+        let revision = self.pluginContactsTransitionRevision
         super.viewDidAppear(animated)
         
         self.hasAppeared = true
@@ -417,10 +463,24 @@ public class ContactsController: ViewController {
         for action in actions {
             action(self)
         }
+        // An existing appearance action may synchronously start another transition.
+        guard revision == self.pluginContactsTransitionRevision else { return }
+        self.pluginContactsDidAppear = true
+        self.pluginContactsVisibility("appeared")
     }
     
+    override public func viewWillDisappear(_ animated: Bool) {
+        self.pluginContactsTransitionRevision &+= 1
+        self.pluginContactsDidAppear = false
+        super.viewWillDisappear(animated)
+        self.pluginContactsVisibility("leaving")
+    }
+
     override public func viewDidDisappear(_ animated: Bool) {
+        self.pluginContactsTransitionRevision &+= 1
+        self.pluginContactsDidAppear = false
         super.viewDidDisappear(animated)
+        self.pluginContactsVisibility("disappeared")
         
         self.contactsNode.contactListNode.enableUpdates = false
     }

@@ -665,6 +665,93 @@ private func dataAndStorageControllerEntries(context: AccountContext, state: Dat
     return entries
 }
 
+private final class AyuPluginDataAndStorageController: ItemListController {
+    var pluginAccountContext: AccountContext?
+    private let pluginDataSettingsIdentity = UUID()
+    private var pluginDataSettingsDidAppear = false
+    private var pluginDataSettingsWasObserved = false
+    private var pluginDataSettingsAppearanceRevision: UInt64 = 0
+
+    deinit {
+        if self.pluginDataSettingsWasObserved, let context = self.pluginAccountContext {
+            // Destruction uses the authenticated appearance pinned by the binding;
+            // passing the dying controller would resurrect it.
+            NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: nil, userInfo: [
+                "kind": "data_settings", "phase": "destroyed", "identity": self.pluginDataSettingsIdentity,
+                "account_key": context.account.id.int64
+            ])
+        }
+    }
+
+    func pluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.pluginAccountContext === account, self.pluginDataSettingsDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginDataSettingsVisibility("appeared")
+    }
+
+    private func pluginDataSettingsVisibility(_ phase: String) {
+        guard let context = self.pluginAccountContext, self.isNodeLoaded,
+              context.sharedContext.applicationBindings.isMainApp,
+              phase == "appeared" || self.pluginDataSettingsWasObserved else { return }
+        let shared = context.sharedContext
+        var permitted = false
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked,
+                       shared.applicationBindings.applicationInForeground, shared.applicationBindings.applicationIsActive)
+        |> take(1)).start(next: { accounts, locked, foreground, active in
+            permitted = !locked && foreground && active && accounts.primary === context
+        }).dispose()
+        guard permitted else { return }
+        if phase == "appeared" { self.pluginDataSettingsWasObserved = true }
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "data_settings", "phase": phase, "identity": self.pluginDataSettingsIdentity,
+            "account_key": context.account.id.int64
+        ])
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.pluginDataSettingsAppearanceRevision &+= 1
+        self.pluginDataSettingsDidAppear = false
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let appearanceRevision = self.pluginDataSettingsAppearanceRevision
+        super.viewDidAppear(animated)
+        // Preserve superclass callbacks that begin another transition inline.
+        guard self.pluginDataSettingsAppearanceRevision == appearanceRevision else { return }
+        self.pluginDataSettingsDidAppear = true
+        // onResume and onBecomeFullyVisible observe the completed native
+        // navigation transition as distinct AFTER-only void() methods.
+        self.pluginDataSettingsVisibility("appeared")
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.pluginDataSettingsAppearanceRevision &+= 1
+        self.pluginDataSettingsDidAppear = false
+        super.viewWillDisappear(animated)
+        self.pluginDataSettingsVisibility("leaving")
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.pluginDataSettingsAppearanceRevision &+= 1
+        self.pluginDataSettingsDidAppear = false
+        super.viewDidDisappear(animated)
+        self.pluginDataSettingsVisibility("disappeared")
+    }
+}
+
+/// Resolves the real data-and-storage controller, including its focused variants.
+@MainActor public func ayuPluginDataAndStorageContext(_ controller: UIViewController) -> AccountContext? {
+    return (controller as? AyuPluginDataAndStorageController)?.pluginAccountContext
+}
+
+/// Re-observes only an already appeared, settled native data-and-storage controller.
+@MainActor public func ayuPluginRecaptureDataAndStorageAppearance(_ controller: UIViewController, account: AccountContext) {
+    (controller as? AyuPluginDataAndStorageController)?.pluginRecaptureVisibleAppearance(account: account)
+}
+
 public func dataAndStorageController(context: AccountContext, focusOnItemTag: DataAndStorageEntryTag? = nil) -> ViewController {
     let initialState = DataAndStorageControllerState()
     let statePromise = ValuePromise(initialState, ignoreRepeated: true)
@@ -962,7 +1049,8 @@ public func dataAndStorageController(context: AccountContext, focusOnItemTag: Da
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuPluginDataAndStorageController(context: context, state: signal)
+    controller.pluginAccountContext = context
     pushControllerImpl = { [weak controller] c in
         if let controller = controller {
             (controller.navigationController as? NavigationController)?.pushViewController(c)

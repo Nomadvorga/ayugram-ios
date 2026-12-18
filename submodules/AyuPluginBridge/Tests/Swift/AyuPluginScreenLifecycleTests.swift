@@ -97,7 +97,7 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
 
     private struct Resolution: Equatable {
         let key: Int64
-        let controller: ObjectIdentifier
+        let controller: ObjectIdentifier?
         let appearing: Bool
     }
 
@@ -184,9 +184,9 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
             (generation ?? self.generations[owner] ?? "missing") + ":" + kind.rawValue + ":" + method.rawValue
         }
 
-        func subscribe(_ kind: Kind, _ methods: [Method] = Method.allCases, owner: String = "alpha",
-                       generation: String? = nil) async throws {
-            for method in methods {
+        func subscribe(_ kind: Kind, _ methods: [Method]? = nil, owner: String = "alpha",
+                        generation: String? = nil) async throws {
+            for method in methods ?? kind.methods {
                 _ = try await Self.call(self.host, AyuPluginScreenLifecycle.operation, owner: owner, [
                     "kind": .string(kind.rawValue), "method": .string(method.rawValue),
                     "callback": .object(["$callback": .string(self.callbackID(kind, method, owner: owner, generation: generation))])
@@ -204,12 +204,17 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
             var info: [AnyHashable: Any] = ["kind": screen.kind.rawValue, "phase": phase.rawValue,
                 "identity": screen.identity, "account_key": self.accountKey]
             if let dialogID = screen.dialogID { info["dialog_id"] = dialogID }
-            return Notification(name: Notification.Name("AyuPluginScreenVisibility"), object: screen.controller, userInfo: info)
+            return Notification(name: Notification.Name("AyuPluginScreenVisibility"),
+                                object: phase == .destroyed ? nil : screen.controller, userInfo: info)
         }
 
         func emit(_ phase: Phase, _ screen: Screen, generations: [String: String]? = nil) {
-            self.provider.receive(self.notification(phase, screen), generations: generations ?? self.generations) { key, controller, appearing in
-                self.resolutions.append(Resolution(key: key, controller: ObjectIdentifier(controller), appearing: appearing))
+            self.receive(self.notification(phase, screen), generations: generations)
+        }
+
+        func receive(_ notification: Notification, generations: [String: String]? = nil) {
+            self.provider.receive(notification, generations: generations ?? self.generations) { key, controller, appearing in
+                self.resolutions.append(Resolution(key: key, controller: controller.map { ObjectIdentifier($0) }, appearing: appearing))
                 guard !self.locked, key == self.accountKey, !appearing || self.visible === controller else { return nil }
                 return self.resolvedAccount
             }
@@ -720,7 +725,7 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
         h.emit(.disappeared, profile)
         try await h.flush()
         let fresh = Array(h.deliveries.value.dropFirst(old.count))
-        XCTAssertEqual(fresh.map(\.callbackID), Method.allCases.map { h.callbackID(.profile, $0) })
+        XCTAssertEqual(fresh.map(\.callbackID), Kind.profile.methods.map { h.callbackID(.profile, $0) })
         XCTAssertTrue(fresh.allSatisfy { $0.isCurrent() })
         XCTAssertTrue(old.allSatisfy { !$0.isCurrent() })
     }
@@ -744,6 +749,136 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
         try await h.flush()
         XCTAssertEqual(h.methods(), ["onPause"], "pruning a deallocated controller returns capacity")
         withExtendedLifetime(screens) {}
+    }
+
+    func testFortyAdditionalTargetsDeliverAllFiveNativeLifecycleMethods() async throws {
+        let h = try self.harness()
+        try await h.activate()
+        let kinds = Kind.allCases.filter(\.supportsDestruction)
+        XCTAssertEqual(kinds.count, 8)
+        for kind in kinds {
+            try await h.subscribe(kind)
+            let screen = Screen(kind)
+            h.appear(screen)
+            h.emit(.leaving, screen)
+            h.emit(.disappeared, screen)
+            h.emit(.destroyed, screen)
+            try await h.flush()
+            let deliveries = h.deliveries.value.filter { $0.callbackID.contains(":" + kind.rawValue + ":") }
+            XCTAssertEqual(deliveries.map(\.callbackID), kind.methods.map { h.callbackID(kind, $0) })
+            XCTAssertTrue(deliveries.allSatisfy { $0.arguments == h.payload(screen) && $0.isCurrent() && !$0.dropped })
+            XCTAssertNil(h.resolutions.last?.controller)
+        }
+        XCTAssertEqual(h.deliveries.value.count, 40)
+    }
+
+    func testDestroyOnlyObserverRequiresAppearanceAndRejectsDuplicateDestruction() async throws {
+        let h = try self.harness(), screen = Screen(.contacts)
+        try await h.activate()
+        try await h.subscribe(.contacts, [.onFragmentDestroy])
+        h.emit(.destroyed, screen)
+        h.emit(.disappeared, screen)
+        try await h.flush()
+        XCTAssertTrue(h.methods().isEmpty)
+        h.appear(screen)
+        h.emit(.leaving, screen)
+        h.emit(.disappeared, screen)
+        h.emit(.destroyed, screen)
+        h.emit(.destroyed, screen)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), ["onFragmentDestroy"])
+    }
+
+    func testHiddenControllerCanDeallocateBeforeItsValueOnlyDestroyIsDelivered() async throws {
+        let h = try self.harness()
+        try await h.activate()
+        try await h.subscribe(.sessions, [.onFragmentDestroy])
+        weak var controller: UIViewController?
+        let (destroyed, payload): (Notification, [AyuBridgeValue]) = {
+            let screen = Screen(.sessions)
+            controller = screen.controller
+            h.appear(screen)
+            h.emit(.disappeared, screen)
+            h.visible = nil
+            return (h.notification(.destroyed, screen), h.payload(screen))
+        }()
+        XCTAssertNil(controller, "lifetime tracking must not retain the hidden controller")
+        XCTAssertNil(destroyed.object)
+        h.receive(destroyed)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), ["onFragmentDestroy"])
+        XCTAssertEqual(h.deliveries.value.last?.arguments, payload)
+        XCTAssertNil(h.resolutions.last?.controller)
+    }
+
+    func testDestroyIsRevokedByResetGenerationChangeAndAccountRemoval() async throws {
+        let h = try self.harness(), screen = Screen(.data_settings)
+        try await h.activate()
+        try await h.subscribe(.data_settings, [.onFragmentDestroy])
+        h.appear(screen)
+        h.provider.reset()
+        h.emit(.destroyed, screen)
+        h.appear(screen)
+        h.emit(.destroyed, screen, generations: ["alpha": "replacement"])
+        h.appear(screen)
+        h.accounts.value = [:]
+        h.emit(.destroyed, screen)
+        h.accounts.value = [h.account.index: h.account]
+        h.emit(.destroyed, screen)
+        try await h.flush()
+        XCTAssertTrue(h.methods().isEmpty)
+        h.appear(screen)
+        h.emit(.destroyed, screen)
+        try await h.flush()
+        let delivery = try XCTUnwrap(h.deliveries.value.last)
+        XCTAssertTrue(delivery.isCurrent())
+        h.provider.reset()
+        XCTAssertFalse(delivery.isCurrent())
+    }
+
+    func testHiddenLifetimesStayBoundedAndDestructionReleasesCapacity() async throws {
+        let h = try self.harness()
+        try await h.activate()
+        try await h.subscribe(.language, [.onFragmentDestroy])
+        var firstDestroy: Notification?
+        for index in 0 ..< 64 {
+            let screen = Screen(.language)
+            h.appear(screen)
+            h.emit(.disappeared, screen)
+            if index == 0 { firstDestroy = h.notification(.destroyed, screen) }
+        }
+        let overflow = Screen(.language)
+        h.appear(overflow)
+        h.emit(.destroyed, overflow)
+        try await h.flush()
+        XCTAssertTrue(h.methods().isEmpty)
+        h.receive(try XCTUnwrap(firstDestroy))
+        h.appear(overflow)
+        h.emit(.destroyed, overflow)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), ["onFragmentDestroy", "onFragmentDestroy"])
+    }
+
+    func testDestroyRequiresValueOnlyNotificationAndKeepsLegacyTargetsUnsupported() async throws {
+        let h = try self.harness(), screen = Screen(.notification_settings)
+        try await h.activate()
+        try await h.subscribe(.notification_settings, [.onFragmentDestroy])
+        h.appear(screen)
+        let valid = h.notification(.destroyed, screen)
+        h.receive(Notification(name: valid.name, object: screen.controller, userInfo: valid.userInfo))
+        try await h.flush()
+        XCTAssertTrue(h.methods().isEmpty)
+        h.receive(valid)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), ["onFragmentDestroy"])
+        for kind in [Kind.dialogs, .profile] {
+            do {
+                try await h.subscribe(kind, [.onFragmentDestroy])
+                XCTFail("Legacy screen has no native destruction emitter")
+            } catch let failure as AyuBridgeFailure {
+                XCTAssertEqual(failure.code, "invalid_arguments")
+            }
+        }
     }
 
     func testServiceResolvesNotificationsOnlyWhileForegroundAndActive() async throws {

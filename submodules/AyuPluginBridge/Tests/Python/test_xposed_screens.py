@@ -59,7 +59,7 @@ class ScreenHost(HostCase):
 
     def send(self, kind, method, info=None, identity="controller-a", owner="sample", callback=None):
         if info is None:
-            info = ACCOUNT if kind == "dialogs" else PROFILE
+            info = PROFILE if kind == "profile" else ACCOUNT
         return bridge.invoke_callback_json(json.dumps(dict(version=1, plugin_id=owner,
             callback_id=callback or self.routes[owner, kind, method], arguments=[identity, info])))
 
@@ -71,9 +71,9 @@ class ScreenHost(HostCase):
 class ScreenLifecycleTests(ScreenHost):
     def test_exact_targets_signatures_and_facade_reflection(self):
         generated = screens.targets(xposed.Target, xposed.HookPoint, xposed.Contract)
-        self.assertEqual(len(generated), 8)
+        self.assertEqual(len(generated), 48)
         self.assertEqual({(t.class_name, t.method) for t in generated},
-                         {(c, m) for c in screens.CLASSES.values() for m in screens.METHODS})
+                         {(c, m) for k, c in screens.CLASSES.items() for m in screens.METHODS_BY_KIND[k]})
         scope = self.load()
         with bridge.runtime.context(scope):
             from _ayu_javalib.java_lang import NoSuchMethodException
@@ -95,7 +95,7 @@ class ScreenLifecycleTests(ScreenHost):
         self.assertEqual(sum(r["operation"] == screens.OPERATION for r in self.host.requests), 8)
         bridge.emit_event_json(json.dumps(dict(version=1, plugin_id="sample", generation=scope.generation,
                                                name="app", arguments=["RESUME"])))
-        for kind in screens.CLASSES:
+        for kind in ("dialogs", "profile"):
             for method in screens.METHODS:
                 self.assertEqual(self.send(kind, method), "null")
         seen = scope.instance.seen
@@ -323,6 +323,114 @@ class ScreenLifecycleTests(ScreenHost):
             self.assertIn(invariant, binding)
 
 
+NEW_KINDS = tuple(k for k in screens.CLASSES if k not in screens.LEGACY_KINDS)
+NEW_BODY = '''    def on_plugin_load(self):
+        self.seen = []
+''' + ''.join(
+    f'        screen_{i} = find_class("{screens.CLASSES[kind]}")\n' + ''.join(
+        f'        self.hook_all_methods(screen_{i}, "{method}", after=self.record)\n'
+        for method in screens.METHODS_BY_KIND[kind]) for i, kind in enumerate(NEW_KINDS)
+) + '''    def record(self, param):
+        self.seen.append((param.method.getDeclaringClass().getName(), param.method.getName(),
+                          param.thisObject, get_hook_account(), len(param.args), param.getResult()))
+'''
+
+
+class AdditionalScreenLifecycleTests(ScreenHost):
+    def test_all_forty_after_observers_deliver_typed_stable_account_snapshots(self):
+        self.assertEqual(self.blockers(IMPORTS, NEW_BODY), [])
+        scope = self.load(imports=IMPORTS, body=NEW_BODY)
+        self.assertEqual(len(self.routes), 40)
+        for kind in NEW_KINDS:
+            before = len(scope.instance.seen)
+            for method in screens.METHODS_BY_KIND[kind]:
+                self.assertEqual(self.send(kind, method), "null")
+            seen = scope.instance.seen[before:]
+            receiver = seen[0][2]
+            self.assertEqual(seen, [(screens.CLASSES[kind], m, receiver, 3, 0, None)
+                                    for m in screens.METHODS_BY_KIND[kind]])
+            self.assertEqual(receiver.getCurrentAccount(), 3)
+            with bridge.runtime.context(scope):
+                self.assertEqual(receiver.getClass().getName(), screens.CLASSES[kind])
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    receiver.getFragmentView()
+            with self.assertRaises(TypeError):
+                receiver._info["account"] = 7
+            self.send(kind, "onFragmentDestroy", dict(ACCOUNT, account_identity="another-account"))
+            self.assertIsNot(receiver, scope.instance.seen[-1][2])
+        self.assertFalse(any(r["operation"] in ("telegram.screen", "client.call") for r in self.host.requests))
+
+    def test_all_forty_before_phases_are_blocked_by_static_preflight(self):
+        for kind in NEW_KINDS:
+            for method in screens.METHODS_BY_KIND[kind]:
+                body = f'''    def on_plugin_load(self):
+        screen = find_class("{screens.CLASSES[kind]}")
+        self.hook_all_methods(screen, "{method}", before=self.read)
+    def read(self, param):
+        self.account = param.thisObject.getCurrentAccount()
+'''
+                with self.subTest(kind=kind, method=method):
+                    self.assertTrue(any(b.startswith("hooks.java_method") for b in self.blockers(IMPORTS, body, "OPERATION")))
+
+    def test_before_and_replacement_forms_are_rejected_before_any_registration(self):
+        from base_plugin import MethodHook, MethodReplacement
+
+        class Before(MethodHook):
+            def before_hooked_method(self, param):
+                pass
+
+        class Replace(MethodReplacement):
+            def replace_hooked_method(self, param):
+                return None
+
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            for kind in NEW_KINDS:
+                clazz = bridge.runtime.jclass(screens.CLASSES[kind])
+                for method in screens.METHODS_BY_KIND[kind]:
+                    for options in ({"before": lambda p: None}, {"xposed_hook": Before()},
+                                    {"before": lambda p: None, "after": lambda p: None},
+                                    {"xposed_hook": Replace()}):
+                        with self.subTest(kind=kind, method=method, options=tuple(options)), self.assertRaises(bridge.UnsupportedAPI):
+                            scope.instance.hook_all_methods(clazz, method, **options)
+                    self.assertEqual(xposed.hook_count(self.target(kind, method)), 0)
+        self.assertFalse(self.routes)
+        self.assertFalse(scope.callbacks)
+
+    def test_destroy_receiver_has_no_mutable_result_arguments_or_dialog_id(self):
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            for kind in NEW_KINDS:
+                param = screens.deliver(self.target(kind, "onFragmentDestroy"), "dead-controller", dict(ACCOUNT))
+                for change in (lambda: param.setResult(None), lambda: param.setThrowable(ValueError()),
+                               lambda: param.args.append(1), lambda: setattr(param, "args", [1])):
+                    with self.subTest(kind=kind), self.assertRaises(bridge.UnsupportedAPI):
+                        change()
+                with self.assertRaises(bridge.ProtocolError):
+                    screens.deliver(self.target(kind, "onFragmentDestroy"), "dead-controller", dict(ACCOUNT, dialog_id=1))
+
+    def test_destroy_callbacks_are_revoked_on_unhook_unload_and_generation_change(self):
+        scope = self.load(imports=IMPORTS, body=NEW_BODY)
+        previous = {}
+        with bridge.runtime.context(scope):
+            for kind in NEW_KINDS:
+                target = self.target(kind, "onFragmentDestroy")
+                previous[kind] = self.routes["sample", kind, "onFragmentDestroy"]
+                xposed_handle = scope.instance.hook_all_methods(bridge.runtime.jclass(target.class_name),
+                                                               target.method, after=lambda p: None)[0]
+                xposed_handle.unhook()
+                # NEW_BODY still owns its original hook and native callback.
+                self.assertIn(previous[kind], scope.callbacks)
+        bridge.unload_plugin("sample")
+        self.assertFalse(scope.callbacks)
+        current = self.load(imports=IMPORTS, body=NEW_BODY)
+        for kind, callback in previous.items():
+            with self.subTest(kind=kind), self.assertRaises(bridge.DeliveryExpired):
+                self.send(kind, "onFragmentDestroy", callback=callback)
+            self.send(kind, "onFragmentDestroy")
+        self.assertEqual(len(current.instance.seen), 8)
+
+
 class ScreenTransportTests(ScreenHost):
     """The module seam can be tested before the central target table is wired."""
 
@@ -335,12 +443,12 @@ class ScreenTransportTests(ScreenHost):
         scope = self.load()
         with bridge.runtime.context(scope):
             for kind in screens.CLASSES:
-                for method in screens.METHODS:
+                for method in screens.METHODS_BY_KIND[kind]:
                     screens.subscribe(self.target(kind, method))
                     screens.subscribe(self.target(kind, method))
-        self.assertEqual(len(self.routes), 8)
-        self.assertEqual(len(scope.callbacks), 8)
-        self.assertEqual(sum(r["operation"] == screens.OPERATION for r in self.host.requests), 8)
+        self.assertEqual(len(self.routes), 48)
+        self.assertEqual(len(scope.callbacks), 48)
+        self.assertEqual(sum(r["operation"] == screens.OPERATION for r in self.host.requests), 48)
         self.assertTrue(all(reference.startswith(scope.generation + ":") for reference in self.routes.values()))
 
     def test_wire_callbacks_dispatch_the_emitting_snapshot_under_its_account(self):

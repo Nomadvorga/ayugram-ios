@@ -614,6 +614,91 @@ private func recentSessionsControllerEntries(presentationData: PresentationData,
 }
 
 private final class RecentSessionsControllerImpl: ItemListController, RecentSessionsController {
+    var pluginAccountContext: AccountContext?
+    private let pluginSessionsIdentity = UUID()
+    private var pluginSessionsDidAppear = false
+    private var pluginSessionsWasObserved = false
+    private var pluginSessionsAppearanceRevision: UInt64 = 0
+
+    deinit {
+        if self.pluginSessionsWasObserved, let context = self.pluginAccountContext {
+            // The binding uses the account and generations pinned at appearance;
+            // the controller being destroyed must never escape from deinit.
+            NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: nil, userInfo: [
+                "kind": "sessions", "phase": "destroyed", "identity": self.pluginSessionsIdentity,
+                "account_key": context.account.id.int64
+            ])
+        }
+    }
+
+    func pluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.pluginAccountContext === account, self.pluginSessionsDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginSessionsVisibility("appeared")
+    }
+
+    private func pluginSessionsVisibility(_ phase: String) {
+        guard let context = self.pluginAccountContext, self.isNodeLoaded,
+              context.sharedContext.applicationBindings.isMainApp,
+              phase == "appeared" || self.pluginSessionsWasObserved else { return }
+        let shared = context.sharedContext
+        var permitted = false
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked,
+                       shared.applicationBindings.applicationInForeground, shared.applicationBindings.applicationIsActive)
+        |> take(1)).start(next: { accounts, locked, foreground, active in
+            permitted = !locked && foreground && active && accounts.primary === context
+        }).dispose()
+        guard permitted else { return }
+        if phase == "appeared" { self.pluginSessionsWasObserved = true }
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "sessions", "phase": phase, "identity": self.pluginSessionsIdentity,
+            "account_key": context.account.id.int64
+        ])
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.pluginSessionsAppearanceRevision &+= 1
+        self.pluginSessionsDidAppear = false
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let appearanceRevision = self.pluginSessionsAppearanceRevision
+        super.viewDidAppear(animated)
+        // The existing didAppear handler can synchronously dismiss empty web
+        // sessions. Do not report an appearance after that nested disappearance.
+        guard self.pluginSessionsAppearanceRevision == appearanceRevision else { return }
+        self.pluginSessionsDidAppear = true
+        // onResume and onBecomeFullyVisible are distinct AFTER-only void()
+        // observers of the same completed native navigation appearance.
+        self.pluginSessionsVisibility("appeared")
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.pluginSessionsAppearanceRevision &+= 1
+        self.pluginSessionsDidAppear = false
+        super.viewWillDisappear(animated)
+        self.pluginSessionsVisibility("leaving")
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.pluginSessionsAppearanceRevision &+= 1
+        self.pluginSessionsDidAppear = false
+        super.viewDidDisappear(animated)
+        self.pluginSessionsVisibility("disappeared")
+    }
+}
+
+/// Resolves the actual devices or web-sessions controller's account without reflection.
+@MainActor public func ayuPluginRecentSessionsContext(_ controller: UIViewController) -> AccountContext? {
+    return (controller as? RecentSessionsControllerImpl)?.pluginAccountContext
+}
+
+/// Re-observes only an already appeared, settled native sessions controller.
+@MainActor public func ayuPluginRecaptureRecentSessionsAppearance(_ controller: UIViewController, account: AccountContext) {
+    (controller as? RecentSessionsControllerImpl)?.pluginRecaptureVisibleAppearance(account: account)
 }
 
 private final class RecentSessionsContextReferenceContentSource: ContextReferenceContentSource {
@@ -1045,6 +1130,7 @@ public func recentSessionsController(context: AccountContext, activeSessionsCont
     }
     
     let controller = RecentSessionsControllerImpl(context: context, state: signal)
+    controller.pluginAccountContext = context
     controller.titleControlValueChanged = { [weak mode] index in
         mode?.set(index == 0 ? .sessions : .websites)
     }

@@ -23,8 +23,12 @@ public enum LocalizationListEntryTag: ItemListItemTag, Equatable {
 }
 
 public class LocalizationListController: ViewController {
-    private let context: AccountContext
+    fileprivate let context: AccountContext
     private let focusOnItemTag: LocalizationListEntryTag?
+    private let pluginLanguageIdentity = UUID()
+    private let pluginLanguageAccountKey: Int64
+    private var pluginLanguageDidAppear = false
+    private var pluginLanguageWasObserved = false
     
     private var controllerNode: LocalizationListControllerNode {
         return self.displayNode as! LocalizationListControllerNode
@@ -48,6 +52,7 @@ public class LocalizationListController: ViewController {
     public init(context: AccountContext, focusOnItemTag: LocalizationListEntryTag? = nil) {
         self.context = context
         self.focusOnItemTag = focusOnItemTag
+        self.pluginLanguageAccountKey = context.account.id.int64
         
         self.presentationData = context.sharedContext.currentPresentationData.with { $0 }
         
@@ -98,6 +103,74 @@ public class LocalizationListController: ViewController {
     
     deinit {
         self.presentationDataDisposable?.dispose()
+        if self.pluginLanguageWasObserved {
+            let identity = self.pluginLanguageIdentity
+            let accountKey = self.pluginLanguageAccountKey
+            // The binding validates the account and generations pinned at
+            // appearance. Never retain or expose the dying controller.
+            let notifyDestroyed = {
+                NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: nil, userInfo: [
+                    "kind": "language", "phase": "destroyed", "identity": identity,
+                    "account_key": accountKey
+                ])
+            }
+            if Thread.isMainThread {
+                notifyDestroyed()
+            } else {
+                Queue.mainQueue().async(notifyDestroyed)
+            }
+        }
+    }
+
+    fileprivate func pluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.context === account, self.pluginLanguageDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginLanguageVisibility("appeared")
+    }
+
+    private func pluginLanguageVisibility(_ phase: String) {
+        let shared = self.context.sharedContext
+        guard Thread.isMainThread, self.isNodeLoaded, shared.applicationBindings.isMainApp,
+              phase == "appeared" || self.pluginLanguageWasObserved else { return }
+        var permitted = false
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked,
+                       shared.applicationBindings.applicationInForeground, shared.applicationBindings.applicationIsActive)
+        |> take(1)).start(next: { accounts, locked, foreground, active in
+            permitted = !locked && foreground && active && accounts.primary === self.context
+        }).dispose()
+        guard permitted else { return }
+        if phase == "appeared" { self.pluginLanguageWasObserved = true }
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "language", "phase": phase, "identity": self.pluginLanguageIdentity,
+            "account_key": self.pluginLanguageAccountKey
+        ])
+    }
+
+    override public func viewWillAppear(_ animated: Bool) {
+        self.pluginLanguageDidAppear = false
+        super.viewWillAppear(animated)
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        self.pluginLanguageDidAppear = true
+        // onResume and onBecomeFullyVisible are distinct AFTER-only void()
+        // observers of this settled native appearance.
+        self.pluginLanguageVisibility("appeared")
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        self.pluginLanguageDidAppear = false
+        super.viewWillDisappear(animated)
+        self.pluginLanguageVisibility("leaving")
+    }
+
+    override public func viewDidDisappear(_ animated: Bool) {
+        self.pluginLanguageDidAppear = false
+        super.viewDidDisappear(animated)
+        self.pluginLanguageVisibility("disappeared")
     }
     
     private func updateThemeAndStrings() {
@@ -196,4 +269,14 @@ public class LocalizationListController: ViewController {
             }
         }
     }
+}
+
+/// Resolves only the authenticated account language settings controller.
+@MainActor public func ayuPluginLocalizationListContext(_ controller: UIViewController) -> AccountContext? {
+    return (controller as? LocalizationListController)?.context
+}
+
+/// Re-observes an already appeared, settled language settings controller.
+@MainActor public func ayuPluginRecaptureLocalizationListAppearance(_ controller: UIViewController, account: AccountContext) {
+    (controller as? LocalizationListController)?.pluginRecaptureVisibleAppearance(account: account)
 }
