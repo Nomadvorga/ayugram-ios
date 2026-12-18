@@ -333,6 +333,25 @@ import UIKit
         XCTAssertLessThan(plain.card.frame.height, sheet.card.frame.height - 48)
     }
 
+    #if targetEnvironment(simulator)
+    func testQRCodeRecordingProbeCompletesEveryAppearanceAndContentScenario() async throws {
+        let window = try XCTUnwrap(UIApplication.shared.delegate?.window ?? nil)
+        let previousRoot = window.rootViewController
+        let previousStyle = window.overrideUserInterfaceStyle
+        defer {
+            window.rootViewController = previousRoot
+            window.overrideUserInterfaceStyle = previousStyle
+        }
+        let samples = try await AyuBridgeQRCodeProbe.preview(window: window)
+        XCTAssertEqual(samples.count, 4, "A presentation-duration failure must not abort the first scenario")
+        XCTAssertEqual(samples.compactMap { $0["dark"] as? Bool }, [false, false, true, true])
+        XCTAssertEqual(samples.compactMap { $0["details"] as? Bool }, [true, false, true, false])
+        for sample in samples {
+            XCTAssertEqual(try XCTUnwrap(sample["presentation_duration"] as? TimeInterval), 0.35, accuracy: 0.001)
+        }
+    }
+    #endif
+
     func testABulletinIsShownAboveTheSheet() async throws {
         let provider = DialogProvider()
         let host = try await AyuMemberTestHost(provider: provider)

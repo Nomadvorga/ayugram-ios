@@ -26,3 +26,10 @@ every flagged frame; crop the card and track the code and button text when
 checking whether they move together. Cite frame indices and timestamps when
 reporting acceptance or a defect. A successful smoke report validates the raster
 and resting bounds only; the recording still needs frame-by-frame evaluation.
+
+The probe captures UIKit's coordinator duration in the sheet's first
+`viewWillAppear`, when UIKit has attached the presentation coordinator, and reads
+that captured value after presentation completes. A missing duration, a duration
+other than 0.35 seconds, or invalid QR layout produces a distinct fixed error code
+in the simulator report. The reported duration describes the transition contract;
+rendered timing and motion still come from the recording's frames.

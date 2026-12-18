@@ -449,7 +449,8 @@ import AyuPluginTelegramAdapter
             }
             try save("done")
         } catch {
-            report["error"] = (error as? AyuPluginService.Failure)?.localizedDescription ?? "probe failed"
+            report["error"] = (error as? AyuPluginService.Failure)?.localizedDescription
+                ?? (error as? AyuBridgeQRCodeProbe.Failure)?.rawValue ?? "probe failed"
             try? save("failed")
         }
     }

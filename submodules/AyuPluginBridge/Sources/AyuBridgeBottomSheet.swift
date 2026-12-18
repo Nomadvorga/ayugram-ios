@@ -177,6 +177,10 @@ enum AyuBridgeQRCode {
     private var pendingItem: Int?
     private var appeared = false
     private var dragOffset: CGFloat = 0
+    #if targetEnvironment(simulator)
+    /// UIKit installs its coordinator as presentation begins, after `present` can return.
+    private(set) var presentationTransitionDuration: TimeInterval?
+    #endif
 
     static let cornerRadius: CGFloat = 14
     static let titleHeight: CGFloat = 48
@@ -440,6 +444,9 @@ enum AyuBridgeQRCode {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         guard !self.appeared else { return }
+        #if targetEnvironment(simulator)
+        self.presentationTransitionDuration = self.transitionCoordinator?.transitionDuration
+        #endif
         self.appeared = true
         self.sheetBelow = self.presentingViewController as? AyuBridgeSheetViewController
         self.view.layoutIfNeeded()

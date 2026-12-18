@@ -4,6 +4,12 @@ import UIKit
 
 /// Drives the production sheet in a real application window for the simulator recording.
 @MainActor public enum AyuBridgeQRCodeProbe {
+    public enum Failure: String, Error {
+        case presentationDurationUnavailable = "qr_presentation_duration_unavailable"
+        case presentationDurationIncorrect = "qr_presentation_duration_incorrect"
+        case rasterOrLayoutUnavailable = "qr_raster_or_layout_unavailable"
+    }
+
     public static func preview(window: UIWindow) async throws -> [[String: Any]] {
         var samples: [[String: Any]] = []
         for dark in [false, true] {
@@ -37,13 +43,14 @@ import UIKit
                 }
                 let sheet = AyuBridgeSheetViewController(configuration: try AyuBridgeSheetConfiguration(fields), content: nil)
                 let opened = Date().timeIntervalSince1970
-                var presentationDuration: TimeInterval?
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     page.present(sheet, animated: true) { continuation.resume() }
-                    presentationDuration = sheet.transitionCoordinator?.transitionDuration
                 }
-                guard let presentationDuration, abs(presentationDuration - 0.35) < 0.001 else {
-                    throw AyuBridgeFailure("invalid_state", "QR sheet presentation duration is unavailable or incorrect")
+                guard let presentationDuration = sheet.presentationTransitionDuration else {
+                    throw Failure.presentationDurationUnavailable
+                }
+                guard abs(presentationDuration - 0.35) < 0.001 else {
+                    throw Failure.presentationDurationIncorrect
                 }
                 try await Task.sleep(nanoseconds: 600_000_000)
                 var descendants = [sheet.card]
@@ -56,7 +63,7 @@ import UIKit
                       abs(picture.bounds.width - 220) < 0.5, abs(picture.bounds.height - 220) < 0.5,
                       sheet.card.bounds.contains(picture.convert(picture.bounds, to: sheet.card)),
                       abs(sheet.card.frame.maxY - window.bounds.height) < 0.5 else {
-                    throw AyuBridgeFailure("invalid_state", "QR sheet raster or layout is unavailable")
+                    throw Failure.rasterOrLayoutUnavailable
                 }
                 func rect(_ value: CGRect) -> [Double] {
                     [Double(value.minX), Double(value.minY), Double(value.width), Double(value.height)]
