@@ -38,26 +38,29 @@ final class AyuBridgeImageServiceTests: XCTestCase {
         }
     }
 
-    /// A variable font of the system: one face with named instances.
+    /// An original variable font with one face and named instances, independent of the host OS.
     func testAVariableFontLoadsAtItsDefaultAndTakesANamedInstance() throws {
-        let file = "/System/Library/Fonts/SFNS.ttf"
-        try XCTSkipUnless(FileManager.default.fileExists(atPath: file), "This system has no variable font at " + file)
+        let file = self.temporary("variable.ttf")
+        let data = try XCTUnwrap(Data(base64Encoded: AyuBridgeVariableFontFixture.base64, options: .ignoreUnknownCharacters))
+        try data.write(to: URL(fileURLWithPath: file))
+        defer { try? FileManager.default.removeItem(atPath: file) }
         let service = AyuBridgeImageService()
         func advance(_ font: AyuBridgeValue) throws -> Double {
             try XCTUnwrap(try self.call(service, "font.measure", ["font": .string(try XCTUnwrap(font["font"].string)), "text": .string("Hamburgefonstiv")])["advance"].number)
         }
         let loaded = try self.call(service, "font.load", ["path": .string(file), "size": .number(40)])
         let names = try XCTUnwrap(loaded["variations"].array).compactMap(\.string)
-        try XCTSkipUnless(names.contains("Regular") && names.contains("Bold"), "The font names its instances otherwise: \(names.prefix(12))")
+        XCTAssertEqual(names, ["Light", "Regular", "Bold"])
         let id = try XCTUnwrap(loaded["font"].string)
+        let firstName = try XCTUnwrap(names.first)
 
         // The file's first instance is a light one; the font loads as FreeType loads it, at the defaults.
         let regular = try self.call(service, "font.vary", ["font": .string(id), "name": .string("Regular")])
         let bold = try self.call(service, "font.vary", ["font": .string(id), "name": .string("Bold")])
-        let first = try self.call(service, "font.vary", ["font": .string(id), "name": .string(names[0])])
+        let first = try self.call(service, "font.vary", ["font": .string(id), "name": .string(firstName)])
         XCTAssertEqual(try advance(loaded), try advance(regular), accuracy: 0.01)
         XCTAssertGreaterThan(try advance(bold), try advance(regular) + 5)
-        if names[0] != "Regular" { XCTAssertNotEqual(try advance(first), try advance(loaded), accuracy: 0.5) }
+        XCTAssertNotEqual(try advance(first), try advance(loaded), accuracy: 0.5)
         // An instance is a font of its own with the same instances; the source stays as it was.
         XCTAssertEqual(bold["variations"], loaded["variations"])
         XCTAssertNotEqual(bold["font"], loaded["font"])
