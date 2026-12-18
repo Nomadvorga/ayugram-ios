@@ -114,6 +114,9 @@ ios_test_runner(
 
 ios_unit_test(
     name = "AyuPluginBridgeCITests",
+    # Allow xctestrunner's boot and three startup attempts to finish. The default
+    # 300-second Bazel timeout killed runs 263/264 during the first reboot.
+    timeout = "long",
     minimum_os_version = "15.0",
     runner = ":AyuPluginBridgeCITestRunner",
     test_host = ":AyuPluginBridgeTestHost",
