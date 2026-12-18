@@ -33,7 +33,9 @@ jobs:
       - name: Test SDK contract
         run: python3 -B -m unittest discover -s submodules/AyuPluginBridge/Tests/Python -v
       - name: Test simulator evidence checks
-        run: python3 -B tools/test_extera_simulator_smoke.py
+        run: |
+          python3 -B tools/test_extera_simulator_smoke.py
+          python3 -B tools/test_collect_bridge_test_evidence.py
       - name: Test runtime packaging
         run: python3 -B -m unittest submodules.AyuPluginBridge.Build.prepare_test submodules.AyuPluginBridge.Build.verify_ipa_test -v
       - name: Inspect bundled smoke fixture without execution

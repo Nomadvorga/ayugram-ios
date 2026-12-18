@@ -130,7 +130,9 @@ enum AyuBridgeQRCode {
         guard modules.width >= 21 else { return nil }
         let scale = max(1, floor(side / (modules.width + self.quietZone * 2)))
         let scaled = output.cropped(to: modules).samplingNearest().transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let code = CIContext(options: [.useSoftwareRenderer: true]).createCGImage(scaled, from: scaled.extent) else { return nil }
+        // Let Core Image choose an available renderer, including on simulator runtimes
+        // that cannot rasterize this generator with the software renderer.
+        guard let code = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
         let margin = self.quietZone * scale
         let canvas = CGSize(width: CGFloat(code.width) + margin * 2, height: CGFloat(code.height) + margin * 2)
         let format = UIGraphicsImageRendererFormat()

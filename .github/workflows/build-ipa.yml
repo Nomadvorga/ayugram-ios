@@ -179,11 +179,13 @@ jobs:
             --output build/simulator-validation
 
       - name: Native plugin bridge tests
+        id: bridge_tests
         if: success() && inputs.bridge_tests && env.CONFIGURATION == 'debug_sim_arm64'
         timeout-minutes: 35
         run: |
           set -euo pipefail
           mkdir -p build/simulator-validation
+          touch build/simulator-validation/bridge-tests-start.txt
           python3 -u build-system/Make/Make.py \
             ${{ steps.xcode.outputs.override }} \
             --cacheDir="$DISK_CACHE" \
@@ -192,6 +194,13 @@ jobs:
             --codesigningInformationPath=build-system/fake-codesigning \
             --target //submodules/AyuPluginBridge:AyuPluginBridgeCITests \
             2>&1 | tee build/simulator-validation/bridge-tests.log
+
+      - name: Collect native test diagnostics
+        if: always() && steps.bridge_tests.outcome != 'skipped' && steps.bridge_tests.outcome != ''
+        run: |
+          python3 tools/collect_bridge_test_evidence.py \
+            --started build/simulator-validation/bridge-tests-start.txt \
+            --output build/simulator-validation/native-tests
 
       - name: Upload simulator evidence
         if: always() && contains(env.CONFIGURATION, '_sim_arm64')

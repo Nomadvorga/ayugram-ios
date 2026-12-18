@@ -310,7 +310,7 @@ import UIKit
         XCTAssertGreaterThanOrEqual(picture.width, 512)
         XCTAssertEqual(picture.width, picture.height)
         // The picture is a QR code a reader decodes back to the link.
-        let detector = try XCTUnwrap(CIDetector(ofType: CIDetectorTypeQRCode, context: CIContext(options: [.useSoftwareRenderer: true]),
+        let detector = try XCTUnwrap(CIDetector(ofType: CIDetectorTypeQRCode, context: CIContext(),
                                                 options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
         let padded = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 400), format: { let format = UIGraphicsImageRendererFormat(); format.scale = 2; return format }()).image { context in
             UIColor.white.setFill(); context.fill(CGRect(x: 0, y: 0, width: 400, height: 400))

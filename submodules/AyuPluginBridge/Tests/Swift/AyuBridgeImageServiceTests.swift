@@ -8,7 +8,13 @@ final class AyuBridgeImageServiceTests: XCTestCase {
     private let owner = "image_tests"
 
     private func call(_ service: AyuBridgeImageService, _ operation: String, _ arguments: [String: AyuBridgeValue], owner: String? = nil) throws -> AyuBridgeValue {
-        try service.perform(owner: owner ?? self.owner, operation: "image." + operation, arguments: arguments)
+        // A CoreText crash terminates XCTest before it can report the failing assertion.
+        // Keep the active font operation in the unbuffered test log as well as the crash report.
+        let trace = operation.hasPrefix("font.")
+        if trace { FileHandle.standardError.write(Data("[AyuBridgeImageServiceTests] \(operation) begin\n".utf8)) }
+        let result = try service.perform(owner: owner ?? self.owner, operation: "image." + operation, arguments: arguments)
+        if trace { FileHandle.standardError.write(Data("[AyuBridgeImageServiceTests] \(operation) end\n".utf8)) }
+        return result
     }
 
     private func create(_ service: AyuBridgeImageService, _ mode: String, _ width: Int, _ height: Int, color: [Int64]? = nil, owner: String? = nil) throws -> String {
