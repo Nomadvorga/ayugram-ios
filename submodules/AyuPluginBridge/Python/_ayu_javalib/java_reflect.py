@@ -8,9 +8,13 @@ to have and reads, writes or calls it the way plugin code would by name:
 - a host class has what the host's member table lists for it, plus what the SDK serves on it
   (``HOST_MEMBERS``); a class the host publishes no table for cannot be reflected on.
 
+An explicitly mapped hook method also has a reflected signature once its class has a model;
+that alone does not make the method callable or declare a class the host does not provide.
+
 A member outside that model throws ``NoSuchFieldException``/``NoSuchMethodException`` with
 Android's message. Deliberate differences: every modelled member is public and accessible
-(``setAccessible`` only records the flag), parameter types select nothing beyond their count,
+(``setAccessible`` only records the flag), parameter types generally select only their count
+(explicit hook targets select the exact Java signature),
 field and parameter types are not known, and an inherited instance field is found on the class
 that inherits it as well as on the one that declares it.
 """
@@ -107,10 +111,10 @@ def has_member(owner, kind, name, capabilities=None):
         found = name in model(owner, False, capabilities)[kind]
     except UnsupportedAPI:
         return None
-    if not found and kind == 1 and isinstance(owner, type):
+    if not found and kind == 1:
         # A method only a hook point stands for can be looked up, though not called.
         import _ayu_xposed
-        found = _ayu_xposed.mapped(_l.java_name(owner), name) is not None
+        found = _ayu_xposed.mapped(_owner_name(owner), name) is not None
     if not found and isinstance(owner, type) and _members().local(owner).open_instance:
         return None
     return found
@@ -233,7 +237,34 @@ class Field(AccessibleObject):
 
 
 class Method(AccessibleObject):
+    def __eq__(self, other):
+        return (super().__eq__(other) and
+                getattr(self, "_ayu_target", None) == getattr(other, "_ayu_target", None))
+
+    __hash__ = AccessibleObject.__hash__
+
+    @classmethod
+    def _selected_target(cls, owner, target, static):
+        import _ayu_xposed_helpers as helpers
+        helper_static = helpers.is_static(target)
+        method = cls._of(owner, target.method, static if helper_static is None else helper_static)
+        method._ayu_target = target
+        return method
+
     def invoke(self, target, *arguments):
+        selected = getattr(self, "_ayu_target", None)
+        if selected is not None:
+            import _ayu_xposed_helpers as helpers
+            if helpers.is_static(selected) is not None:
+                # The helper keeps this overload even for null or ambiguous array/Iterable values,
+                # and dispatches it once. Its static/instance shape precedes generic receiver lookup.
+                # Reflection rejects invalid receivers/arguments before entering the target;
+                # only a failure of the invoked method is an InvocationTargetException.
+                helpers.validate_invocation(selected, target, arguments)
+                try:
+                    return helpers.invoke(selected, target, arguments)
+                except _l.Throwable as error:
+                    raise InvocationTargetException(error) from error
         function = getattr(self._receiver(target), self._name)
         try:
             return function(*arguments)
@@ -243,6 +274,9 @@ class Method(AccessibleObject):
 
     def _signature(self):
         """``(parameter type names, return type name)`` a local function declares as ``__ayu_java_signature__``, or None."""
+        target = getattr(self, "_ayu_target", None)
+        if target is not None:
+            return target.parameters, target.result
         function = getattr(self._owner, self._name, None) if isinstance(self._owner, type) else None
         return getattr(function, "__ayu_java_signature__", None)
 
@@ -406,7 +440,26 @@ def reflect(owner, member, arguments):
         if arguments:
             raise TypeError(f"Class.{member} takes no arguments")
         found, kind = (fields, Field) if member.endswith("Fields") else (methods, Method)
-        return [kind._of(owner, name, found[name]) for name in sorted(found)]
+        if kind is Method:
+            import _ayu_xposed
+            class_name = _owner_name(owner)
+            class_name = _ayu_xposed.HOST_CLASSES.get(class_name, class_name)
+            found = dict(found)
+            # Include the hook-only methods lookup accepts, after requiring the class's model.
+            for (target_class, name), targets in _ayu_xposed.TARGETS.items():
+                if target_class == class_name and targets:
+                    found.setdefault(name, True)
+        result = []
+        for name in sorted(found):
+            targets = None
+            if kind is Method:
+                targets = _ayu_xposed.mapped(_owner_name(owner), name)
+            if targets:
+                for target in targets:
+                    result.append(Method._selected_target(owner, target, found[name]))
+            else:
+                result.append(kind._of(owner, name, found[name]))
+        return result
     if not arguments or not isinstance(arguments[0], str):
         raise _l.NullPointerException("name == null")
     name = arguments[0]
@@ -419,14 +472,15 @@ def reflect(owner, member, arguments):
     types = arguments[1:]
     if len(types) == 1 and isinstance(types[0], (list, tuple)):
         types = tuple(types[0])
-    if name not in methods and isinstance(owner, type):
-        # A method only a hook point stands for (``_ayu_xposed``): it can be named and hooked, not called.
-        import _ayu_xposed
-        found = _ayu_xposed.overload(_l.java_name(owner), name, types)
-        if found is not None:
-            method = Method._of(owner, name, True)
-            method._ayu_target = found
-            return method
+    # A hook selects one exact overload for both local and host owners. Neither a facade's
+    # variable arguments nor a host's name-only member table can select all hook overloads.
+    import _ayu_xposed
+    targets = _ayu_xposed.mapped(_owner_name(owner), name)
+    if targets:
+        found = _ayu_xposed.overload(_owner_name(owner), name, types)
+        if found is None:
+            raise _l.NoSuchMethodException(f"{_owner_name(owner)}.{name} [{', '.join(map(_type_text, types))}]")
+        return Method._selected_target(owner, found, methods.get(name, True))
     if name not in methods or isinstance(owner, type) and not _accepts(owner, name, methods[name], len(types)):
         raise _l.NoSuchMethodException(f"{_owner_name(owner)}.{name} [{', '.join(map(_type_text, types))}]")
     return Method._of(owner, name, methods[name])

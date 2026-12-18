@@ -451,7 +451,7 @@ def _probed_attributes(nodes):
     return found
 
 
-def import_inventory(tree, sdk_modules):
+def import_inventory(tree, sdk_modules, *, allow_local_hook_scope=True):
     nodes = list(_bounded_nodes(tree))
     probed = _probed_attributes(nodes)
     # ``module.name.more``: the middle attribute is read as a namespace, the way a submodule is.
@@ -655,7 +655,8 @@ def import_inventory(tree, sdk_modules):
     send_fields = None if indirect_send else send_hook_fields(tree) if _SEND_HOOK in defined else []
     return {"sdk_references": sorted(references), "method_calls": sorted(called - defined), "field_reads": sorted(fields),
             "send_hook_fields": send_fields, "send_hook_resend": _SEND_HOOK in defined and send_hook_resend(tree),
-            "hook_targets": _ayu_xposed.static_targets(tree) if called.intersection(_ayu_xposed.APIS) else {},
+            "hook_targets": _ayu_xposed.static_targets(tree, allow_local_scope=allow_local_hook_scope)
+                            if called.intersection(_ayu_xposed.APIS) else {},
             "intent_actions": _ayu_intents.static_actions(tree, calls), "window_services": _window_services(tree, calls),
             "imported_symbols": {module: sorted(symbols) for module, symbols in sorted(imports.items())},
             "unsupported_sdk_symbols": {module: sorted(symbols) for module, symbols in sorted(unsupported.items())},

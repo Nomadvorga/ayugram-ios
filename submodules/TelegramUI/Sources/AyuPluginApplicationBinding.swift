@@ -3,12 +3,14 @@ import AppLock
 import AudioWaveform
 import AyuPluginBridge
 import AyuPluginTelegramAdapter
+import ChatListUI
 import Display
 import Foundation
 import GalleryUI
 import InstantPageUI
 import OpusBinding
 import PeerAvatarGalleryUI
+import PeerInfoScreen
 import PeerMessagesMediaPlaylist
 import StickerPackPreviewUI
 import SwiftSignalKit
@@ -103,14 +105,37 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
                 completion: completion
             )
         }
+        let screenObserver = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginScreenVisibility"), object: nil, queue: nil) { [weak self] notification in
+            guard Thread.isMainThread else { return }
+            MainActor.assumeIsolated {
+                AyuPluginService.shared.screenVisibility(notification) { [weak self] accountKey, controller, appearing in
+                    guard let self, self.active, !self.locked,
+                          let id = self.pluginMenuAccountID(accountKey), id == self.primaryID,
+                          self.root()?.0 == id, let slot = self.slots[id],
+                          let identity = self.identities[id], let snapshot = self.accountSnapshots[id] else { return nil }
+                    if appearing && self.visibleController()?.1 !== controller { return nil }
+                    return AyuPluginTelegramAccount(index: slot, identity: identity, userID: snapshot.userID)
+                }
+            }
+        }
+        self.disposables.add(ActionDisposable { NotificationCenter.default.removeObserver(screenObserver) })
         self.disposables.add((sharedContext.activeAccountContexts |> deliverOnMainQueue).start(next: { [weak self] primary, accounts, _ in
             guard let self else { return }
+            let previousPrimary = self.primaryID.flatMap { self.accountContexts[$0] }
+            let primaryChanged = self.primaryID != primary?.account.id || previousPrimary !== primary
+            if primaryChanged {
+                AyuPluginService.shared.invalidateScreenVisibility()
+            }
             self.primaryID = primary?.account.id
             let activeIDs = Set(accounts.map { $0.0 })
             self.identities = self.identities.filter { activeIDs.contains($0.key) }
             self.accountSnapshots = self.accountSnapshots.filter { activeIDs.contains($0.key) }
             self.accountContexts = self.accountContexts.filter { activeIDs.contains($0.key) }
             for (id, context, _) in accounts {
+                if let previous = self.accountContexts[id], previous !== context {
+                    self.identities.removeValue(forKey: id)
+                    self.accountSnapshots.removeValue(forKey: id)
+                }
                 self.accountContexts[id] = context
                 if self.slots[id] == nil { self.slots[id] = self.nextSlot; self.nextSlot += 1 }
                 if self.identities[id] == nil { self.identities[id] = UUID() }
@@ -121,6 +146,7 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
                 }
             }
             self.publishAccounts()
+            if primaryChanged { self.recaptureVisibleScreen() }
         }))
         self.disposables.add((sharedContext.activeAccountsWithInfo |> deliverOnMainQueue).start(next: { [weak self] _, accounts in
             guard let self else { return }
@@ -135,15 +161,25 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
         }))
         if let appLock = sharedContext.appLockContext as? AppLockContextImpl {
             self.disposables.add((appLock.isCurrentlyLocked |> deliverOnMainQueue).start(next: { [weak self] locked in
-                self?.locked = locked
-                if locked { self?.bridge.invalidatePresentations() }
+                guard let self else { return }
+                let wasLocked = self.locked
+                self.locked = locked
+                if locked {
+                    self.bridge.invalidatePresentations()
+                    AyuPluginService.shared.invalidateScreenVisibility()
+                } else if wasLocked {
+                    self.recaptureVisibleScreen()
+                }
             }))
         }
         self.disposables.add((combineLatest(sharedContext.applicationBindings.applicationInForeground, sharedContext.applicationBindings.applicationIsActive)
         |> deliverOnMainQueue).start(next: { [weak self] foreground, active in
-            self?.active = foreground && active
-            if !foreground || !active { self?.bridge.invalidatePresentations() }
+            guard let self else { return }
+            let wasActive = self.active
+            self.active = foreground && active
+            if !foreground || !active { self.bridge.invalidatePresentations() }
             AyuPluginService.shared.applicationDidChange(inForeground: foreground, isActive: active)
+            if self.active && !wasActive { self.recaptureVisibleScreen() }
         }))
     }
 
@@ -515,6 +551,20 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
         guard self.active, !self.locked, let accountID = self.pluginMenuAccountID(request.accountKey),
               self.slots[accountID] == location.accountIndex else { return false }
         return location.isCurrent(screen: self.screen(), accountIdentity: self.identities[accountID])
+    }
+
+    /// State transitions may leave the same controller onscreen without another
+    /// UIKit appearance. The typed emitters require an earlier completed native
+    /// appearance, current context, loaded/window-present view and no transition.
+    /// Plugin activation or callback registration never invokes this path.
+    private func recaptureVisibleScreen() {
+        guard let id = self.primaryID, let account = self.accountContexts[id],
+              let (_, controller) = self.visibleController() else { return }
+        if let dialogs = controller as? ChatListControllerImpl {
+            dialogs.ayuPluginRecaptureVisibleAppearance(account: account)
+        } else if let profile = controller as? PeerInfoScreenImpl {
+            profile.ayuPluginRecaptureVisibleAppearance(account: account)
+        }
     }
 
     private func visibleController() -> (Int64, UIViewController)? {

@@ -7403,17 +7403,59 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
     }
     
     override public func viewWillAppear(_ animated: Bool) {
+        self.pluginProfileDidAppear = false
         super.viewWillAppear(animated)
         self.updateAtmosphericSurfaceVisibility(true)
     }
 
+    private lazy var pluginProfileIdentity = UUID()
+    private var pluginProfileDidAppear = false
+
+    /// Re-observe only a profile that completed its native appearance and still
+    /// belongs to the current account. A recapture never creates or transitions UI.
+    @MainActor public func ayuPluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.context === account, self.pluginProfileDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginProfileVisibility("appeared")
+    }
+
+    private func pluginProfileVisibility(_ phase: String) {
+        // Settings and Saved Messages' media browser are different native screens.
+        guard !self.isSettings, self.isMyProfile || self.peerId != self.context.account.peerId else { return }
+        let peerValue = self.peerId.id._internalGetInt64Value()
+        guard peerValue > 0 else { return }
+        let dialogID: Int64
+        switch self.peerId.namespace {
+        case Namespaces.Peer.CloudUser: dialogID = peerValue
+        case Namespaces.Peer.CloudGroup, Namespaces.Peer.CloudChannel: dialogID = -peerValue
+        default: return
+        }
+        var permitted = false
+        let shared = self.context.sharedContext
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked)
+        |> take(1)).start(next: { accounts, locked in
+            permitted = !locked && accounts.primary === self.context
+        }).dispose()
+        guard permitted else { return }
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "profile", "phase": phase, "identity": self.pluginProfileIdentity,
+            "account_key": self.context.account.id.int64, "dialog_id": dialogID
+        ])
+    }
+
     override public func viewDidDisappear(_ animated: Bool) {
+        self.pluginProfileDidAppear = false
         super.viewDidDisappear(animated)
+        self.pluginProfileVisibility("disappeared")
         self.updateAtmosphericSurfaceVisibility(false)
     }
 
     override public func viewWillDisappear(_ animated: Bool) {
+        self.pluginProfileDidAppear = false
         super.viewWillDisappear(animated)
+        self.pluginProfileVisibility("leaving")
         self.updateAtmosphericSurfaceVisibility(false)
         self.controllerNode.ayuPeek?.cancel()
 
@@ -7579,6 +7621,8 @@ public final class PeerInfoScreenImpl: ViewController, PeerInfoScreen, KeyShortc
     
     override public func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        self.pluginProfileDidAppear = true
+        self.pluginProfileVisibility("appeared")
         self.updateAtmosphericSurfaceVisibility(true)
         
         DispatchQueue.main.async { [weak self] in

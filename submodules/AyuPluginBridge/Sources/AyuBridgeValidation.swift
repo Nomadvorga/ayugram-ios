@@ -44,8 +44,11 @@ final class AyuBridgeCallbackGate: @unchecked Sendable {
         guard self.generations[owner] == generation else { return false }
         return token.map { self.tokens[$0] == owner } ?? true
     }
-    func finish(owner: String) {
+    func finish(owner: String, generation: UUID) {
         self.lock.lock(); defer { self.lock.unlock() }
+        // A revoked generation can still finish work queued before reload. Its
+        // reservation was removed by revoke and must not consume a newer one's.
+        guard self.generations[owner] == generation else { return }
         self.pending[owner] = max(0, self.pending[owner, default: 0] - 1)
         if self.pending[owner] == 0 { self.pending.removeValue(forKey: owner) }
     }

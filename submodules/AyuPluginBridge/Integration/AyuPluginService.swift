@@ -87,6 +87,7 @@ public struct AyuPluginImportPreview: Sendable {
     private let relay: AyuPluginRuntimeRelay
     private let sendHookSource: AyuPluginSendHookSource?
     private let chatLifecycle: AyuPluginChatLifecycle?
+    private let screenLifecycle: AyuPluginScreenLifecycle?
     private let defaults: UserDefaults
     private let root: URL
     private let batchLogRoot: URL
@@ -116,7 +117,13 @@ public struct AyuPluginImportPreview: Sendable {
         self.sendHookSource = provider as? AyuPluginSendHookSource
         let lifecycle = (provider as? AyuPluginMenuHostProvider).map(AyuPluginChatLifecycle.init)
         self.chatLifecycle = lifecycle
-        let registryProvider = AyuPluginRegistryHostProvider(base: lifecycle ?? provider, registry: registry)
+        let screens = lifecycle.map { AyuPluginScreenLifecycle($0) }
+        self.screenLifecycle = screens
+        let lifecycleProvider: AyuPluginHostProvider
+        if let screens { lifecycleProvider = screens }
+        else if let lifecycle { lifecycleProvider = lifecycle }
+        else { lifecycleProvider = provider }
+        let registryProvider = AyuPluginRegistryHostProvider(base: lifecycleProvider, registry: registry)
         self.host = AyuPluginNativeHost(defaults: defaults, provider: registryProvider, classRegistry: classRegistry, limits: limits, trustedOwner: { nil }, callback: { owner, callback, arguments in relay.deliver(owner, callback, arguments) }, delivery: { relay.deliver($0) })
         self.root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AyuPlugins", isDirectory: true)
         self.batchLogRoot = self.root.appendingPathComponent("BatchLogs", isDirectory: true)
@@ -1160,6 +1167,21 @@ public struct AyuPluginImportPreview: Sendable {
 
     public enum ChatVisibility { case appeared, leaving, disappeared }
 
+    /// Native visibility notifications carry the emitting controller. Resolution
+    /// stays synchronous on main; callback delivery never waits for Python.
+    public func screenVisibility(_ notification: Notification,
+        resolve: (Int64, UIViewController, Bool) -> AyuPluginTelegramAccount?) {
+        guard self.appIsActive, self.appInForeground else {
+            self.screenLifecycle?.reset()
+            return
+        }
+        self.screenLifecycle?.receive(notification, generations: self.pythonGenerations, resolve: resolve)
+    }
+
+    /// Account and lock transitions revoke captured appearances before an exit
+    /// from a previous context can be observed by a plugin.
+    public func invalidateScreenVisibility() { self.screenLifecycle?.reset() }
+
     /// Keep the screen read lazy. The sender retains the native generation and uses the
     /// host's bounded callback path into the relay, with no response awaited by UIKit.
     /// Even an exit-only subscription needs a verified appearance for this controller.
@@ -1194,6 +1216,7 @@ public struct AyuPluginImportPreview: Sendable {
     /// Fed by Telegram's application bindings. Never starts Python and never
     /// synchronously waits for it. Queued events carry the exact load generation.
     public func applicationDidChange(inForeground: Bool, isActive: Bool) {
+        if !inForeground || !isActive { self.screenLifecycle?.reset() }
         if self.appIsActive && !isActive { self.emitApplicationEvent("PAUSE") }
         if self.appInForeground && !inForeground { self.emitApplicationEvent("STOP") }
         if !self.appIsActive && isActive { self.emitApplicationEvent("RESUME") }

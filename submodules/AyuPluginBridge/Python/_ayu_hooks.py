@@ -3,8 +3,8 @@
 ``BasePlugin`` uses these when the host declares the corresponding operation of
 ``protocol-telegram.md`` and keeps its ``hooks.register``/``menus.register`` forms otherwise.
 Hook dispatch follows exteraGram's ``PythonPluginsEngine.executeHook``. ``CANCEL`` drops the
-object and ``MODIFY_FINAL`` stops the chain on the host. A send hook can also edit the object
-it was handed, even if it never returns a replacement.
+object and ``MODIFY_FINAL`` stops the chain on the host. Hooks can also edit the objects
+they were handed, even if they never return replacements.
 """
 from __future__ import annotations
 
@@ -156,6 +156,48 @@ def _hook_function(cls):
         "TL_account_deleteAccount", "updatePasswordSettings", "resetAuthorization")
 
 
+def _tl_hook_outcome(plugin, method, account, arguments, fields):
+    """Carry Android's shared TL objects across one asynchronous host callback.
+
+    Snapshot serialized values, including nested objects and vectors. Android keeps
+    edits to the delivered objects after DEFAULT, a missing/bad replacement or an
+    ordinary exception. Only CANCEL discards them; post-request CANCEL is ignored.
+    """
+    before = {name: value.to_bridge() if value is not None else None
+              for name, (value, _) in fields.items()}
+    wire = {"strategy": 0, **dict.fromkeys(fields)}
+    selected = {}
+    result = _invoke(plugin, method, account, arguments)
+    try:
+        strategy = _strategy(result)
+        if strategy == 1 and method != "post_request_hook":
+            return {**wire, "strategy": 1}
+        if strategy in (2, 3):
+            for name, (_, accepted) in fields.items():
+                value = getattr(result, name, None)
+                if isinstance(value, accepted) and (name != "request" or _hook_function(type(value))):
+                    selected[name] = value
+                elif value is not None:
+                    _log(f"Bad {name} type from a plugin hook: {type(value).__name__}")
+            # Android only marks the result final after reading its fields succeeds.
+            wire["strategy"] = int(strategy)
+    except BridgeError:
+        raise
+    except Exception as error:
+        _log(f"Failed to read {method} result: {type(error).__name__}")
+    for name, (original, accepted) in fields.items():
+        value = selected.get(name, original)
+        if (not isinstance(value, accepted)
+                or (name == "request" and not _hook_function(type(value)))):
+            continue
+        encoded = value.to_bridge()
+        if name in selected or encoded != before[name]:
+            wire[name] = encoded
+    if wire["strategy"] == 0 and any(wire[name] is not None for name in fields):
+        wire["strategy"] = 2
+    return wire
+
+
 def _resolve(name, substring):
     tl = _tl()
     for cls in tl.classes_named(name, substring):
@@ -188,11 +230,8 @@ def _callbacks(plugin):
         if not _hook_function(type(value)):
             raise ProtocolError("Expected a TL request")
         check(account, "requests")
-        result = _invoke(plugin, "pre_request_hook", account, (tl.simple_name(type(value)), account, value))
-        wire = _outcome(result, {"request": tl.TLObject})
-        if not _hook_function(type(wire["request"])):
-            wire["request"] = None
-        return wire
+        return _tl_hook_outcome(plugin, "pre_request_hook", account, (tl.simple_name(type(value)), account, value),
+                                {"request": (value, tl.TLObject)})
 
     def post(account, constructor, response, error):
         cls = tl.class_for(constructor) if type(constructor) is int and 0 <= constructor < 2 ** 32 else None
@@ -201,28 +240,24 @@ def _callbacks(plugin):
         check(account, "requests", constructor)
         value = tl.response_from_bridge(cls, response)
         failure = tl.from_bridge(error, root.TL_error)
-        result = _invoke(plugin, "post_request_hook", account, (tl.simple_name(cls), account, value, failure))
-        wire = _outcome(result, {"response": tl.TLObject, "error": root.TL_error})
-        if wire["strategy"] == 1:
-            # A response cannot be cancelled; Android ignores CANCEL here.
-            wire["strategy"] = 0
-        return wire
+        return _tl_hook_outcome(plugin, "post_request_hook", account, (tl.simple_name(cls), account, value, failure),
+                                {"response": (value, tl.TLObject), "error": (failure, root.TL_error)})
 
     def update(account, value):
         value = tl.from_bridge(value, root.Update)
         if value is None:
             raise ProtocolError("Missing TL update")
         check(account, "updates")
-        result = _invoke(plugin, "on_update_hook", account, (tl.simple_name(type(value)), account, value))
-        return _outcome(result, {"update": root.Update})
+        return _tl_hook_outcome(plugin, "on_update_hook", account, (tl.simple_name(type(value)), account, value),
+                                {"update": (value, root.Update)})
 
     def updates(account, value):
         value = tl.from_bridge(value, root.Updates)
         if value is None:
             raise ProtocolError("Missing TL container")
         check(account, "containers")
-        result = _invoke(plugin, "on_updates_hook", account, (tl.simple_name(type(value)), account, value))
-        return _outcome(result, {"updates": root.Updates})
+        return _tl_hook_outcome(plugin, "on_updates_hook", account, (tl.simple_name(type(value)), account, value),
+                                {"updates": (value, root.Updates)})
 
     return {"on_request": pre, "on_response": post, "on_update": update, "on_updates": updates}
 

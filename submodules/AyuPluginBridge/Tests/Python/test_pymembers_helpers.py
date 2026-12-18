@@ -257,9 +257,25 @@ class MessageTopicTests(PeerCase):
                 wrapped.getTopicId(0, owner)
 
     def test_photo_of_a_message(self):
+        from _ayu_javalib import java_lang, java_reflect
+
         objects = messenger.MessageObject
         owner = self.message(channel_id=7)
-        self.assertEqual((objects.getPhoto(owner), objects.getPhoto(None), objects(0, owner).getPhoto()), (None, None, None))
+        self.assertEqual((objects.getPhoto(owner), objects(0, owner).getPhoto()), (None, None))
+        with self.assertRaises(java_lang.NullPointerException):
+            objects.getPhoto(None)
+
+        scope = self.load()
+        with bridge.runtime.context(scope):
+            mirror = objects.getClass()
+            for name in ("getPhoto", "getMedia"):
+                with self.subTest(name=name):
+                    method = mirror.getDeclaredMethod(name, R.Message)
+                    with self.assertRaises(java_reflect.InvocationTargetException) as caught:
+                        method.invoke(None, None)
+                    self.assertIsInstance(caught.exception.getCause(), java_lang.NullPointerException)
+            self.assertIsNone(mirror.getDeclaredMethod("getMedia", objects).invoke(None, None))
+
         owner.media = R.TL_messageMediaPhoto()
         owner.media.photo = R.TL_photo()
         self.assertIs(objects(0, owner).getPhoto(), owner.media.photo)

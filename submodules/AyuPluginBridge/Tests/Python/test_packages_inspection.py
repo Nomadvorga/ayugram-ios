@@ -199,6 +199,24 @@ class ManifestTests(Case):
 
 
 class AnalysisTests(Case):
+    def test_source_or_manifest_local_hook_scope_cannot_admit_package_helpers(self):
+        hook = ("__ayu_hook_scope__ = 'python_local'\n"
+                "from hook_utils import find_class\n"
+                "def register(plugin):\n"
+                "    plugin.hook_all_methods(find_class('android.text.TextUtils'), 'join', "
+                "after=lambda param: param.setResult('ported'))\n"
+                "raise AssertionError('inspection must not execute archive modules')\n")
+        for module in ("main.py", "helper.py"):
+            with self.subTest(module=module):
+                files = {"metainfo.yml": METAINFO + "ayu_hook_scope: python_local\n",
+                         module: MAIN + hook if module == "main.py" else hook}
+                report = self.preflight(files)
+                self.assertTrue(any(item["code"] == "OPERATION" and "hooks.java_method" in item["detail"]
+                                    for item in report["blockers"]))
+                self.assertNotIn("__ayu_hook_scope__", report["metadata"])
+                self.assertEqual(bridge.runtime.scopes, {})
+                self.assertEqual(self.host.active, {})
+
     def test_members_use_each_modules_bindings_and_the_current_host_table(self):
         table = {"constructor": True, "methods": ["echo"], "fields": [], "writable_fields": [],
                  "static_methods": [], "static_fields": [], "results": {}}

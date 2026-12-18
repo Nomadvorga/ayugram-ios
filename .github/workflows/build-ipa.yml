@@ -17,6 +17,10 @@ on:
           - debug_sim_arm64
           - release_sim_arm64
         default: debug_arm64
+      bridge_tests:
+        description: 'Run native plugin bridge tests after a debug simulator build'
+        type: boolean
+        default: false
 
 concurrency:
   group: build-ipa-${{ github.ref }}-${{ inputs.configuration || 'debug_arm64' }}
@@ -173,6 +177,21 @@ jobs:
             --ipa build/artifacts/AyuGram.ipa \
             --build-start-file build/simulator-build-start.txt \
             --output build/simulator-validation
+
+      - name: Native plugin bridge tests
+        if: success() && inputs.bridge_tests && env.CONFIGURATION == 'debug_sim_arm64'
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          mkdir -p build/simulator-validation
+          python3 -u build-system/Make/Make.py \
+            ${{ steps.xcode.outputs.override }} \
+            --cacheDir="$DISK_CACHE" \
+            test \
+            --configurationPath=build-input/ci-configuration.json \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --target //submodules/AyuPluginBridge:AyuPluginBridgeTests \
+            2>&1 | tee build/simulator-validation/bridge-tests.log
 
       - name: Upload simulator evidence
         if: always() && contains(env.CONFIGURATION, '_sim_arm64')

@@ -67,7 +67,7 @@ _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")
 _METADATA_KEYS = frozenset({
     "__id__", "__name__", "__description__", "__author__", "__version__", "__icon__",
     "__min_version__", "__requirements__", "__app_version__", "__sdk_version__", "__category__",
-    "__bridge_operations__",
+    "__bridge_operations__", "__ayu_hook_scope__",
 })
 _current = contextvars.ContextVar("ayu_plugin_scope", default=None)
 
@@ -102,9 +102,9 @@ class MissingMember(UnsupportedAPI, AttributeError):
     """A member the host class does not provide; ``hasattr`` and ``getattr`` defaults see it as absent."""
 
 
-def _inventory(tree):
+def _inventory(tree, *, allow_local_hook_scope=True):
     try:
-        return import_inventory(tree, SDK_MODULES)
+        return import_inventory(tree, SDK_MODULES, allow_local_hook_scope=allow_local_hook_scope)
     except (ValueError, RecursionError, OSError, UnicodeError, SyntaxError) as error:
         raise BridgeError("LOAD_REJECTED", "Static SDK inventory is invalid or exceeds its limits") from error
 
@@ -879,6 +879,8 @@ class Runtime:
                         except (ValueError, TypeError, RecursionError):
                             raise BridgeError("LOAD_REJECTED", "Metadata must be literal")
         plugin_id = metadata.get("__id__")
+        if "__ayu_hook_scope__" in metadata and metadata["__ayu_hook_scope__"] != "python_local":
+            raise BridgeError("LOAD_REJECTED", "__ayu_hook_scope__ must be the literal python_local")
         if not isinstance(plugin_id, str) or not _ID.fullmatch(plugin_id) or not isinstance(metadata.get("__name__"), str) or not metadata["__name__"].strip():
             raise BridgeError("LOAD_REJECTED", "Literal valid __id__ and __name__ are required")
         imports, classes = set(), set()

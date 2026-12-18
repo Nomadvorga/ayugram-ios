@@ -184,6 +184,63 @@ constructor ids, so the host matches ids only.
 A host that cannot intercept one of the four streams must not declare the operation. Cost: the host serializes and
 parses only objects whose constructor is listed.
 
+The SDK preserves in-place edits to the delivered TL objects, including nested fields and vectors, when a callback
+returns `None`, `DEFAULT`, an invalid replacement, or raises an ordinary exception after editing. It compares boxed
+TL serialization before and after the call and answers `MODIFY` when needed. A valid explicit replacement wins for
+its own field; response and error are handled independently. `MODIFY_FINAL` still stops the chain without a change.
+Request/update/container `CANCEL` discards edits before serialization. Responses cannot be cancelled, so a post-request
+`CANCEL` preserves edits. Bridge errors, timeouts and unencodable changes fail the callback and leave the host's previous
+chain value in place. These typed callbacks do not provide the arguments or phases of Android `ConnectionsManager`
+or `MessagesController` Xposed methods; those targets remain unsupported.
+
+### `telegram.hooks.screen_lifecycle`
+
+Observers of the native chat-list and profile controllers, available only with the bound screen/navigation/peer
+backend. This operation serves exactly `DialogsActivity` and `ProfileActivity` methods `onResume()`,
+`onBecomeFullyVisible()`, `onPause()` and `onBecomeFullyHidden()`, all returning `void`.
+
+| | |
+|---|---|
+| Arguments | `{kind:"dialogs"|"profile", method:<one of the four names>, callback:$callback|null}`; exactly these keys |
+| Result | `null`. Replaces this generation's subscription for that kind/method; `null` removes it |
+| Callback | `(controller_identity, {account, account_identity, dialog_id?})`; profile requires `dialog_id`, dialogs omits it; IDs remain signed Int64 numbers |
+
+`viewDidAppear` publishes resume then fully-visible; `viewWillDisappear` publishes pause and `viewDidDisappear`
+publishes fully-hidden. Delivery is asynchronous on the bounded generation-owned callback path and never suspends
+navigation. Both Python phases are observers; they cannot suppress navigation, change a result, throw into UIKit or
+rewrite arguments. `thisObject` is an immutable account/profile snapshot of the emitting controller, without views or
+a live fragment handle. It is never identified by looking up whichever screen has since become visible.
+
+The host weakly tracks at most 64 verified appearances while subscriptions exist, including exit-only subscriptions.
+An appearance captures only published SDK generations with a matching callback subscription at that time. Deduplication
+compares the native controller, stable controller UUID, phase, kind, account identity, profile peer and captured
+generations, so a fresh verified appearance after reload can establish the new generation. Every exit must match that
+capture and the current account and SDK generation. Activation, generation publication and callback registration never
+synthesize or replay an appearance; a plugin that missed it cannot inherit another generation's later exit. A cancelled
+interactive exit may publish pause followed by resume without fully-hidden.
+
+Lock, background/inactive and primary-account/context changes reset capture and revoke pending screen callbacks from
+the old context while preserving subscriptions. Each callback carries a thread-safe reset epoch and subscription
+epoch through `AyuBridgeNativeCallback.send(_:ifCurrent:)`; both must remain current until the delivery queue hands it
+to the interpreter (see "Delivery queue" in `protocol.md`). Replacement, unsubscription and detach revoke that
+subscription's pending callbacks. Repeating the same callback subscription preserves its epoch. Ordinary disappearance
+only removes the appearance capture: it keeps the legitimate queued resume/fully-visible/pause/fully-hidden chain
+current. Revocation cannot recall a callback already handed to the interpreter, which still checks its own callback
+and plugin-generation lifetime.
+
+On reactivation, unlock or primary-account/context rebinding, the application binding uses its existing authorized
+`visibleController` lookup to request a typed native recapture from the dialogs/profile controller. The emitter reuses
+its UUID and requires the current account-context object, a completed native `viewDidAppear`, a loaded visible view in
+a window and no appearance/navigation transition. It posts the same appearance notification, producing resume then
+fully-visible and establishing a fresh capture; it never loads a view or calls UIKit lifecycle methods. Rebinding
+publishes the new account identities before recapture. A controller that is still transitioning or otherwise ineligible
+is left untracked until a verified appearance. Equivalent account signals preserve an existing capture. Recapture is
+not triggered by loading a plugin or registering a callback.
+
+Preview, side/forum lists, settings, Saved Messages' media browser, secret/local peers and non-primary accounts are
+excluded. Unload releases native callbacks, and old callback IDs cannot deliver into a later subscription or generation.
+No creation, destruction, `createView` or transition-argument method is served.
+
 ### `telegram.hooks.send_message`
 
 Backs `BasePlugin.add_on_send_message_hook` and `on_send_message_hook` with Android's `SendMessageParams` fields.

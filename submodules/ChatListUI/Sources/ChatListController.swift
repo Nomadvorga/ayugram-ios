@@ -2626,9 +2626,47 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     }
     
     public static var sharedPreviousPowerSavingEnabled: Bool?
-    
+
+    private lazy var pluginDialogsIdentity = UUID()
+    private var pluginDialogsDidAppear = false
+
+    /// Re-observe a settled native screen after app/lock/account invalidation.
+    /// This never loads a view or invokes a UIKit lifecycle method.
+    @MainActor public func ayuPluginRecaptureVisibleAppearance(account: AccountContext) {
+        guard self.context === account, self.pluginDialogsDidAppear, self.isNodeLoaded,
+              let view = self.viewIfLoaded, view.window != nil, !view.isHidden, view.alpha > 0.01,
+              self.transitionCoordinator == nil, !self.isBeingPresented, !self.isBeingDismissed,
+              !self.isMovingToParent, !self.isMovingFromParent else { return }
+        self.pluginDialogsVisibility("appeared")
+    }
+
+    private func pluginDialogsVisibility(_ phase: String) {
+        guard !self.previewing, !self.isSideList, case .chatList = self.location,
+              case .chatList = self.chatListDisplayNode.effectiveContainerNode.location else { return }
+        var permitted = false
+        let shared = self.context.sharedContext
+        (combineLatest(shared.activeAccountContexts, shared.appLockContext.isPasscodeLocked)
+        |> take(1)).start(next: { accounts, locked in
+            permitted = !locked && accounts.primary === self.context
+        }).dispose()
+        guard permitted else { return }
+        // A native-only value notification keeps ChatListUI independent of the
+        // plugin module. The binding authenticates this emitter and account key.
+        NotificationCenter.default.post(name: Notification.Name("AyuPluginScreenVisibility"), object: self, userInfo: [
+            "kind": "dialogs", "phase": phase, "identity": self.pluginDialogsIdentity,
+            "account_key": self.context.account.id.int64
+        ])
+    }
+
+    override public func viewWillAppear(_ animated: Bool) {
+        self.pluginDialogsDidAppear = false
+        super.viewWillAppear(animated)
+    }
+
     override public func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        self.pluginDialogsDidAppear = true
+        self.pluginDialogsVisibility("appeared")
         self.ayuRefreshWallpaper()
         if self.location == .chatList(groupId: .root) {
             self.ayuSubscriptionTimer?.invalidate()
@@ -3121,7 +3159,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     }
     
     override public func viewWillDisappear(_ animated: Bool) {
+        self.pluginDialogsDidAppear = false
         super.viewWillDisappear(animated)
+        self.pluginDialogsVisibility("leaving")
         self.chatListDisplayNode.exteraPillHostVisible = false
         
         self.chatListDisplayNode.mainContainerNode.updateEnableAdjacentFilterLoading(false)
@@ -3132,7 +3172,9 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
     }
     
     override public func viewDidDisappear(_ animated: Bool) {
+        self.pluginDialogsDidAppear = false
         super.viewDidDisappear(animated)
+        self.pluginDialogsVisibility("disappeared")
         self.ayuSubscriptionTimer?.invalidate()
         self.ayuSubscriptionTimer = nil
         self.chatListDisplayNode.ayuSnowIsActive = false

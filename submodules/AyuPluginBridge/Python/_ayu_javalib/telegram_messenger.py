@@ -10,6 +10,7 @@ the host's user and chat snapshots are not TL objects and would be judged wrongl
 
 Deviations: ``MessageObject`` does not compute ``type``, layouts or localized service and
 media labels; unknown-title/artist fallbacks use the reference client's English strings;
+the boolean metadata flag suppresses fallbacks only in the branches Android suppresses;
 ``SharedConfig.streamMkv`` is taken as its default (off); ``byte[]`` results are ``bytes``.
 """
 from __future__ import annotations
@@ -685,7 +686,10 @@ class ChatObject(_Java):
             return None
         if chat.username and not editable:
             return chat.username
-        return _usernames(chat, editable)
+        username = _usernames(chat, editable)
+        if username is not None:
+            return username
+        return chat.username if editable and chat.username and not chat.usernames else None
 
     @staticmethod
     def isPublic(chat):
@@ -1065,6 +1069,19 @@ def _runtime_error(message):
 
 # --- MessageObject --------------------------------------------------------------
 
+_MUSIC_DEFAULT = object()
+_MESSAGE_SIGNATURE = ("org.telegram.tgnet.TLRPC$Message",)
+_DOCUMENT_SIGNATURE = ("org.telegram.tgnet.TLRPC$Document",)
+
+
+def _message_static(name, parameters, *arguments):
+    """Retain the Java overload a delegated call selected, including nulls."""
+    import _ayu_xposed
+    import _ayu_xposed_helpers
+    target = _ayu_xposed.overload(PACKAGE + "MessageObject", name, parameters)
+    return _ayu_xposed_helpers.invoke(target, None, arguments)
+
+
 @_local_arguments
 class MessageObject(_Java):
     """``MessageObject`` over a ``TLRPC.Message``: identifiers, media classification and audio metadata."""
@@ -1087,10 +1104,11 @@ class MessageObject(_Java):
         values["replyMessageObject"] = next((item for item in layout if isinstance(item, MessageObject)), None)
         values["audioProgress"], values["audioProgressSec"], values["deleted"], values["eventId"] = 0.0, 0, False, 0
         values["isTopicMainMessage"] = False
+        values["isRoundVideoCached"] = 0
 
     def __setattr__(self, name, value):
         if name not in ("messageOwner", "replyMessageObject", "audioProgress", "audioProgressSec", "deleted",
-                        "eventId", "currentAccount", "isTopicMainMessage"):
+                        "eventId", "currentAccount", "isTopicMainMessage", "isRoundVideoCached"):
             raise _unsupported(f"MessageObject.{name} is not implemented")
         object.__setattr__(self, name, value)
 
@@ -1123,6 +1141,8 @@ class MessageObject(_Java):
     def getChatId(self=None, message=None):
         owner = message if message is not None else self.messageOwner if isinstance(self, MessageObject) else self
         if owner is None:
+            if isinstance(self, MessageObject):
+                raise _l.NullPointerException("messageOwner is null")
             return 0
         if isinstance(owner.peer_id, TLRPC.TL_peerChat):
             return owner.peer_id.chat_id
@@ -1167,11 +1187,13 @@ class MessageObject(_Java):
         return self.messageOwner.entities
 
     def isMediaEmpty(self=None, message=None):
+        if isinstance(self, MessageObject) and message is None:
+            return _message_static("isMediaEmpty", _MESSAGE_SIGNATURE, self.messageOwner)
         owner = message if message is not None else self.messageOwner if isinstance(self, MessageObject) else self
         if owner is None:
             return True
-        media = MessageObject.getMedia(owner)
-        return media is None or isinstance(media, (TLRPC.TL_messageMediaEmpty, TLRPC.TL_messageMediaWebPage))
+        return (MessageObject.getMedia(owner) is None or isinstance(MessageObject.getMedia(owner), TLRPC.TL_messageMediaEmpty)
+                or isinstance(MessageObject.getMedia(owner), TLRPC.TL_messageMediaWebPage))
 
     def _owner(self):
         """The message of an instance call, or of a static call made with a ``TLRPC.Message``."""
@@ -1179,7 +1201,11 @@ class MessageObject(_Java):
 
     # Each accessor below is Android's instance method and its static overload on a TLRPC.Message.
     def getDialogId(self):
-        message = MessageObject._owner(self)
+        if isinstance(self, MessageObject):
+            return _message_static("getDialogId", _MESSAGE_SIGNATURE, self.messageOwner)
+        message = self
+        if message is None:
+            raise _l.NullPointerException("message is null")
         if message.dialog_id == 0 and message.peer_id is not None:
             if message.peer_id.chat_id != 0:
                 message.dialog_id = -message.peer_id.chat_id
@@ -1192,7 +1218,11 @@ class MessageObject(_Java):
         return message.dialog_id
 
     def getFromChatId(self):
-        return MessageObject.getPeerId(MessageObject._owner(self).from_id)
+        if isinstance(self, MessageObject):
+            return _message_static("getFromChatId", _MESSAGE_SIGNATURE, self.messageOwner)
+        if self is None:
+            raise _l.NullPointerException("message is null")
+        return MessageObject.getPeerId(self.from_id)
 
     def isSavedFromMegagroup(self):
         forward = self.messageOwner.fwd_from
@@ -1287,97 +1317,147 @@ class MessageObject(_Java):
         return first if first != 0 else second
 
     def getMedia(self):
-        owner = MessageObject._owner(self)
-        if owner is None:
-            return None
-        media = owner.media
+        if isinstance(self, MessageObject):
+            return MessageObject._object_media(self)
+        if self is None:
+            raise _l.NullPointerException("message is null")
+        media = self.media
         if (media is not None and not isinstance(media, TLRPC.TL_messageMediaPaidMedia) and media.extended_media
                 and isinstance(media.extended_media[0], TLRPC.TL_messageExtendedMedia)):
             return media.extended_media[0].media
         return media
 
-    def getDocument(self):
-        message = MessageObject._owner(self)
-        if message is None:
+    @staticmethod
+    def _object_media(obj):
+        # The local facade has no sponsoredMedia state. This is Android's
+        # ordinary messageOwner branch, including the nullable object overload.
+        if obj is None or obj.messageOwner is None:
             return None
-        if message.rich_message is not None:
+        return _message_static("getMedia", _MESSAGE_SIGNATURE, obj.messageOwner)
+
+    def getDocument(self):
+        if isinstance(self, MessageObject):
+            # Animated-emoji and selected video-quality overrides are not local state.
+            return _message_static("getDocument", _MESSAGE_SIGNATURE, self.messageOwner)
+        message = self
+        if message is not None and message.rich_message is not None:
             raise _unsupported("MessageObject.getDocument does not read rich messages")
-        media = MessageObject.getMedia(message)
-        if isinstance(media, TLRPC.TL_messageMediaWebPage):
-            return media.webpage.document
-        if isinstance(media, TLRPC.TL_messageMediaGame):
-            return media.game.document
-        if isinstance(media, TLRPC.TL_messageMediaStory):
-            story = media.storyItem
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage):
+            return MessageObject.getMedia(message).webpage.document
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaGame):
+            return MessageObject.getMedia(message).game.document
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaStory):
+            story = MessageObject.getMedia(message).storyItem
             if story is not None and story.media is not None and story.media.document is not None:
                 return story.media.document
-        elif isinstance(media, TLRPC.TL_messageMediaPaidMedia):
-            extended = media.extended_media
+        elif isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaPaidMedia):
+            extended = MessageObject.getMedia(message).extended_media
             if len(extended) == 1 and isinstance(extended[0], TLRPC.TL_messageExtendedMedia):
                 return extended[0].media.document
-        return media.document if media is not None else None
+        return MessageObject.getMedia(message).document if MessageObject.getMedia(message) is not None else None
 
     def getPhoto(self):
-        message = MessageObject._owner(self)
+        if isinstance(self, MessageObject):
+            return _message_static("getPhoto", _MESSAGE_SIGNATURE, self.messageOwner)
+        message = self
         if message is not None and message.rich_message is not None:
             raise _unsupported("MessageObject.getPhoto does not read rich messages")
-        media = MessageObject.getMedia(message)
-        if isinstance(media, TLRPC.TL_messageMediaWebPage):
-            return media.webpage.photo
-        return media.photo if media is not None else None
-
-    def _media_document(self, webpage_requires_page=False):
-        """The document Android's ``is*Message`` helpers classify."""
-        media = MessageObject.getMedia(MessageObject._owner(self))
-        if isinstance(media, TLRPC.TL_messageMediaWebPage) and (not webpage_requires_page or media.webpage is not None):
-            return media.webpage.document
-        return media.document if media is not None else None
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage):
+            return MessageObject.getMedia(message).webpage.photo
+        return MessageObject.getMedia(message).photo if MessageObject.getMedia(message) is not None else None
 
     def isVoice(self):
-        return MessageObject.isVoiceDocument(MessageObject._media_document(self))
+        return MessageObject.isVoiceMessage(MessageObject._owner(self))
+
+    @staticmethod
+    def isVoiceMessage(message):
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage):
+            return MessageObject.isVoiceDocument(MessageObject.getMedia(message).webpage.document)
+        return (MessageObject.getMedia(message) is not None
+                and MessageObject.isVoiceDocument(MessageObject.getMedia(message).document))
 
     def isRoundVideo(self):
-        return MessageObject.isRoundVideoDocument(MessageObject._media_document(self, True))
+        if not isinstance(self, MessageObject):
+            return MessageObject.isRoundVideoMessage(self)
+        if self.isRoundVideoCached == 0:
+            # Android also has a native type==5 shortcut; type is not computed locally.
+            self.isRoundVideoCached = 1 if MessageObject.isRoundVideoMessage(self.messageOwner) else 2
+        return self.isRoundVideoCached == 1
+
+    @staticmethod
+    def isRoundVideoMessage(message):
+        if (not isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage)
+                or MessageObject.getMedia(message).webpage is None):
+            return (MessageObject.getMedia(message) is not None
+                    and MessageObject.isRoundVideoDocument(MessageObject.getMedia(message).document))
+        return MessageObject.isRoundVideoDocument(MessageObject.getMedia(message).webpage.document)
 
     def isGif(self):
-        message = MessageObject._owner(self)
-        media = MessageObject.getMedia(message)
-        if isinstance(media, TLRPC.TL_messageMediaWebPage):
-            return MessageObject.isGifDocument(media.webpage.document)
-        return media is not None and MessageObject.isGifDocument(media.document, message.grouped_id != 0)
+        return MessageObject.isGifMessage(MessageObject._owner(self))
+
+    @staticmethod
+    def isGifMessage(message):
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage):
+            return MessageObject.isGifDocument(MessageObject.getMedia(message).webpage.document)
+        return (MessageObject.getMedia(message) is not None
+                and MessageObject.isGifDocument(MessageObject.getMedia(message).document, message.grouped_id != 0))
 
     def isVideo(self):
-        message = MessageObject._owner(self)
+        return MessageObject.isVideoMessage(MessageObject._owner(self))
+
+    @staticmethod
+    def isVideoMessage(message):
         if message is not None and message.rich_message is not None:
             raise _unsupported("MessageObject.isVideo does not read rich messages")
-        media = MessageObject.getMedia(message)
-        if media is not None and MessageObject.isVideoStickerDocument(media.document):
+        if MessageObject.getMedia(message) is not None and MessageObject.isVideoStickerDocument(MessageObject.getMedia(message).document):
             return False
-        return MessageObject.isVideoDocument(MessageObject._media_document(self))
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage):
+            return MessageObject.isVideoDocument(MessageObject.getMedia(message).webpage.document)
+        return (MessageObject.getMedia(message) is not None
+                and MessageObject.isVideoDocument(MessageObject.getMedia(message).document))
 
     def isMusic(self):
-        music = MessageObject.isMusicDocument(MessageObject._media_document(self))
+        music = MessageObject.isMusicMessage(MessageObject._owner(self))
         if isinstance(self, MessageObject):
             return music and not self.isVideo() and not self.isRoundVideo()
         return music
 
+    @staticmethod
+    def isMusicMessage(message):
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage):
+            return MessageObject.isMusicDocument(MessageObject.getMedia(message).webpage.document)
+        return (MessageObject.getMedia(message) is not None
+                and MessageObject.isMusicDocument(MessageObject.getMedia(message).document))
+
     def isPhoto(self):
-        message = MessageObject._owner(self)
+        if isinstance(self, MessageObject):
+            return _message_static("isPhoto", _MESSAGE_SIGNATURE, self.messageOwner)
+        message = self
         if message is not None and message.rich_message is not None:
             raise _unsupported("MessageObject.isPhoto does not read rich messages")
-        media = MessageObject.getMedia(message)
-        if isinstance(media, TLRPC.TL_messageMediaWebPage):
-            return isinstance(media.webpage.photo, TLRPC.TL_photo) and not isinstance(media.webpage.document, TLRPC.TL_document)
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage):
+            return (isinstance(MessageObject.getMedia(message).webpage.photo, TLRPC.TL_photo)
+                    and not isinstance(MessageObject.getMedia(message).webpage.document, TLRPC.TL_document))
         if message is not None and message.action is not None and message.action.photo is not None:
             return isinstance(message.action.photo, TLRPC.TL_photo)
+        media = MessageObject.getMedia(message)
         return isinstance(media, TLRPC.TL_messageMediaPhoto) and not media.live_photo
 
     def isForwarded(self):
-        message = MessageObject._owner(self)
+        return MessageObject.isForwardedMessage(MessageObject._owner(self))
+
+    @staticmethod
+    def isForwardedMessage(message):
+        if message is None:
+            raise _l.NullPointerException("message is null")
         return message.flags & TLRPC.MESSAGE_FLAG_FWD != 0 and message.fwd_from is not None
 
     def getSize(self):
-        media = MessageObject.getMedia(MessageObject._owner(self))
+        return MessageObject.getMessageSize(MessageObject._owner(self))
+
+    @staticmethod
+    def getMessageSize(message):
+        media = MessageObject.getMedia(message)
         if isinstance(media, TLRPC.TL_messageMediaWebPage) and media.webpage is not None:
             document = media.webpage.document
         elif isinstance(media, TLRPC.TL_messageMediaGame):
@@ -1388,26 +1468,43 @@ class MessageObject(_Java):
 
     def getFileName(self):
         """``getFileName()`` and its static forms for a Message, MessageMedia or Document."""
-        owner = MessageObject._owner(self)
-        if isinstance(owner, TLRPC.Document):
-            return FileLoader.getAttachFileName(owner)
-        if isinstance(owner, TLRPC.Message):
-            document = MessageObject.getDocument(owner)
-            if isinstance(self, MessageObject) and document is not None:
-                return FileLoader.getAttachFileName(document)
-            media = MessageObject.getMedia(owner)
-        else:
-            media, document = owner, getattr(owner, "document", None)
+        if isinstance(self, MessageObject):
+            if self.getDocument() is not None:
+                return _message_static("getFileName", _DOCUMENT_SIGNATURE, self.getDocument())
+            return _message_static("getFileName", _MESSAGE_SIGNATURE, self.messageOwner)
+        if isinstance(self, TLRPC.Message):
+            return MessageObject._message_file_name(self)
+        if self is None or isinstance(self, TLRPC.Document):
+            return FileLoader.getAttachFileName(self)
+        return MessageObject._media_file_name(self)
+
+    @staticmethod
+    def _message_file_name(message):
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaDocument):
+            return _message_static("getFileName", _DOCUMENT_SIGNATURE, MessageObject.getDocument(message))
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaPhoto):
+            return MessageObject._photo_file_name(MessageObject.getMedia(message).photo)
+        if isinstance(MessageObject.getMedia(message), TLRPC.TL_messageMediaWebPage) and MessageObject.getMedia(message).webpage is not None:
+            return _message_static("getFileName", _DOCUMENT_SIGNATURE, MessageObject.getMedia(message).webpage.document)
+        return ""
+
+    @staticmethod
+    def _media_file_name(media):
         if isinstance(media, TLRPC.TL_messageMediaDocument):
-            return FileLoader.getAttachFileName(document)
+            return FileLoader.getAttachFileName(media.document)
         if isinstance(media, TLRPC.TL_messageMediaPhoto):
-            raise _unsupported("MessageObject.getFileName of a photo needs AndroidUtilities.getPhotoSize")
+            return MessageObject._photo_file_name(media.photo)
         if isinstance(media, TLRPC.TL_messageMediaWebPage) and media.webpage is not None:
             return FileLoader.getAttachFileName(media.webpage.document)
         return ""
 
-    isVoiceMessage, isRoundVideoMessage, isGifMessage, isVideoMessage = isVoice, isRoundVideo, isGif, isVideo
-    isMusicMessage, isForwardedMessage, getMessageSize = isMusic, isForwarded, getSize
+    @staticmethod
+    def _photo_file_name(photo):
+        if photo is None:
+            raise _l.NullPointerException("photo is null")
+        if not photo.sizes:
+            return ""
+        raise _unsupported("MessageObject.getFileName of a nonempty photo needs AndroidUtilities.getPhotoSize")
 
     def getDocumentName(self):
         return FileLoader.getDocumentFileName(self.getDocument())
@@ -1421,7 +1518,9 @@ class MessageObject(_Java):
                 return attribute.duration
         return 0
 
-    def getMusicTitle(self, unknown=True):
+    def getMusicTitle(self, unknown=_MUSIC_DEFAULT):
+        if unknown is _MUSIC_DEFAULT:
+            return self.getMusicTitle(True)
         document = self.getDocument()
         if document is not None:
             for attribute in document.attributes:
@@ -1437,9 +1536,11 @@ class MessageObject(_Java):
             fileName = FileLoader.getDocumentFileName(document)
             if fileName:
                 return fileName
-        return "Unknown title" if unknown else None
+        return "Unknown title"
 
-    def getMusicAuthor(self, unknown=True):
+    def getMusicAuthor(self, unknown=_MUSIC_DEFAULT):
+        if unknown is _MUSIC_DEFAULT:
+            return self.getMusicAuthor(True)
         document = self.getDocument()
         if document is not None:
             for attribute in document.attributes:
@@ -1450,7 +1551,7 @@ class MessageObject(_Java):
                     if not unknown:
                         return None
                     raise _unsupported("MessageObject.getMusicAuthor of a voice message is the sender's localized name")
-        return "Unknown artist" if unknown else None
+        return "Unknown artist"
 
     # Document classification (static on Android).
     @staticmethod
@@ -3153,27 +3254,18 @@ class MediaController(_Java):
         return data
 
     def _player(self, action, **arguments):
+        from _ayu_xposed_player import validate_state
         arguments["action"] = action
         state = _call("telegram.player", arguments)
-        if not isinstance(state, dict) or type(state.get("paused")) is not bool or type(state.get("account")) is not int:
-            raise _runtime_error("Host returned an invalid player state")
-        return state
+        return validate_state(state)
 
     def getPlayingMessageObject(self):
-        state = self._player("state")
-        message = tl.from_bridge(state.get("message"), TLRPC.Message)
-        if message is None:
-            return None
-        playing = MessageObject(state["account"], message)
-        progress, position = state.get("progress", 0.0), state.get("position_ms", 0)
-        if type(progress) in (int, float) and type(position) is int:
-            playing.audioProgress, playing.audioProgressSec = float(progress), position // 1000
-        return playing
+        from _ayu_xposed_player import playing_message
+        return playing_message(self._player("state"))
 
     def _same(self, messageObject, state):
-        message = tl.from_bridge(state.get("message"), TLRPC.Message)
-        return (message is not None and isinstance(messageObject, MessageObject)
-                and (messageObject.getDialogId(), messageObject.getId()) == (MessageObject.getDialogId(message), message.id))
+        from _ayu_xposed_player import same_message
+        return same_message(messageObject, state)
 
     def isMessagePaused(self):
         state = self._player("state")
@@ -4036,3 +4128,19 @@ CLASSES.update({PACKAGE + "R$" + kind: getattr(R, kind) for kind in _RESOURCE_KI
 CLASSES.update({PACKAGE + "Utilities$" + name: cls for name, cls in vars(Utilities).items()
                 if isinstance(cls, type) and issubclass(cls, _Callback)})
 _l.register(CLASSES)
+
+# Dispatch only the explicitly declared Python-local helper overloads. The
+# installer does not import the central hook registry while providers load.
+# These null-sensitive overloads share a Python descriptor but different Java
+# bodies. Keep the selected body rather than choosing it again from null values.
+MessageObject.getMedia.__ayu_xposed_originals__ = {
+    _MESSAGE_SIGNATURE: MessageObject.getMedia,
+    (PACKAGE + "MessageObject",): MessageObject._object_media,
+}
+MessageObject.getFileName.__ayu_xposed_originals__ = {
+    _MESSAGE_SIGNATURE: MessageObject._message_file_name,
+    ("org.telegram.tgnet.TLRPC$MessageMedia",): MessageObject._media_file_name,
+    _DOCUMENT_SIGNATURE: FileLoader.getAttachFileName,
+}
+from _ayu_xposed_helpers import install as _install_helper_hooks
+_install_helper_hooks(CLASSES)

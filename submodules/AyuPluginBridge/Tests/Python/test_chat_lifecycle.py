@@ -120,7 +120,7 @@ class ChatLifecycleTests(HostCase):
         self.assertEqual(self.blockers(IMPORTS, BODY), [])
         for body in (BODY.replace('"onResume")', '"onResume", "int")'),
                      BODY.replace('"onPause"', '"onFragmentDestroy"'),
-                     BODY.replace('.ChatActivity', '.DialogsActivity'),
+                     BODY.replace('.ChatActivity', '.TopicsFragment'),
                      BODY.replace('self.seen.append("inner")', 'param.thisObject.getActionBar()'),
                      BODY.replace('self.seen.append("inner")', 'chat = param.thisObject\n        chat.getChatListView()'),
                      BODY.replace('self.seen.append("inner")', 'param.setThrowable(None)'),

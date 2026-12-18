@@ -2490,11 +2490,12 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
     /// pending. A timer keeps its slot until the embedding hands it to the interpreter, the
     /// other until the embedding reports the delivery, so the handoff bound below does not
     /// apply to them.
-    private func enqueueCallback(owner: String, generation: UUID, callbackID: String, arguments: [AyuBridgeValue], token: String? = nil, substitute: [AyuBridgeValue]? = nil, completed: (@Sendable () -> Void)? = nil) {
+    private func enqueueCallback(owner: String, generation: UUID, callbackID: String, arguments: [AyuBridgeValue], token: String? = nil, substitute: [AyuBridgeValue]? = nil, isCurrent: @escaping @Sendable () -> Bool = { true }, completed: (@Sendable () -> Void)? = nil) {
+        guard isCurrent() else { completed?(); return }
         let guaranteed = token != nil || substitute != nil
         guard self.callbackGate.reserve(owner: owner, generation: generation, limit: guaranteed ? Int.max : self.limits.pendingCallbacksPerPlugin) else {
             if let token { self.worker.async { self.finishTimer(owner: owner, token: token) } }
-            else if self.callbackGate.isLive(owner: owner, generation: generation, token: nil) {
+            else if isCurrent() && self.callbackGate.isLive(owner: owner, generation: generation, token: nil) {
                 // Over the handoff bound: reported to the embedding instead of vanishing.
                 self.reportDropped(owner: owner, callbackID: callbackID)
             }
@@ -2502,8 +2503,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             return
         }
         self.worker.async {
-            guard let session = self.sessions[owner], session.active, session.generation == generation, session.callbackIDs.contains(callbackID) else {
-                self.callbackGate.finish(owner: owner); completed?(); return
+            guard isCurrent(), let session = self.sessions[owner], session.active, session.generation == generation, session.callbackIDs.contains(callbackID) else {
+                self.callbackGate.finish(owner: owner, generation: generation); completed?(); return
             }
             let payload: [AyuBridgeValue]
             do {
@@ -2514,14 +2515,14 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                     payload = substitute
                 } else {
                     // Too large to send and nothing to send in its place: reported like a handoff overflow.
-                    self.callbackGate.finish(owner: owner)
+                    self.callbackGate.finish(owner: owner, generation: generation)
                     if let token { self.finishTimer(owner: owner, token: token) }
                     self.reportDropped(owner: owner, callbackID: callbackID)
                     completed?()
                     return
                 }
             } catch {
-                self.callbackGate.finish(owner: owner)
+                self.callbackGate.finish(owner: owner, generation: generation)
                 if let token { self.finishTimer(owner: owner, token: token) }
                 completed?()
                 return
@@ -2534,14 +2535,14 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
             }
             let sink = self.deliver, gate = self.callbackGate
             self.delivery.async {
-                defer { gate.finish(owner: owner) }
-                guard gate.isLive(owner: owner, generation: generation, token: token) else { unpin(); completed?(); return }
+                defer { gate.finish(owner: owner, generation: generation) }
+                guard isCurrent() && gate.isLive(owner: owner, generation: generation, token: token) else { unpin(); completed?(); return }
                 // The token stays registered until the completion, so a cancelled timer that is
                 // still queued in the embedding is discarded there. Its slot and callback id are
                 // returned at the hand-over to the interpreter: a callback that schedules itself
                 // again (the periodic pattern) then needs one of each, not two.
                 sink(Delivery(owner: owner, callbackID: callbackID, arguments: payload, substitute: substitute, guaranteed: guaranteed, dropped: false,
-                              isCurrent: { gate.isLive(owner: owner, generation: generation, token: token) },
+                              isCurrent: { isCurrent() && gate.isLive(owner: owner, generation: generation, token: token) },
                               started: {
                                   if let token { self.worker.async { self.startTimer(owner: owner, token: token) } }
                               },
@@ -3257,6 +3258,8 @@ public final class AyuPluginNativeHost: @unchecked Sendable {
                 self?.enqueueCallback(owner: owner, generation: generation, callbackID: id, arguments: arguments)
             }, guaranteed: { [weak self] arguments, substitute in
                 self?.enqueueCallback(owner: owner, generation: generation, callbackID: id, arguments: arguments, substitute: substitute)
+            }, conditional: { [weak self] arguments, isCurrent in
+                self?.enqueueCallback(owner: owner, generation: generation, callbackID: id, arguments: arguments, isCurrent: isCurrent)
             }, release: { [weak self] in
                 // Queued behind a preceding `send`, whose registry check therefore still passes.
                 self?.worker.async {

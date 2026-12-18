@@ -319,6 +319,19 @@ Versions. The bridge emulates plugin SDK `1.4.6.5` and exteraGram `13.2.2` (`SDK
 
 Requirements. `__requirements__` is one comma-separated string or a list of constants; a list is joined with commas and split again, and a comma followed by `<`, `>`, `=`, `!`, `~` or `(` continues a version specifier instead of separating. Any other shape, or more than 256 entries, is `LOAD_REJECTED`. Each entry's distribution name is taken as Android's pip controller does (environment marker after `;`, extras and parentheses removed, leading `[A-Za-z0-9_.-]+`, lowercased, runs of `-_.` collapsed to `-`). Nothing is ever installed. A requirement is satisfied only when its distribution is listed in `BUNDLED_DISTRIBUTIONS` and every module it maps to is importable (an SDK module, a module in `capabilities.modules`, or a stdlib name): `requests` (the bundled subset below, when the host declares it) and PyPI backports of stdlib modules (`argparse`, `asyncio`, `contextvars`, `dataclasses`, `enum34`, `ipaddress`, `pathlib`, `statistics`, `typing`). Version specifiers of a bundled distribution are not evaluated, as Android does not evaluate them for its preinstalled packages. A distribution in `PINNED_DISTRIBUTIONS` (the pure-Python packages the app build unpacks from `third-party/ayu-python/packages.lock.json`, see `docs/plugins-python-dependencies.md`) is satisfied only when the host declares its modules and its one pinned version meets every specifier, compared as `PipController.checkVersionSatisfies` does (`==`, `!=` with `.*` wildcards, `>=`, `<=`, `>`, `<`, `~=`, `===`); specifiers of the pinned distributions Android preinstalls (`beautifulsoup4`, `packaging`, `pyyaml`) are not evaluated. Every other requirement is a `REQUIREMENT` blocker whose detail is the normalized distribution name, with a note when the host does not declare the bundled module, when the pinned version does not meet the specifier, or when the package is preinstalled by Android exteraGram only (`debugpy`, `lxml`, `pillow`).
 
+Local hook scope. A single-source port may declare the literal
+`__ayu_hook_scope__ = "python_local"` to use the finite `python.helper.*` targets.
+Archive packages have no equivalent manifest contract: declarations inside their
+modules do not opt in, and their helper hook registrations remain blocked.
+This acknowledges that callbacks intercept only the calling plugin generation's
+Python SDK helper calls; they do not intercept native application calls. The
+metadata is preserved in inspection and scope creation. Other values, computed
+values and duplicate declarations are rejected. AST inspection requires this
+declaration before dropping `hooks.java_method` for a helper target, and runtime
+registration independently requires the parsed scope metadata. Absent the
+declaration, original Android global helper hooks stay blocked. The declaration
+does not provide any other target or relax a native target's callback contract.
+
 ## Scheduling and callbacks
 
 `scheduler.schedule`: `{queue:str,delay_ms:number,callback:{$callback:str}}` → nonempty opaque token string. Queue `main` means schedule a callback back onto the Python serial queue after main scheduling/host prerequisites, NOT execute Python code on main. UI calls made by that callback go to main asynchronously. Other conventional queue names are pluginsQueue/globalQueue/stageQueue/cacheClearQueue/searchQueue/phoneBookQueue/themeQueue/externalNetworkQueue. Host must reject unsupported queues, not run a Python callback on an arbitrary thread. Jobs are one-shot; a callback cannot fire synchronously inside schedule. `scheduler.cancel`: `{token:str}` → null; cancellation must prevent callback entry if it has not begun.
@@ -347,6 +360,8 @@ Every host-to-Python delivery (`invoke_callback_json`, `emit_event_json`) passes
 - **Bounds per plugin.** 1024 pending deliveries without a producer quota, 256 with one, 8 MiB of pending JSON (24 MiB over all plugins), 6,000,000 bytes for one delivery. A quota-backed delivery of at most 1024 bytes is bounded by its count alone.
 - **Unload.** Deliveries still pending for a plugin are discarded when it is unloaded or its load fails; a cancelled timer and a delivery of a revoked generation are discarded when their turn comes. One that is already on the interpreter queue is answered by the interpreter (`CALLBACK_EXPIRED` once the generation is gone).
 - **Expiry is not a failure.** A delivery whose callback the plugin released while it waited (a cancelled timer, `Handler.removeCallbacks`, a removed listener), or whose generation was unloaded, runs nothing and is reported nowhere, wherever it was waiting: Android's rule that a cancelled task which has not started never runs. Only an exception from the handler itself marks the plugin's record ("Ошибка обработчика Python").
+
+Native subscriptions whose context can expire use `AyuBridgeNativeCallback.send(_:ifCurrent:)` with a thread-safe predicate. The host checks it before reserving a callback slot, on its worker and at the hand-over to the interpreter. A false predicate discards that event through the existing delivery cleanup, including releasing pinned references, without removing the subscription or reporting an overflow. Screen lifecycle subscriptions use this to revoke pending events when their native context resets or the subscription is replaced. A callback already handed to the interpreter cannot be recalled by this predicate; the interpreter still enforces its own callback and plugin-generation lifetime.
 
 What happens when a plugin's queue has no room depends on the producer:
 

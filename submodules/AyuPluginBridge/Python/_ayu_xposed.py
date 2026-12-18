@@ -20,18 +20,38 @@ from dataclasses import dataclass
 
 import _ayu_hook_map
 import _ayu_javalib
+import _ayu_xposed_helpers
+import _ayu_xposed_screens
 
 # ``XC_MethodHook.PRIORITY_DEFAULT``.
 PRIORITY_DEFAULT = 50
 MAX_HOOKS = 256
 APIS = ("hook_method", "hook_all_methods", "hook_all_constructors")
+LOCAL_SCOPE_KEY = "__ayu_hook_scope__"
+LOCAL_SCOPE = "python_local"
+
+
+def _local_target(target):
+    return target.point.name.startswith("python.helper.")
+
+
+def _local_scope(tree):
+    """Require one explicit module declaration; unknown or duplicate values never opt in."""
+    declarations = []
+    for node in tree.body if isinstance(tree, ast.Module) else ():
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            names = node.targets if isinstance(node, ast.Assign) else [node.target]
+            declarations.extend(node.value for name in names if isinstance(name, ast.Name) and name.id == LOCAL_SCOPE_KEY)
+    return (len(declarations) == 1 and isinstance(declarations[0], ast.Constant)
+            and declarations[0].value == LOCAL_SCOPE)
 
 
 @dataclass(frozen=True)
 class HookPoint:
     """A named event the bridge raises; ``operation`` is the host operation it cannot exist without.
 
-    None for a static override that holds on iOS as it is: nothing is asked of the host.
+    None for a Python-local helper or a static override that holds on iOS as it is:
+    nothing is asked of the host.
     """
     name: str
     operation: str
@@ -53,6 +73,8 @@ class Contract:
     ``spellings`` are the source texts that name a constant no literal can (an enum constant).
     ``neutral_conditions`` are MVEL filter conditions under which the method answers the constant
     by itself: a callback filtered by one of them is the same override, any other filter is not.
+    ``receiver_reads`` limits snapshot member reads to those the event actually supplies;
+    ``empty_args`` rejects indexing events whose Java methods have no parameters.
     """
     writable: tuple = ()
     result: bool = False
@@ -60,6 +82,8 @@ class Contract:
     constant: tuple = None
     spellings: tuple = ()
     neutral_conditions: tuple = ()
+    receiver_reads: tuple = None
+    empty_args: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,17 +116,17 @@ ACTIVITY_RESULT = Target("org.telegram.ui.LaunchActivity", "onActivityResult",
 # The existing app event is already ordered and bound to this generation. START is
 # plugin activation, which says nothing about creation of Android's main activity.
 ACTIVITY_LIFECYCLE = HookPoint("activity.lifecycle", "hooks.activity_context")
-_ACTIVITY_OBSERVER = Contract()
+_ACTIVITY_OBSERVER = Contract(empty_args=True)
 ACTIVITY_EVENTS = {
     event: Target(ACTIVITY_RESULT.class_name, method, (), "void", ACTIVITY_LIFECYCLE, contract=_ACTIVITY_OBSERVER)
     for event, method in (("RESUME", "onResume"), ("PAUSE", "onPause"), ("STOP", "onStop"))
 }
 
 CHAT_LIFECYCLE = HookPoint("screen.lifecycle", "telegram.hooks.chat_lifecycle")
-_CHAT_OBSERVER = Contract()
 _CHAT_READS = frozenset({"getClass", "getCurrentAccount", "getDialogId", "getTopicId", "getThreadId", "getChatMode",
                          "isThreadChat", "getCurrentUser", "getCurrentChat", "getUserConfig", "getMessagesController",
-                         "getConnectionsManager", "getSendMessagesHelper", "getMessagesStorage", "getAccountInstance"})
+                          "getConnectionsManager", "getSendMessagesHelper", "getMessagesStorage", "getAccountInstance"})
+_CHAT_OBSERVER = Contract(receiver_reads=_CHAT_READS, empty_args=True)
 CHAT_EVENTS = {
     method: Target("org.telegram.ui.ChatActivity", method, (), "void", CHAT_LIFECYCLE, contract=_CHAT_OBSERVER)
     for method in ("onResume", "onBecomeFullyVisible", "onPause", "onBecomeFullyHidden")
@@ -221,7 +245,9 @@ TARGETS = {}
 for _target in (ACTIVITY_RESULT, *ACTIVITY_EVENTS.values(), *CHAT_EVENTS.values(), ACCOUNT_NOTIFICATION,
                 URL_OPEN, URL_OPEN_SYSTEM, SEND_MESSAGE, REACTION_SEND, MESSAGE_CONTENT, ADMIN_RANK_TAP,
                 BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS, BROWSER_PAGE_SWIPE, CALL_ENTRY, CALL_START, GROUP_CALL_START, GROUP_CALL_CHECKED,
-                GROUP_CALL_ALERT, BOT_BUTTON_COLOR, UNVIEWED_DOWNLOADS):
+                GROUP_CALL_ALERT, BOT_BUTTON_COLOR, UNVIEWED_DOWNLOADS,
+                *_ayu_xposed_screens.targets(Target, HookPoint, Contract),
+                *_ayu_xposed_helpers.targets(Target, HookPoint, Contract)):
     # Every overload Android declares under the name: ``hook_all_methods`` hooks them all.
     TARGETS[(_target.class_name, _target.method)] = TARGETS.get((_target.class_name, _target.method), ()) + (_target,)
 # Every method name Android declares on a class the SDK knows whole. ``XposedBridge.hookAllMethods`` finds no
@@ -287,7 +313,7 @@ def _reflected(member):
     targets = None if class_name is None else mapped(class_name, member.getName())
     found = getattr(member, "_ayu_target", None)
     if targets is not None and found is not None:
-        # A method that exists only as a hook target was found by its parameter types.
+        # Reflection selected one exact overload, including methods also exposed by a facade.
         targets = (found,) if found in targets else None
     return targets
 
@@ -353,14 +379,57 @@ class MethodHookParam:
         return self._extra
 
 
-class _ObserverParam(MethodHookParam):
-    """Delivered events cannot be cancelled, even by a dynamically registered hook."""
+class _ContractArguments(list):
+    """Fixed-arity arguments: an unsupported write must fail at the call site."""
+
+    def __init__(self, values, writable):
+        super().__init__(values)
+        self._writable = frozenset(writable)
+
+    def __setitem__(self, key, value):
+        from ayu_bridge import UnsupportedAPI
+        if type(key) is not int:
+            raise UnsupportedAPI("This hook cannot resize or slice its arguments")
+        index = key if key >= 0 else len(self) + key
+        if not 0 <= index < len(self) or index not in self._writable:
+            raise UnsupportedAPI("This hook cannot rewrite that argument")
+        super().__setitem__(key, value)
+
+    def _resize(self, *args, **kwargs):
+        from ayu_bridge import UnsupportedAPI
+        raise UnsupportedAPI("This hook has a fixed argument list")
+
+    __delitem__ = append = clear = extend = insert = pop = remove = _resize
+    __iadd__ = __imul__ = reverse = sort = _resize
+
+
+class _ContractParam(MethodHookParam):
+    """Apply the same restricted callback contract to dynamically registered hooks."""
+
+    def __init__(self, method, this_object, args, contract):
+        self._contract = contract
+        self._arguments = _ContractArguments(args, contract.writable)
+        self.method, self.thisObject = method, this_object
+        self._result, self._throwable, self._return_early, self._extra = None, None, False, None
+
+    @property
+    def args(self):
+        return self._arguments
+
+    @args.setter
+    def args(self, value):
+        from ayu_bridge import UnsupportedAPI
+        raise UnsupportedAPI("This hook cannot replace its argument list")
 
     def setResult(self, result):
-        from ayu_bridge import UnsupportedAPI
-        raise UnsupportedAPI("An observer cannot suppress a delivered event")
+        if not self._contract.result:
+            from ayu_bridge import UnsupportedAPI
+            raise UnsupportedAPI("This hook cannot replace the result or suppress the call")
+        super().setResult(result)
 
-    setThrowable = setResult
+    def setThrowable(self, throwable):
+        from ayu_bridge import UnsupportedAPI
+        raise UnsupportedAPI("This hook cannot throw into the native caller")
 
 
 class Unhook:
@@ -382,7 +451,8 @@ class Unhook:
         if hook.active and _lang().active_scope() is not None and hook.store is not _store():
             from ayu_bridge import BridgeError
             raise BridgeError("OWNERSHIP", "Hook belongs to another plugin generation")
-        if hook.active and (point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or routed):
+        if hook.active and (point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or routed
+                            or _ayu_xposed_screens.handles(hook.target)):
             from ayu_bridge import runtime
             import _ayu_threads
             if _ayu_threads.off_queue(runtime):
@@ -397,6 +467,8 @@ class Unhook:
             elif not routed and len(hook.store[hook.target]) == 1 and runtime.require().state != "unloading":
                 if point is ACCOUNT_CHANGE:
                     _unsubscribe_account()
+                elif _ayu_xposed_screens.handles(hook.target):
+                    _ayu_xposed_screens.unsubscribe(hook.target)
                 else:
                     _unsubscribe_chat(hook.target)
         if hook.active:
@@ -554,7 +626,7 @@ def _phases(plugin, xposed_hook, before, after, before_filters, after_filters, *
                 # ``XC_MethodReplacement``: the returned value is the result and the original never runs.
                 try:
                     param.setResult(replace(param))
-                except Exception as error:
+                except BaseException as error:
                     _log(f"Method replacement failed: {type(error).__name__}")
                     param.setResult(None)
             return hook, replaced, None, [], []
@@ -583,18 +655,22 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     import _ayu_operations
     scope = runtime.require()
     point = targets[0].point
-    if point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or point in _DISPATCHERS:
+    screen = _ayu_xposed_screens.handles(targets[0])
+    if point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or point in _DISPATCHERS or screen:
         import _ayu_threads
         if _ayu_threads.off_queue(runtime):
             return _ayu_threads.marshal(runtime, _install, plugin, targets, xposed_hook, priority, before, after,
                                         before_filters, after_filters)
     if scope.state == "unloading":
         raise BridgeError("PLUGIN_UNLOADING", "Cannot register during unload")
+    if any(_local_target(target) for target in targets) and scope.metadata.get(LOCAL_SCOPE_KEY) != LOCAL_SCOPE:
+        from ayu_bridge import UnsupportedAPI
+        raise UnsupportedAPI("Python-local helper hooks require explicit __ayu_hook_scope__ = 'python_local'")
     for target in targets:
         if target.point.operation is not None:
             _ayu_operations.require(target.point.operation, f"A hook on {target.label}")
     phases = _phases(plugin, xposed_hook, before, after, before_filters, after_filters,
-                     observer=point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE, ACCOUNT_CHANGE))
+                     observer=point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE, ACCOUNT_CHANGE) or screen)
     if phases is None:
         _log(f"Could not determine hook type for {type(xposed_hook).__name__}.")
         return None
@@ -611,6 +687,9 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     for target in targets:
         if _is_override(target):
             _require_constant(target, phases)
+        elif target.contract is not None and not target.contract.after and phases[2] is not None:
+            from ayu_bridge import UnsupportedAPI
+            raise UnsupportedAPI(f"{target.method} only provides a before hook")
     store = _store()
     if sum(len(items) for items in store.values()) + len(targets) > MAX_HOOKS:
         raise BridgeError("RESOURCE_LIMIT", "Method hook limit reached")
@@ -632,6 +711,8 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
             _subscribe_chat(target)
         elif target.point is ACCOUNT_CHANGE and not installed:
             _subscribe_account(event)
+        elif _ayu_xposed_screens.handles(target) and not installed:
+            _ayu_xposed_screens.subscribe(target)
         installed.append(hook)
         # Xposed runs the higher priority first; equal priorities keep the order they were added in.
         installed.sort(key=lambda item: (-item.priority, item.order))
@@ -915,7 +996,7 @@ def hook_method(plugin, member, xposed_hook=None, priority=None, *, before=None,
     """``BasePlugin.hook_method`` for a reflected method a point serves; ``NotImplemented`` for any other member.
 
     Returns one ``Unhook``, or None when the hook type cannot be determined (Android logs and returns None).
-    Reflection does not tell overloads apart, so every overload of the name is hooked.
+    An exact reflected signature installs only that overload.
     """
     targets = _reflected(member)
     if targets is None or ACCOUNT_NOTIFICATION in targets:
@@ -937,16 +1018,23 @@ def hook_all_methods(plugin, hook_class, method_name, xposed_hook=None, priority
 
 
 def _run(function, filters, param, is_before, label):
-    if function is None or not all(_passes(item, param, is_before) for item in filters):
+    if function is None:
         return
     from ayu_bridge import BridgeError
+    previous = param._result, param._throwable, param._return_early
     try:
+        if not all(_passes(item, param, is_before) for item in filters):
+            return
         function(param)
     except BridgeError as error:
+        param._result, param._throwable, param._return_early = previous
         # ``PyMethodHook`` catches everything a callback throws; a bridge failure is still worth its code.
-        _log(f"Hook callback on {label} failed: {error.code}")
-    except Exception as error:
-        _log(f"Hook callback on {label} failed: {type(error).__name__}")
+        if _lang().active_scope() is not None:
+            _log(f"Hook callback on {label} failed: {error.code}")
+    except BaseException as error:
+        param._result, param._throwable, param._return_early = previous
+        if _lang().active_scope() is not None:
+            _log(f"Hook callback on {label} failed: {type(error).__name__}")
 
 
 def fire(target, this_object, args, original=None):
@@ -958,25 +1046,42 @@ def fire(target, this_object, args, original=None):
     unless one of them skipped it, and what it returns is the result the after hooks see. A point
     without it has nothing to run between the phases. Returns the ``MethodHookParam``.
     """
-    hooks = [hook for hook in _store().get(target, ()) if hook.active]
-    parameter = _ObserverParam if target.point in (ACTIVITY_LIFECYCLE, CHAT_LIFECYCLE, ACCOUNT_CHANGE) else MethodHookParam
-    param = parameter(method_of(target) if hooks else None, this_object, args)
+    scope = _lang().active_scope()
+
+    def generation_live():
+        if scope is None:
+            return True
+        from ayu_bridge import runtime
+        return scope.state in ("loading", "active") and runtime.scopes.get(scope.plugin_id) is scope
+
+    hooks = [hook for hook in _store().get(target, ()) if hook.active] if generation_live() else []
+    method = method_of(target) if hooks else None
+    if target.contract is not None and target.contract.constant is None:
+        param = _ContractParam(method, this_object, args, target.contract)
+    else:
+        param = MethodHookParam(method, this_object, args)
     ran = 0
     for hook in hooks:
+        if not generation_live():
+            break
         ran += 1
         _run(hook.before, hook.before_filters, param, True, target.label)
         if param._return_early:
             break
     # What the original method would have been called with, and whether Xposed would have skipped it.
     param._call_args, param._call_skipped = list(param.args), param._return_early
-    try:
-        if original is not None and not param._return_early:
+    if original is not None and not param._return_early:
+        try:
             param._result = original(param._call_args)
-    finally:
-        # Xposed walks one snapshot of the callbacks: a hook removed while the point fires still gets its after phase.
-        for hook in reversed(hooks[:ran]):
-            _run(hook.after, hook.after_filters, param, False, target.label)
-    if param.hasThrowable():
+        except Exception as error:
+            # The after phase observes the original exception and may recover it.
+            param._result, param._throwable = None, error
+    # An individual unhook keeps this call's snapshot. Unloading revokes the whole generation immediately.
+    for hook in reversed(hooks[:ran]):
+        if not generation_live():
+            break
+        _run(hook.after, hook.after_filters, param, False, target.label)
+    if original is None and param.hasThrowable() and generation_live():
         _log(f"A hook on {target.label} set {type(param.getThrowable()).__name__}; the bridge has no caller to throw it to")
     return param
 
@@ -1225,6 +1330,8 @@ _CLASS_FINDERS = frozenset({"find_class", "jclass"})
 _METHOD_FINDERS = frozenset({"getDeclaredMethod", "getMethod"})
 _PRIMITIVE_SPELLINGS = {"Boolean.TYPE": "boolean", "Integer.TYPE": "int", "Long.TYPE": "long", "Float.TYPE": "float",
                         "Double.TYPE": "double", "Short.TYPE": "short", "Byte.TYPE": "byte", "Character.TYPE": "char"}
+_PRIMITIVE_CLASSES = {"java.lang." + name.partition(".")[0]: primitive
+                      for name, primitive in _PRIMITIVE_SPELLINGS.items()}
 _METHOD_LISTS = frozenset({"getDeclaredMethods", "getMethods"})
 _ACTIVITY = "org.telegram.ui.LaunchActivity"
 # ``MethodHookParam`` members a callback may use whatever the contract; the two setters are checked apart.
@@ -1242,9 +1349,10 @@ class _Inspector:
     is unknown, and a hook whose target is unknown is not served.
     """
 
-    def __init__(self, tree):
+    def __init__(self, tree, *, allow_local_scope=True):
         self.parents, self.bindings, self.steps = {}, {}, 0
         self.classes, self.functions = {}, {}
+        self.local_scope = allow_local_scope and _local_scope(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 self.classes.setdefault(node.name, []).append(node)
@@ -1460,6 +1568,53 @@ class _Inspector:
             names.add(value[1])
         return names
 
+    def _reflection_classes(self, node, depth):
+        """Class mirrors, plus direct host facades with the member model runtime reflects on."""
+        from ayu_bridge import runtime
+        values = self.value(node, depth + 1)
+        if not values:
+            return None
+        capabilities = runtime.capabilities
+        names = set()
+        for kind, name, *rest in values:
+            if kind != "mirror" and not (
+                    kind == "class" and name in capabilities["classes"]
+                    and name not in capabilities.get("local_classes", ())
+                    and name in (capabilities.get("members") or {})):
+                return None
+            names.add(name)
+        return names
+
+    def _parameter_names(self, node, depth):
+        """Known Java parameter types, preserving their package and nested class names."""
+        if depth > _MAX_DEPTH:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return frozenset({node.value})
+        if isinstance(node, ast.Attribute):
+            if node.attr == "TYPE":
+                owners = self._classes(node.value, depth + 1, False)
+                if owners and all(owner in _PRIMITIVE_CLASSES for owner in owners):
+                    return frozenset(_PRIMITIVE_CLASSES[owner] for owner in owners)
+                return None
+            if node.attr == "class_":
+                return self._parameter_names(node.value, depth + 1)
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "getClass" and not node.args and not node.keywords):
+            return self._parameter_names(node.func.value, depth + 1)
+        names = self._classes(node, depth + 1, False)
+        if names and None not in names:
+            return frozenset(names)
+        if isinstance(node, ast.Attribute):
+            owners = self._classes(node.value, depth + 1, False)
+            if owners and None not in owners:
+                nested = frozenset(owner + "$" + node.attr for owner in owners)
+                parameters = {parameter for targets in TARGETS.values() for target in targets
+                              for parameter in target.parameters}
+                if nested.intersection(parameters):
+                    return nested
+        return None
+
     def _call(self, node, depth):
         function = node.func
         name = function.attr if isinstance(function, ast.Attribute) else function.id if isinstance(function, ast.Name) else None
@@ -1500,18 +1655,21 @@ class _Inspector:
                 return None
             return frozenset(("mirror", value[1]) for value in values)
         if name in _METHOD_FINDERS and first is not None:
-            owners, names = self._classes(function.value, depth, True), self.value(first, depth + 1)
+            owners, names = self._reflection_classes(function.value, depth), self.value(first, depth + 1)
             if owners is None or not names or any(item[0] != "str" for item in names):
                 return None
             # The parameter types as the source spells them: they tell the overloads of a name apart.
             types = node.args[1:]
+            if len(types) == 1 and isinstance(types[0], (ast.List, ast.Tuple)):
+                types = types[0].elts
             if (SEND_MESSAGE.class_name in owners and any(item[1] == SEND_MESSAGE.method for item in names)
                     and (node.keywords or len(types) != 1 or self._classes(types[0], depth, True) != set(SEND_MESSAGE.parameters))):
                 return None
             spelled = None if node.keywords or any(isinstance(item, ast.Starred) for item in types) else tuple(map(ast.unparse, types))
-            return frozenset(("method", owner, item[1], spelled) for owner in owners for item in names)
+            signature = None if spelled is None else tuple(self._parameter_names(item, depth + 1) for item in types)
+            return frozenset(("method", owner, item[1], spelled, signature) for owner in owners for item in names)
         if name in _METHOD_LISTS and not node.args:
-            owners = self._classes(function.value, depth, True)
+            owners = self._reflection_classes(function.value, depth)
             return None if owners is None else frozenset(("methods", owner, None) for owner in owners)
         return None
 
@@ -1709,7 +1867,7 @@ class _Inspector:
         nodes = [node for statement in body for node in ast.walk(statement)]
         parents = {id(child): node for node in nodes for child in ast.iter_child_nodes(node)}
 
-        if contract is _CHAT_OBSERVER:
+        if contract.receiver_reads is not None:
             # The snapshot has no delegated host members or view hierarchy. Check direct
             # reads and simple aliases without inferring other callbacks' receiver types.
             receivers = {id(item) for item in nodes if isinstance(item, ast.Attribute) and item.attr == "thisObject"
@@ -1720,8 +1878,8 @@ class _Inspector:
                 if not isinstance(item, ast.Attribute) or not (id(item.value) in receivers or
                         isinstance(item.value, ast.Name) and item.value.id in names):
                     continue
-                if not isinstance(item.ctx, ast.Load) or item.attr not in _CHAT_READS:
-                    return "uses an unavailable chat snapshot member"
+                if not isinstance(item.ctx, ast.Load) or item.attr not in contract.receiver_reads:
+                    return "uses an unavailable snapshot member"
 
         def is_args(node):
             return isinstance(node, ast.Attribute) and node.attr == "args" and isinstance(node.value, ast.Name) and node.value.id == name
@@ -1753,7 +1911,7 @@ class _Inspector:
                     continue
                 return "rebinds the arguments"
             if isinstance(parent, ast.Subscript) and parent.value is node:
-                if contract is _CHAT_OBSERVER or contract is _ACTIVITY_OBSERVER:
+                if contract.empty_args:
                     return "indexes the empty argument list"
                 if contract is ACCOUNT_NOTIFICATION.contract:
                     if (not isinstance(parent.slice, ast.Constant) or type(parent.slice.value) is not int
@@ -1788,11 +1946,11 @@ class _Inspector:
         return None if overloads is None else {target.label for target in overloads}
 
     @staticmethod
-    def _overloads(owner, name, spelled):
+    def _overloads(owner, name, spelled, signature=None):
         """The overloads of a mapped name that parameter types spelled in the source can mean.
 
-        A type inspection cannot place (a variable, a class the table does not list) fits any
-        parameter; one that names another overload's parameter at its position rules this one out.
+        A type inspection cannot place fits any parameter. A known class must match its full
+        Java name; a fully known wrong signature cannot fall back to all mapped overloads.
         """
         overloads = TARGETS[(HOST_CLASSES.get(owner, owner), name)]
         if spelled is None:
@@ -1803,10 +1961,14 @@ class _Inspector:
 
         named = [_PRIMITIVE_SPELLINGS.get(text, text.rpartition(".")[2]) for text in spelled]
         same = [target for target in overloads if len(target.parameters) == len(named)]
+        if signature is not None:
+            same = [target for target in same if all(
+                known is None or HOST_CLASSES.get(parameter, parameter) in {HOST_CLASSES.get(item, item) for item in known}
+                for parameter, known in zip(target.parameters, signature))]
         fitting = tuple(target for target in same if not any(
             simple(target.parameters[index]) != text and any(simple(other.parameters[index]) == text for other in same)
             for index, text in enumerate(named)))
-        return fitting or overloads
+        return fitting
 
     def _account_observer(self, api, call, arguments, callbacks):
         # Require the actual SDK constant in the filter, not an integer that happens
@@ -1842,6 +2004,9 @@ class _Inspector:
             class_name, _, method = label.rpartition(".")
             reasons = set()
             for target in self._narrowed.get(label) or TARGETS[(class_name, method)]:
+                if _local_target(target) and not self.local_scope:
+                    reasons.add("requires explicit python_local hook scope; application calls are not intercepted")
+                    continue
                 if target.contract is None:
                     continue
                 if callbacks is ...:
@@ -1883,12 +2048,15 @@ class _Inspector:
                         and len(value) > 3):
                     if value[3] not in ((), ("[]",), ("()",)):
                         return None
-                labels |= found
                 if value[1] is not None:
                     # One reflected method is one overload: its callback answers to that overload's contract.
-                    fitting = self._overloads(value[1], value[2], value[3] if len(value) > 3 else None)
+                    fitting = self._overloads(value[1], value[2], value[3] if len(value) > 3 else None,
+                                             value[4] if len(value) > 4 else None)
+                    if not fitting:
+                        return None
                     for label in found:
                         self._narrowed[label] = tuple(dict.fromkeys(self._narrowed.get(label, ()) + fitting))
+                labels |= found
             return labels
         if api == "hook_all_methods":
             owner = positional[0] if positional else arguments.get("hook_class")
@@ -1917,19 +2085,21 @@ class _Inspector:
         return None
 
 
-def static_targets(tree):
+def static_targets(tree, *, allow_local_scope=True):
     """Per hook API a source calls: the sorted labels of the mapped targets it names, or None.
 
     The list is empty when every call of the API is one Android drops (``_ayu_hook_map``).
 
     None means at least one call of that API names a target inspection cannot resolve or the
     table does not list; such a source needs ``hooks.java_method``.
+
+    Archive modules cannot opt into a scope the package metadata loader does not preserve.
     """
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
              and node.func.attr in APIS]
     if not calls:
         return {}
-    inspector = _Inspector(tree)
+    inspector = _Inspector(tree, allow_local_scope=allow_local_scope)
     found = {}
     for call in calls:
         api = call.func.attr

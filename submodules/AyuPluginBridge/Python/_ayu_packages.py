@@ -507,7 +507,9 @@ def analyze(package, capabilities=None):
             findings.append("module is not valid Python source: " + name)
             continue
         texts[name] = text
-        inventory = bridge._inventory(tree)
+        # Package scopes come from the manifest, which has no local-hook scope contract.
+        # A module-local metadata assignment must not admit a hook runtime will refuse.
+        inventory = bridge._inventory(tree, allow_local_hook_scope=False)
         modules, symbols, elyx, wildcard = _module_imports(tree)
         if wildcard:
             raise _reject("Wildcard native imports are unsupported")

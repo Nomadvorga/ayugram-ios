@@ -488,10 +488,48 @@ class ProfileActivity(_Navigable):
     """``ProfileActivity``: the visible profile's dialog, or a profile to open."""
     _ayu_kind = "profile"
 
+    def onResume(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local("profile", "onResume", self)
+
+    def onPause(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local("profile", "onPause", self)
+
+    def onBecomeFullyVisible(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local("profile", "onBecomeFullyVisible", self)
+
+    def onBecomeFullyHidden(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local("profile", "onBecomeFullyHidden", self)
+
+    onResume.__ayu_java_signature__ = onPause.__ayu_java_signature__ = ((), "void")
+    onBecomeFullyVisible.__ayu_java_signature__ = onBecomeFullyHidden.__ayu_java_signature__ = ((), "void")
+
 
 class DialogsActivity(BaseFragment):
     """``DialogsActivity``: the chat list as a fragment type; the dialog picker cannot be presented."""
     _ayu_kind = "dialogs"
+
+    def onResume(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local("dialogs", "onResume", self)
+
+    def onPause(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local("dialogs", "onPause", self)
+
+    def onBecomeFullyVisible(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local("dialogs", "onBecomeFullyVisible", self)
+
+    def onBecomeFullyHidden(self):
+        from _ayu_xposed_screens import fire_local
+        fire_local("dialogs", "onBecomeFullyHidden", self)
+
+    onResume.__ayu_java_signature__ = onPause.__ayu_java_signature__ = ((), "void")
+    onBecomeFullyVisible.__ayu_java_signature__ = onBecomeFullyHidden.__ayu_java_signature__ = ((), "void")
 
 
 @requires("client.call", "telegram.screen")

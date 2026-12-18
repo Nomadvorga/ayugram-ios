@@ -86,19 +86,30 @@ public struct AyuBridgeAdapterContext: Sendable {
 public struct AyuBridgeNativeCallback: Sendable {
     private let sink: @Sendable ([AyuBridgeValue]) -> Void
     private let guaranteedSink: (@Sendable ([AyuBridgeValue], [AyuBridgeValue]) -> Void)?
+    private let conditionalSink: (@Sendable ([AyuBridgeValue], @escaping @Sendable () -> Bool) -> Void)?
     private let releaseSink: @Sendable () -> Void
     public let id: String
     init(id: String, sink: @escaping @Sendable ([AyuBridgeValue]) -> Void,
-         guaranteed: (@Sendable ([AyuBridgeValue], [AyuBridgeValue]) -> Void)? = nil, release: @escaping @Sendable () -> Void = {}) {
+         guaranteed: (@Sendable ([AyuBridgeValue], [AyuBridgeValue]) -> Void)? = nil,
+         conditional: (@Sendable ([AyuBridgeValue], @escaping @Sendable () -> Bool) -> Void)? = nil,
+         release: @escaping @Sendable () -> Void = {}) {
         self.id = id
         self.sink = sink
         self.guaranteedSink = guaranteed
+        self.conditionalSink = conditional
         self.releaseSink = release
     }
     /// For a listener or a subscribed event stream: delivered in the order sent. May be dropped,
     /// with the plugin flagged, when too many callbacks of the plugin are pending ("Delivery
     /// queue" in `Python/protocol.md`); a burst of more than 128 goes as one batched event.
     public func send(_ arguments: [AyuBridgeValue]) { self.sink(arguments) }
+    /// A subscribed event whose native context can expire before delivery. The host
+    /// checks this thread-safe predicate again when handing it to the interpreter.
+    /// Revocation does not remove the subscription or recall a callback already handed over.
+    public func send(_ arguments: [AyuBridgeValue], ifCurrent: @escaping @Sendable () -> Bool) {
+        if let conditionalSink = self.conditionalSink { conditionalSink(arguments, ifCurrent) }
+        else if ifCurrent() { self.sink(arguments) }
+    }
     /// For a callback that must arrive and whose sender bounds how many are outstanding (a
     /// request in flight, the one result of an activity or picker): it is never refused for the number of pending callbacks, and the small
     /// `substitute` is delivered in its place when `arguments` are too large to send or to queue.

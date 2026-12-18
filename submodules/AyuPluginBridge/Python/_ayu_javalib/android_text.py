@@ -958,6 +958,35 @@ class _AllCaps(InputFilter):
 InputFilter.LengthFilter, InputFilter.AllCaps = _LengthFilter, _AllCaps
 
 
+def _char_sequence(text):
+    # Keep custom length()/charAt() behavior, including exceptions. Only Java
+    # strings (also exposed as Python str) become a sequence of UTF-16 units.
+    if isinstance(text, str):
+        return _l.units(str.__str__(text))
+    if text is None:
+        raise NullPointerException("text is null")
+    if not isinstance(text, CharSequence):
+        raise TypeError(f"Expected a CharSequence, got {type(text).__name__}")
+    return text
+
+
+def _sequence_length(text):
+    return len(text) if isinstance(text, str) else text.length()
+
+
+def _sequence_char_at(text, index):
+    return text[index] if isinstance(text, str) else text.charAt(index)
+
+
+def _join_delimiter(delimiter):
+    if delimiter is None:
+        return "null"
+    text = _char_sequence(delimiter)
+    if isinstance(text, str):
+        return text
+    return "".join(_sequence_char_at(text, index) for index in range(_sequence_length(text)))
+
+
 class TextUtils(Object):
     TruncateAt = _l.HostFirst("android.text.TextUtils$TruncateAt", _TruncateAt)
     CAP_MODE_CHARACTERS, CAP_MODE_WORDS, CAP_MODE_SENTENCES = 0x1000, 0x2000, 0x4000
@@ -967,17 +996,48 @@ class TextUtils(Object):
 
     @staticmethod
     def isEmpty(text):
-        return text is None or _l._text(text) == ""
+        if text is None:
+            return True
+        if isinstance(text, str):
+            return str.__len__(text) == 0
+        return _sequence_length(_char_sequence(text)) == 0
 
     @staticmethod
     def equals(first, second):
+        if first is second:
+            return True
         if first is None or second is None:
-            return first is second
-        return _l._text(first) == _l._text(second)
+            return False
+        first, second = _char_sequence(first), _char_sequence(second)
+        length = _sequence_length(first)
+        if length != _sequence_length(second):
+            return False
+        if isinstance(first, str) and isinstance(second, str):
+            return first == second
+        return all(_sequence_char_at(first, index) == _sequence_char_at(second, index) for index in range(length))
 
     @staticmethod
     def join(delimiter, tokens):
-        return _l._text(delimiter, "delimiter").join(_l.jstr(item) for item in tokens)
+        if tokens is None:
+            raise NullPointerException("tokens is null")
+        if isinstance(tokens, _l.Iterable):
+            values = tokens.iterator()
+            if not values.hasNext():
+                return ""
+            parts = [_l.jstr(values.next())]
+            while values.hasNext():
+                parts.append(_join_delimiter(delimiter))
+                parts.append(_l.jstr(values.next()))
+            return _l.from_units("".join(parts))
+        values = iter(tokens)
+        try:
+            parts = [_l.jstr(next(values))]
+        except StopIteration:
+            return ""
+        for item in values:
+            parts.append(_join_delimiter(delimiter))
+            parts.append(_l.jstr(item))
+        return _l.from_units("".join(parts))
 
     @staticmethod
     def split(text, expression):
@@ -1003,7 +1063,14 @@ class TextUtils(Object):
 
     @staticmethod
     def getTrimmedLength(text):
-        return _l.utf16_length(_l._text(text).strip("".join(map(chr, range(33)))))
+        text = _char_sequence(text)
+        length, start = _sequence_length(text), 0
+        while start < length and _sequence_char_at(text, start) <= " ":
+            start += 1
+        end = length
+        while end > start and _sequence_char_at(text, end - 1) <= " ":
+            end -= 1
+        return end - start
 
     @staticmethod
     def substring(source, start, end):
@@ -1324,6 +1391,11 @@ CLASSES = _l.register({
     "android.text.style.URLSpan": URLSpan,
     "android.text.style.QuoteSpan": QuoteSpan,
 })
+
+# Install before HOST_MEMBERS captures TextUtils.join, so the host facade's
+# SDK-served member and the local class share the same dispatch path.
+from _ayu_xposed_helpers import install as _install_helper_hooks
+_install_helper_hooks(CLASSES)
 
 def _text_layout(view, *args):
     """``TextView.getLayout()``: null until the text has been laid out at a width."""

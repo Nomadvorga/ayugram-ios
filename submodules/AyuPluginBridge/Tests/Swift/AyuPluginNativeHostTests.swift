@@ -3267,12 +3267,16 @@ final class AyuPluginNativeHostTests: XCTestCase {
         XCTAssertFalse(gate.reserve(owner: "alpha", generation: old, limit: 1))
         gate.cancel(token: "job", owner: "bravo")
         XCTAssertTrue(gate.enter(owner: "alpha", generation: old, token: "job"))
-        gate.finish(owner: "alpha")
+        gate.finish(owner: "alpha", generation: old)
         gate.register(token: "cancelled", owner: "alpha")
         gate.cancel(token: "cancelled", owner: "alpha")
         XCTAssertFalse(gate.enter(owner: "alpha", generation: old, token: "cancelled"))
         gate.revoke(owner: "alpha"); gate.activate(owner: "alpha", generation: new)
         XCTAssertFalse(gate.enter(owner: "alpha", generation: old, token: nil))
+        XCTAssertTrue(gate.reserve(owner: "alpha", generation: new, limit: 1))
+        gate.finish(owner: "alpha", generation: old)
+        XCTAssertFalse(gate.reserve(owner: "alpha", generation: new, limit: 1), "An obsolete completion must not free a new generation's reservation")
+        gate.finish(owner: "alpha", generation: new)
         XCTAssertTrue(gate.reserve(owner: "alpha", generation: new, limit: 1))
     }
 }
