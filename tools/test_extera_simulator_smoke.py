@@ -3,12 +3,40 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_chat_headers, verify_composer, verify_features, verify_inventory, verify_load, verify_local_scan, verify_manager, verify_picker_peek, verify_qr_sheets
 
 
 class FeatureProbeTests(unittest.TestCase):
+    def test_capture_waits_for_slow_start_but_rejects_exit_and_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            smoke = Mock(output=Path(directory), device='synthetic-device')
+            process = smoke.start_process.return_value
+            process.poll.return_value = None
+            log = smoke.output / 'manager.log'
+            log.write_text('')
+            sleeps = 0
+
+            def advance(_):
+                nonlocal sleeps
+                sleeps += 1
+                if sleeps == 3:
+                    log.write_text('Recording started\n')
+
+            with patch('extera_simulator_smoke.time.monotonic', side_effect=[0, 31, 61, 91]), \
+                    patch('extera_simulator_smoke.time.sleep', side_effect=advance):
+                Smoke.start_recording(smoke, 'manager')
+            self.assertIs(smoke.recording, process)
+            self.assertEqual(sleeps, 3)
+            for exited, times, message in ((0, [0], 'exited'), (None, [0, 121], '120 seconds')):
+                log.write_text('')
+                process.poll.return_value = exited
+                with self.subTest(message=message), \
+                        patch('extera_simulator_smoke.time.monotonic', side_effect=times), \
+                        self.assertRaisesRegex(RuntimeError, message):
+                    Smoke.start_recording(smoke, 'manager')
+
     def test_qr_requires_each_appearance_content_raster_bounds_and_markers(self):
         rows = [dict(dark=dark, details=details, pixels=728, card=[0, 400, 402, 474],
                      code=[91, 480, 220, 220], opened_at=1, settled_at=2, close_at=2, closed_at=2.3)

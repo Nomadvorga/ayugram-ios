@@ -180,7 +180,8 @@ jobs:
 
       - name: Native plugin bridge tests
         id: bridge_tests
-        if: success() && inputs.bridge_tests && env.CONFIGURATION == 'debug_sim_arm64'
+        # A failed smoke recording must not hide native test failures after a successful app build.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.bridge_tests && env.CONFIGURATION == 'debug_sim_arm64' }}
         timeout-minutes: 35
         run: |
           set -euo pipefail

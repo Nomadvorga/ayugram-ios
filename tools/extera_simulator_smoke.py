@@ -337,6 +337,21 @@ class Smoke:
             process.wait(timeout=5)
             raise RuntimeError("Own capture process failed to stop within 20 seconds")
 
+    def start_recording(self, name, timeout=120):
+        # Hosted Simulator capture can take over 30 seconds to attach even after the app is running.
+        self.recording = self.start_process(
+            name + ".log", "xcrun", "simctl", "io", self.device, "recordVideo",
+            "--codec=h264", "--force", str(self.output / (name + ".mp4")))
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.recording.poll() is not None:
+                raise RuntimeError(name + " recording exited before capture was ready")
+            if "Recording started" in (self.output / (name + ".log")).read_text():
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(name + f" recording did not start within {timeout} seconds")
+            time.sleep(0.2)
+
     def verify_alive(self):
         # Simulator app PIDs are host PIDs. Check identity as well as liveness / zombie state.
         process = self.run("ps", "-p", str(self.pid), "-o", "pid=,stat=,comm=").strip()
@@ -441,14 +456,7 @@ class Smoke:
                 "simulator.log", "xcrun", "simctl", "spawn", self.device, "log", "stream",
                 "--style", "compact", "--level", "info", "--predicate",
                 f'process == "{self.executable}" OR process == "SpringBoard" OR process == "runningboardd"')
-            self.recording = self.start_process(
-                "recording.log", "xcrun", "simctl", "io", self.device, "recordVideo",
-                "--codec=h264", "--force", str(self.output / "onboarding.mp4"))
-            deadline = time.monotonic() + 30
-            while "Recording started" not in (self.output / "recording.log").read_text():
-                if self.recording.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("Native simctl recording did not start within 30 seconds")
-                time.sleep(0.2)
+            self.start_recording("onboarding")
             time.sleep(1)  # Short SpringBoard lead-in before a foreground launch.
             launched = self.simctl("launch", self.device, bundle)
             match = re.search(rf"{re.escape(bundle)}:\s*(\d+)\s*$", launched)
@@ -539,15 +547,8 @@ class Smoke:
             return self.wait_for_probe(name, result)
 
         def record(name, phase, *args):
-            self.recording = self.start_process(
-                name + ".log", "xcrun", "simctl", "io", self.device, "recordVideo",
-                "--codec=h264", "--force", str(self.output / (name + ".mp4")))
             try:
-                deadline = time.monotonic() + 30
-                while "Recording started" not in (self.output / (name + ".log")).read_text():
-                    if self.recording.poll() is not None or time.monotonic() > deadline:
-                        raise RuntimeError(name + " recording failed to start")
-                    time.sleep(0.2)
+                self.start_recording(name)
                 report = launch(phase, *args)
             finally:
                 code = self.stop_process(self.recording, interrupt=True)
