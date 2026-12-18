@@ -108,4 +108,11 @@ all extensions lazily embedded/signed with `bundle_only = True`.
 
 Run synthetic Python SDK and inspector tests with Python 3.11+; run packaging tests without downloading/compiling a runtime. Native tests require macOS/Xcode and the repository's `Make.py test --target` convention. The full app uses `Make.py build`, not standalone `swift build`. All visual work requires recorded simulator frames as described by the root AGENTS.md. Native bridge packaging and FPS must be checked on a cool device in an optimized build.
 
+Both native bridge test targets use `AyuPluginBridgeTestHost`. Keep this minimal
+application host: UIKit needs an application lifecycle, and CPython's iOS `.fwork`
+loader resolves extension frameworks relative to the main application executable.
+A logic test runs inside `xctest`, outside the bundle carrying those frameworks.
+The host links the bridge and its resources without starting a plugin service;
+tests create isolated stores and execute only their synthetic plugin fixtures.
+
 A future adapter for account deletion/logout, camera, passcodes, screen capture, message deletion or archive/export must preserve the app's current invariants and platform permissions. Python source support does not create an iOS equivalent of Android OS-only APIs.

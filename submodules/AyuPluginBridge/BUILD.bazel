@@ -2,8 +2,9 @@
 load("@build_bazel_rules_swift//swift:swift.bzl", "swift_library")
 load("@build_bazel_rules_apple//apple:resources.bzl", "apple_resource_bundle")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
-load("@build_bazel_rules_apple//apple:ios.bzl", "ios_unit_test")
+load("@build_bazel_rules_apple//apple:ios.bzl", "ios_application", "ios_unit_test")
 load("@build_bazel_rules_apple//apple/testing/default_runner:ios_test_runner.bzl", "ios_test_runner")
+load("//build-system/bazel-utils:plist_fragment.bzl", "plist_fragment")
 
 objc_library(
     name = "AyuPluginPython",
@@ -53,6 +54,43 @@ swift_library(
     ],
 )
 
+# UIKit and CPython's iOS .fwork loader need an application process. In a logic
+# test, the main executable is xctest, outside the bundle carrying our frameworks.
+# Link the bridge in the host so the injected test bundle shares its singletons.
+swift_library(
+    name = "AyuPluginBridgeTestHostLib",
+    testonly = True,
+    srcs = ["Tests/Host/PluginBridgeTestHost.swift"],
+    deps = [":AyuPluginBridge"],
+)
+
+plist_fragment(
+    name = "AyuPluginBridgeTestHostInfoPlist",
+    extension = "plist",
+    template = """
+    <key>CFBundleIdentifier</key>
+    <string>org.telegram.AyuPluginBridgeTestHost</string>
+    <key>CFBundleName</key>
+    <string>AyuPluginBridgeTestHost</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>UILaunchScreen</key>
+    <dict/>
+    """,
+)
+
+ios_application(
+    name = "AyuPluginBridgeTestHost",
+    testonly = True,
+    bundle_id = "org.telegram.AyuPluginBridgeTestHost",
+    families = ["iphone"],
+    minimum_os_version = "15.0",
+    infoplists = [":AyuPluginBridgeTestHostInfoPlist"],
+    deps = ["//Tests/Common:Main", ":AyuPluginBridgeTestHostLib"],
+)
+
 ios_test_runner(
     name = "AyuPluginBridgeTestRunner",
     device_type = "iPhone 17",
@@ -63,6 +101,7 @@ ios_unit_test(
     name = "AyuPluginBridgeTests",
     minimum_os_version = "15.0",
     runner = ":AyuPluginBridgeTestRunner",
+    test_host = ":AyuPluginBridgeTestHost",
     deps = [":AyuPluginBridgeTestsLib"],
 )
 
@@ -77,5 +116,6 @@ ios_unit_test(
     name = "AyuPluginBridgeCITests",
     minimum_os_version = "15.0",
     runner = ":AyuPluginBridgeCITestRunner",
+    test_host = ":AyuPluginBridgeTestHost",
     deps = [":AyuPluginBridgeTestsLib"],
 )

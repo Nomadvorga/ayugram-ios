@@ -124,8 +124,9 @@ final class AyuPluginIntentsTests: XCTestCase {
         XCTAssertEqual(documents.map { Set($0.object?.keys.map { $0 } ?? []) }, Array(repeating: ["path", "name", "size", "mime_type"], count: 2))
         let paths = documents.compactMap { $0["path"].string }
         XCTAssertEqual(paths, [bridge.root.appendingPathComponent("alpha/\(token)/0/song one.mp3").path, bridge.root.appendingPathComponent("alpha/\(token)/1/notes").path])
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: paths[0])), Data([1, 2, 3]))
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: paths[1])), Data("second".utf8))
+        let firstPath = try XCTUnwrap(paths.first), secondPath = try XCTUnwrap(paths.dropFirst().first)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: firstPath)), Data([1, 2, 3]))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: secondPath)), Data("second".utf8))
         XCTAssertTrue(bridge.heldDocuments(pluginID: "alpha") == (9, 2))
         // The picker is closed: another one may open, and the first callback is not used again.
         try await self.launch(bridge, stage, Self.pick())

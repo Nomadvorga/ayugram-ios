@@ -193,6 +193,26 @@ final class AyuBridgeImageServiceTests: XCTestCase {
         XCTAssertEqual(try self.pixels(service, large, [0, 0, 512, 64]).count, 131_072)
     }
 
+    func testCGImageConversionKeepsNonzeroStraightAlphaExactly() throws {
+        let bytes: [UInt8] = [255, 128, 7, 1, 250, 250, 250, 2, 1, 2, 3, 128, 1, 2, 3, 255]
+        let original = AyuBridgePixelImage(mode: .rgba, width: 2, height: 2, data: bytes)
+        let wrapped = try AyuBridgeImageCodec.cgImage(original)
+        let decoded = try AyuBridgeImageCodec.pixels(wrapped, mode: .rgba)
+        XCTAssertEqual(decoded.data, bytes, "CGImage-to-pixel conversion must preserve straight alpha without PNG encoding")
+    }
+
+    func testPNGDecoderKeepsNonzeroStraightAlphaFromAnIndependentEncoder() throws {
+        // Pillow-generated 2 x 2 RGBA PNG, checked by decoding it with Pillow as well.
+        // No native encoder participates, so a failure isolates the decoding path.
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAGklEQVR4nGP438DO+OvXLyYG3hPJDIxMzP8BRfUGtdQIZK4AAAAASUVORK5CYII="))
+        let decoded = try AyuBridgeImageCodec.decode(png, limits: AyuBridgeImageLimits(), reserve: { _ in })
+        XCTAssertEqual(decoded.image.mode, .rgba)
+        XCTAssertEqual(decoded.image.data.prefix(8), [255, 128, 7, 1, 250, 250, 250, 2])
+        XCTAssertEqual(decoded.image.data.suffix(4), [1, 2, 3, 255])
+        // The RGB values of the fully transparent pixel are not constrained by ImageIO.
+        XCTAssertEqual(decoded.image.data[11], 0)
+    }
+
     func testPNGKeepsStraightAlphaAndEveryModeExactly() throws {
         let service = AyuBridgeImageService()
         let samples: [(String, [UInt8])] = [
