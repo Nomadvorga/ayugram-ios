@@ -1349,10 +1349,11 @@ class _Inspector:
     is unknown, and a hook whose target is unknown is not served.
     """
 
-    def __init__(self, tree, *, allow_local_scope=True):
+    def __init__(self, tree, *, allow_local_scope=True, capabilities=None):
         self.parents, self.bindings, self.steps = {}, {}, 0
         self.classes, self.functions = {}, {}
         self.local_scope = allow_local_scope and _local_scope(tree)
+        self.capabilities = capabilities or {}
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 self.classes.setdefault(node.name, []).append(node)
@@ -1570,15 +1571,14 @@ class _Inspector:
 
     def _reflection_classes(self, node, depth):
         """Class mirrors, plus direct host facades with the member model runtime reflects on."""
-        from ayu_bridge import runtime
         values = self.value(node, depth + 1)
         if not values:
             return None
-        capabilities = runtime.capabilities
+        capabilities = self.capabilities
         names = set()
         for kind, name, *rest in values:
             if kind != "mirror" and not (
-                    kind == "class" and name in capabilities["classes"]
+                    kind == "class" and name in capabilities.get("classes", ())
                     and name not in capabilities.get("local_classes", ())
                     and name in (capabilities.get("members") or {})):
                 return None
@@ -2085,7 +2085,7 @@ class _Inspector:
         return None
 
 
-def static_targets(tree, *, allow_local_scope=True):
+def static_targets(tree, *, allow_local_scope=True, capabilities=None):
     """Per hook API a source calls: the sorted labels of the mapped targets it names, or None.
 
     The list is empty when every call of the API is one Android drops (``_ayu_hook_map``).
@@ -2094,12 +2094,13 @@ def static_targets(tree, *, allow_local_scope=True):
     table does not list; such a source needs ``hooks.java_method``.
 
     Archive modules cannot opt into a scope the package metadata loader does not preserve.
+    Direct host facades require the caller's validated capabilities; no live runtime is read.
     """
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
              and node.func.attr in APIS]
     if not calls:
         return {}
-    inspector = _Inspector(tree, allow_local_scope=allow_local_scope)
+    inspector = _Inspector(tree, allow_local_scope=allow_local_scope, capabilities=capabilities)
     found = {}
     for call in calls:
         api = call.func.attr

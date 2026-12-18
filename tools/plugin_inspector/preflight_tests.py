@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from .preflight import (
     DEFAULT_BRIDGE, UNPRINTABLE, PreflightError, bridge_runtime, main, preflight_corpus,
@@ -113,6 +114,39 @@ class PreflightCorpusTests(unittest.TestCase):
             report = preflight_corpus(root, capabilities=CAPABILITIES)
             self.assertEqual(report["declared_metadata"], {
                 "__min_version__": 2, "__app_version__": 0, "__sdk_version__": 1, "__requirements__": 0})
+
+    def test_source_and_package_reflection_preflight_without_a_loaded_runtime(self):
+        owner = "com.synthetic.meter.Known"
+        capabilities = dict(CAPABILITIES, classes=[owner, "java.lang.Class"],
+                            members={"version": 1, "classes": {owner: {
+            "constructor": False, "methods": ["observe"], "fields": [], "writable_fields": [],
+            "static_methods": [], "static_fields": [], "results": {},
+        }}})
+        with tempfile.TemporaryDirectory() as directory, bridge_runtime(DEFAULT_BRIDGE / "Python", capabilities):
+            import ayu_bridge
+            import _ayu_xposed as points
+            root = Path(directory)
+            body = ("from java import jclass\nclass P(BasePlugin):\n"
+                    "    def on_plugin_load(self):\n"
+                    f"        method = jclass('{owner}').getDeclaredMethod('observe')\n"
+                    "        self.hook_method(method, before=self.go)\n"
+                    "    def go(self, param): pass\n"
+                    "raise RuntimeError('must not execute')\n")
+            write(root, "reflection.plugin", body)
+            with zipfile.ZipFile(root / "reflection.elyx", "w") as archive:
+                archive.writestr("metainfo.yml", "id: reflection\nname: Synthetic reflection\n")
+                archive.writestr("main.py", "from base_plugin import BasePlugin\n" + body)
+            target = points.Target(owner, "observe", (), "void", points.HookPoint("test.reflection", None))
+            with patch.dict(points.TARGETS, {(owner, "observe"): (target,)}), \
+                    patch.object(ayu_bridge.runtime, "capabilities", None):
+                report = preflight_corpus(root, capabilities=capabilities)
+                self.assertIsNone(ayu_bridge.runtime.capabilities)
+            self.assertEqual((report["passing"], report["blocked"], report["rejected"]), (1, 0, 0),
+                             report["blockers"])
+            packages = report["packages"]
+            self.assertEqual((packages["passing"], packages["blocked"], packages["rejected"]), (1, 0, 0))
+            self.assertFalse(report["execution_verified"])
+            self.assertTrue(report["runtime_validation_required"])
 
     def test_local_classes_come_from_the_bridge_capability_validation(self):
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as providers:

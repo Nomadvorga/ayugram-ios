@@ -102,9 +102,10 @@ class MissingMember(UnsupportedAPI, AttributeError):
     """A member the host class does not provide; ``hasattr`` and ``getattr`` defaults see it as absent."""
 
 
-def _inventory(tree, *, allow_local_hook_scope=True):
+def _inventory(tree, *, allow_local_hook_scope=True, capabilities=None):
     try:
-        return import_inventory(tree, SDK_MODULES, allow_local_hook_scope=allow_local_hook_scope)
+        return import_inventory(tree, SDK_MODULES, allow_local_hook_scope=allow_local_hook_scope,
+                                capabilities=capabilities)
     except (ValueError, RecursionError, OSError, UnicodeError, SyntaxError) as error:
         raise BridgeError("LOAD_REJECTED", "Static SDK inventory is invalid or exceeds its limits") from error
 
@@ -855,7 +856,7 @@ class Runtime:
     def inspect(self, source, filename="plugin.plugin"):
         return self._inspect(source, filename)[:4]
 
-    def _inspect(self, source, filename):
+    def _inspect(self, source, filename, *, capabilities=None):
         # One bounded parse per entry. Keep the tree local to this call since load rewrites __name__.
         self.check_queue()
         if not isinstance(source, str) or len(source.encode("utf-8")) > 4_194_304:
@@ -865,7 +866,7 @@ class Runtime:
         except (SyntaxError, ValueError, RecursionError) as error:
             raise BridgeError("LOAD_REJECTED", "Plugin source has invalid syntax") from error
         # Validate the AST budget before literal evaluation or repeated traversal.
-        inventory = _inventory(tree)
+        inventory = _inventory(tree, capabilities=capabilities)
         metadata = {}
         for node in tree.body:
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -902,8 +903,8 @@ class Runtime:
         classes.update(inventory["classes"])
         return tree, metadata, sorted(imports), sorted(classes), inventory
 
-    def _inspection_report(self, source, filename):
-        tree, metadata, imports, classes, inventory = self._inspect(source, filename)
+    def _inspection_report(self, source, filename, *, capabilities=None):
+        tree, metadata, imports, classes, inventory = self._inspect(source, filename, capabilities=capabilities)
         requirements = self._requirements(metadata)
         warnings = []
         if any(name.split(".")[0] == "_thread" for name in imports):
@@ -993,8 +994,8 @@ class Runtime:
 
     def preflight_plugin_json(self, source, filename="plugin.plugin"):
         import _ayu_mvel
-        tree, report = self._inspection_report(source, filename)
         capabilities = self._capabilities()
+        tree, report = self._inspection_report(source, filename, capabilities=capabilities)
         report["member_accesses"] = self._member_accesses(tree, capabilities)
         menus, filters = _ayu_mvel.static_condition_sets(tree)
         report["menu_conditions"], report["hook_filter_conditions"] = menus[0], filters[0]

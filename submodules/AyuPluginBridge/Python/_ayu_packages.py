@@ -509,7 +509,7 @@ def analyze(package, capabilities=None):
         texts[name] = text
         # Package scopes come from the manifest, which has no local-hook scope contract.
         # A module-local metadata assignment must not admit a hook runtime will refuse.
-        inventory = bridge._inventory(tree, allow_local_hook_scope=False)
+        inventory = bridge._inventory(tree, allow_local_hook_scope=False, capabilities=capabilities)
         modules, symbols, elyx, wildcard = _module_imports(tree)
         if wildcard:
             raise _reject("Wildcard native imports are unsupported")

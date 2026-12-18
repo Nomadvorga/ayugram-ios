@@ -1,7 +1,9 @@
 """Exact overload reflection over authored host classes and synthetic hook targets."""
+import json
 from unittest import mock
 
 from pymembers_fixtures import HostCase, entry
+from test_bridge import source
 import _ayu_javalib as javalib
 import _ayu_xposed as points
 import _ayu_xposed_helpers as helpers
@@ -68,6 +70,33 @@ class HostReflectionTests(HostCase):
     def mirrors(self):
         facade = bridge.runtime.jclass(HOST)
         return (facade, facade.getClass(), java_lang.Class.forName(HOST))
+
+    def test_preflight_reflection_uses_its_hosts_capabilities_without_loading(self):
+        for lookup in ("getDeclaredMethod('run', 'int')", "getMethod('run', 'int')",
+                       "getDeclaredMethods()", "getMethods()"):
+            selected = f"jclass('{HOST}').{lookup}"
+            if lookup.endswith("Methods()"):
+                selected = f"[method for method in {selected} if method.getName() == 'run'][0]"
+            text = source(imports="from java import jclass\n", body=(
+                "    def on_plugin_load(self):\n"
+                f"        self.hook_method({selected}, before=lambda param: None)\n"))
+            for stale in (None, {"classes": [], "members": {}, "local_classes": ()}):
+                with self.subTest(lookup=lookup, stale=stale), mock.patch.object(bridge.runtime, "capabilities", stale):
+                    fresh = bridge.Runtime()
+                    report = json.loads(fresh.preflight_plugin_json(text))
+                    self.assertEqual(report["blockers"], [])
+                    self.assertIsNone(fresh.capabilities)
+                    self.assertEqual(fresh.scopes, {})
+                    self.assertIs(bridge.runtime.capabilities, stale)
+
+    def test_inspection_without_host_capabilities_keeps_direct_reflection_unresolved(self):
+        text = source(imports="from java import jclass\n", body=(
+            "    def on_plugin_load(self):\n"
+            f"        member = jclass('{HOST}').getDeclaredMethod('run', 'int')\n"
+            "        self.hook_method(member, before=lambda param: None)\n"))
+        with mock.patch.object(bridge.runtime, "capabilities", None):
+            report = json.loads(bridge.Runtime().inspect_plugin_json(text))
+        self.assertEqual(report["sdk_requirements"]["hook_method()"], [["hooks.java_method"]])
 
     def test_host_lookup_keeps_exact_metadata_and_signature_equality(self):
         with bridge.runtime.context(self.scope):
