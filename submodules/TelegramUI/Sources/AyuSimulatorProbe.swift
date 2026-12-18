@@ -286,6 +286,22 @@ import AyuPluginTelegramAdapter
             }
         }
         do {
+            if CommandLine.arguments.contains("--ayu-qr-preview") {
+                let window: UIWindow
+                if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                    window = UIWindow(windowScene: scene)
+                } else {
+                    window = UIWindow(frame: UIScreen.main.bounds)
+                }
+                window.rootViewController = UIViewController()
+                window.windowLevel = .alert + 1
+                window.makeKeyAndVisible()
+                defer { window.isHidden = true }
+                try save("qrSheet")
+                report["qrSheets"] = try await AyuBridgeQRCodeProbe.preview(window: window)
+                try save("done")
+                return
+            }
             try save("prepare")
             try await service.prepare()
             if !ProcessInfo.processInfo.arguments.contains("--ayu-restore") {

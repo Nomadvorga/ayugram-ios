@@ -115,6 +115,35 @@ def verify_local_scan(scan):
         raise RuntimeError('Missing main queue timing during local search')
 
 
+def verify_qr_sheets(report):
+    rows = report.get('qrSheets') if isinstance(report, dict) and report.get('phase') == 'done' else None
+    expected = [(dark, details) for dark in (False, True) for details in (True, False)]
+    if (not isinstance(rows, list) or len(rows) != len(expected)
+            or any(not isinstance(row, dict) for row in rows)
+            or [(row.get('dark'), row.get('details')) for row in rows] != expected):
+        raise RuntimeError('Missing QR sheet appearance or content scenario')
+    for row in rows:
+        if any(type(row.get(key)) is not bool for key in ('dark', 'details')):
+            raise RuntimeError('Invalid QR sheet scenario flags')
+        if type(row.get('pixels')) is not int or row['pixels'] < 512:
+            raise RuntimeError('Missing QR sheet raster')
+        for key in ('card', 'code'):
+            rect = row.get(key)
+            if (not isinstance(rect, list) or len(rect) != 4
+                    or any(type(value) not in (int, float) or not math.isfinite(value) for value in rect)
+                    or min(rect[2:]) <= 0):
+                raise RuntimeError('Invalid QR sheet bounds')
+        card, code = row['card'], row['code']
+        if (any(abs(value - 220) > 0.5 for value in code[2:])
+                or abs(code[0] + code[2] / 2 - card[0] - card[2] / 2) > 0.5
+                or code[1] < card[1] or code[1] + code[3] > card[1] + card[3]):
+            raise RuntimeError('Clipped, resized or off-centre QR code')
+        times = [row.get(key) for key in ('opened_at', 'settled_at', 'close_at', 'closed_at')]
+        if (any(type(value) not in (int, float) or not math.isfinite(value) for value in times)
+                or times != sorted(times) or times[0] >= times[-1]):
+            raise RuntimeError('Invalid QR sheet recording markers')
+
+
 def verify_behavior(report, expected):
     special = report.get('specialAdapters', [])
     if (len(special) != 6 or {(r.get('id'), r.get('sha256')) for r in special} != special_catalog()
@@ -490,7 +519,7 @@ class Smoke:
             raise
 
     def plugin_probe(self, bundle):
-        self.report["scope"] = "onboarding, synthetic send hook, 192 synthetic owners, disabled corpus import, isolated native adapters, cold restore"
+        self.report["scope"] = "onboarding, synthetic send hook, 192 synthetic owners, disabled corpus import, isolated native adapters, cold restore, QR sheet raster and bounds"
         data = Path(self.simctl("get_app_container", self.device, bundle, "data", timeout=240).strip())
         corpus = data / "Documents/corpus"
         corpus.mkdir(parents=True)
@@ -509,21 +538,28 @@ class Smoke:
             self.pid = int(text.strip().split(":")[-1])
             return self.wait_for_probe(name, result)
 
+        def record(name, phase, *args):
+            self.recording = self.start_process(
+                name + ".log", "xcrun", "simctl", "io", self.device, "recordVideo",
+                "--codec=h264", "--force", str(self.output / (name + ".mp4")))
+            try:
+                deadline = time.monotonic() + 30
+                while "Recording started" not in (self.output / (name + ".log")).read_text():
+                    if self.recording.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError(name + " recording failed to start")
+                    time.sleep(0.2)
+                report = launch(phase, *args)
+            finally:
+                code = self.stop_process(self.recording, interrupt=True)
+                self.recording = None
+            if code or not (self.output / (name + ".mp4")).stat().st_size:
+                raise RuntimeError(name + " recording failed")
+            return report
+
         try:
             first = launch("import")
-            self.recording = self.start_process(
-                "manager.log", "xcrun", "simctl", "io", self.device, "recordVideo",
-                "--codec=h264", "--force", str(self.output / "manager.mp4"))
-            deadline = time.monotonic() + 30
-            while "Recording started" not in (self.output / "manager.log").read_text():
-                if self.recording.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("Manager recording failed to start")
-                time.sleep(0.2)
-            second = launch("restore", "--ayu-restore", "--ayu-manager-preview")
-            code = self.stop_process(self.recording, interrupt=True)
-            self.recording = None
-            if code or not (self.output / "manager.mp4").stat().st_size:
-                raise RuntimeError("Manager recording failed")
+            second = record("manager", "restore", "--ayu-restore", "--ayu-manager-preview")
+            qr = record("qr-sheet", "qr-sheet", "--ayu-qr-preview")
         finally:
             for log in (data / "Library/Application Support/AyuPlugins/BatchLogs").glob("batch-*.jsonl"):
                 shutil.copyfile(log, self.output / log.name)
@@ -531,6 +567,9 @@ class Smoke:
             if layout_evidence.is_file():
                 shutil.copyfile(layout_evidence, self.output / layout_evidence.name)
         verify_plugin_reports(first, second)
+        verify_qr_sheets(qr)
+        self.report['qr_sheet_scenarios'] = len(qr['qrSheets'])
+        self.report['qr_sheet_visual_review'] = 'pending frame evaluation; see qr-sheet.mp4'
         verify_local_scan(first.get('localScan'))
         scan = self.report['localScan'] = first['localScan']
         verify_manager(second)

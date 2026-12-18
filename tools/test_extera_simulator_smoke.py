@@ -5,10 +5,40 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_chat_headers, verify_composer, verify_features, verify_inventory, verify_load, verify_local_scan, verify_manager, verify_picker_peek
+from extera_simulator_smoke import Smoke, feature_catalog, select_device, special_catalog, verify_action_menus, verify_behavior, verify_chat_headers, verify_composer, verify_features, verify_inventory, verify_load, verify_local_scan, verify_manager, verify_picker_peek, verify_qr_sheets
 
 
 class FeatureProbeTests(unittest.TestCase):
+    def test_qr_requires_each_appearance_content_raster_bounds_and_markers(self):
+        rows = [dict(dark=dark, details=details, pixels=728, card=[0, 400, 402, 474],
+                     code=[91, 480, 220, 220], opened_at=1, settled_at=2, close_at=2, closed_at=2.3)
+                for dark in (False, True) for details in (True, False)]
+        verify_qr_sheets(dict(phase='done', qrSheets=rows))
+        for change in ('missing', 'duplicate', 'flags', 'raster', 'resized', 'offcentre', 'clipped', 'nan', 'markers'):
+            bad = deepcopy(rows)
+            if change == 'missing':
+                bad.pop()
+            elif change == 'duplicate':
+                bad[1] = bad[0]
+            elif change == 'flags':
+                bad[0]['dark'] = 0
+            elif change == 'raster':
+                bad[0]['pixels'] = 0
+            elif change == 'resized':
+                bad[0]['code'][2] = 219
+            elif change == 'offcentre':
+                bad[0]['code'][0] += 2
+            elif change == 'clipped':
+                bad[0]['code'][1] = 399
+            elif change == 'nan':
+                bad[0]['card'][0] = float('nan')
+            else:
+                bad[0]['closed_at'] = 1.5
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                verify_qr_sheets(dict(phase='done', qrSheets=bad))
+        with self.assertRaises(RuntimeError):
+            verify_qr_sheets(dict(phase='failed', qrSheets=rows))
+
     def test_search_requires_all_results_background_work_and_release(self):
         scan = dict(rows=20000, batches=313, ordered=1, released=1, cancelled=1, background=1,
                     elapsedMs=350, ticks=39, maxGapUs=14500)
