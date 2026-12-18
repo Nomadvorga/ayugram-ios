@@ -1172,29 +1172,32 @@ public struct AyuPluginImportPreview: Sendable {
     public func screenVisibility(_ notification: Notification,
         resolve: (Int64, UIViewController, Bool) -> AyuPluginTelegramAccount?) {
         guard self.appIsActive, self.appInForeground else {
-            self.screenLifecycle?.reset()
+            self.invalidateScreenVisibility()
             return
         }
         self.screenLifecycle?.receive(notification, generations: self.pythonGenerations, resolve: resolve)
     }
 
-    /// Account and lock transitions revoke captured appearances before an exit
-    /// from a previous context can be observed by a plugin.
-    public func invalidateScreenVisibility() { self.screenLifecycle?.reset() }
+    /// Account and lock transitions clear screen appearances and revoke unsent
+    /// chat/screen callbacks captured in the previous context.
+    public func invalidateScreenVisibility() {
+        self.screenLifecycle?.reset()
+        self.chatLifecycle?.reset()
+    }
 
     /// Keep the screen read lazy. The sender retains the native generation and uses the
     /// host's bounded callback path into the relay, with no response awaited by UIKit.
     /// Even an exit-only subscription needs a verified appearance for this controller.
     public func chatVisibility(_ phase: ChatVisibility, snapshot: () -> (UUID, Int64, AyuPluginTelegramScreen)?) -> Bool {
         guard self.appIsActive, self.appInForeground, !self.pythonGenerations.isEmpty,
-              let observers = self.chatLifecycle?.snapshot(), !observers.isEmpty else { return false }
+              let observers = self.chatLifecycle?.snapshot(), !observers.methods.isEmpty else { return false }
         let methods: [AyuPluginChatLifecycle.Method]
         switch phase {
         case .appeared: methods = [.onResume, .onBecomeFullyVisible]
         case .leaving: methods = [.onPause]
         case .disappeared: methods = [.onBecomeFullyHidden]
         }
-        let subscribed = methods.contains(where: { observers[$0] != nil })
+        let subscribed = methods.contains(where: observers.methods.contains)
         guard phase == .appeared || subscribed, let (identity, slot, chat) = snapshot(),
               chat.kind == .chat, let dialog = chat.dialogID, dialog != 0, dialog != Int64.min,
               AyuPluginTelegramBridge.shared.currentEnvironment()?.account(slot) != nil else { return false }
@@ -1203,20 +1206,14 @@ public struct AyuPluginImportPreview: Sendable {
             "account": .integer(slot), "dialog_id": .integer(dialog), "topic_id": .integer(Int64(chat.topicID ?? 0)),
             "chat_mode": .integer(Int64(chat.chatMode ?? 0))
         ])]
-        for method in methods {
-            guard let subscribers = observers[method] else { continue }
-            for (owner, callback) in subscribers {
-                guard let generation = self.pythonGenerations[owner], callback.id.hasPrefix(generation + ":") else { continue }
-                callback.send(arguments)
-            }
-        }
+        observers.send(methods: methods, generations: self.pythonGenerations, arguments: arguments)
         return true
     }
 
     /// Fed by Telegram's application bindings. Never starts Python and never
     /// synchronously waits for it. Queued events carry the exact load generation.
     public func applicationDidChange(inForeground: Bool, isActive: Bool) {
-        if !inForeground || !isActive { self.screenLifecycle?.reset() }
+        if !inForeground || !isActive { self.invalidateScreenVisibility() }
         if self.appIsActive && !isActive { self.emitApplicationEvent("PAUSE") }
         if self.appInForeground && !inForeground { self.emitApplicationEvent("STOP") }
         if !self.appIsActive && isActive { self.emitApplicationEvent("RESUME") }

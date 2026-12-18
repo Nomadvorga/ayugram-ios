@@ -399,6 +399,11 @@ Not served as application hooks, with the reason, from the plugins whose only bl
 
 Chat visibility. The application provider exposes `telegram.hooks.chat_lifecycle` with the operations needed by the local `ChatActivity` class. The first observer of each method in a generation sends `{method, callback}`. The last removal sends `{method, callback: null}` and revokes the callback ID. Detach releases all remaining subscriptions. `AyuPluginService` checks the SDK generation and uses the native sender's bounded callback queue. Overflow can drop a notification. These notifications do not produce `AppEvent` or simulate app background and foreground transitions.
 
+Unsent chat callbacks carry revocable subscription and application-context snapshots. Removing or replacing a
+subscription invalidates its queued callbacks. Account changes, lock and inactive/background transitions invalidate
+all queued chat snapshots while preserving registrations. A callback already handed to Python may finish. An
+ordinary chat exit keeps the queued phase sequence valid. This correction does not add a native hook target.
+
 Tracking starts at a verified appearance while there are observers, including exit-only observers. The app skips previews, secret and local peers, inactive or locked sessions and other accounts. A cancelled swipe can produce pause followed by resume without fully hidden. The callback receives an opaque controller ID and the emitting chat's `{account, dialog_id, topic_id, chat_mode}`. The SDK reuses a retained `thisObject` for that controller and snapshot within the generation. It never queries the next screen to identify the previous one. The receiver has no live fragment handle, views or scrolling surface. Preflight checks direct snapshot members and simple aliases. It cannot verify arbitrary helper code. Creation, destruction and transition arguments remain outside this point; the separate screen-visibility point above serves the chat list and profile only.
 
 Chat-list/profile visibility uses a separate subscription per kind and method. Native tracking is bounded to 64
