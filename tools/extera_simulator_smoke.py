@@ -127,6 +127,10 @@ def verify_qr_sheets(report):
             raise RuntimeError('Invalid QR sheet scenario flags')
         if type(row.get('pixels')) is not int or row['pixels'] < 512:
             raise RuntimeError('Missing QR sheet raster')
+        duration = row.get('presentation_duration')
+        if (type(duration) not in (int, float) or not math.isfinite(duration)
+                or abs(duration - 0.35) >= 0.001):
+            raise RuntimeError('QR sheet presentation must use its 350 ms transition')
         for key in ('card', 'code'):
             rect = row.get(key)
             if (not isinstance(rect, list) or len(rect) != 4

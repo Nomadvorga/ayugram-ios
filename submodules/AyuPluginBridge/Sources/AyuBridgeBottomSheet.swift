@@ -151,7 +151,7 @@ enum AyuBridgeQRCode {
 /// as tall as its content (title, then a plugin view, item rows or a QR code) and never taller
 /// than the screen, where the content scrolls. A tap outside or a swipe down closes it unless
 /// the plugin switched that off.
-@MainActor final class AyuBridgeSheetViewController: UIViewController, AyuBridgeModal, UIGestureRecognizerDelegate {
+@MainActor final class AyuBridgeSheetViewController: UIViewController, AyuBridgeModal, UIGestureRecognizerDelegate, UIViewControllerTransitioningDelegate {
     let configuration: AyuBridgeSheetConfiguration
     private let content: AyuBridgeView?
     /// Runs once, when the sheet is gone for whatever reason.
@@ -189,7 +189,7 @@ enum AyuBridgeQRCode {
         self.content = content
         super.init(nibName: nil, bundle: nil)
         self.modalPresentationStyle = .overFullScreen
-        self.modalTransitionStyle = .crossDissolve
+        self.transitioningDelegate = self
     }
     required init?(coder: NSCoder) { return nil }
 
@@ -402,16 +402,47 @@ enum AyuBridgeQRCode {
 
     // MARK: Appearing and closing
 
+    /// Own the duration rather than inheriting UIKit's runtime-dependent modal fade.
+    /// Dimming and the complete card share one transition, including its cancellation.
+    @MainActor private final class PresentationAnimator: NSObject, UIViewControllerAnimatedTransitioning {
+        func transitionDuration(using transitionContext: UIViewControllerContextTransitioning?) -> TimeInterval {
+            transitionContext?.isAnimated == false ? 0 : 0.35
+        }
+
+        func animateTransition(using transitionContext: UIViewControllerContextTransitioning) {
+            guard let sheet = transitionContext.viewController(forKey: .to) as? AyuBridgeSheetViewController,
+                  let view = transitionContext.view(forKey: .to) else {
+                transitionContext.completeTransition(false)
+                return
+            }
+            view.frame = transitionContext.finalFrame(for: sheet)
+            transitionContext.containerView.addSubview(view)
+            view.layoutIfNeeded()
+            view.alpha = 0
+            sheet.card.transform = CGAffineTransform(translationX: 0, y: sheet.card.bounds.height)
+            UIView.animate(withDuration: self.transitionDuration(using: transitionContext), delay: 0, options: [.curveEaseInOut], animations: {
+                view.alpha = 1
+                sheet.card.transform = .identity
+            }, completion: { _ in
+                let completed = !transitionContext.transitionWasCancelled
+                view.alpha = 1
+                sheet.card.transform = .identity
+                if !completed { view.removeFromSuperview() }
+                transitionContext.completeTransition(completed)
+            })
+        }
+    }
+
+    func animationController(forPresented presented: UIViewController, presenting: UIViewController, source: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+        PresentationAnimator()
+    }
+
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         guard !self.appeared else { return }
         self.appeared = true
         self.sheetBelow = self.presentingViewController as? AyuBridgeSheetViewController
         self.view.layoutIfNeeded()
-        guard animated, let coordinator = self.transitionCoordinator else { return }
-        // The screen dims as the transition fades the controller in; the card rises with it.
-        self.card.transform = CGAffineTransform(translationX: 0, y: self.card.bounds.height)
-        coordinator.animate(alongsideTransition: { _ in self.card.transform = .identity })
     }
 
     override func viewDidDisappear(_ animated: Bool) {

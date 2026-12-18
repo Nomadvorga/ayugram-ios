@@ -39,10 +39,12 @@ class FeatureProbeTests(unittest.TestCase):
 
     def test_qr_requires_each_appearance_content_raster_bounds_and_markers(self):
         rows = [dict(dark=dark, details=details, pixels=728, card=[0, 400, 402, 474],
-                     code=[91, 480, 220, 220], opened_at=1, settled_at=2, close_at=2, closed_at=2.3)
+                     code=[91, 480, 220, 220], presentation_duration=0.35,
+                     opened_at=1, settled_at=2, close_at=2, closed_at=2.3)
                 for dark in (False, True) for details in (True, False)]
         verify_qr_sheets(dict(phase='done', qrSheets=rows))
-        for change in ('missing', 'duplicate', 'flags', 'raster', 'resized', 'offcentre', 'clipped', 'nan', 'markers'):
+        for change in ('missing', 'duplicate', 'flags', 'raster', 'resized', 'offcentre', 'clipped', 'nan', 'markers',
+                       'duration_missing', 'duration_fallback', 'duration_nan', 'duration_bool'):
             bad = deepcopy(rows)
             if change == 'missing':
                 bad.pop()
@@ -60,8 +62,16 @@ class FeatureProbeTests(unittest.TestCase):
                 bad[0]['code'][1] = 399
             elif change == 'nan':
                 bad[0]['card'][0] = float('nan')
-            else:
+            elif change == 'markers':
                 bad[0]['closed_at'] = 1.5
+            elif change == 'duration_missing':
+                bad[0].pop('presentation_duration')
+            elif change == 'duration_fallback':
+                bad[0]['presentation_duration'] = 0.5
+            elif change == 'duration_nan':
+                bad[0]['presentation_duration'] = float('nan')
+            else:
+                bad[0]['presentation_duration'] = True
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 verify_qr_sheets(dict(phase='done', qrSheets=bad))
         with self.assertRaises(RuntimeError):

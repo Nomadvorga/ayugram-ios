@@ -37,8 +37,13 @@ import UIKit
                 }
                 let sheet = AyuBridgeSheetViewController(configuration: try AyuBridgeSheetConfiguration(fields), content: nil)
                 let opened = Date().timeIntervalSince1970
+                var presentationDuration: TimeInterval?
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     page.present(sheet, animated: true) { continuation.resume() }
+                    presentationDuration = sheet.transitionCoordinator?.transitionDuration
+                }
+                guard let presentationDuration, abs(presentationDuration - 0.35) < 0.001 else {
+                    throw AyuBridgeFailure("invalid_state", "QR sheet presentation duration is unavailable or incorrect")
                 }
                 try await Task.sleep(nanoseconds: 600_000_000)
                 var descendants = [sheet.card]
@@ -58,6 +63,7 @@ import UIKit
                 }
                 var sample: [String: Any] = [
                     "dark": dark, "details": details, "opened_at": opened,
+                    "presentation_duration": presentationDuration,
                     "settled_at": Date().timeIntervalSince1970, "pixels": code.width,
                     "card": rect(sheet.card.frame), "code": rect(picture.convert(picture.bounds, to: window)),
                 ]
