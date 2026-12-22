@@ -244,6 +244,31 @@ private func archivedStickerPacksControllerEntries(context: AccountContext, mode
     return entries
 }
 
+private final class ArchivedStickerPacksController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public func archivedStickerPacksController(context: AccountContext, mode: ArchivedStickerPacksControllerMode, archived: [ArchivedStickerPackItem]?, forceTheme: PresentationTheme? = nil, updatedPacks: @escaping ([ArchivedStickerPackItem]?) -> Void, forceEdit: Bool = false) -> ViewController {
     let statePromise = ValuePromise(ArchivedStickerPacksControllerState(), ignoreRepeated: true)
     let stateValue = Atomic(value: ArchivedStickerPacksControllerState())
@@ -597,7 +622,8 @@ public func archivedStickerPacksController(context: AccountContext, mode: Archiv
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = ArchivedStickerPacksController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "archived_stickers", context: context)
     presentControllerImpl = { [weak controller] c, p in
         if let controller = controller {
             controller.present(c, in: .window(.root), with: p)

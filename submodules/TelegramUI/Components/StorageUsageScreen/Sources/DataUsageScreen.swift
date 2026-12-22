@@ -1233,7 +1233,8 @@ final class DataUsageScreenComponent: Component {
     }
 }
 
-public final class DataUsageScreen: ViewControllerComponentContainer {
+public final class DataUsageScreen: ViewControllerComponentContainer, AyuPluginObservedScreen {
+    public let ayuScreen = AyuScreenObserver()
     private let context: AccountContext
     fileprivate let focusOnItemTag: DataUsageEntryTag?
     
@@ -1252,6 +1253,7 @@ public final class DataUsageScreen: ViewControllerComponentContainer {
         
         //let componentReady = Promise<Bool>()
         super.init(context: context, component: DataUsageScreenComponent(context: context, overNavigationContainer: self.overNavigationContainer, statsSet: DataUsageScreenComponent.StatsSet(stats: stats), mediaAutoDownloadSettings: mediaAutoDownloadSettings, makeAutodownloadSettingsController: makeAutodownloadSettingsController), navigationBarAppearance: .default)
+        self.ayuScreen.configure(kind: "data_usage", context: context)
         
         if let navigationBar = self.navigationBar {
             navigationBar.customOverBackgroundContentView.insertSubview(self.overNavigationContainer, at: 0)
@@ -1267,6 +1269,27 @@ public final class DataUsageScreen: ViewControllerComponentContainer {
     
     override public func viewDidLoad() {
         super.viewDidLoad()
+    }
+
+    override public func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override public func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
     }
 }
 

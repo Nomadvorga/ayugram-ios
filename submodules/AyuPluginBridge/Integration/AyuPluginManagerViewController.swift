@@ -215,6 +215,8 @@ struct AyuManagerCompatibility {
         self.tableView.rowHeight = UITableView.automaticDimension
         self.tableView.estimatedRowHeight = 64
         self.tableView.keyboardDismissMode = .onDrag
+        self.tableView.backgroundColor = .systemGroupedBackground
+        self.tableView.separatorColor = .separator
         self.tableView.register(AyuPluginCell.self, forCellReuseIdentifier: AyuPluginCell.reuseIdentifier)
         self.tableView.register(AyuPluginEmptyCell.self, forCellReuseIdentifier: AyuPluginEmptyCell.reuseIdentifier)
         self.searchBar.searchBarStyle = .minimal

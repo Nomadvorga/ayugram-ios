@@ -599,6 +599,36 @@ private final class NotificationExceptionState : Equatable {
     }
 }
 
+private final class NotificationsPeerCategoryController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    convenience init<Arguments>(context: AccountContext, state: Signal<(ItemListControllerState, (ItemListNodeState, Arguments)), NoError>) {
+        self.init(context: context, state: state, tabBarItem: nil)
+        self.ayuScreen.configure(kind: "notification_category", context: context)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public func notificationsPeerCategoryController(context: AccountContext, category: NotificationsPeerCategory, mode: NotificationExceptionMode, updatedMode: @escaping (NotificationExceptionMode) -> Void, focusOnItemTag: NotificationsPeerCategoryEntryTag? = nil) -> ViewController {
     var presentControllerImpl: ((ViewController, Any?) -> Void)?
     var pushControllerImpl: ((ViewController) -> Void)?
@@ -1098,7 +1128,7 @@ public func notificationsPeerCategoryController(context: AccountContext, categor
         return (controllerState, (listState, arguments))
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = NotificationsPeerCategoryController(context: context, state: signal)
     presentControllerImpl = { [weak controller] c, a in
         controller?.present(c, in: .window(.root), with: a)
     }

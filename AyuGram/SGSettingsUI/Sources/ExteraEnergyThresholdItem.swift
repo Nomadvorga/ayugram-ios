@@ -78,8 +78,9 @@ private final class ExteraEnergyThresholdNode: ListViewItemNode {
     private let never = UILabel()
     private let always = UILabel()
     private let value = UILabel()
-    private let slider = UISlider()
+    private let slider = ExteraEnergyThresholdSlider()
     private var item: ExteraEnergyThresholdItem?
+    private var displayedValue: Int32 = 4
 
     init() {
         super.init(layerBacked: false)
@@ -95,8 +96,10 @@ private final class ExteraEnergyThresholdNode: ListViewItemNode {
         self.card.addSubview(self.slider)
         self.slider.minimumValue = 4
         self.slider.maximumValue = 96
-        self.slider.isContinuous = false
+        self.slider.isContinuous = true
         self.slider.addTarget(self, action: #selector(self.changed), for: .valueChanged)
+        self.slider.addTarget(self, action: #selector(self.commitThreshold), for: [.touchUpInside, .touchUpOutside])
+        self.slider.addTarget(self, action: #selector(self.cancelThreshold), for: .touchCancel)
     }
 
     func apply(item: ExteraEnergyThresholdItem, params: ListViewItemLayoutParams, size: CGSize) {
@@ -119,7 +122,10 @@ private final class ExteraEnergyThresholdNode: ListViewItemNode {
         self.status.frame = CGRect(x: 20.0, y: self.title.frame.maxY + 4.0, width: max(0.0, width - 40.0), height: metrics.status)
         self.never.text = item.never
         self.always.text = item.always
-        self.value.text = item.value <= 4 ? item.never : item.value >= 96 ? item.always : "\(item.value)%"
+        if !self.slider.isTracking || !item.enabled {
+            self.displayedValue = max(4, min(96, item.value))
+        }
+        self.value.text = self.valueText(self.displayedValue, item: item)
         for label in [self.never, self.always, self.value] {
             label.font = .preferredFont(forTextStyle: .footnote)
             label.textColor = item.theme.list.itemSecondaryTextColor
@@ -132,8 +138,12 @@ private final class ExteraEnergyThresholdNode: ListViewItemNode {
         self.value.frame = CGRect(x: 20.0 + third, y: labelY, width: third, height: labelHeight)
         self.always.frame = CGRect(x: 20.0 + third * 2.0, y: labelY, width: third, height: labelHeight)
         self.slider.frame = CGRect(x: 20.0, y: labelY + labelHeight + 6.0, width: max(0.0, width - 40.0), height: 44.0)
-        self.slider.value = Float(max(4, min(96, item.value)))
+        if !self.slider.isTracking || !item.enabled {
+            self.slider.value = Float(self.displayedValue)
+        }
         self.slider.tintColor = item.theme.list.itemAccentColor
+        self.slider.minimumTrackTintColor = item.theme.list.itemAccentColor
+        self.slider.maximumTrackTintColor = item.theme.list.itemSecondaryTextColor.withAlphaComponent(0.25)
         self.slider.isEnabled = item.enabled
         self.slider.accessibilityLabel = item.title
         self.slider.accessibilityValue = self.value.text
@@ -141,6 +151,41 @@ private final class ExteraEnergyThresholdNode: ListViewItemNode {
 
     @objc private func changed() {
         guard let item = self.item, item.enabled else { return }
-        item.updated(Int32(self.slider.value.rounded()))
+        self.displayedValue = Int32(self.slider.value.rounded())
+        self.slider.value = Float(self.displayedValue)
+        self.value.text = self.valueText(self.displayedValue, item: item)
+        self.slider.accessibilityValue = self.value.text
+        // Preview while dragging. VoiceOver changes have no touch-up event.
+        if !self.slider.isTracking { self.commitThreshold() }
+    }
+
+    @objc private func commitThreshold() {
+        guard let item = self.item, item.enabled, self.displayedValue != item.value else { return }
+        item.updated(self.displayedValue)
+    }
+
+    @objc private func cancelThreshold() {
+        guard let item = self.item else { return }
+        self.displayedValue = max(4, min(96, item.value))
+        self.slider.value = Float(self.displayedValue)
+        self.value.text = self.valueText(self.displayedValue, item: item)
+        self.slider.accessibilityValue = self.value.text
+    }
+
+    private func valueText(_ value: Int32, item: ExteraEnergyThresholdItem) -> String {
+        return value <= 4 ? item.never : value >= 96 ? item.always : "\(value)%"
+    }
+}
+
+private final class ExteraEnergyThresholdSlider: UISlider {
+    override func accessibilityIncrement() { self.adjust(by: 1) }
+    override func accessibilityDecrement() { self.adjust(by: -1) }
+
+    private func adjust(by delta: Float) {
+        guard self.isEnabled else { return }
+        let previous = self.value
+        self.value = max(self.minimumValue, min(self.maximumValue, self.value.rounded() + delta))
+        guard self.value != previous else { return }
+        self.sendActions(for: .valueChanged)
     }
 }

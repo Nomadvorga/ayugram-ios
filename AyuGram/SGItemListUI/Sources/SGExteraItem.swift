@@ -286,12 +286,10 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
     private var styleControl: SGAppearanceStyleControl?
     private var rangeControl: SGItemListRangeControl?
     private lazy var rowButton = UIButton(type: .custom)
-    private lazy var toggleButton = UIButton(type: .custom)
+    private lazy var toggleButton = SGExteraToggleControl(frame: .zero)
     private lazy var separator = UIView()
     private lazy var verticalSeparator = UIView()
     private lazy var arrowLayer = CAShapeLayer()
-    private lazy var trackLayer = CAShapeLayer()
-    private lazy var thumbLayer = CAShapeLayer()
     private lazy var checkLayer = CAShapeLayer()
     private lazy var markLayer = CAShapeLayer()
     private var created = false
@@ -335,10 +333,8 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
             context.cgContext.clear(CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0))
         }
         self.rowButton.setBackgroundImage(activationImage, for: .normal)
-        self.toggleButton.layer.addSublayer(self.trackLayer)
-        self.toggleButton.layer.addSublayer(self.thumbLayer)
         self.rowButton.addTarget(self, action: #selector(self.pressed), for: .touchUpInside)
-        self.toggleButton.addTarget(self, action: #selector(self.togglePressed), for: .touchUpInside)
+        self.toggleButton.addTarget(self, action: #selector(self.togglePressed), for: .valueChanged)
         self.rowButton.addTarget(self, action: #selector(self.touchDown), for: [.touchDown, .touchDragEnter])
         self.rowButton.addTarget(self, action: #selector(self.touchUp), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
         self.badgeLabel.textAlignment = .center
@@ -385,8 +381,8 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
     }
 
     @objc private func togglePressed() {
-        guard let item = self.item, item.enabled, let value = item.content.toggleValue else { return }
-        item.toggle?(!value)
+        guard let item = self.item, item.enabled, item.content.toggleValue != nil else { return }
+        item.toggle?(self.toggleButton.isOn)
     }
 
     fileprivate func asyncLayout() -> (SGExteraItem, ListViewItemLayoutParams, ListViewItemNeighbors) -> (ListViewItemNodeLayout, () -> Void) {
@@ -422,7 +418,8 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
             var accessoryWidth: CGFloat = 0.0
             switch item.content {
             case let .header(text):
-                titleFont = Font.medium(baseSize * 0.82)
+                // HeaderCell uses a bold 14sp label, independent of the 16sp row text.
+                titleFont = Font.semibold(baseSize * 0.82)
                 textColor = theme.list.itemAccentColor
                 badge = text
             case .notice:
@@ -508,6 +505,8 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
                 } else if case .valueSlider = item.content {
                     height = SGItemListRangeControl.height(baseSize: baseSize)
                 } else {
+                    // Keep a comfortable iOS touch target; multiline rows expand from
+                    // their measured text rather than being forced into a fixed height.
                     height = item.content.isPreview ? 190.0 : max(54.0, max(textHeight, valueSize.height) + 22.0)
                 }
                 let followsHeader = previous?.isHeader == true && previous?.appearance == item.appearance && previous?.sectionId == item.sectionId
@@ -681,7 +680,9 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
                 }
                 self.separator.frame = CGRect(x: separatorX, y: height - UIScreenPixel, width: max(0.0, width - separatorX), height: UIScreenPixel)
                 if item.content.hasEmbeddedControl { self.separator.frame.origin.x += left }
-                self.separator.backgroundColor = item.visualStyle.backgroundColor(theme: theme).mixedWith(theme.list.itemPrimaryTextColor, alpha: theme.overallDarkAppearance ? 0.025 : 0.1)
+                // A grouped iOS card needs a separator visible against the card
+                // itself, not merely against the page behind the card.
+                self.separator.backgroundColor = item.visualStyle.cardColor(theme: theme).mixedWith(theme.list.itemPrimaryTextColor, alpha: theme.overallDarkAppearance ? 0.12 : 0.1)
                 self.separator.isHidden = !joinsBottom || (item.visualStyle == .extera && (item.appearance.separatorStyle == .none || item.content.isHeader))
                 self.rowButton.frame = CGRect(x: left, y: 0.0, width: width, height: height)
                 self.rowButton.isEnabled = item.enabled
@@ -697,16 +698,18 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
                 if case let .checkbox(checked) = item.content, checked { self.rowButton.accessibilityTraits.insert(.selected) }
                 self.toggleButton.isHidden = item.content.toggleValue == nil
                 self.toggleButton.isEnabled = item.enabled
-                self.toggleButton.alpha = item.enabled ? 1.0 : 0.45
                 self.toggleButton.frame = CGRect(x: left + width - 72.0, y: floor((height - 44.0) / 2.0), width: 66.0, height: 44.0)
                 self.toggleButton.accessibilityLabel = item.title
                 self.toggleButton.accessibilityHint = item.presentationData.strings.VoiceOver_Common_SwitchHint
-                self.toggleButton.accessibilityTraits = item.enabled ? .button : [.button, .notEnabled]
                 self.toggleButton.isAccessibilityElement = false
                 self.arrowLayer.isHidden = true
                 self.verticalSeparator.isHidden = true
                 self.checkLayer.isHidden = true
                 self.markLayer.isHidden = true
+                if let value = item.content.toggleValue {
+                    self.toggleButton.update(theme: theme, style: item.appearance.controlStyle)
+                    self.toggleButton.setOn(value, animated: animateToggle)
+                }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 for layer in [self.arrowLayer, self.checkLayer, self.markLayer] {
@@ -715,7 +718,6 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
                 if let toggleValue = item.content.toggleValue {
                     let state = toggleValue ? item.presentationData.strings.VoiceOver_Common_On : item.presentationData.strings.VoiceOver_Common_Off
                     self.toggleButton.accessibilityValue = state
-                    self.updateToggle(value: toggleValue, theme: theme, style: item.appearance.controlStyle, animated: animateToggle)
                     switch item.content {
                     case let .expandableToggle(_, expanded, _):
                         // Expansion and the setting itself are distinct accessibility elements and touch targets.
@@ -783,50 +785,5 @@ final class SGExteraItemNode: ListViewItemNode, SGOneFromManySourceNode {
         self.arrowLayer.isHidden = false
         self.arrowLayer.path = path.cgPath
         self.arrowLayer.strokeColor = color.cgColor
-    }
-
-    private func updateToggle(value: Bool, theme: PresentationTheme, style: SGExteraAppearance.ControlStyle, animated: Bool) {
-        let rect = CGRect(x: 10.0, y: 8.0, width: 46.0, height: 28.0)
-        let trackPath = UIBezierPath(roundedRect: rect, cornerRadius: 14.0).cgPath
-        let oldTrackPath = self.trackLayer.presentation()?.path ?? self.trackLayer.path
-        let oldTrackFill = self.trackLayer.presentation()?.fillColor ?? self.trackLayer.fillColor
-        let oldTrackLineWidth = self.trackLayer.presentation()?.lineWidth ?? self.trackLayer.lineWidth
-        let oldThumbPath = self.thumbLayer.presentation()?.path ?? self.thumbLayer.path
-        let oldThumbFill = self.thumbLayer.presentation()?.fillColor ?? self.thumbLayer.fillColor
-        self.trackLayer.path = trackPath
-        self.trackLayer.lineWidth = value || style == .classic ? 0.0 : 1.8
-        self.trackLayer.fillColor = value ? theme.list.itemAccentColor.cgColor : theme.list.itemPrimaryTextColor.withAlphaComponent(theme.overallDarkAppearance ? 0.14 : 0.08).cgColor
-        self.trackLayer.strokeColor = theme.list.itemSecondaryTextColor.cgColor
-        let diameter: CGFloat = style == .classic ? 23.0 : (value ? 21.0 : 14.0)
-        let centerX: CGFloat = value ? rect.maxX - 14.0 : rect.minX + 14.0
-        let thumbPath = UIBezierPath(ovalIn: CGRect(x: centerX - diameter / 2.0, y: rect.midY - diameter / 2.0, width: diameter, height: diameter)).cgPath
-        self.thumbLayer.path = thumbPath
-        self.thumbLayer.fillColor = style == .classic ? theme.list.itemCheckColors.foregroundColor.cgColor : (value ? SGItemListVisualStyle.extera.cardColor(theme: theme).cgColor : theme.list.itemSecondaryTextColor.cgColor)
-
-        guard animated else { return }
-        let duration: CFTimeInterval = 0.24
-        let timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        if let oldTrackPath {
-            self.addToggleAnimation(layer: self.trackLayer, keyPath: "path", from: oldTrackPath, to: trackPath, duration: duration, timingFunction: timingFunction)
-        }
-        if let oldTrackFill, let trackFill = self.trackLayer.fillColor {
-            self.addToggleAnimation(layer: self.trackLayer, keyPath: "fillColor", from: oldTrackFill, to: trackFill, duration: duration, timingFunction: timingFunction)
-        }
-        self.addToggleAnimation(layer: self.trackLayer, keyPath: "lineWidth", from: oldTrackLineWidth, to: self.trackLayer.lineWidth, duration: duration, timingFunction: timingFunction)
-        if let oldThumbPath {
-            self.addToggleAnimation(layer: self.thumbLayer, keyPath: "path", from: oldThumbPath, to: thumbPath, duration: duration, timingFunction: timingFunction)
-        }
-        if let oldThumbFill, let thumbFill = self.thumbLayer.fillColor {
-            self.addToggleAnimation(layer: self.thumbLayer, keyPath: "fillColor", from: oldThumbFill, to: thumbFill, duration: duration, timingFunction: timingFunction)
-        }
-    }
-
-    private func addToggleAnimation(layer: CALayer, keyPath: String, from: Any, to: Any, duration: CFTimeInterval, timingFunction: CAMediaTimingFunction) {
-        let animation = CABasicAnimation(keyPath: keyPath)
-        animation.fromValue = from
-        animation.toValue = to
-        animation.duration = duration
-        animation.timingFunction = timingFunction
-        layer.add(animation, forKey: "exteraToggle.\(keyPath)")
     }
 }

@@ -315,6 +315,36 @@ private func chatListFilterPresetListControllerEntries(presentationData: Present
     return entries
 }
 
+private final class ChatListFilterPresetListControllerImpl: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    convenience init<Arguments>(observing context: AccountContext, state: Signal<(ItemListControllerState, (ItemListNodeState, Arguments)), NoError>) {
+        self.init(context: context, state: state)
+        self.ayuScreen.configure(kind: "chat_folders", context: context)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public enum ChatListFilterPresetListControllerMode {
     case `default`
     case modal
@@ -694,7 +724,7 @@ public func chatListFilterPresetListController(context: AccountContext, mode: Ch
     
     var previousOrder: [Int32]?
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = ChatListFilterPresetListControllerImpl(observing: context, state: signal)
     controller.isOpaqueWhenInOverlay = true
     controller.blocksBackgroundWhenInOverlay = true
     switch mode {

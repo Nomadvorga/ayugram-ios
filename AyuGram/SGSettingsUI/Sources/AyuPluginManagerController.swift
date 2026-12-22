@@ -170,6 +170,7 @@ private struct AyuPluginManagerScreen: UIViewControllerRepresentable {
         let _ = self.theme
         controller.overrideUserInterfaceStyle = self.colorScheme == .dark ? .dark : .light
         controller.engineTheme = self.engineTheme
+        controller.viewIfLoaded?.tintColor = self.context.sharedContext.currentPresentationData.with { $0 }.theme.list.itemAccentColor
     }
 
     func makeUIViewController(context: Context) -> AyuPluginManagerViewController {
@@ -198,6 +199,7 @@ private struct AyuPluginManagerScreen: UIViewControllerRepresentable {
                 MainActor.assumeIsolated { completion(colors) }
             })
         }
+        controller.loadViewIfNeeded()
         self.applyTheme(to: controller)
         return controller
     }

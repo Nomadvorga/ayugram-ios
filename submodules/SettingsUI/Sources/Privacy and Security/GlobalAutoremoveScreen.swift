@@ -200,6 +200,31 @@ private func globalAutoremoveScreenEntries(presentationData: PresentationData, s
     return entries
 }
 
+private final class AyuPluginGlobalAutoremoveController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public func globalAutoremoveScreen(context: AccountContext, initialValue: Int32, updated: @escaping (Int32) -> Void, focusOnItemTag: GlobalAutoremoveEntryTag? = nil) -> ViewController {
     let initialState = GlobalAutoremoveScreenState(
         additionalValues: Set([initialValue]),
@@ -450,7 +475,8 @@ public func globalAutoremoveScreen(context: AccountContext, initialValue: Int32,
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuPluginGlobalAutoremoveController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "auto_delete", context: context)
     getController = { [weak controller] in
         return controller
     }

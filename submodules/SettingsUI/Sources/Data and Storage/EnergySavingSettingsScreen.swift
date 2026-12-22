@@ -260,6 +260,31 @@ private func energeSavingSettingsScreenEntries(
     return entries
 }
 
+private final class AyuEnergySavingSettingsController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public func energySavingSettingsScreen(context: AccountContext, focusOnItemTag: EnergySavingEntryTag? = nil) -> ViewController {
     var pushControllerImpl: ((ViewController) -> Void)?
     let _ = pushControllerImpl
@@ -317,7 +342,8 @@ public func energySavingSettingsScreen(context: AccountContext, focusOnItemTag: 
             return (controllerState, (listState, arguments))
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuEnergySavingSettingsController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "power_settings", context: context)
     pushControllerImpl = { [weak controller] c in
         if let controller = controller {
             (controller.navigationController as? NavigationController)?.pushViewController(c)

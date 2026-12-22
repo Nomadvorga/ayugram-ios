@@ -2182,7 +2182,8 @@ public func channelAdminController(context: AccountContext, updatedPresentationD
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuChannelItemListController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "admin_rights", context: context)
     controller.navigationPresentation = .modal
     controller.experimentalSnapScrollToItem = true
     dismissImpl = { [weak controller] in

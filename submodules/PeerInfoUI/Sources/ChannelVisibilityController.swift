@@ -2206,7 +2206,16 @@ public func channelVisibilityController(context: AccountContext, updatedPresenta
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller: ItemListController
+    switch mode {
+    case .generic:
+        let editor = AyuChannelItemListController(context: context, state: signal)
+        editor.ayuScreen.configure(kind: "channel_visibility", context: context)
+        controller = editor
+    case .initialSetup, .privateLink, .revokeNames:
+        // Only editing an existing chat's type corresponds to ChatEditTypeActivity.
+        controller = ItemListController(context: context, state: signal)
+    }
     controller.willDisappear = { _ in
         dismissTooltipsImpl?()
     }

@@ -21,6 +21,31 @@ import AlertComponent
 import AlertTransferHeaderComponent
 import AvatarComponent
 
+private final class ChannelDiscussionGroupSetupController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 private final class ChannelDiscussionGroupSetupControllerArguments {
     let context: AccountContext
     let createGroup: () -> Void
@@ -696,7 +721,8 @@ public func channelDiscussionGroupSetupController(context: AccountContext, updat
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = ChannelDiscussionGroupSetupController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "discussion_link", context: context)
     dismissImpl = { [weak controller] in
         if let controller = controller {
             (controller.navigationController as? NavigationController)?.filterController(controller, animated: true)

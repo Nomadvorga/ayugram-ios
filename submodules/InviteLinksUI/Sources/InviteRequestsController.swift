@@ -19,6 +19,31 @@ import ItemListPeerActionItem
 import ItemListPeerItem
 import UndoUI
 
+private final class InviteRequestsController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 private final class InviteRequestsControllerArguments {
     let context: AccountContext
     let openLinks: () -> Void
@@ -348,7 +373,8 @@ public func inviteRequestsController(context: AccountContext, updatedPresentatio
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = InviteRequestsController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "join_requests", context: context)
     controller.willDisappear = { _ in
         dismissTooltipsImpl?()
     }

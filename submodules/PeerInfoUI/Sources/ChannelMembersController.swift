@@ -822,7 +822,8 @@ public func channelMembersController(context: AccountContext, updatedPresentatio
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuChannelItemListController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "channel_members", context: context)
     presentControllerImpl = { [weak controller] c, p in
         if let controller = controller {
             controller.present(c, in: .window(.root), with: p)

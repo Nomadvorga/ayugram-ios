@@ -43,7 +43,7 @@ public struct SGStickerPreviewConfiguration: Equatable {
     }
 }
 
-/// No author/account/message is fabricated by the renderer: callers provide illustrative strings.
+/// Callers provide illustrative strings; the renderer uses bundled, licensed photos rather than account media.
 public struct SGMessagePreviewConfiguration: Equatable {
     public var author: String
     public var text: String

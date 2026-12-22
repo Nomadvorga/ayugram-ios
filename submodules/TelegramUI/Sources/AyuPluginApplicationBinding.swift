@@ -587,6 +587,8 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
             invite.ayuPluginRecaptureVisibleAppearance(account: account)
         } else if let blocked = controller as? AyuPluginBlockedPeersController {
             blocked.ayuPluginRecaptureVisibleAppearance(account: account)
+        } else if let observed = controller as? AyuPluginObservedScreen {
+            observed.ayuScreen.recapture(controller, account: account)
         } else {
             ayuPluginRecaptureRecentSessionsAppearance(controller, account: account)
             ayuPluginRecaptureDataAndStorageAppearance(controller, account: account)

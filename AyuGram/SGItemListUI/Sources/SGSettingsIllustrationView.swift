@@ -2,90 +2,15 @@ import UIKit
 import Display
 import TelegramPresentationData
 
-/// Original vector artwork for a settings example; it is not an account's sticker or message.
-private final class SGStickerArtworkView: UIView {
-    private let artwork = CALayer()
-    private let body = CAShapeLayer()
-    private let head = CAShapeLayer()
-    private let eyes = CAShapeLayer()
-    private let pupils = CAShapeLayer()
-    private let details = CAShapeLayer()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        self.isUserInteractionEnabled = false
-        self.isAccessibilityElement = false
-        self.clipsToBounds = true
-        self.layer.addSublayer(self.artwork)
-        for layer in [self.body, self.head, self.eyes, self.pupils, self.details] { self.artwork.addSublayer(layer) }
-        self.body.path = UIBezierPath(ovalIn: CGRect(x: 14.0, y: 49.0, width: 72.0, height: 62.0)).cgPath
-        let head = UIBezierPath()
-        head.move(to: CGPoint(x: 16.0, y: 9.0))
-        head.addLine(to: CGPoint(x: 36.0, y: 25.0))
-        head.addQuadCurve(to: CGPoint(x: 64.0, y: 25.0), controlPoint: CGPoint(x: 50.0, y: 20.0))
-        head.addLine(to: CGPoint(x: 84.0, y: 9.0))
-        head.addLine(to: CGPoint(x: 89.0, y: 57.0))
-        head.addCurve(to: CGPoint(x: 11.0, y: 57.0), controlPoint1: CGPoint(x: 92.0, y: 94.0), controlPoint2: CGPoint(x: 8.0, y: 94.0))
-        head.close()
-        self.head.path = head.cgPath
-        let eyes = UIBezierPath(ovalIn: CGRect(x: 27.0, y: 45.0, width: 16.0, height: 15.0))
-        eyes.append(UIBezierPath(ovalIn: CGRect(x: 57.0, y: 45.0, width: 16.0, height: 15.0)))
-        self.eyes.path = eyes.cgPath
-        let pupils = UIBezierPath(ovalIn: CGRect(x: 33.0, y: 46.0, width: 5.0, height: 13.0))
-        pupils.append(UIBezierPath(ovalIn: CGRect(x: 63.0, y: 46.0, width: 5.0, height: 13.0)))
-        self.pupils.path = pupils.cgPath
-        let details = UIBezierPath()
-        details.move(to: CGPoint(x: 46.0, y: 65.0))
-        details.addLine(to: CGPoint(x: 50.0, y: 68.0))
-        details.addLine(to: CGPoint(x: 54.0, y: 65.0))
-        for side in [-1.0, 1.0] as [CGFloat] {
-            for offset in [-3.0, 3.0] as [CGFloat] {
-                details.move(to: CGPoint(x: 50.0 + side * 15.0, y: 69.0))
-                details.addLine(to: CGPoint(x: 50.0 + side * 40.0, y: 69.0 + offset))
-            }
-        }
-        self.details.path = details.cgPath
-        self.details.fillColor = UIColor.clear.cgColor
-        self.details.lineWidth = 1.1
-        self.details.lineCap = .round
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    func update(theme: PresentationTheme) {
-        let background = theme.list.itemBlocksBackgroundColor.mixedWith(theme.list.itemAccentColor, alpha: 0.14)
-        self.backgroundColor = background
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let fur = background.mixedWith(theme.list.itemPrimaryTextColor, alpha: 0.2)
-        self.body.fillColor = fur.cgColor
-        self.head.fillColor = fur.cgColor
-        self.eyes.fillColor = theme.list.itemAccentColor.cgColor
-        self.pupils.fillColor = theme.list.itemBlocksBackgroundColor.cgColor
-        self.details.strokeColor = theme.list.itemSecondaryTextColor.cgColor
-        CATransaction.commit()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        self.artwork.bounds = CGRect(x: 0.0, y: 0.0, width: 100.0, height: 100.0)
-        self.artwork.position = CGPoint(x: self.bounds.midX, y: self.bounds.midY)
-        self.artwork.setAffineTransform(CGAffineTransform(scaleX: self.bounds.width / 100.0, y: self.bounds.height / 100.0))
-        CATransaction.commit()
-    }
-}
-
-/// A non-interactive illustration shared by the sticker and message settings previews.
+/// A non-interactive, photo-based example shared by sticker and message previews.
 final class SGSettingsIllustrationView: UIView {
     private let pattern = CAShapeLayer()
     private let bubble = CAShapeLayer()
     private let quote = UIView()
     private let quoteStripe = UIView()
-    private let sticker = SGStickerArtworkView(frame: .zero)
-    private let thumbnail = SGStickerArtworkView(frame: .zero)
-    private let avatar = UIImageView(image: sgItemListSymbolImage(named: "person.crop.circle.fill"))
+    private let sticker = UIImageView(image: UIImage(named: "ExteraPreviewCat"))
+    private let thumbnail = UIImageView(image: UIImage(named: "ExteraPreviewCat"))
+    private let avatar = UIImageView(image: UIImage(named: "ExteraPreviewPortrait"))
     private let online = CALayer()
     private let author = UILabel()
     private let quoteText = UILabel()
@@ -112,8 +37,15 @@ final class SGSettingsIllustrationView: UIView {
         self.quote.addSubview(self.quoteStripe)
         self.quote.addSubview(self.thumbnail)
         self.quote.layer.cornerRadius = 7.0
+        if #available(iOS 13.0, *) { self.quote.layer.cornerCurve = .continuous }
         self.quoteStripe.layer.cornerRadius = 1.5
         self.thumbnail.layer.cornerRadius = 4.0
+        if #available(iOS 13.0, *) { self.thumbnail.layer.cornerCurve = .continuous }
+        self.sticker.contentMode = .scaleAspectFill
+        self.thumbnail.contentMode = .scaleAspectFill
+        self.sticker.clipsToBounds = true
+        self.thumbnail.clipsToBounds = true
+        self.avatar.clipsToBounds = true
         self.author.numberOfLines = 1
         self.author.lineBreakMode = .byTruncatingTail
         self.quoteText.numberOfLines = 1
@@ -123,7 +55,8 @@ final class SGSettingsIllustrationView: UIView {
             label.numberOfLines = 1
             label.lineBreakMode = .byTruncatingTail
         }
-        for image in [self.avatar, self.editedIcon, self.forwardIcon] { image.contentMode = .scaleAspectFit }
+        self.avatar.contentMode = .scaleAspectFill
+        for image in [self.editedIcon, self.forwardIcon] { image.contentMode = .scaleAspectFit }
         self.avatar.layer.addSublayer(self.online)
         self.online.borderWidth = 2.0
     }
@@ -135,15 +68,11 @@ final class SGSettingsIllustrationView: UIView {
         self.theme = theme
         self.baseSize = baseSize
         self.backgroundColor = theme.list.blocksBackgroundColor.mixedWith(theme.list.itemAccentColor, alpha: theme.overallDarkAppearance ? 0.035 : 0.055)
-        self.sticker.update(theme: theme)
-        self.thumbnail.update(theme: theme)
         self.author.font = Font.medium(baseSize * 0.82)
         self.body.font = Font.regular(baseSize)
         self.time.font = Font.regular(baseSize * 0.71)
         self.body.textColor = theme.chat.message.incoming.primaryTextColor
         self.author.textColor = theme.list.itemAccentColor
-        self.avatar.tintColor = theme.list.itemAccentColor.withAlphaComponent(0.6)
-        self.avatar.backgroundColor = theme.list.itemAccentColor.withAlphaComponent(0.12)
         self.avatar.layer.cornerRadius = 20.0
         self.online.backgroundColor = theme.list.itemAccentColor.cgColor
         self.online.borderColor = self.backgroundColor?.cgColor
@@ -241,6 +170,7 @@ final class SGSettingsIllustrationView: UIView {
             self.sticker.frame = CGRect(x: max(0.0, width - 16.0 - side), y: 18.0, width: side, height: side)
             let requestedRadius = configuration.shape == 0 ? 0.0 : (configuration.shape == 1 ? 6.0 : configuration.bubbleRadius)
             self.sticker.layer.cornerRadius = requestedRadius.isFinite ? max(0.0, min(side / 2.0, requestedRadius)) : 0.0
+            if #available(iOS 13.0, *) { self.sticker.layer.cornerCurve = .continuous }
             let replyFrame = CGRect(x: min(12.0, width * 0.03), y: 18.0 + areaHeight + 12.0, width: max(0.0, min(280.0, width - 24.0)), height: replyHeight)
             self.bubble.frame = replyFrame
             self.bubble.path = SGSettingsPreviewGeometry.bubblePath(size: replyFrame.size, radius: 16.0, tail: true)

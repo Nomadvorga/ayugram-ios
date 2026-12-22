@@ -3363,7 +3363,8 @@ final class StorageUsageScreenComponent: Component {
     }
 }
 
-public final class StorageUsageScreen: ViewControllerComponentContainer {
+public final class StorageUsageScreen: ViewControllerComponentContainer, AyuPluginObservedScreen {
+    public let ayuScreen = AyuScreenObserver()
     private let context: AccountContext
     
     private let readyValue = Promise<Bool>()
@@ -3382,6 +3383,8 @@ public final class StorageUsageScreen: ViewControllerComponentContainer {
         if peer != nil {
             self.navigationPresentation = .modal
             self._hasGlassStyle = true
+        } else {
+            self.ayuScreen.configure(kind: "storage_usage", context: context)
         }
         
         self.readyValue.set(componentReady.get() |> timeout(0.3, queue: .mainQueue(), alternate: .single(true)))
@@ -3393,6 +3396,27 @@ public final class StorageUsageScreen: ViewControllerComponentContainer {
     
     override public func viewDidLoad() {
         super.viewDidLoad()
+    }
+
+    override public func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override public func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
     }
 }
 

@@ -126,6 +126,16 @@ extension UIViewController: AyuPluginPresentationNode {
     }
     public required init?(coder: NSCoder) { return nil }
 
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithDefaultBackground()
+        appearance.backgroundColor = .systemGroupedBackground
+        self.navigationBar.standardAppearance = appearance
+        self.navigationBar.scrollEdgeAppearance = appearance
+        self.navigationBar.compactAppearance = appearance
+    }
+
     private static func register(_ controller: AyuPluginScreenNavigationController) {
         self.live.removeAll { $0.controller == nil }
         self.live.append(Weak(controller: controller))

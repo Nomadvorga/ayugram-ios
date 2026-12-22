@@ -201,7 +201,30 @@ private struct PasscodeOptionsControllerState: Equatable {
     var faceID = false
 }
 
-private final class PasscodeOptionsListController: ItemListController {
+private final class PasscodeOptionsListController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+
     var sessionState: PasscodeSettingsSessionState?
 
     override func viewWillLeaveNavigation() {
@@ -707,6 +730,7 @@ public func passcodeOptionsController(context: AccountContext, focusOnItemTag: P
     }
     
     let controller = PasscodeOptionsListController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "passcode_settings", context: context)
     controller.sessionState = sessionState
     isControllerAvailable = { [weak controller] in
         guard let controller, let navigation = controller.navigationController as? NavigationController else { return false }

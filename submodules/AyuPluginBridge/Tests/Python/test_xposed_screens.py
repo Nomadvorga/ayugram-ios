@@ -71,7 +71,7 @@ class ScreenHost(HostCase):
 class ScreenLifecycleTests(ScreenHost):
     def test_exact_targets_signatures_and_facade_reflection(self):
         generated = screens.targets(xposed.Target, xposed.HookPoint, xposed.Contract)
-        self.assertEqual(len(generated), 48)
+        self.assertEqual(len(generated), 198)
         self.assertEqual({(t.class_name, t.method) for t in generated},
                          {(c, m) for k, c in screens.CLASSES.items() for m in screens.METHODS_BY_KIND[k]})
         scope = self.load()
@@ -337,10 +337,27 @@ NEW_BODY = '''    def on_plugin_load(self):
 
 
 class AdditionalScreenLifecycleTests(ScreenHost):
-    def test_all_forty_after_observers_deliver_typed_stable_account_snapshots(self):
+    def test_first_after_callback_does_not_index_sdk_source(self):
+        import _ayu_members as members
+        body = '''    def on_plugin_load(self):
+        self.seen = []
+        screen = find_class("com.exteragram.messenger.reactions.ReactionsEditActivity")
+        self.hook_all_methods(screen, "onResume", after=self.record)
+    def record(self, param):
+        self.seen.append((param.method.getDeclaringClass().getName(), param.method.getName()))
+'''
+        with patch.object(members, "_locals", {}):
+            members._source.cache_clear()
+            scope = self.load(imports=IMPORTS, body=body)
+            with patch.object(members.ast, "parse", wraps=members.ast.parse) as parse:
+                self.assertEqual(self.send("chat_reactions", "onResume"), "null")
+                parse.assert_not_called()
+            self.assertEqual(scope.instance.seen, [("com.exteragram.messenger.reactions.ReactionsEditActivity", "onResume")])
+
+    def test_all_after_observers_deliver_typed_stable_account_snapshots(self):
         self.assertEqual(self.blockers(IMPORTS, NEW_BODY), [])
         scope = self.load(imports=IMPORTS, body=NEW_BODY)
-        self.assertEqual(len(self.routes), 40)
+        self.assertEqual(len(self.routes), 190)
         for kind in NEW_KINDS:
             before = len(scope.instance.seen)
             for method in screens.METHODS_BY_KIND[kind]:
@@ -360,7 +377,7 @@ class AdditionalScreenLifecycleTests(ScreenHost):
             self.assertIsNot(receiver, scope.instance.seen[-1][2])
         self.assertFalse(any(r["operation"] in ("telegram.screen", "client.call") for r in self.host.requests))
 
-    def test_all_forty_before_phases_are_blocked_by_static_preflight(self):
+    def test_all_observer_only_before_phases_are_blocked_by_static_preflight(self):
         for kind in NEW_KINDS:
             for method in screens.METHODS_BY_KIND[kind]:
                 body = f'''    def on_plugin_load(self):
@@ -428,7 +445,7 @@ class AdditionalScreenLifecycleTests(ScreenHost):
             with self.subTest(kind=kind), self.assertRaises(bridge.DeliveryExpired):
                 self.send(kind, "onFragmentDestroy", callback=callback)
             self.send(kind, "onFragmentDestroy")
-        self.assertEqual(len(current.instance.seen), 8)
+        self.assertEqual(len(current.instance.seen), 38)
 
 
 class ScreenTransportTests(ScreenHost):
@@ -446,9 +463,9 @@ class ScreenTransportTests(ScreenHost):
                 for method in screens.METHODS_BY_KIND[kind]:
                     screens.subscribe(self.target(kind, method))
                     screens.subscribe(self.target(kind, method))
-        self.assertEqual(len(self.routes), 48)
-        self.assertEqual(len(scope.callbacks), 48)
-        self.assertEqual(sum(r["operation"] == screens.OPERATION for r in self.host.requests), 48)
+        self.assertEqual(len(self.routes), 198)
+        self.assertEqual(len(scope.callbacks), 198)
+        self.assertEqual(sum(r["operation"] == screens.OPERATION for r in self.host.requests), 198)
         self.assertTrue(all(reference.startswith(scope.generation + ":") for reference in self.routes.values()))
 
     def test_wire_callbacks_dispatch_the_emitting_snapshot_under_its_account(self):

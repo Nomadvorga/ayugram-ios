@@ -17,6 +17,40 @@ CLASSES.update({"contacts": "org.telegram.ui.ContactsActivity", "calls": "org.te
                 "invite_contacts": "org.telegram.ui.InviteContactsActivity", "blocked_users": "org.telegram.ui.PrivacyUsersActivity",
                 "sessions": "org.telegram.ui.SessionsActivity", "data_settings": "org.telegram.ui.DataSettingsActivity",
                 "language": "org.telegram.ui.LanguageSelectActivity", "notification_settings": "org.telegram.ui.NotificationsSettingsActivity"})
+# Explicit Android counterparts. DataSettingsActivity opens DataUsage2Activity,
+# not the legacy DataUsageActivity still present in the Android source tree.
+CLASSES.update({
+    "privacy_settings": "org.telegram.ui.PrivacySettingsActivity",
+    "privacy_control": "org.telegram.ui.PrivacyControlActivity",
+    "passcode_settings": "org.telegram.ui.PasscodeActivity",
+    "installed_stickers": "org.telegram.ui.StickersActivity",
+    "featured_stickers": "org.telegram.ui.FeaturedStickersActivity",
+    "archived_stickers": "org.telegram.ui.ArchivedStickersActivity",
+    "proxy_list": "org.telegram.ui.ProxyListActivity",
+    "data_usage": "org.telegram.ui.DataUsage2Activity",
+    "storage_usage": "org.telegram.ui.CacheControlActivity",
+    "appearance": "org.telegram.ui.ThemeActivity",
+    "wallpapers": "org.telegram.ui.WallpapersListActivity",
+    "chat_folders": "org.telegram.ui.FiltersSetupActivity",
+    "admin_rights": "org.telegram.ui.ChatRightsEditActivity",
+    "channel_members": "org.telegram.ui.ChatUsersActivity",
+    "channel_visibility": "org.telegram.ui.ChatEditTypeActivity",
+    "invite_links": "org.telegram.ui.ManageLinksActivity",
+    "invite_link_edit": "org.telegram.ui.LinkEditActivity",
+    "join_requests": "org.telegram.ui.MemberRequestsActivity",
+    "discussion_link": "org.telegram.ui.ChatLinkActivity",
+    "chat_reactions": "com.exteragram.messenger.reactions.ReactionsEditActivity",
+    "secret_key": "org.telegram.ui.IdenticonActivity",
+    "proxy_edit": "org.telegram.ui.ProxySettingsActivity",
+    "auto_download": "org.telegram.ui.DataAutoDownloadActivity",
+    "power_settings": "org.telegram.ui.LiteModeSettingsActivity",
+    "username": "org.telegram.ui.ChangeUsernameActivity",
+    "auto_delete": "org.telegram.ui.AutoDeleteMessagesActivity",
+    "archive_settings": "org.telegram.ui.ArchiveSettingsActivity",
+    "folder_edit": "org.telegram.ui.FilterCreateActivity",
+    "admin_log": "org.telegram.ui.ChannelAdminLogActivity",
+    "notification_category": "org.telegram.ui.NotificationsCustomSettingsActivity",
+})
 LEGACY_KINDS = frozenset(("dialogs", "profile"))
 METHODS_BY_KIND = {kind: METHODS if kind in LEGACY_KINDS else METHODS + ("onFragmentDestroy",) for kind in CLASSES}
 _BASE_READS = ("getClass", "getCurrentAccount", "getUserConfig", "getMessagesController", "getConnectionsManager",
@@ -26,7 +60,7 @@ MAX_RECEIVERS = 256
 
 
 def targets(Target, HookPoint, Contract):
-    """48 exact ``void()`` signatures; the 40 new observers only run after native events."""
+    """Only the two legacy screens accept before callbacks."""
     point = HookPoint("screen.visibility", OPERATION)
     return tuple(Target(class_name, method, (), "void", point,
                         contract=Contract(receiver_reads=RECEIVER_READS[kind], empty_args=True, before=kind in LEGACY_KINDS))
@@ -61,6 +95,13 @@ def subscribe(target):
     routes = _store("routes")
     if target in routes:
         return
+
+    # hook_all_methods can register without reflection. Build the SDK's class
+    # model during registration, so its cold AST scan is not charged to the
+    # first lifecycle callback. Do not cache mutable Method objects here.
+    if not any(route.class_name == target.class_name for route in routes):
+        from _ayu_xposed import method_of
+        method_of(target)
 
     def received(identity, info):
         runtime.require(scope)

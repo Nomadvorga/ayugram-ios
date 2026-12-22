@@ -1228,6 +1228,31 @@ func generatePremiumCategoryIcon(size: CGSize, cornerRadius: CGFloat) -> UIImage
     })!
 }
 
+private final class SelectivePrivacySettingsListController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public func selectivePrivacySettingsController(
     context: AccountContext,
     kind: SelectivePrivacySettingsKind,
@@ -1900,7 +1925,8 @@ public func selectivePrivacySettingsController(
         }
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = SelectivePrivacySettingsListController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "privacy_control", context: context)
     controller.willDisappear = { [weak controller] _ in
         if let controller = controller, let navigationController = controller.navigationController {
             let index = navigationController.viewControllers.firstIndex(of: controller)

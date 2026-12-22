@@ -376,7 +376,7 @@ import AyuPluginTelegramAdapter
                 defer { defaults.removePersistentDomain(forName: suite) }
                 defaults.set(true, forKey: AyuPluginManagerViewController.engineKey)
                 let controller = AyuPluginManagerViewController(service: service, defaults: defaults)
-                window.rootViewController = UINavigationController(rootViewController: controller)
+                window.rootViewController = AyuPluginScreenNavigationController(rootViewController: controller)
                 window.windowLevel = .alert + 1
                 window.overrideUserInterfaceStyle = .light
                 window.makeKeyAndVisible()

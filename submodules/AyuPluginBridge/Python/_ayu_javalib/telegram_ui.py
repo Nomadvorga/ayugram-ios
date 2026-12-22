@@ -599,6 +599,15 @@ SCREEN_CLASSES = {"dialogs": DialogsActivity, "profile": ProfileActivity, "conta
                   "sessions": SessionsActivity, "data_settings": DataSettingsActivity, "language": LanguageSelectActivity,
                   "notification_settings": NotificationsSettingsActivity}
 
+# Each allowlisted name needs its own receiver type for reflection and typed
+# delivery. The five inherited methods share the same read-only snapshot API.
+from _ayu_xposed_screens import CLASSES as _screen_names
+
+for _kind, _qualified_name in _screen_names.items():
+    if _kind not in SCREEN_CLASSES:
+        SCREEN_CLASSES[_kind] = type(_qualified_name.rsplit(".", 1)[1], (_ObservedScreen,),
+                                     {"_ayu_kind": _kind, "__module__": __name__})
+
 
 @requires("client.call", "telegram.screen")
 def _activity_present_fragment(fragment, *options):
@@ -1956,14 +1965,7 @@ CLASSES = {
     PACKAGE + "ChatActivity": ChatActivity,
     PACKAGE + "ProfileActivity": ProfileActivity,
     PACKAGE + "DialogsActivity": DialogsActivity,
-    PACKAGE + "ContactsActivity": ContactsActivity,
-    PACKAGE + "CallLogActivity": CallLogActivity,
-    PACKAGE + "InviteContactsActivity": InviteContactsActivity,
-    PACKAGE + "PrivacyUsersActivity": PrivacyUsersActivity,
-    PACKAGE + "SessionsActivity": SessionsActivity,
-    PACKAGE + "DataSettingsActivity": DataSettingsActivity,
-    PACKAGE + "LanguageSelectActivity": LanguageSelectActivity,
-    PACKAGE + "NotificationsSettingsActivity": NotificationsSettingsActivity,
+    **{_screen_names[kind]: cls for kind, cls in SCREEN_CLASSES.items() if issubclass(cls, _ObservedScreen)},
     PACKAGE + "ActionBar.AlertDialog": AlertDialog,
     PACKAGE + "ActionBar.AlertDialog$Builder": _AlertDialogBuilder,
     PACKAGE + "ActionBar.AlertDialog$OnButtonClickListener": _OnButtonClickListener,

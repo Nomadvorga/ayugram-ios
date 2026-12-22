@@ -195,12 +195,12 @@ or `MessagesController` Xposed methods; those targets remain unsupported.
 
 ### `telegram.hooks.screen_lifecycle`
 
-Observers of ten native screen kinds, available only with the bound screen/navigation/peer backend.
+Observers of 40 native screen kinds (198 signatures), available only with the bound screen/navigation/peer backend.
 `DialogsActivity` and `ProfileActivity` retain their four existing `void()` targets: `onResume`,
-`onBecomeFullyVisible`, `onPause` and `onBecomeFullyHidden`. The following eight screens add **40 targets**:
+`onBecomeFullyVisible`, `onPause` and `onBecomeFullyHidden`. The following 38 screens add **190 targets**:
 those four methods and `onFragmentDestroy`, all zero-argument `void()` observers that accept **after only**.
 
-| Kind | Android class in `org.telegram.ui` | Native screen and scope |
+| Kind | Android class (`org.telegram.ui` unless qualified) | Native screen and scope |
 |---|---|---|
 | `contacts` | `ContactsActivity` | `ContactsController` |
 | `calls` | `CallLogActivity` | `CallListController` |
@@ -210,15 +210,49 @@ those four methods and `onFragmentDestroy`, all zero-argument `void()` observers
 | `data_settings` | `DataSettingsActivity` | Data and storage settings |
 | `language` | `LanguageSelectActivity` | Authenticated language settings; no authorization chooser |
 | `notification_settings` | `NotificationsSettingsActivity` | Notifications and sounds settings |
+| `privacy_settings` | `PrivacySettingsActivity` | Privacy and security settings |
+| `privacy_control` | `PrivacyControlActivity` | Selective privacy settings |
+| `passcode_settings` | `PasscodeActivity` | Passcode options, not entry or setup |
+| `installed_stickers` | `StickersActivity` | Installed packs |
+| `featured_stickers` | `FeaturedStickersActivity` | Featured packs via settings search, not the trending sheet |
+| `archived_stickers` | `ArchivedStickersActivity` | Archived packs |
+| `proxy_list` | `ProxyListActivity` | Proxy list with account context |
+| `data_usage` | `DataUsage2Activity` | Network statistics |
+| `storage_usage` | `CacheControlActivity` | Global storage, not per-chat usage |
+| `appearance` | `ThemeActivity` | Appearance settings |
+| `wallpapers` | `WallpapersListActivity` | Global wallpaper grid, not per-chat selection |
+| `chat_folders` | `FiltersSetupActivity` | Folder list |
+| `admin_rights` | `ChatRightsEditActivity` | Admin editor and bot invitation |
+| `channel_members` | `ChatUsersActivity` | Channel members list |
+| `channel_visibility` | `ChatEditTypeActivity` | Generic visibility editor only, not channel creation |
+| `invite_links` | `ManageLinksActivity` | Invite link management |
+| `invite_link_edit` | `LinkEditActivity` | Create or edit an invite link |
+| `join_requests` | `MemberRequestsActivity` | Pending membership requests |
+| `discussion_link` | `ChatLinkActivity` | Discussion group setup |
+| `chat_reactions` | `com.exteragram.messenger.reactions.ReactionsEditActivity` | Group reaction editor |
+| `secret_key` | `IdenticonActivity` | Key visualization screen lifecycle only |
+| `proxy_edit` | `ProxySettingsActivity` | Add or edit a proxy with account context |
+| `auto_download` | `DataAutoDownloadActivity` | Auto-download settings by connection type |
+| `power_settings` | `LiteModeSettingsActivity` | Energy saving settings |
+| `username` | `ChangeUsernameActivity` | Username setup |
+| `auto_delete` | `AutoDeleteMessagesActivity` | Global auto-delete settings |
+| `archive_settings` | `ArchiveSettingsActivity` | Archive settings |
+| `folder_edit` | `FilterCreateActivity` | Create or edit a chat folder |
+| `admin_log` | `ChannelAdminLogActivity` | Recent administrative actions |
+| `notification_category` | `NotificationsCustomSettingsActivity` | Private chats, groups, channels and stories, not reaction settings |
+
+The final 30 rows map 150 signatures against `exteraSquad/exteraGram@b4d852f48f2734a0bee1a74a0939be621612262a`,
+including methods inherited from `BaseFragment`. These observers expose no settings values, links, proxy details,
+passcodes, keys, fingerprints, traffic statistics or member lists.
 
 | | |
 |---|---|
-| Arguments | `{kind:<one of the ten kinds>, method:<supported name for that kind>, callback:$callback|null}`; exactly these keys |
+| Arguments | `{kind:<one of the 40 kinds>, method:<supported name for that kind>, callback:$callback|null}`; exactly these keys |
 | Result | `null`. Replaces this generation's subscription for that kind/method; `null` removes it |
 | Callback | `(controller_identity, {account, account_identity, dialog_id?})`; only profile requires `dialog_id`, all other kinds omit it; IDs remain signed Int64 numbers |
 
 `viewDidAppear` publishes resume then fully-visible; `viewWillDisappear` publishes pause and `viewDidDisappear`
-publishes fully-hidden. For the eight new kinds, actual controller `deinit` publishes fragment-destroy after a
+publishes fully-hidden. For the 38 after-only kinds, release of the controller or its owned observer publishes fragment-destroy after a
 verified appearance. iOS resume therefore observes a settled appearance, and destruction may occur later than removal
 from navigation. These mappings do not reproduce Android lifecycle timing. Delivery is asynchronous on the bounded
 generation-owned callback path and never suspends navigation. The original two kinds retain before/after observers;
@@ -228,7 +262,7 @@ account/profile snapshot of the emitting controller, without views or a live fra
 by looking up whichever screen has since become visible.
 
 The host weakly tracks at most 64 verified controller lifetimes while subscriptions exist, including exit-only and
-destroy-only subscriptions. Hidden lifetimes for the eight new kinds retain only their pinned values and a weak
+destroy-only subscriptions. Hidden lifetimes for the 38 after-only kinds retain only their pinned values and a weak
 controller reference until destruction, context reset or generation expiry. Destroy notifications contain values
 only, with no controller object; the binding moves off-main destruction to main using those values.
 An appearance captures only published SDK generations with a matching callback subscription at that time. Deduplication
@@ -256,10 +290,11 @@ publishes the new account identities before recapture. A controller that is stil
 is left untracked until a verified appearance. Equivalent account signals preserve an existing capture. Recapture is
 not triggered by loading a plugin or registering a callback.
 
-Preview, side/forum lists, unlisted settings screens, Saved Messages' media browser, secret/local peers and non-primary
-accounts are excluded. Unload releases native callbacks, and old callback IDs cannot deliver into a later subscription
+Preview, side/forum lists, unlisted settings screens, Saved Messages' media browser, secret/local peer identifiers and non-primary
+accounts are excluded. The `secret_key` screen emits only the same account snapshot as other non-profile screens.
+Unload releases native callbacks, and old callback IDs cannot deliver into a later subscription
 or generation. No creation, `createView` or transition-argument method is served; destruction is available only for
-the eight new kinds. The Python tests exercise synthetic host delivery; native compilation and controller execution
+the 38 after-only kinds. The Python tests exercise synthetic host delivery; native compilation and controller execution
 require separate iOS validation.
 
 ### `telegram.hooks.send_message`

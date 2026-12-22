@@ -411,6 +411,31 @@ public enum UsernameSetupMode: Equatable {
     case bot(EnginePeer.Id)
 }
 
+private final class AyuPluginUsernameSetupController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public func usernameSetupController(context: AccountContext, mode: UsernameSetupMode = .account) -> ViewController {
     let statePromise = ValuePromise(UsernameSetupControllerState(), ignoreRepeated: true)
     let stateValue = Atomic(value: UsernameSetupControllerState())
@@ -615,7 +640,8 @@ public func usernameSetupController(context: AccountContext, mode: UsernameSetup
         actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuPluginUsernameSetupController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "username", context: context)
     controller.navigationPresentation = .modal
     controller.enableInteractiveDismiss = true
     

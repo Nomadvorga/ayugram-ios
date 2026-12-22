@@ -62,7 +62,9 @@ public final class SGItemListGlassSurfaceView: UIView {
                 self.insertSubview(effect, belowSubview: self.tint)
             }
             if self.blurIsDark != theme.overallDarkAppearance {
-                effect.effect = UIBlurEffect(style: theme.overallDarkAppearance ? .dark : .light)
+                // Use UIKit's grouped-system material so navigation surfaces keep
+                // native iOS contrast and layering in both app theme variants.
+                effect.effect = UIBlurEffect(style: theme.overallDarkAppearance ? .systemMaterialDark : .systemMaterialLight)
                 self.blurIsDark = theme.overallDarkAppearance
             }
         } else {

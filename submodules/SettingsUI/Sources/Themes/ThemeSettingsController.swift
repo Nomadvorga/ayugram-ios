@@ -525,7 +525,34 @@ public protocol ThemeSettingsController {
     
 }
 
-private final class ThemeSettingsControllerImpl: ItemListController, ThemeSettingsController {
+private final class ThemeSettingsControllerImpl: ItemListController, ThemeSettingsController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    convenience init<Arguments>(observing context: AccountContext, state: Signal<(ItemListControllerState, (ItemListNodeState, Arguments)), NoError>) {
+        self.init(context: context, state: state)
+        self.ayuScreen.configure(kind: "appearance", context: context)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
 }
 
 public func themeSettingsController(context: AccountContext, focusOnItemTag: ThemeSettingsEntryTag? = nil) -> ViewController {
@@ -1198,7 +1225,7 @@ public func themeSettingsController(context: AccountContext, focusOnItemTag: The
         return (controllerState, (listState, arguments))
     }
     
-    let controller = ThemeSettingsControllerImpl(context: context, state: signal)
+    let controller = ThemeSettingsControllerImpl(observing: context, state: signal)
     controller.alwaysSynchronous = true
     pushControllerImpl = { [weak controller] c in
         (controller?.navigationController as? NavigationController)?.pushViewController(c)

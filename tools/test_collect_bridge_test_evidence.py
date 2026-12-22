@@ -18,6 +18,7 @@ class EvidenceTests(unittest.TestCase):
             reports = root / "home/Library/Logs/DiagnosticReports"
             reports.mkdir(parents=True)
             for name, text in (("xctest.ips", '{"procName":"xctest"}'),
+                               ("host.ips", '{"procName":"AyuPluginBridgeTestHost"}'),
                                ("old.ips", "xctest"), ("other.ips", "another process"),
                                ("unrelated.txt", "xctest")):
                 (reports / name).write_text(text, encoding="utf-8")
@@ -31,6 +32,7 @@ class EvidenceTests(unittest.TestCase):
                 collect(root / "workspace", output, started, root / "home")
             result = json.loads((output / "collection.json").read_text(encoding="utf-8"))
             self.assertEqual(set(result["copied"]), {
+                str(Path("crashes/host.ips")),
                 str(Path("crashes/xctest.ips")), str(Path("bazel-testlogs/test.log")),
                 str(Path("bazel-testlogs/test.outputs/results.zip")),
             })

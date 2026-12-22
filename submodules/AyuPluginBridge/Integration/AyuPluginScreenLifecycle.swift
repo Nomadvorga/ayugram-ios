@@ -11,6 +11,12 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
     enum Kind: String, CaseIterable {
         case dialogs, profile, contacts, calls, invite_contacts, blocked_users
         case sessions, data_settings, language, notification_settings
+        case privacy_settings, privacy_control, passcode_settings
+        case installed_stickers, featured_stickers, archived_stickers
+        case proxy_list, data_usage, storage_usage, appearance, wallpapers, chat_folders
+        case admin_rights, channel_members, channel_visibility, invite_links, invite_link_edit, join_requests
+        case discussion_link, chat_reactions, secret_key, proxy_edit, auto_download, power_settings
+        case username, auto_delete, archive_settings, folder_edit, admin_log, notification_category
 
         var supportsDestruction: Bool { self != .dialogs && self != .profile }
         var methods: [Method] { Method.allCases.filter { $0 != .onFragmentDestroy || self.supportsDestruction } }

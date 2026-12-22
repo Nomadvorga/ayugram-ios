@@ -47,6 +47,75 @@ private final class ScreenLifecycleBackend: AyuPluginTelegramBackend, @unchecked
     }
 }
 
+/// Exercise the embedded interpreter and real SDK registration, using synthetic
+/// UIKit notifications in place of authenticated Telegram screens.
+@MainActor
+final class AyuPluginEndToEndScreenTests: XCTestCase {
+    func test150ScreenObserversReachTheEmbeddedPlugin() async throws {
+        let stack = try AyuEndToEnd.shared()
+        stack.bindApplication(dialogID: nil)
+        let backend = ScreenLifecycleBackend()
+        AyuPluginTelegramBridge.shared.bind(backend: backend)
+        stack.service.applicationDidChange(inForeground: true, isActive: true)
+        defer {
+            stack.service.applicationDidChange(inForeground: false, isActive: false)
+            AyuPluginTelegramBridge.shared.bind(backend: nil)
+            stack.unbindApplication()
+        }
+        let account = try XCTUnwrap(AyuPluginTelegramBridge.shared.currentEnvironment()?.account(0))
+        let mappings: [(AyuPluginScreenLifecycle.Kind, String)] = [
+            (.privacy_settings, "PrivacySettingsActivity"), (.privacy_control, "PrivacyControlActivity"),
+            (.passcode_settings, "PasscodeActivity"), (.installed_stickers, "StickersActivity"),
+            (.featured_stickers, "FeaturedStickersActivity"), (.archived_stickers, "ArchivedStickersActivity"),
+            (.proxy_list, "ProxyListActivity"), (.data_usage, "DataUsage2Activity"), (.storage_usage, "CacheControlActivity"),
+            (.appearance, "ThemeActivity"), (.wallpapers, "WallpapersListActivity"), (.chat_folders, "FiltersSetupActivity"),
+            (.admin_rights, "ChatRightsEditActivity"), (.channel_members, "ChatUsersActivity"),
+            (.channel_visibility, "ChatEditTypeActivity"), (.invite_links, "ManageLinksActivity"),
+            (.invite_link_edit, "LinkEditActivity"), (.join_requests, "MemberRequestsActivity"),
+            (.discussion_link, "ChatLinkActivity"), (.chat_reactions, "com.exteragram.messenger.reactions.ReactionsEditActivity"),
+            (.secret_key, "IdenticonActivity"), (.proxy_edit, "ProxySettingsActivity"),
+            (.auto_download, "DataAutoDownloadActivity"), (.power_settings, "LiteModeSettingsActivity"),
+            (.username, "ChangeUsernameActivity"), (.auto_delete, "AutoDeleteMessagesActivity"),
+            (.archive_settings, "ArchiveSettingsActivity"), (.folder_edit, "FilterCreateActivity"),
+            (.admin_log, "ChannelAdminLogActivity"), (.notification_category, "NotificationsCustomSettingsActivity")
+        ]
+        let methods = ["onResume", "onBecomeFullyVisible", "onPause", "onBecomeFullyHidden", "onFragmentDestroy"]
+        let names = mappings.map { $0.1.contains(".") ? $0.1 : "org.telegram.ui." + $0.1 }
+        XCTAssertEqual(Set(names).count * methods.count, 150)
+        var lines = ["from base_plugin import BasePlugin", "from hook_utils import find_class", "from client_utils import get_hook_account",
+                     "class ScreenPlugin(BasePlugin):", "    def on_plugin_load(self):", "        self.events = []"]
+        for (index, name) in names.enumerated() {
+            lines.append("        screen_\(index) = find_class('\(name)')")
+            for method in methods {
+                lines.append("        self.hook_all_methods(screen_\(index), '\(method)', after=self.record)")
+            }
+        }
+        lines.append("""
+            def record(self, param):
+                self.events.append([param.method.getDeclaringClass().getName(), param.method.getName(), get_hook_account(), len(param.args)])
+                if len(self.events) == 5:
+                    self.set_setting(self.events[0][0].split('.')[-1], self.events)
+                    self.events = []
+        """)
+        let id = try await stack.start(AyuEndToEnd.source(id: "e2e_screen_hooks", lines.joined(separator: "\n")))
+        // Drain each lifetime before starting the next; keep well below the
+        // bounded native pending-callback queue, even on a slow simulator.
+        for (index, mapping) in mappings.enumerated() {
+            let controller = UIViewController(), identity = UUID()
+            for phase in ["appeared", "leaving", "disappeared", "destroyed"] {
+                let notification = Notification(name: Notification.Name("AyuPluginScreenVisibility"),
+                    object: phase == "destroyed" ? nil : controller,
+                    userInfo: ["kind": mapping.0.rawValue, "identity": identity, "phase": phase, "account_key": Int64(9_007_199_254_740_993)])
+                stack.service.screenVisibility(notification) { _, _, _ in account }
+            }
+            let events = await stack.waitForStored(id, String(names[index].split(separator: ".").last ?? ""))
+            XCTAssertEqual(events, .array(methods.map { .array([.string(names[index]), .string($0), .integer(0), .integer(0)]) }), mapping.0.rawValue)
+            if events == .null { break }
+        }
+        await stack.remove(id)
+    }
+}
+
 /// A callback at the end of the same host worker/delivery queues provides a fence.
 /// Negative assertions consequently do not depend on a sleep or an inverted timeout.
 private final class ScreenLifecycleHostProvider: AyuPluginHostProvider, @unchecked Sendable {
@@ -751,11 +820,11 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
         withExtendedLifetime(screens) {}
     }
 
-    func testFortyAdditionalTargetsDeliverAllFiveNativeLifecycleMethods() async throws {
+    func testAllDestructionAwareScreensDeliverFiveNativeLifecycleMethods() async throws {
         let h = try self.harness()
         try await h.activate()
         let kinds = Kind.allCases.filter(\.supportsDestruction)
-        XCTAssertEqual(kinds.count, 8)
+        XCTAssertEqual(kinds.count, 38)
         for kind in kinds {
             try await h.subscribe(kind)
             let screen = Screen(kind)
@@ -769,7 +838,7 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
             XCTAssertTrue(deliveries.allSatisfy { $0.arguments == h.payload(screen) && $0.isCurrent() && !$0.dropped })
             XCTAssertNil(h.resolutions.last?.controller)
         }
-        XCTAssertEqual(h.deliveries.value.count, 40)
+        XCTAssertEqual(h.deliveries.value.count, 190)
     }
 
     func testDestroyOnlyObserverRequiresAppearanceAndRejectsDuplicateDestruction() async throws {

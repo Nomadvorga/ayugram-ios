@@ -167,20 +167,9 @@ jobs:
             done
           fi
 
-      - name: Simulator onboarding smoke
-        if: success() && contains(env.CONFIGURATION, '_sim_arm64')
-        timeout-minutes: 42
-        env:
-          AYU_PLUGIN_PROBE: '1'
-        run: |
-          python3 tools/extera_simulator_smoke.py \
-            --ipa build/artifacts/AyuGram.ipa \
-            --build-start-file build/simulator-build-start.txt \
-            --output build/simulator-validation
-
       - name: Native plugin bridge tests
         id: bridge_tests
-        # A failed smoke recording must not hide native test failures after a successful app build.
+        # Run before smoke: a stalled smoke simulator may fail to shut down.
         if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.bridge_tests && env.CONFIGURATION == 'debug_sim_arm64' }}
         timeout-minutes: 35
         run: |
@@ -202,6 +191,17 @@ jobs:
           python3 tools/collect_bridge_test_evidence.py \
             --started build/simulator-validation/bridge-tests-start.txt \
             --output build/simulator-validation/native-tests
+
+      - name: Simulator onboarding smoke
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && contains(env.CONFIGURATION, '_sim_arm64') }}
+        timeout-minutes: 42
+        env:
+          AYU_PLUGIN_PROBE: '1'
+        run: |
+          python3 tools/extera_simulator_smoke.py \
+            --ipa build/artifacts/AyuGram.ipa \
+            --build-start-file build/simulator-build-start.txt \
+            --output build/simulator-validation/smoke
 
       - name: Upload simulator evidence
         if: always() && contains(env.CONFIGURATION, '_sim_arm64')

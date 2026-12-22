@@ -36,7 +36,7 @@ def collect(workspace: Path, output: Path, started: Path, home: Path):
             if source.stat().st_mtime < since:
                 continue
             text = source.read_text(encoding="utf-8", errors="replace")
-            if "xctest" not in text.lower() and "AyuPluginBridgeCITests" not in text:
+            if not any(name in text.lower() for name in ("xctest", "ayupluginbridgecitests", "ayupluginbridgetesthost")):
                 continue
             copy(source, Path("crashes") / source.relative_to(reports))
 

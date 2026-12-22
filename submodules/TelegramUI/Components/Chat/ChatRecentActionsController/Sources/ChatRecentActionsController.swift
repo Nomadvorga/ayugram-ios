@@ -14,7 +14,9 @@ import ChatTitleView
 import ComponentFlow
 import AdminUserActionsSheet
 
-public final class ChatRecentActionsController: TelegramBaseController {
+public final class ChatRecentActionsController: TelegramBaseController, AyuPluginObservedScreen {
+    public let ayuScreen = AyuScreenObserver()
+
     private var controllerNode: ChatRecentActionsControllerNode {
         return self.displayNode as! ChatRecentActionsControllerNode
     }
@@ -51,6 +53,7 @@ public final class ChatRecentActionsController: TelegramBaseController {
         self.titleView = ChatNavigationBarTitleView(frame: CGRect())
         
         super.init(context: context, navigationBarPresentationData: NavigationBarPresentationData(presentationData: self.presentationData, hideBackground: false, hideBadge: false, glassStyle: .default))
+        self.ayuScreen.configure(kind: "admin_log", context: context)
 
         self._hasGlassStyle = true
         
@@ -310,6 +313,27 @@ public final class ChatRecentActionsController: TelegramBaseController {
         self.updatePreferredGlassType()
     }
     
+    override public func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override public func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override public func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override public func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+
     override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
         super.containerLayoutUpdated(layout, transition: transition)
         

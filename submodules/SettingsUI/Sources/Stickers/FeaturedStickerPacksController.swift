@@ -154,6 +154,31 @@ private func featuredStickerPacksControllerEntries(context: AccountContext, pres
     return entries
 }
 
+private final class FeaturedStickerPacksController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public func featuredStickerPacksController(context: AccountContext) -> ViewController {
     let statePromise = ValuePromise(FeaturedStickerPacksControllerState(), ignoreRepeated: true)
     var presentControllerImpl: ((ViewController, ViewControllerPresentationArguments?) -> Void)?
@@ -227,7 +252,8 @@ public func featuredStickerPacksController(context: AccountContext) -> ViewContr
             actionsDisposable.dispose()
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = FeaturedStickerPacksController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "featured_stickers", context: context)
     
     var alreadyReadIds = Set<EngineItemCollectionId>()
     

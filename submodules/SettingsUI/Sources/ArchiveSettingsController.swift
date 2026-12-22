@@ -143,6 +143,31 @@ private func archiveSettingsControllerEntries(
     return entries
 }
 
+private final class AyuPluginArchiveSettingsController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
+
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+}
+
 public func archiveSettingsController(context: AccountContext) -> ViewController {
     let updateDisposable = MetaDisposable()
     
@@ -197,7 +222,8 @@ public func archiveSettingsController(context: AccountContext) -> ViewController
         return (controllerState, (listState, arguments))
     }
     
-    let controller = ItemListController(context: context, state: signal)
+    let controller = AyuPluginArchiveSettingsController(context: context, state: signal)
+    controller.ayuScreen.configure(kind: "archive_settings", context: context)
     controller.navigationPresentation = .modal
     
     presentUndoImpl = { [weak controller] content in

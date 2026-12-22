@@ -21,7 +21,9 @@ public enum WallpaperSelectionResult {
     case custom(wallpaperEntry: WallpaperGalleryEntry, options: WallpaperPresentationOptions, editedImage: UIImage?, cropRect: CGRect?, brightness: CGFloat?)
 }
 
-public final class ThemeGridController: ViewController {
+public final class ThemeGridController: ViewController, AyuPluginObservedScreen {
+    public let ayuScreen = AyuScreenObserver()
+
     public enum Mode {
         case generic
         case peer(EnginePeer, [TelegramTheme], TelegramWallpaper?, Int?, Int?)
@@ -68,6 +70,7 @@ public final class ThemeGridController: ViewController {
         
         switch mode {
         case .generic:
+            self.ayuScreen.configure(kind: "wallpapers", context: context)
             self.title = self.presentationData.strings.Wallpaper_Title
         case .peer:
             self.title = self.presentationData.strings.Wallpaper_ChannelTitle
@@ -108,6 +111,27 @@ public final class ThemeGridController: ViewController {
         self.presentationDataDisposable?.dispose()
     }
     
+    public override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    public override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    public override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    public override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+
     private func updateThemeAndStrings() {
         self.title = self.presentationData.strings.Wallpaper_Title
         self.navigationItem.backBarButtonItem = UIBarButtonItem(title: self.presentationData.strings.Common_Back, style: .plain, target: nil, action: nil)

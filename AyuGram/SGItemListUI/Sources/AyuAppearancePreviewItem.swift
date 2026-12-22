@@ -102,6 +102,12 @@ private final class AyuAppearancePreviewItemNode: ListViewItemNode {
         self.preview.layer.borderWidth = UIScreenPixel
         self.preview.clipsToBounds = true
         self.preview.layer.addSublayer(self.avatarLayer)
+        self.avatarLayer.masksToBounds = true
+        if let image = UIImage(named: "ExteraPreviewPortrait")?.cgImage {
+            self.avatarLayer.contents = image
+            self.avatarLayer.contentsGravity = .resizeAspectFill
+            self.avatarLayer.contentsScale = UIScreen.main.scale
+        }
         for layer in self.skeletonLayers + self.menuLayers {
             self.preview.layer.addSublayer(layer)
         }

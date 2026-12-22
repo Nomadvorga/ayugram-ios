@@ -60,6 +60,7 @@ private final class ExteraChatSwipePreviewNode: ListViewItemNode, UIPickerViewDe
         self.card.addSubview(self.preview)
         self.card.addSubview(self.picker)
         self.card.layer.cornerRadius = 22.0
+        if #available(iOS 13.0, *) { self.card.layer.cornerCurve = .continuous }
         self.picker.delegate = self
         self.picker.dataSource = self
         self.preview.isAccessibilityElement = false
@@ -110,6 +111,7 @@ private final class ExteraChatSwipePreviewNode: ListViewItemNode, UIPickerViewDe
 }
 
 private final class ExteraChatSwipeDrawing: UIView {
+    private let avatarImage = UIImage(named: "ExteraPreviewPortrait")
     private var theme: PresentationTheme?
     private var action: ExteraChatAppearanceSettings.SwipeAction = .archive
 
@@ -136,8 +138,14 @@ private final class ExteraChatSwipeDrawing: UIView {
         let chatRect = CGRect(x: 1.0, y: 1.0, width: max(0.0, width - 45.0), height: self.bounds.height - 2.0)
         SGItemListVisualStyle.extera.cardColor(theme: theme).setFill()
         UIBezierPath(roundedRect: chatRect, cornerRadius: 10.0).fill()
-        theme.list.itemSecondaryTextColor.withAlphaComponent(0.25).setFill()
-        UIBezierPath(ovalIn: CGRect(x: 6.0, y: 21.0, width: 22.0, height: 22.0)).fill()
+        let avatarRect = CGRect(x: 6.0, y: 21.0, width: 22.0, height: 22.0)
+        if let avatarImage = self.avatarImage {
+            UIGraphicsGetCurrentContext()?.saveGState()
+            let avatarPath = UIBezierPath(ovalIn: avatarRect)
+            avatarPath.addClip()
+            avatarImage.draw(in: avatarRect)
+            UIGraphicsGetCurrentContext()?.restoreGState()
+        }
         for line in 0 ..< 2 {
             UIBezierPath(roundedRect: CGRect(x: 34.0, y: 25.0 + CGFloat(line) * 12.0, width: max(0.0, chatRect.width - 42.0) * (line == 0 ? 0.55 : 1.0), height: 5.0), cornerRadius: 2.5).fill()
         }

@@ -1076,7 +1076,8 @@ private extension ChatListFilter {
     }
 }
 
-private final class ChatListFilterPresetController: ItemListController {
+private final class ChatListFilterPresetController: ItemListController, AyuPluginObservedScreen {
+    let ayuScreen = AyuScreenObserver()
     private let context: AccountContext
     
     private var currentLayout: ContainerViewLayout?
@@ -1103,6 +1104,7 @@ private final class ChatListFilterPresetController: ItemListController {
         
         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
         super.init(presentationData: ItemListPresentationData(presentationData), updatedPresentationData: context.sharedContext.presentationData |> map(ItemListPresentationData.init(_:)), state: state, tabBarItem: nil)
+        self.ayuScreen.configure(kind: "folder_edit", context: context)
         
         self.inputMediaNodeDataPromise.set(
             ChatEntityKeyboardInputNode.inputData(
@@ -1364,6 +1366,27 @@ private final class ChatListFilterPresetController: ItemListController {
         return height
     }
     
+    override func viewWillAppear(_ animated: Bool) {
+        self.ayuScreen.willAppear()
+        super.viewWillAppear(animated)
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        let revision = self.ayuScreen.revision
+        super.viewDidAppear(animated)
+        self.ayuScreen.didAppear(self, revision: revision)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        self.ayuScreen.willDisappear(self)
+        super.viewWillDisappear(animated)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        self.ayuScreen.didDisappear(self)
+        super.viewDidDisappear(animated)
+    }
+
     override func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
         self.currentLayout = layout
         

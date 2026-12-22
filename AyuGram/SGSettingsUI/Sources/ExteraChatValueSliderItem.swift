@@ -101,10 +101,10 @@ private final class ExteraChatValueSliderNode: ListViewItemNode {
         self.label.frame = CGRect(x: 20, y: 12, width: max(0, width - 40), height: ceil(labelHeight))
         self.slider.frame = CGRect(x: 20, y: self.label.frame.maxY + 8, width: max(0, width - 40), height: 44)
         self.slider.minimumValue = 0
-        self.slider.maximumValue = Float(item.values.count - 1)
+        self.slider.maximumValue = Float(max(0, item.values.count - 1))
         // Preserve the finger's active position while the shared preferences publish.
         if !self.slider.isTracking || !item.enabled { self.slider.value = Float(item.selected) }
-        self.slider.isEnabled = item.enabled
+        self.slider.isEnabled = item.enabled && item.values.count > 1
         self.slider.minimumTrackTintColor = item.theme.list.itemAccentColor
         self.slider.maximumTrackTintColor = item.theme.list.itemSecondaryTextColor.withAlphaComponent(0.25)
         self.slider.accessibilityLabel = item.title
@@ -118,7 +118,9 @@ private final class ExteraDiscreteSlider: UISlider {
 
     private func adjust(by step: Float) {
         guard self.isEnabled else { return }
+        let previous = self.value
         self.value = max(self.minimumValue, min(self.maximumValue, self.value.rounded() + step))
+        guard self.value != previous else { return }
         self.sendActions(for: .valueChanged)
     }
 }

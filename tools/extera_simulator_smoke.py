@@ -462,7 +462,8 @@ class Smoke:
                 f'process == "{self.executable}" OR process == "SpringBoard" OR process == "runningboardd"')
             self.start_recording("onboarding")
             time.sleep(1)  # Short SpringBoard lead-in before a foreground launch.
-            launched = self.simctl("launch", self.device, bundle)
+            # SpringBoard may still be indexing on the first launch after migration.
+            launched = self.simctl("launch", self.device, bundle, timeout=240)
             match = re.search(rf"{re.escape(bundle)}:\s*(\d+)\s*$", launched)
             if not match:
                 raise RuntimeError("simctl launch did not return an app PID")
