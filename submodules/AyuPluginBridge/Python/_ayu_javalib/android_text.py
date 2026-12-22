@@ -772,8 +772,10 @@ def _span_wire(what):
     for cls, kind, value in _DRAWN:
         if type(what) is cls:
             return kind, value(what)
-    if type(what) is TypefaceSpan and what.getFamily() is not None:
-        return "typeface", what.getFamily()
+    if type(what) is TypefaceSpan:
+        family = what.getFamily()
+        if family is not None:
+            return "typeface", family
     if isinstance(what, (CharacterStyle, UpdateAppearance, QuoteSpan)):
         raise _l.unsupported(f"setText with a {type(what).__name__}: the host does not draw it")
     return None
@@ -787,7 +789,9 @@ def _text_wire(text):
         return text
     from ayu_bridge import WireTarget
     plain, ranges = text.toString(), []
-    for what, start, end, _flags in spans:
+    # Getter hooks may edit this same builder. Freeze the ranges with the text
+    # so those edits affect the next setText, not this iteration.
+    for what, start, end, _flags in tuple(map(tuple, spans)):
         drawn = _span_wire(what) if end > start else None
         if drawn is not None:
             ranges.append([start, end, drawn[0], drawn[1]])

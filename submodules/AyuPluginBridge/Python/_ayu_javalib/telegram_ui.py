@@ -1045,8 +1045,9 @@ class _PlatformAlertDialogBuilder(messenger._l.Object):
 
     @returns(PlatformAlertDialog)
     def show(self):
-        self._dialog.show()
-        return self._dialog
+        dialog = self.create()
+        dialog.show()
+        return dialog
 
 
 PlatformAlertDialog.Builder = _PlatformAlertDialogBuilder
@@ -1992,3 +1993,6 @@ CLASSES = {
     "android.widget.RadioGroup": RadioGroup,
 }
 messenger._l.register(CLASSES)
+
+import _ayu_xposed_helpers
+_ayu_xposed_helpers.install(CLASSES)

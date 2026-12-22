@@ -16,6 +16,7 @@ import math
 import os
 
 import _ayu_images
+import _ayu_xposed_helpers
 
 from . import android_graphics as _g
 from . import java_lang as _l
@@ -522,8 +523,11 @@ class Canvas(Object):
     def restoreToCount(self, count):
         if count < 1:
             raise IllegalArgumentException("Underflow in restoreToCount - more restores than saves")
-        while len(self._saved) >= count:
-            self.restore()
+        # A hook can skip restore(). Unwind directly so restoreToCount still
+        # terminates and is a single independently interceptable operation.
+        if len(self._saved) >= count:
+            self._matrix, self._clips = self._saved[count - 1]
+            del self._saved[count - 1:]
 
     def _concat(self, a, b, c, d, tx, ty):
         """Pre-concatenate: the new transform applies first, as Android's ``translate``/``scale`` do."""
@@ -1128,3 +1132,5 @@ CLASSES = _l.register({
     "android.graphics.drawable.BitmapDrawable": BitmapDrawable,
     "android.graphics.drawable.Drawable": Drawable,
 })
+
+_ayu_xposed_helpers.install(CLASSES)

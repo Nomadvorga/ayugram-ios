@@ -7,6 +7,7 @@ on:
       - 'submodules/AyuPluginBridge/**'
       - 'tools/plugin_inspector/**'
       - 'tools/*extera_simulator_smoke.py'
+      - 'tools/*report_ui_hook_coverage.py'
       - 'submodules/TelegramUI/Sources/AyuSimulatorProbe.swift'
       - 'third-party/ayu-python/**'
       - 'AyuGram/SGSettingsUI/Sources/AyuPluginManagerController.swift'
@@ -32,6 +33,8 @@ jobs:
         run: python3 -B -m unittest tools.plugin_inspector.tests tools.plugin_inspector.corpus_tests tools.plugin_inspector.audit_tests -v
       - name: Test SDK contract
         run: python3 -B -m unittest discover -s submodules/AyuPluginBridge/Tests/Python -v
+      - name: Test static UI hook coverage reporting
+        run: python3 -B -m unittest tools.test_report_ui_hook_coverage -v
       - name: Test simulator evidence checks
         run: |
           python3 -B tools/test_extera_simulator_smoke.py

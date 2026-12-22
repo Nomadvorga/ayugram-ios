@@ -71,7 +71,10 @@ class HelperHookTests(TelegramCase):
             return perform(request)
 
         self.host.perform = helper_host
-        self.targets = helpers.targets(xposed.Target, xposed.HookPoint, xposed.Contract)
+        # This fixture supplies MessageObject/TL/TextUtils inputs. Drawing, spans and
+        # dialog helpers have their own receiver and wire-behaviour suites.
+        self.targets = tuple(t for t in helpers.targets(xposed.Target, xposed.HookPoint, xposed.Contract)
+                             if t.class_name.startswith(M) or t.class_name == TEXT)
         target_map = {}
         for target in self.targets:
             key = (target.class_name, target.method)

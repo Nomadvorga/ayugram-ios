@@ -247,6 +247,8 @@ class Method(AccessibleObject):
     def _selected_target(cls, owner, target, static):
         import _ayu_xposed_helpers as helpers
         helper_static = helpers.is_static(target)
+        if target.point.name.startswith("python.ui."):
+            static = False
         method = cls._of(owner, target.method, static if helper_static is None else helper_static)
         method._ayu_target = target
         return method
@@ -254,6 +256,16 @@ class Method(AccessibleObject):
     def invoke(self, target, *arguments):
         selected = getattr(self, "_ayu_target", None)
         if selected is not None:
+            if selected.point.name.startswith("python.ui."):
+                import _ayu_xposed_ui as ui
+                from ayu_bridge import NativeMethod
+                ui.validate(selected, target, arguments)
+                bound = getattr(target, self._name)
+                original = bound._invoke if isinstance(bound, NativeMethod) else lambda values: bound(*values)
+                try:
+                    return ui.invoke(target, self._name, arguments, original, selected)
+                except _l.Throwable as error:
+                    raise InvocationTargetException(error) from error
             import _ayu_xposed_helpers as helpers
             if helpers.is_static(selected) is not None:
                 # The helper keeps this overload even for null or ambiguous array/Iterable values,

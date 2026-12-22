@@ -397,6 +397,7 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
         for key in waiting.keys { self.pendingAnswers.removeValue(forKey: key) }
         let (filter, backend) = self.refreshFilterLocked()
         self.lock.unlock()
+        if state?.overrides.contains(.unviewedDownloads) == true { self.invalidateDownloadsOverride() }
         for request in (state?.requests ?? [:]).values { request.cancellation?.cancel() }
         self.peerPhotos.detach(pluginID: pluginID)
         for answer in waiting.values { answer.fire(nil) }

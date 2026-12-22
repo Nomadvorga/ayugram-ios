@@ -43,6 +43,13 @@ overlay should remain after the 0.3 s dismissal.
 
 ## Plugin settings and dialogs
 
+With no unseen downloads, enable the downloads override and then unload the
+plugin while the chat list remains visible. The button should appear once after
+the 100 ms state delay and return to its original state after unloading, without
+requiring another transfer. Active progress must take precedence. If the call
+hook requests a second confirmation, the first prompt must dismiss before the
+next is shown, without stacking or starting a call on cancellation.
+
 Record an authored plugin with switch, selection, multiline and secret input rows.
 Scroll each offscreen and back. Reused cells must restore the correct value, icon,
 divider and accessibility label; secret content must remain masked. Check light,

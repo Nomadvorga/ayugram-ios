@@ -855,6 +855,22 @@ final class AyuPluginTelegramBridgeTests: XCTestCase {
         XCTAssertEqual(self.code(try self.call(bridge, "hooks.call_start", ["priority": .integer(1), "callback": callback("x")])), "UNSUPPORTED_API")
     }
 
+    func testDownloadButtonCanResampleAfterCommitAndDetach() throws {
+        let backend = FakeTelegramBackend()
+        let bridge = self.makeBridge(backend)
+        let name = Notification.Name("AyuPluginDownloadsOverrideChanged")
+        let enabled = self.expectation(forNotification: name, object: nil) { _ in
+            Thread.isMainThread && bridge.hasOverride(.unviewedDownloads)
+        }
+        _ = try self.call(bridge, "hooks.override.unviewed_downloads", ["enabled": .bool(true)], owner: "downloads")
+        self.wait(for: [enabled], timeout: 2)
+        let removed = self.expectation(forNotification: name, object: nil) { _ in
+            Thread.isMainThread && !bridge.hasOverride(.unviewedDownloads)
+        }
+        bridge.detach(pluginID: "downloads")
+        self.wait(for: [removed], timeout: 2)
+    }
+
     func testStaticOverridesAreFlagsHeldPerGeneration() throws {
         let backend = FakeTelegramBackend()
         let bridge = self.makeBridge(backend)

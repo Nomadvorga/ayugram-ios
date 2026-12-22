@@ -155,6 +155,9 @@ class _SheetWindow(_l.Object):
         return self._decor
 
 
+_DEFAULT_TITLE_SIZE = object()
+
+
 class BottomSheet(_l.Object):
     """``org.telegram.ui.ActionBar.BottomSheet``."""
     __ayu_requires__ = ("ui.present",)
@@ -197,15 +200,28 @@ class BottomSheet(_l.Object):
         self._edit()
         self._view = _host_view(view, "BottomSheet.setCustomView")
 
-    def setTitle(self, value, big=False):
+    def setTitle(self, value, big=_DEFAULT_TITLE_SIZE):
+        if big is _DEFAULT_TITLE_SIZE:
+            return self.setTitle(value, False)
+        self._set_title(value, big)
+
+    # Telegram's Builder writes these fields directly. Share validation without
+    # reporting a call to the sheet's public setter for a builder edit.
+    def _set_title(self, value, big):
         self._edit()
         self._title, self._big_title = _text(value, "BottomSheet.setTitle"), _flag(big, "BottomSheet.setTitle big")
 
     def setApplyTopPadding(self, value):
+        self._set_top_padding(value)
+
+    def _set_top_padding(self, value):
         self._edit()
         self._top_padding = _flag(value, "BottomSheet.setApplyTopPadding")
 
     def setApplyBottomPadding(self, value):
+        self._set_bottom_padding(value)
+
+    def _set_bottom_padding(self, value):
         self._edit()
         self._bottom_padding = _flag(value, "BottomSheet.setApplyBottomPadding")
 
@@ -223,6 +239,9 @@ class BottomSheet(_l.Object):
         self._items, self._on_click = labels, _dialog_listener(arguments[-1], "onClick")
 
     def setDimBehind(self, value):
+        return self._set_dim(value)
+
+    def _set_dim(self, value):
         self._edit()
         self._dim = _flag(value, "BottomSheet.setDimBehind")
         return self
@@ -436,21 +455,23 @@ class _BottomSheetBuilder(_l.Object):
     def getCustomView(self):
         return self.bottomSheet._view
 
-    def setTitle(self, title, big=False):
-        self.bottomSheet.setTitle(title, big)
+    def setTitle(self, title, big=_DEFAULT_TITLE_SIZE):
+        if big is _DEFAULT_TITLE_SIZE:
+            return self.setTitle(title, False)
+        self.bottomSheet._set_title(title, big)
         return self
 
     def setApplyTopPadding(self, value):
-        self.bottomSheet.setApplyTopPadding(value)
+        self.bottomSheet._set_top_padding(value)
         return self
 
     def setApplyBottomPadding(self, value):
-        self.bottomSheet.setApplyBottomPadding(value)
+        self.bottomSheet._set_bottom_padding(value)
         return self
 
     @returns(BottomSheet)
     def setDimBehind(self, value):
-        return self.bottomSheet.setDimBehind(value)
+        return self.bottomSheet._set_dim(value)
 
     def setOnPreDismissListener(self, onDismissListener):
         self.bottomSheet.setOnHideListener(onDismissListener)
@@ -585,3 +606,6 @@ CLASSES = {
     PACKAGE + "Components.NumberPicker$Formatter": _TelegramFormatter,
 }
 _l.register(CLASSES)
+
+import _ayu_xposed_helpers
+_ayu_xposed_helpers.install(CLASSES)

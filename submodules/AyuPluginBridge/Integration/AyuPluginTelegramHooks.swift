@@ -154,10 +154,21 @@ extension AyuPluginTelegramBridge {
         let enabled = try Self.bool(arguments["enabled"], "enabled")
         let epoch = self.hookEpoch(for: owner)
         return AyuBridgeProviderResult(.value(.null), commit: { _ in
-            self.lock.lock(); defer { self.lock.unlock() }
-            guard self.owners[owner]?.epoch == epoch else { return }
+            self.lock.lock()
+            guard self.owners[owner]?.epoch == epoch, self.owners[owner]?.overrides.contains(point) != enabled else {
+                self.lock.unlock()
+                return
+            }
             if enabled { self.owners[owner]?.overrides.insert(point) } else { self.owners[owner]?.overrides.remove(point) }
+            self.lock.unlock()
+            if point == .unviewedDownloads { self.invalidateDownloadsOverride() }
         })
+    }
+
+    func invalidateDownloadsOverride() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("AyuPluginDownloadsOverrideChanged"), object: nil)
+        }
     }
 
     /// Whether any plugin holds `point`. One lock and a scan of the loaded plugins; the app

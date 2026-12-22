@@ -142,6 +142,10 @@ _SIGNATURES = (
     _Signature(_MO, "isAnimatedStickerDocument", (_DOCUMENT,), "boolean"),
     _Signature(_MO, "isAnimatedStickerDocument", (_DOCUMENT, "boolean"), "boolean"),
 )
+import _ayu_ui_bitmap, _ayu_ui_dialog, _ayu_ui_spans
+
+_SIGNATURES += (_ayu_ui_bitmap.signatures(_Signature) + _ayu_ui_dialog.signatures(_Signature)
+                + _ayu_ui_spans.signatures(_Signature))
 _BY_METHOD = {}
 for _signature in _SIGNATURES:
     _key = (_signature.owner, _signature.method)
@@ -203,7 +207,7 @@ def validate_invocation(target, receiver, arguments):
                 value = LocalArray(object, value)
             elif kind in (_ITERABLE, "java.util.ArrayList"):
                 value = java_util.ArrayList(value)
-        elif kind in ("int", "long", "boolean"):
+        elif kind in ("int", "long", "boolean", "float", "double"):
             value = _ayu_javalib.unbox(value)
         if not _matches(kind, value):
             raise java_lang.IllegalArgumentException(f"argument {index} is not assignable to {kind}")
@@ -222,6 +226,10 @@ def _matches(name, value):
     # abstract TL class. They are still not local data a helper can evaluate.
     if type(value).__name__ in ("RemoteObject", "JavaClass"):
         return False
+    if name in ("float", "double"):
+        import math
+        value = _ayu_javalib.unbox(value)
+        return type(value) in (int, float) and abs(value) <= (3.4028235e38 if name == 'float' else sys.float_info.max) and math.isfinite(value)
     if name in ("int", "long", "boolean"):
         value = _ayu_javalib.unbox(value)
         if name == "boolean":

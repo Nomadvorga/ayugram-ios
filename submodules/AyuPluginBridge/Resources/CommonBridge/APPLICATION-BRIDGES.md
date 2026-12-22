@@ -374,7 +374,7 @@ a plugin works.
 - Narrow `NotificationCenter` global account-change observer: only
   `activeAccountChanged`, only an owned `NotificationCenterDelegate` proxy, eight
   observers per plugin. Delivery is asynchronous on the Python queue and carries
-  the event id, process-stable account slot and an empty argument array. No other
+  the event id, global center account `-1` and `[selectedAccountSlot]`. No other
   notification ids, Android account objects or arbitrary listener subclassing are
   exposed.
   `get_notification_center(account=None)` accepts the SDK's default argument and
@@ -535,4 +535,3 @@ do not list it and plugins that copy the screen stay blocked. The source to writ
 3. Otherwise return `AyuBridgeWindowSnapshot.capture(window, source:size:)` and nothing else (`drawHierarchy` only).
 
 Unverified until a device run: that `drawHierarchy` leaves secure layers out, and its cost on main.
-

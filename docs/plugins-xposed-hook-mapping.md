@@ -349,7 +349,7 @@ The 12 plugins of stage 1 still have between 5 and 35 other blockers each (class
 
 ## Implemented
 
-Python-local helper targets require a source port to declare the literal metadata
+Python-local helper and owned UI targets require a source port to declare the literal metadata
 `__ayu_hook_scope__ = "python_local"`. Static inspection and runtime registration
 both enforce this opt-in. Without it, an Android helper hook retains the reserved
 `hooks.java_method` requirement: a local wrapper cannot serve a request to intercept
@@ -360,6 +360,9 @@ The implemented table is `TARGETS` in `submodules/AyuPluginBridge/Python/_ayu_xp
 
 | Point | Host operation | Android targets | Raised by | Callback contract |
 |---|---|---|---|---|
+| `python.ui.*` | SDK adapter or `java.invoke` | 140 signatures: 34 view, 33 text, 25 layout, 31 widget, 17 WebView | Positional SDK calls on the plugin's own supported receivers, including exact reflected overloads | Local opt-in; before, after and replacement. No interception of Telegram's own views or WebKit internals. |
+| `python.helper.*` (UI) | Local SDK | 25 bitmap/canvas, 25 dialog/sheet and 16 span signatures | Local SDK implementations, including only supported drawing variants (e.g. null Paint where required) | Local opt-in; no general Canvas or UIKit drawing interception. |
+| `plugin.settings.items` | `plugins.settings` | `PluginSettingsActivity.fillItems(ArrayList, UniversalAdapter)` | Serialization of the calling plugin's own settings and subpages | Presentation edits, ordering and supported row factories; invalid edits revert to original descriptors. |
 | `activity.result` | `intents.launch` | `LaunchActivity.onActivityResult` | The bridge, with the result of a picker the plugin started | Any |
 | `activity.lifecycle` | `hooks.activity_context` | `LaunchActivity.onResume`, `onPause`, `onStop` | The existing generation-bound app event, with the selected account's context | Observers before and after `on_app_event`, no suppression or result changes |
 | `screen.lifecycle` | `telegram.hooks.chat_lifecycle` | `ChatActivity.onResume`, `onBecomeFullyVisible`, `onPause`, `onBecomeFullyHidden` | `ChatControllerImpl.viewDidAppear` (first two, in order), `viewWillDisappear`, `viewDidDisappear` | Asynchronous observers of `void()` methods. Both phases run on the Python queue and cannot change navigation. |

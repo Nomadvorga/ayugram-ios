@@ -80,8 +80,8 @@ class AccountObserverTests(HostCase):
         with bridge.runtime.context(scope):
             low = self.subscribe(scope, lambda p: plugin.seen.append('low'))
         self.assertEqual(len(self.proxies), 1)
-        self.assertEqual(self.deliver(callback, 1, LARGE, []), 'null')
-        self.assertEqual(plugin.seen, ['low', (LARGE, 'postNotificationName', 1, [])])
+        self.assertEqual(self.deliver(callback, 1, -1, [LARGE]), 'null')
+        self.assertEqual(plugin.seen, ['low', (LARGE, 'postNotificationName', 1, [LARGE])])
         with bridge.runtime.context(scope):
             low.unhook()
             self.assertIn(callback, scope.callbacks)
@@ -89,14 +89,14 @@ class AccountObserverTests(HostCase):
             self.assertFalse(self.observers)
             self.subscribe(scope, plugin.record)
         with self.assertRaises(bridge.DeliveryExpired):
-            self.deliver(callback, 1, 0, [])
+            self.deliver(callback, 1, -1, [0])
         current, = self.observers.values()
-        self.deliver(current, 1, 2**63 - 1, [])
+        self.deliver(current, 1, -1, [2**63 - 1])
         self.assertEqual(plugin.seen[-1][0], 2**63 - 1)
         bridge.unload_plugin('sample')
         fresh = self.load(imports=IMPORTS, body=BODY)
         with self.assertRaises(bridge.DeliveryExpired):
-            self.deliver(current, 1, 0, [])
+            self.deliver(current, 1, -1, [0])
         self.assertEqual(fresh.instance.seen, [])
 
     def test_refusals_leave_the_previous_subscription_intact(self):
@@ -113,7 +113,7 @@ class AccountObserverTests(HostCase):
             with self.assertRaises(bridge.BridgeError):
                 handle.unhook()
         callback, = self.observers.values()
-        self.deliver(callback, 1, 3, [])
+        self.deliver(callback, 1, -1, [3])
         self.assertEqual(len(seen), 1)
         with bridge.runtime.context(scope):
             with self.assertRaises(bridge.UnsupportedAPI):
@@ -125,7 +125,8 @@ class AccountObserverTests(HostCase):
     def test_event_shape_and_runtime_filter(self):
         scope = self.load(imports=IMPORTS, body=BODY)
         callback, = self.observers.values()
-        for args in ((True, 0, []), (2, 0, []), (1, False, []), (1, -1, []), (1, 2**63, []), (1, 0, [3])):
+        for args in ((True, -1, [0]), (2, -1, [0]), (1, False, [0]), (1, -1, []), (1, -1, [2**63]),
+                     (1, 0, [3]), (1, -1, [-1]), (1, -1, [True]), (1, -1, [0, 1]), (1, 3, [])):
             with self.subTest(args=args), self.assertRaises(bridge.ProtocolError):
                 self.deliver(callback, *args)
         self.assertFalse(scope.instance.seen)

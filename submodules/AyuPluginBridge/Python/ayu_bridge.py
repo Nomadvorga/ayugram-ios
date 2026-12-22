@@ -195,6 +195,14 @@ class RemoteObject:
         if type(member) is NativeMethod:
             # A bound method keeps its object, as a Java method reference does: the host frees what Python dropped.
             member.owner = self
+        elif callable(member) and self._scope.metadata.get('__ayu_hook_scope__') == 'python_local':
+            # Text and other SDK-served members convert arguments before the wire call.
+            # Bind here so a reference saved before hook registration also dispatches.
+            import _ayu_xposed_ui
+            if _ayu_xposed_ui.declared(self._class_name, name):
+                bound = NativeMethod(self._runtime, self._scope, WireTarget(self._target()), name)
+                bound.owner, bound.served = self, member
+                return bound
         return member
 
     def __setattr__(self, name, value):
@@ -234,13 +242,26 @@ OUT_ARRAY_METHODS = frozenset({"getLocationOnScreen", "getLocationInWindow"})
 
 
 class NativeMethod:
+    owner = None
+    served = None
+
     def __init__(self, runtime, scope, target, name):
         self.runtime, self.scope, self.target, self.name = runtime, scope, target, name
 
     def __call__(self, *args, **kwargs):
+        if (self.owner is not None and not kwargs and self.scope.java_stores.get("xposed_hooks")
+                and self.scope.metadata.get('__ayu_hook_scope__') == 'python_local'):
+            self.runtime.require(self.scope)
+            import _ayu_xposed_ui
+            return _ayu_xposed_ui.invoke(self.owner, self.name, args, self._invoke)
+        return self._invoke(args, kwargs)
+
+    def _invoke(self, args, kwargs=None):
         self.runtime.require(self.scope)
+        if self.served is not None:
+            return self.served(*args, **(kwargs or {}))
         result = self.runtime.call("java.invoke", {"target": self.target, "name": self.name,
-                                                    "args": list(args), "kwargs": kwargs})
+                                                    "args": list(args), "kwargs": kwargs or {}})
         if self.name in OUT_ARRAY_METHODS and len(args) == 1 and isinstance(args[0], (list, tuple)):
             # Chaquopy turns a Python sequence into a new Java array and copies that array back into the
             # sequence after the call when it is mutable; the host answers with the array it filled.

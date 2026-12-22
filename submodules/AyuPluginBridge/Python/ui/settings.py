@@ -435,8 +435,10 @@ def _descriptors(rows, *, searching=False):
 
 def android_rows(rows):
     """Prepare a root or nested settings page without registering listeners."""
+    from _ayu_ui_settings import fill_items
     scope = runtime.require()
-    return [_Descriptor(scope, descriptor) for _, descriptor in _descriptors(rows)]
+    descriptors = [descriptor for _, descriptor in _descriptors(rows)]
+    return [_Descriptor(scope, descriptor) for descriptor in fill_items(scope, descriptors, MAX_ROWS)]
 
 
 def filter_rows(rows, query, *, include_aliases=True):

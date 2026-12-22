@@ -1270,7 +1270,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     private func accountChanged(_ index: Int64) {
         self.lock.lock(); let values = self.observations.values.flatMap { $0.values }; self.lock.unlock()
         for observation in values {
-            observation.sink.send([.integer(observation.event), .integer(index), .array([])])
+            observation.sink.send([.integer(observation.event), .integer(-1), .array([.integer(index)])])
         }
     }
 

@@ -29,7 +29,7 @@ final class AyuPluginEndToEndConcurrencyTests: XCTestCase {
                 self.plugin = plugin
 
             def didReceivedNotification(self, id, account, args):
-                self.plugin.set_setting("notification", [id == NotificationCenter.activeAccountChanged, account, len(args)])
+                self.plugin.set_setting("notification", [id == NotificationCenter.activeAccountChanged, account, list(args)])
 
 
         class SchedulerPlugin(Recorder, BasePlugin):
@@ -118,7 +118,7 @@ final class AyuPluginEndToEndConcurrencyTests: XCTestCase {
         // The app reports another active account; the observer registered through the proxy hears it.
         stack.application.updateAccounts([AyuPluginAccountSnapshot(index: 0, identity: UUID(), userID: 77, firstName: "Other")], selected: 0)
         let notification = await stack.waitForStored(id, "notification", timeout: 5)
-        XCTAssertEqual(notification, .array([.bool(true), .integer(0), .integer(0)]))
+        XCTAssertEqual(notification, .array([.bool(true), .integer(-1), .array([.integer(0)])]))
         XCTAssertNil(stack.record(id)?.error)
 
         try await stack.service.disable(id)

@@ -21,7 +21,9 @@ from dataclasses import dataclass
 import _ayu_hook_map
 import _ayu_javalib
 import _ayu_xposed_helpers
+import _ayu_ui_settings
 import _ayu_xposed_screens
+import _ayu_xposed_ui
 
 # ``XC_MethodHook.PRIORITY_DEFAULT``.
 PRIORITY_DEFAULT = 50
@@ -32,7 +34,7 @@ LOCAL_SCOPE = "python_local"
 
 
 def _local_target(target):
-    return target.point.name.startswith("python.helper.")
+    return target.point.name.startswith(("python.helper.", "python.ui."))
 
 
 def _local_scope(tree):
@@ -248,6 +250,8 @@ for _target in (ACTIVITY_RESULT, *ACTIVITY_EVENTS.values(), *CHAT_EVENTS.values(
                 BOOST_COUNTER_TAP, EDGE_TO_EDGE, FEED_ADS, BROWSER_PAGE_SWIPE, CALL_ENTRY, CALL_START, GROUP_CALL_START, GROUP_CALL_CHECKED,
                 GROUP_CALL_ALERT, BOT_BUTTON_COLOR, UNVIEWED_DOWNLOADS,
                 *_ayu_xposed_screens.targets(Target, HookPoint, Contract),
+                *_ayu_xposed_ui.targets(Target, HookPoint, Contract),
+                *_ayu_ui_settings.targets(Target, HookPoint, Contract),
                 *_ayu_xposed_helpers.targets(Target, HookPoint, Contract)):
     # Every overload Android declares under the name: ``hook_all_methods`` hooks them all.
     TARGETS[(_target.class_name, _target.method)] = TARGETS.get((_target.class_name, _target.method), ()) + (_target,)
@@ -335,6 +339,9 @@ def method_of(target):
     """The reflected ``Method`` of a target, as ``Class.getDeclaredMethod`` returns it; None without reflection."""
     from ayu_bridge import BridgeError, runtime
     lang = _lang()
+    if target.point.name.startswith("python.ui."):
+        from _ayu_javalib.java_reflect import Method
+        return Method._selected_target(target.class_name, target, False)
     if target is ACCOUNT_NOTIFICATION:
         # A hook can describe this signature. The host does not expose a post method to invoke.
         return _ayu_javalib.local_class("java.lang.reflect.Method")._of(target.class_name, target.method, False)
@@ -861,9 +868,10 @@ def _subscribe_account(event):
     def changed(identifier, account, args):
         runtime.require(callback.scope)
         if (type(identifier) is not int or identifier != event or type(account) is not int
-                or not 0 <= account < 2 ** 63 or not isinstance(args, list) or args):
+                or account != -1 or not isinstance(args, list) or len(args) != 1
+                or type(args[0]) is not int or not 0 <= args[0] < 2 ** 63):
             raise ProtocolError("Invalid active account change")
-        with account_scope(account):
+        with account_scope(args[0]):
             fire(ACCOUNT_NOTIFICATION, center, [identifier, args])
 
     # Keep the precise callback reference to revoke queued events on the last unhook.

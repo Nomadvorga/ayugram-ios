@@ -135,6 +135,19 @@ class MessageCopyRouteTests(HostCase):
         self.assertEqual(self.ask(scope, "secret"), {"text": "secret"})
         self.assertEqual(seen, [])
 
+    def test_method_replacement_replaces_the_original_copy_method_result(self):
+        replacement = ("class Replace(MethodReplacement):\n"
+                       "    def replace_hooked_method(self, param):\n"
+                       "        return 'replacement:' + str(param.args[0].messageOwner.message)\n")
+        body = ("    def on_plugin_load(self):\n"
+                f"        self.handle, = self.hook_all_methods(find_class('{CHAT}'), 'getMessageContent', Replace())\n")
+        scope = self.load(imports=IMPORTS + replacement, body=body)
+
+        self.assertEqual(self.ask(scope, "plain message"), {"text": "replacement:plain message"})
+        with bridge.runtime.context(scope):
+            scope.instance.handle.unhook()
+        self.assertEqual(self.ask(scope, "plain message"), {"text": "plain message"})
+
     def test_a_direct_call_builds_androids_text_around_the_plugins_own_hooks(self):
         scope = self.load(imports=IMPORTS + STAMP, body=BODY)
         with bridge.runtime.context(scope):

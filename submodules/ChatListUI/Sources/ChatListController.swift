@@ -761,8 +761,15 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController 
             }
             |> distinctUntilChanged
             
-            let stateSignal: Signal<State, NoError> = (combineLatest(queue: .mainQueue(), entriesWithFetchStatuses, recentDownloadItems(postbox: context.account.postbox), displayRecentDownloads)
-            |> map { entries, recentDownloadItems, displayRecentDownloads -> State in
+            let downloadsOverride = Signal<Void, NoError> { subscriber in
+                let observer = NotificationCenter.default.addObserver(forName: Notification.Name("AyuPluginDownloadsOverrideChanged"), object: nil, queue: .main) { _ in
+                    subscriber.putNext(())
+                }
+                subscriber.putNext(())
+                return ActionDisposable { NotificationCenter.default.removeObserver(observer) }
+            }
+            let stateSignal: Signal<State, NoError> = (combineLatest(queue: .mainQueue(), entriesWithFetchStatuses, recentDownloadItems(postbox: context.account.postbox), displayRecentDownloads, downloadsOverride)
+            |> map { entries, recentDownloadItems, displayRecentDownloads, _ -> State in
                 if !entries.isEmpty && displayRecentDownloads {
                     var totalBytes = 0.0
                     var totalProgressInBytes = 0.0

@@ -320,17 +320,27 @@ Versions. The bridge emulates plugin SDK `1.4.6.5` and exteraGram `13.2.2` (`SDK
 Requirements. `__requirements__` is one comma-separated string or a list of constants; a list is joined with commas and split again, and a comma followed by `<`, `>`, `=`, `!`, `~` or `(` continues a version specifier instead of separating. Any other shape, or more than 256 entries, is `LOAD_REJECTED`. Each entry's distribution name is taken as Android's pip controller does (environment marker after `;`, extras and parentheses removed, leading `[A-Za-z0-9_.-]+`, lowercased, runs of `-_.` collapsed to `-`). Nothing is ever installed. A requirement is satisfied only when its distribution is listed in `BUNDLED_DISTRIBUTIONS` and every module it maps to is importable (an SDK module, a module in `capabilities.modules`, or a stdlib name): `requests` (the bundled subset below, when the host declares it) and PyPI backports of stdlib modules (`argparse`, `asyncio`, `contextvars`, `dataclasses`, `enum34`, `ipaddress`, `pathlib`, `statistics`, `typing`). Version specifiers of a bundled distribution are not evaluated, as Android does not evaluate them for its preinstalled packages. A distribution in `PINNED_DISTRIBUTIONS` (the pure-Python packages the app build unpacks from `third-party/ayu-python/packages.lock.json`, see `docs/plugins-python-dependencies.md`) is satisfied only when the host declares its modules and its one pinned version meets every specifier, compared as `PipController.checkVersionSatisfies` does (`==`, `!=` with `.*` wildcards, `>=`, `<=`, `>`, `<`, `~=`, `===`); specifiers of the pinned distributions Android preinstalls (`beautifulsoup4`, `packaging`, `pyyaml`) are not evaluated. Every other requirement is a `REQUIREMENT` blocker whose detail is the normalized distribution name, with a note when the host does not declare the bundled module, when the pinned version does not meet the specifier, or when the package is preinstalled by Android exteraGram only (`debugpy`, `lxml`, `pillow`).
 
 Local hook scope. A single-source port may declare the literal
-`__ayu_hook_scope__ = "python_local"` to use the finite `python.helper.*` targets.
+`__ayu_hook_scope__ = "python_local"` to use the finite `python.helper.*` and `python.ui.*` targets.
 Archive packages have no equivalent manifest contract: declarations inside their
 modules do not opt in, and their helper hook registrations remain blocked.
 This acknowledges that callbacks intercept only the calling plugin generation's
-Python SDK helper calls; they do not intercept native application calls. The
+Python SDK calls, including supported instance methods on its own iOS-backed controls;
+they do not intercept native application calls. The
 metadata is preserved in inspection and scope creation. Other values, computed
 values and duplicate declarations are rejected. AST inspection requires this
 declaration before dropping `hooks.java_method` for a helper target, and runtime
 registration independently requires the parsed scope metadata. Absent the
 declaration, original Android global helper hooks stay blocked. The declaration
 does not provide any other target or relax a native target's callback contract.
+
+`python.ui.*` runs before converting positional arguments to wire values. A
+reflected method selects a specific overload; direct calls require a unique
+matching signature. Changed arguments are checked before invoking the original.
+The original still uses the SDK adapter or `java.invoke`; no Python callbacks
+run synchronously from UIKit layout or drawing. A plugin's own settings page
+uses a separate `PluginSettingsActivity.fillItems(ArrayList, UniversalAdapter)`
+hook at serialization. Only supported presentation edits are translated into
+native descriptors. Invalid edits roll back; the adapter is not a RecyclerView.
 
 ## Scheduling and callbacks
 

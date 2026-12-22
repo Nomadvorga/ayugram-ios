@@ -381,3 +381,6 @@ CLASSES = {
 CLASSES.update({PACKAGE + "PluginsConstants$" + name: value for name, value in vars(PluginsConstants).items()
                 if isinstance(value, type)})
 messenger._l.register(CLASSES)
+
+from _ayu_ui_settings import CLASSES as _settings_classes
+CLASSES.update(_settings_classes)
