@@ -1202,10 +1202,15 @@ public struct AyuPluginImportPreview: Sendable {
               chat.kind == .chat, let dialog = chat.dialogID, dialog != 0, dialog != Int64.min,
               AyuPluginTelegramBridge.shared.currentEnvironment()?.account(slot) != nil else { return false }
         guard subscribed else { return true }
-        let arguments: [AyuBridgeValue] = [.string(identity.uuidString), .object([
+        var info: [String: AyuBridgeValue] = [
             "account": .integer(slot), "dialog_id": .integer(dialog), "topic_id": .integer(Int64(chat.topicID ?? 0)),
             "chat_mode": .integer(Int64(chat.chatMode ?? 0))
-        ])]
+        ]
+        if let thread = chat.discussionThreadID {
+            guard thread > 0, chat.topicID == nil else { return false }
+            info["thread_id"] = .integer(thread)
+        }
+        let arguments: [AyuBridgeValue] = [.string(identity.uuidString), .object(info)]
         observers.send(methods: methods, generations: self.pythonGenerations, arguments: arguments)
         return true
     }

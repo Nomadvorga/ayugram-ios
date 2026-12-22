@@ -29,7 +29,19 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
     private final class Epoch: @unchecked Sendable {
         private let lock = NSLock()
         private var live = true
+        let account: AyuPluginTelegramAccount?
+
+        init(account: AyuPluginTelegramAccount? = nil) {
+            self.account = account
+        }
+
         var isCurrent: Bool {
+            // The binding can publish a new slot before the queue hands off a
+            // pending callback. Only read the thread-safe account snapshot here.
+            if let account, AyuPluginTelegramBridge.shared.currentEnvironment()?.account(account.index) != account {
+                self.revoke()
+                return false
+            }
             self.lock.lock(); defer { self.lock.unlock() }
             return self.live
         }
@@ -44,7 +56,7 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
     private let base: AyuPluginHostProvider
     private let lock = NSLock()
     private var observers: [Key: [String: Subscription]] = [:]
-    private var deliveryEpoch = Epoch()
+    @MainActor private var deliveryEpoch = Epoch()
     private final class Tracked {
         weak var controller: UIViewController?
         let kind: Kind
@@ -110,11 +122,28 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
         self.base.detach(pluginID: pluginID)
     }
 
-    private func snapshot(_ kind: Kind) -> (observers: [Method: [String: Subscription]], epoch: Epoch) {
+    private func subscriptions(for kind: Kind) -> [Method: [String: Subscription]] {
         self.lock.lock(); defer { self.lock.unlock() }
         var result: [Method: [String: Subscription]] = [:]
         for method in Method.allCases { result[method] = self.observers[Key(kind: kind, method: method)] }
-        return (result, self.deliveryEpoch)
+        return result
+    }
+
+    @MainActor private func snapshot(_ kind: Kind, resolve: () -> AyuPluginTelegramAccount?)
+        -> (observers: [Method: [String: Subscription]], epoch: Epoch, account: AyuPluginTelegramAccount)? {
+        let observers = self.subscriptions(for: kind)
+        guard !observers.isEmpty else { return nil }
+        if !self.deliveryEpoch.isCurrent { self.reset() }
+        let epoch = self.deliveryEpoch
+        guard let account = resolve(), account.index >= 0, epoch === self.deliveryEpoch,
+              AyuPluginTelegramBridge.shared.currentEnvironment()?.account(account.index) == account else { return nil }
+        // Only the primary account can emit. Never reuse a context across a
+        // rebind, even when the same controller UUID is recaptured.
+        if epoch.account != account {
+            if epoch.account != nil { self.reset() }
+            self.deliveryEpoch = Epoch(account: account)
+        }
+        return (observers, self.deliveryEpoch, account)
     }
 
     /// The resolver checks active/unlocked/primary-account state on every phase.
@@ -136,17 +165,25 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
             (state.kind.supportsDestruction || state.controller != nil)
                 && state.generations.contains { generations[$0.key] == $0.value }
         }
-        let snapshot = self.snapshot(kind)
-        let subscriptions = snapshot.observers
-        guard !subscriptions.isEmpty, let account = resolve(accountKey, controller, phase == .appeared), account.index >= 0,
-              AyuPluginTelegramBridge.shared.currentEnvironment()?.account(account.index) == account else {
-            self.tracked.removeValue(forKey: identity)
+        let dialogID = info["dialog_id"] as? Int64
+        guard kind != .profile && info["dialog_id"] == nil || kind == .profile && dialogID != nil && dialogID != 0 && dialogID != Int64.min else { return }
+        // A different emitter must neither replace a pinned lifetime nor consume
+        // it with an unrelated exit or value-only destruction.
+        let captured = self.tracked[identity]
+        if let previous = captured {
+            guard previous.accountKey == accountKey, previous.kind == kind, previous.dialogID == dialogID,
+                  phase == .destroyed || previous.controller === controller else { return }
+        }
+        guard let snapshot = self.snapshot(kind, resolve: { resolve(accountKey, controller, phase == .appeared) }) else {
+            // A synchronous reset and recapture inside the resolver owns its
+            // new lifetime; the interrupted transition cannot discard it.
+            if self.tracked[identity] === captured { self.tracked.removeValue(forKey: identity) }
             return
         }
-        let dialogID = info["dialog_id"] as? Int64
-        guard kind != .profile && dialogID == nil || kind == .profile && dialogID != nil && dialogID != 0 && dialogID != Int64.min else { return }
+        let subscriptions = snapshot.observers, account = snapshot.account
         let state: Tracked
         let methods: [Method]
+        var alreadyVisible: [String: String] = [:]
         switch phase {
         case .appeared:
             guard let controller else { return }
@@ -154,20 +191,18 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
             let eligible = generations.filter { owner, generation in
                 subscriptions.values.contains { $0[owner]?.callback.id.hasPrefix(generation + ":") == true }
             }
-            if let previous = self.tracked[identity], previous.controller === controller, previous.phase == .appeared,
-               previous.account == account, previous.accountKey == accountKey, previous.kind == kind, previous.dialogID == dialogID,
-               previous.generations == eligible { return }
+            if let previous = self.tracked[identity], previous.phase == .appeared {
+                if previous.generations == eligible { return }
+                // A newly eligible generation must not replay the appearance
+                // to every plugin that already observed this controller.
+                alreadyVisible = previous.generations
+            }
             guard !eligible.isEmpty, self.tracked[identity] != nil || self.tracked.count < 64 else { return }
             state = Tracked(controller: controller, kind: kind, account: account, accountKey: accountKey, dialogID: dialogID, generations: eligible)
             self.tracked[identity] = state
             methods = [.onResume, .onBecomeFullyVisible]
         case .leaving, .disappeared:
-            guard let controller, let previous = self.tracked[identity], previous.controller === controller, previous.account == account,
-                  previous.accountKey == accountKey,
-                  previous.kind == kind, previous.dialogID == dialogID else {
-                self.tracked.removeValue(forKey: identity)
-                return
-            }
+            guard let previous = self.tracked[identity], previous.account == account else { return }
             if phase == .leaving && previous.phase != .appeared { return }
             if phase == .disappeared && previous.phase == .disappeared { return }
             state = previous
@@ -175,8 +210,7 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
             if phase == .disappeared && !kind.supportsDestruction { self.tracked.removeValue(forKey: identity) }
             methods = phase == .leaving ? [.onPause] : [.onBecomeFullyHidden]
         case .destroyed:
-            guard let previous = self.tracked.removeValue(forKey: identity), previous.account == account,
-                  previous.accountKey == accountKey, previous.kind == kind, previous.dialogID == dialogID else { return }
+            guard let previous = self.tracked.removeValue(forKey: identity), previous.account == account else { return }
             state = previous
             methods = [.onFragmentDestroy]
         }
@@ -185,7 +219,7 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
         let arguments: [AyuBridgeValue] = [.string(identity.uuidString), .object(payload)]
         for method in methods {
             for (owner, subscription) in subscriptions[method] ?? [:] {
-                guard let generation = generations[owner], state.generations[owner] == generation,
+                guard let generation = generations[owner], state.generations[owner] == generation, alreadyVisible[owner] != generation,
                        subscription.callback.id.hasPrefix(generation + ":") else { continue }
                 let epoch = snapshot.epoch, subscriptionEpoch = subscription.epoch
                 subscription.callback.send(arguments, ifCurrent: { epoch.isCurrent && subscriptionEpoch.isCurrent })
@@ -197,10 +231,8 @@ final class AyuPluginScreenLifecycle: AyuPluginHostProvider, AyuPluginDialogHost
     /// unlocked/active/account context must never reach Python afterwards.
     @MainActor func reset() {
         self.tracked.removeAll()
-        self.lock.lock()
         self.deliveryEpoch.revoke()
         self.deliveryEpoch = Epoch()
-        self.lock.unlock()
     }
 
     func reserveDialogToken(_ token: String, pluginID: String) throws {

@@ -439,7 +439,12 @@ extension AyuPluginTelegramBridge {
         let participants = self.participants { $0.hooks.flatMap { select($0, constructor) } }
         let limits = self.limits
         self.runChain(participants, state: object, arguments: { current, _ in
-            Self.hookArguments([.integer(account), AyuPluginTelegramTL.encode(current)], payload: current.count, limits: limits)
+            var values: [AyuBridgeValue] = [.integer(account), AyuPluginTelegramTL.encode(current)]
+            // Android fixes the event name before the chain, even if a plugin changes the TL class.
+            if AyuPluginTelegramTL.constructor(of: current) != constructor {
+                values.append(.integer(Int64(constructor)))
+            }
+            return Self.hookArguments(values, payload: current.count, limits: limits)
         }, apply: { current, _, answer in
             guard let fields = answer.object, Set(fields.keys).isSubset(of: ["strategy", field]), let strategy = fields["strategy"]?.integer else {
                 return .next(current)

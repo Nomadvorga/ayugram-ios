@@ -2706,6 +2706,8 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     private let dialogMessage: String?
     private let content: AyuBridgeView
     private let actions: [AyuBridgeUI.DialogAction]
+    private let alertActions = AyuAlertActions()
+    private var scrollingMessage: UILabel?
     private let cancelable: Bool
     private var bulletin: UIView?
     private var contentScroll: UIScrollView?
@@ -2733,6 +2735,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        self.view.accessibilityViewIsModal = true
         if self.isFullscreen {
             self.view.backgroundColor = .black
             self.content.translatesAutoresizingMaskIntoConstraints = false
@@ -2745,7 +2748,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
             ])
             return
         }
-        self.view.backgroundColor = UIColor.black.withAlphaComponent(0.4)
+        self.view.backgroundColor = UIColor.black.withAlphaComponent(0.5)
 
         let card = UIView()
         card.backgroundColor = .systemBackground
@@ -2762,23 +2765,28 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         if let title = self.dialogTitle, !title.isEmpty {
             let label = UILabel()
             label.text = title
-            label.font = .preferredFont(forTextStyle: .headline)
-            label.textAlignment = .center
+            label.font = UIFontMetrics(forTextStyle: .title3).scaledFont(for: .boldSystemFont(ofSize: 20))
+            label.adjustsFontForContentSizeCategory = true
+            label.accessibilityTraits.insert(.header)
+            label.textAlignment = .natural
             label.numberOfLines = 0
             stack.addArrangedSubview(Self.inset(label, horizontal: Self.textInset))
         }
+        // Android puts both the message and the custom view in the same scroll container.
+        let scroll = UIScrollView()
         if let message = self.dialogMessage, !message.isEmpty {
             let label = UILabel()
             label.text = message
-            label.font = .preferredFont(forTextStyle: .subheadline)
-            label.textColor = .secondaryLabel
-            label.textAlignment = .center
+            label.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 16))
+            label.adjustsFontForContentSizeCategory = true
+            label.textColor = .label
+            label.textAlignment = .natural
             label.numberOfLines = 0
-            stack.addArrangedSubview(Self.inset(label, horizontal: Self.textInset))
+            scroll.addSubview(label)
+            self.scrollingMessage = label
         }
 
         // Android's AlertDialog puts the custom view, MATCH_PARENT by WRAP_CONTENT, into its scroll container.
-        let scroll = UIScrollView()
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.alwaysBounceVertical = false
         self.content.translatesAutoresizingMaskIntoConstraints = true
@@ -2793,28 +2801,24 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         self.contentHeight = contentHeight
         self.content.onRootLayoutInvalidated = { [weak self] in self?.viewIfLoaded?.setNeedsLayout() }
 
-        let buttonRow = UIStackView()
-        buttonRow.axis = .horizontal
-        buttonRow.distribution = .fillEqually
-        buttonRow.spacing = 8
         for action in self.actions {
             let button = UIButton(type: .system)
             button.setTitle(action.title, for: .normal)
             if action.style == 1 { button.setTitleColor(.secondaryLabel, for: .normal) }
             if action.style == 2 { button.setTitleColor(.systemRed, for: .normal) }
-            button.titleLabel?.font = .preferredFont(forTextStyle: .body)
             button.addAction(UIAction { [weak self] _ in self?.perform(action) }, for: .touchUpInside)
-            buttonRow.addArrangedSubview(button)
+            self.alertActions.add(button)
         }
-        if !self.actions.isEmpty { stack.addArrangedSubview(Self.inset(buttonRow, horizontal: 16)) }
+        if !self.actions.isEmpty { stack.addArrangedSubview(Self.inset(self.alertActions.row, horizontal: 8)) }
 
         // Android: min(356dp, screen - 48dp) wide; the custom view spans the whole width.
         let preferredWidth = card.widthAnchor.constraint(equalToConstant: Self.maximumWidth)
-        preferredWidth.priority = .defaultHigh
+        preferredWidth.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([
-            card.centerXAnchor.constraint(equalTo: self.view.centerXAnchor),
-            card.centerYAnchor.constraint(equalTo: self.view.centerYAnchor),
+            card.centerXAnchor.constraint(equalTo: self.view.safeAreaLayoutGuide.centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: self.view.safeAreaLayoutGuide.centerYAnchor),
             preferredWidth,
+            card.widthAnchor.constraint(lessThanOrEqualToConstant: Self.maximumWidth),
             card.widthAnchor.constraint(lessThanOrEqualTo: self.view.safeAreaLayoutGuide.widthAnchor, constant: -Self.screenMargin),
             card.heightAnchor.constraint(lessThanOrEqualTo: self.view.safeAreaLayoutGuide.heightAnchor, constant: -Self.screenMargin),
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
@@ -2829,15 +2833,30 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
         }
     }
 
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        let width = self.view.safeAreaLayoutGuide.layoutFrame.width - Self.screenMargin
+        self.alertActions.fit(width: min(Self.maximumWidth, width) - 16)
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         self.content.setNeedsLayout()
         guard let scroll = self.contentScroll, let contentHeight = self.contentHeight, scroll.bounds.width > 0 else { return }
         let size = Self.contentSize(of: self.content, width: scroll.bounds.width)
-        if self.content.frame != CGRect(origin: .zero, size: size) { self.content.frame = CGRect(origin: .zero, size: size) }
-        if scroll.contentSize != size { scroll.contentSize = size }
+        var offset: CGFloat = 0
+        if let message = self.scrollingMessage {
+            let width = max(1, size.width - 2 * Self.textInset)
+            let height = ceil(message.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+            message.frame = CGRect(x: Self.textInset, y: 0, width: width, height: height)
+            offset = height + 12
+        }
+        let frame = CGRect(origin: CGPoint(x: 0, y: offset), size: size)
+        if self.content.frame != frame { self.content.frame = frame }
+        let total = CGSize(width: size.width, height: frame.maxY)
+        if scroll.contentSize != total { scroll.contentSize = total }
         // A new constant lays the card out again; the measured height is then the same and the pass ends.
-        if contentHeight.constant != size.height { contentHeight.constant = size.height }
+        if contentHeight.constant != total.height { contentHeight.constant = total.height }
     }
 
     static let maximumWidth: CGFloat = 356
@@ -2896,6 +2915,7 @@ final class AyuBridgeView: UIView, UITextFieldDelegate, UITextViewDelegate {
     }
 
     private func perform(_ action: AyuBridgeUI.DialogAction) {
+        guard !self.didReportDismissal, !self.closedUnderModal, !self.isBeingDismissed, self.presentedViewController == nil else { return }
         self.dismiss(animated: true) { action.handler() }
     }
 

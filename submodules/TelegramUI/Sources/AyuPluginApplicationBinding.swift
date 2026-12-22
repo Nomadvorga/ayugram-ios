@@ -673,9 +673,7 @@ extension ChatHistoryListNodeImpl: AyuPluginChatHistory {}
         var telegram = AyuPluginTelegramScreen(kind: .other)
         if let chat = controller as? ChatControllerImpl {
             if let dialogID {
-                var chatMode: Int32 = 0
-                if case .some(.scheduledMessages) = chat.subject { chatMode = 1 } else if case .some(.pinnedMessages) = chat.subject { chatMode = 2 }
-                telegram = AyuPluginTelegramScreen(kind: .chat, dialogID: dialogID, topicID: chat.chatLocation.threadId.flatMap { Int32(exactly: $0) }, chatMode: chatMode)
+                telegram = chat.pluginChatSnapshot(dialogID: dialogID)
             }
         } else if let profile = controller as? PeerInfoScreen {
             if let profileDialogID = ayuPluginDialogId(peerId: profile.peerId) {

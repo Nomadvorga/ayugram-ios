@@ -389,6 +389,27 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
         XCTAssertEqual(h.methods(), ["onResume", "onBecomeFullyVisible", "onPause", "onBecomeFullyHidden"])
     }
 
+    func testRepeatedAppearanceOnlyResumesNewlyEligibleGenerations() async throws {
+        let h = try self.harness(), screen = Screen(.sessions)
+        try await h.activate()
+        try await h.subscribe(.sessions)
+        h.appear(screen)
+        try await h.activate("beta", generation: "beta-first")
+        try await h.subscribe(.sessions, owner: "beta")
+        h.appear(screen)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), ["onResume", "onBecomeFullyVisible"])
+        XCTAssertEqual(h.methods(owner: "beta"), h.methods())
+
+        try await h.deactivate("beta")
+        h.appear(screen)
+        h.emit(.leaving, screen)
+        h.emit(.disappeared, screen)
+        h.emit(.destroyed, screen)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), Kind.sessions.methods.map(\.rawValue))
+    }
+
     func testCancelledInteractiveExitResumesWithoutReportingFullyHidden() async throws {
         let h = try self.harness(), screen = Screen(.dialogs)
         try await h.activate()
@@ -454,6 +475,55 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
         try await h.flush()
         XCTAssertEqual(h.methods(), ["onPause", "onBecomeFullyHidden"])
         XCTAssertTrue(h.deliveries.value.allSatisfy { $0.arguments == h.payload(screen, account: rebound) })
+    }
+
+    func testReboundAccountRevokesPendingDestructionEvenWithoutAnotherTransition() async throws {
+        let h = try self.harness(), screen = Screen(.sessions)
+        try await h.activate()
+        try await h.subscribe(.sessions)
+        h.appear(screen)
+        h.emit(.leaving, screen)
+        h.emit(.disappeared, screen)
+        h.emit(.destroyed, screen)
+        try await h.flush()
+        let held = h.deliveries.value
+        XCTAssertEqual(h.methods(), Kind.sessions.methods.map(\.rawValue))
+        XCTAssertTrue(held.allSatisfy { $0.isCurrent() })
+        let rebound = AyuPluginTelegramAccount(index: h.account.index, identity: UUID(), userID: h.account.userID)
+        h.accounts.value = [rebound.index: rebound]
+        let validity = await Task.detached { held.map { $0.isCurrent() } }.value
+        XCTAssertEqual(validity, Array(repeating: false, count: held.count))
+        h.accounts.value = [h.account.index: h.account]
+        XCTAssertTrue(held.allSatisfy { !$0.isCurrent() })
+        h.appear(Screen(.sessions))
+        try await h.flush()
+        XCTAssertEqual(h.deliveries.value.count, held.count + 2)
+        XCTAssertTrue(h.deliveries.value.suffix(2).allSatisfy { $0.isCurrent() })
+    }
+
+    func testResetDuringAppearanceResolutionCannotLeaveAnExitCapture() async throws {
+        let h = try self.harness(), screen = Screen(.contacts)
+        try await h.activate()
+        try await h.subscribe(.contacts)
+        h.provider.receive(h.notification(.appeared, screen), generations: h.generations) { _, _, _ in
+            h.provider.reset()
+            return h.account
+        }
+        h.emit(.leaving, screen)
+        h.emit(.destroyed, screen)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), [])
+
+        h.provider.receive(h.notification(.appeared, screen), generations: h.generations) { _, _, _ in
+            h.provider.reset()
+            h.appear(screen)
+            return h.account
+        }
+        h.emit(.leaving, screen)
+        h.emit(.disappeared, screen)
+        h.emit(.destroyed, screen)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), Kind.contacts.methods.map(\.rawValue))
     }
 
     func testAccountRemovalInvalidatesTheCapturedAppearance() async throws {
@@ -856,6 +926,26 @@ final class AyuPluginScreenLifecycleTests: XCTestCase {
         h.emit(.destroyed, screen)
         try await h.flush()
         XCTAssertEqual(h.methods(), ["onFragmentDestroy"])
+    }
+
+    func testMismatchedNotificationsCannotReplaceOrConsumePinnedDestruction() async throws {
+        let h = try self.harness(), screen = Screen(.sessions)
+        try await h.activate()
+        try await h.subscribe(.sessions, [.onResume, .onFragmentDestroy])
+        try await h.subscribe(.contacts, [.onFragmentDestroy])
+        h.appear(screen)
+        h.emit(.disappeared, screen)
+        h.appear(Screen(.sessions, identity: screen.identity))
+        h.emit(.destroyed, Screen(.contacts, identity: screen.identity))
+        let destroy = h.notification(.destroyed, screen)
+        var info = try XCTUnwrap(destroy.userInfo)
+        info["account_key"] = h.accountKey + 1
+        h.receive(Notification(name: destroy.name, object: nil, userInfo: info))
+        h.receive(destroy)
+        h.receive(destroy)
+        try await h.flush()
+        XCTAssertEqual(h.methods(), ["onResume", "onFragmentDestroy"])
+        XCTAssertEqual(h.deliveries.value.last?.callbackID, h.callbackID(.sessions, .onFragmentDestroy))
     }
 
     func testHiddenControllerCanDeallocateBeforeItsValueOnlyDestroyIsDelivered() async throws {

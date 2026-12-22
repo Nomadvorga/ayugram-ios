@@ -344,6 +344,12 @@ def method_of(target):
         return None
 
 
+@dataclass(frozen=True, eq=False)
+class _ObjectExtra:
+    """XCallback.Param wraps objects to distinguish them from plain Bundle values."""
+    value: object
+
+
 class MethodHookParam:
     """``XC_MethodHook.MethodHookParam`` built by the bridge for one firing of a point."""
 
@@ -378,6 +384,13 @@ class MethodHookParam:
             from ayu_bridge import runtime
             self._extra = runtime.jclass("android.os.Bundle")()
         return self._extra
+
+    def setObjectExtra(self, key, value):
+        self.getExtra().putSerializable(key, _ObjectExtra(value))
+
+    def getObjectExtra(self, key):
+        extra = self.getExtra().getSerializable(key)
+        return extra.value if isinstance(extra, _ObjectExtra) else None
 
 
 class _ContractArguments(list):
@@ -433,6 +446,21 @@ class _ContractParam(MethodHookParam):
         raise UnsupportedAPI("This hook cannot throw into the native caller")
 
 
+@dataclass(frozen=True, eq=False)
+class _Callback:
+    """One Xposed callback per registration, shared by its overloads."""
+    _handler: object
+    priority: int
+
+    PRIORITY_HIGHEST = 10000
+    PRIORITY_DEFAULT = PRIORITY_DEFAULT
+    PRIORITY_LOWEST = -10000
+
+    def __getattr__(self, name):
+        # Preserve access to the Python handler's attributes (e.g. BaseHook.plugin).
+        return getattr(self._handler, name)
+
+
 class Unhook:
     """``XC_MethodHook.Unhook``."""
 
@@ -452,7 +480,7 @@ class Unhook:
         if hook.active and _lang().active_scope() is not None and hook.store is not _store():
             from ayu_bridge import BridgeError
             raise BridgeError("OWNERSHIP", "Hook belongs to another plugin generation")
-        if hook.active and (point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or routed
+        if hook.active and (point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or routed or _is_override(hook.target)
                             or _ayu_xposed_screens.handles(hook.target)):
             from ayu_bridge import runtime
             import _ayu_threads
@@ -460,7 +488,11 @@ class Unhook:
                 return _ayu_threads.marshal(runtime, self.unhook)
             if not routed and hook.store is not _store():
                 return
-            if point is SEND_POINT:
+            if _is_override(hook.target):
+                # Commit locally only after the host accepts the last removal.
+                if runtime.require().state != "unloading":
+                    _sync_override(point, hook.store, removing=hook)
+            elif point is SEND_POINT:
                 if runtime.require().state != "unloading":
                     _route_send(runtime.require().instance, hook.store, removing=hook)
             elif routed and hook.store is _store():
@@ -477,11 +509,6 @@ class Unhook:
             installed = hook.store.get(hook.target, [])
             if hook in installed:
                 installed.remove(hook)
-            if _is_override(hook.target):
-                from ayu_bridge import runtime
-                # The host drops a generation's overrides itself when it unloads.
-                if runtime.require().state != "unloading":
-                    _sync_override(hook.target.point, hook.store)
 
     cancel = dispose = unhook
 
@@ -631,19 +658,24 @@ def _phases(plugin, xposed_hook, before, after, before_filters, after_filters, *
                     _log(f"Method replacement failed: {type(error).__name__}")
                     param.setResult(None)
             return hook, replaced, None, [], []
-        phases = []
-        for name in ("before_hooked_method", "after_hooked_method"):
+        phases, filters = [], []
+        for phase in ("before", "after"):
+            name = phase + "_hooked_method"
             method = getattr(hook, name, None)
-            enabled = callable(method)
-            if enabled and isinstance(hook, MethodHook):
-                # A ``MethodHook`` phase exists only where the subclass overrides it.
-                enabled = getattr(method, "__func__", None) is not getattr(MethodHook, name)
-            phases.append(method if enabled else None)
-        if phases == [None, None]:
+            implementation = getattr(method, "__func__", method)
+            if not callable(method) or (isinstance(hook, MethodHook) and implementation is getattr(MethodHook, name)):
+                phases.append(None)
+                filters.append([])
+                continue
+            phases.append(method)
+            # Android's BaseHook methods carry @fn_hook_filters. An override
+            # instead uses its own decorator, even in a BaseHook subclass.
+            source = (getattr(hook, phase + "_filters") if implementation is getattr(BaseHook, name)
+                      else getattr(method, "__hook_filters__", None))
+            filters.append(_filters(source, hook))
+        if all(method is None for method in phases) and not isinstance(hook, MethodHook):
             return None
-        return (hook, phases[0], phases[1],
-                _filters(getattr(phases[0], "__hook_filters__", None), hook) if phases[0] else [],
-                _filters(getattr(phases[1], "__hook_filters__", None), hook) if phases[1] else [])
+        return hook, *phases, *filters
     if not (before or after) or (before and not callable(before)) or (after and not callable(after)):
         raise TypeError("xposed_hook or before or after cannot be None")
     hook = BaseHook(plugin, before=before, after=after, before_filters=before_filters, after_filters=after_filters)
@@ -657,7 +689,7 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
     scope = runtime.require()
     point = targets[0].point
     screen = _ayu_xposed_screens.handles(targets[0])
-    if point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or point in _DISPATCHERS or screen:
+    if point in (CHAT_LIFECYCLE, ACCOUNT_CHANGE, SEND_POINT) or point in _DISPATCHERS or screen or _is_override(targets[0]):
         import _ayu_threads
         if _ayu_threads.off_queue(runtime):
             return _ayu_threads.marshal(runtime, _install, plugin, targets, xposed_hook, priority, before, after,
@@ -704,11 +736,15 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
         _route(point, store, adding=priority)
     elif point is SEND_POINT:
         _route_send(plugin, store, adding=priority)
+    elif _is_override(targets[0]):
+        _sync_override(point, store)
+    callback = _Callback(phases[0], priority)
     unhooks = []
     for target in targets:
         hook = _Hook()
         hook.target, hook.store, hook.active = target, store, True
-        hook.callback, hook.before, hook.after, hook.before_filters, hook.after_filters = phases
+        hook.callback = callback
+        hook.before, hook.after, hook.before_filters, hook.after_filters = phases[1:]
         hook.priority, hook.order = priority, next(_order)
         installed = store.setdefault(target, [])
         if target.point is CHAT_LIFECYCLE and not installed:
@@ -721,9 +757,6 @@ def _install(plugin, targets, xposed_hook, priority, before, after, before_filte
         # Xposed runs the higher priority first; equal priorities keep the order they were added in.
         installed.sort(key=lambda item: (-item.priority, item.order))
         unhooks.append(Unhook(hook))
-    for target in dict.fromkeys(targets):
-        if _is_override(target):
-            _sync_override(target.point, store)
     return unhooks
 
 
@@ -785,15 +818,13 @@ def _require_constant(target, phases):
                              "without reading the call")
 
 
-def _sync_override(point, store):
+def _sync_override(point, store, *, removing=None):
     """Tell the host whether this generation overrides ``point``: once when its first hook is added, once when the last goes."""
     if point.operation is None:
         return
     from ayu_bridge import runtime
-    import _ayu_threads
-    if _ayu_threads.off_queue(runtime):
-        return _ayu_threads.marshal(runtime, _sync_override, point, store)
-    enabled = any(hook.active for target, hooks in store.items() if target.point is point for hook in hooks)
+    enabled = removing is None or any(hook.active and hook is not removing
+                                      for target, hooks in store.items() if target.point is point for hook in hooks)
     state = _lang().scoped_store("xposed_override." + point.name)
     if state.get("enabled", False) != enabled:
         runtime.call(point.operation, {"enabled": enabled})
@@ -884,15 +915,16 @@ def _deliver_chat(target, identity, info):
     from ayu_bridge import ProtocolError
     from _ayu_javalib.telegram_ui import ChatActivity
     if (not isinstance(identity, str) or not 1 <= len(identity) <= 64 or not isinstance(info, dict)
-            or set(info) != {"account", "dialog_id", "topic_id", "chat_mode"}
+            or set(info) - {"thread_id"} != {"account", "dialog_id", "topic_id", "chat_mode"}
             or any(type(value) is not int for value in info.values())
+            or ("thread_id" in info and (info["topic_id"] != 0 or not 0 < info["thread_id"] < 2 ** 63))
             or not 0 <= info["account"] < 2 ** 63 or not 0 < abs(info["dialog_id"]) < 2 ** 63
             or not -2 ** 31 <= info["topic_id"] < 2 ** 31 or info["chat_mode"] not in (0, 1, 2)):
         raise ProtocolError("Invalid chat visibility snapshot")
     screens = _lang().scoped_store("xposed_chat_screens")
     if "live" not in screens:
         screens["live"] = weakref.WeakValueDictionary()
-    key = (identity, info["account"], info["dialog_id"], info["topic_id"], info["chat_mode"])
+    key = (identity, info["account"], info["dialog_id"], info["topic_id"], info["chat_mode"], info.get("thread_id"))
     chat = screens["live"].get(key)
     if chat is None:
         chat = ChatActivity()
@@ -1340,7 +1372,7 @@ _METHOD_LISTS = frozenset({"getDeclaredMethods", "getMethods"})
 _ACTIVITY = "org.telegram.ui.LaunchActivity"
 # ``MethodHookParam`` members a callback may use whatever the contract; the two setters are checked apart.
 _PARAM_MEMBERS = frozenset({"args", "thisObject", "method", "getResult", "getResultOrThrowable", "getThrowable",
-                            "hasThrowable", "getExtra", "setResult", "setThrowable"})
+                            "hasThrowable", "getExtra", "getObjectExtra", "setObjectExtra", "setResult", "setThrowable"})
 _MAX_DEPTH = 12
 _MAX_STEPS = 20_000
 

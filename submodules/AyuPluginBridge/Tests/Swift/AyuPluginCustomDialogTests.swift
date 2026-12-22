@@ -70,11 +70,23 @@ import UIKit
 
         let withButton = try await self.call(host, "ui.present", ["kind": .string("alert"), "config": .object([
             "view": try await self.layout(host), "positive_button": .object(["text": .string("OK"), "on_click": .null]),
+            "message": .string(String(repeating: "Line\n", count: 40)),
         ])])
         XCTAssertEqual(withButton["error"], .null, "\(withButton)")
         let buttonDialog = try XCTUnwrap(provider.presented.value.last as? AyuBridgeDialogViewController)
         buttonDialog.loadViewIfNeeded()
         XCTAssertEqual(self.views(of: UIButton.self, in: buttonDialog.view).compactMap { $0.title(for: .normal) }, ["OK"])
+        buttonDialog.view.frame = CGRect(x: 0, y: 0, width: 320, height: 300)
+        for _ in 0..<3 { buttonDialog.view.setNeedsLayout(); buttonDialog.view.layoutIfNeeded() }
+        let content = try XCTUnwrap(self.views(of: AyuBridgeView.self, in: buttonDialog.view).first)
+        let scroll = try XCTUnwrap(content.superview as? UIScrollView)
+        let message = try XCTUnwrap(scroll.subviews.compactMap { $0 as? UILabel }.first)
+        XCTAssertEqual(message.frame.minX, 24)
+        XCTAssertEqual(content.frame.minY, message.frame.maxY + 12, accuracy: 0.5)
+        XCTAssertGreaterThan(scroll.contentSize.height, scroll.bounds.height)
+        let button = try XCTUnwrap(self.views(of: UIButton.self, in: buttonDialog.view).first)
+        XCTAssertFalse(button.isDescendant(of: scroll))
+        XCTAssertGreaterThanOrEqual(button.bounds.height, 44)
 
         let reused = try await self.call(host, "ui.present", ["kind": .string("alert"), "config": .object(["view": .string("not a view")])])
         XCTAssertEqual(reused["error"]["code"], .string("INVALID_HANDLE"), "\(reused)")

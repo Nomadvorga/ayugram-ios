@@ -81,6 +81,35 @@ class ChatLifecycleTests(HostCase):
             with self.assertRaises(bridge.UnsupportedAPI):
                 xposed.fire(xposed.CHAT_EVENTS["onPause"], chat, []).setResult(None)
 
+    def test_channel_comments_are_threads_but_not_forum_topics(self):
+        scope = self.load(imports=IMPORTS, body=BODY)
+        self.send("onPause", dict(INFO, topic_id=0, thread_id=9007199254740993))
+        comments = scope.instance.seen[-1][1]
+        self.assertEqual((comments.getThreadId(), comments.getTopicId(), comments.isThreadChat()),
+                         (9007199254740993, 0, True))
+        self.send("onPause", dict(INFO, topic_id=0))
+        self.assertFalse(scope.instance.seen[-1][1].isThreadChat())
+        self.assertEqual(comments.getThreadId(), 9007199254740993)
+        for invalid in (dict(INFO, thread_id=17), dict(INFO, topic_id=0, thread_id=True),
+                        dict(INFO, topic_id=0, thread_id=2 ** 63)):
+            with self.assertRaises(bridge.ProtocolError):
+                self.send("onPause", invalid)
+
+    def test_interleaved_controllers_keep_emitting_account_and_receiver(self):
+        imports = IMPORTS + 'from client_utils import get_hook_account\n'
+        body = BODY.replace('param.getResult()', 'get_hook_account()')
+        scope = self.load(imports=imports, body=body)
+        self.send("onBecomeFullyVisible")
+        self.send("onPause")
+        self.send("onBecomeFullyVisible", dict(INFO, account=4), identity="chat-b")
+        self.send("onBecomeFullyHidden")
+        visible, pause, next_visible, hidden = scope.instance.seen
+        self.assertEqual([event[2] for event in scope.instance.seen], [3, 3, 4, 3])
+        self.assertIs(visible[1], pause[1])
+        self.assertIs(visible[1], hidden[1])
+        self.assertIsNot(visible[1], next_visible[1])
+        self.assertEqual(next_visible[1].getCurrentAccount(), 4)
+
     def test_unhook_resubscribe_owner_and_generation(self):
         scope = self.load(imports=IMPORTS, body=BODY)
         other = self.load("other", imports=IMPORTS, body=BODY)
@@ -159,9 +188,9 @@ class ChatLifecycleTests(HostCase):
 
     def test_native_routes_are_real_callbacks(self):
         root = Path(__file__).resolve().parents[2]
-        service = (root / 'Integration/AyuPluginService.swift').read_text()
-        provider = (root / 'Integration/AyuPluginChatLifecycle.swift').read_text()
-        chat = (root.parent / 'TelegramUI/Sources/ChatController.swift').read_text()
+        service = (root / 'Integration/AyuPluginService.swift').read_text(encoding='utf-8')
+        provider = (root / 'Integration/AyuPluginChatLifecycle.swift').read_text(encoding='utf-8')
+        chat = (root.parent / 'TelegramUI/Sources/ChatController.swift').read_text(encoding='utf-8')
         for method, phase in (("viewDidAppear", "appeared"), ("viewWillDisappear", "leaving"), ("viewDidDisappear", "disappeared")):
             body = chat.split('override public func ' + method + '(', 1)[1].split('\n    }', 1)[0]
             self.assertIn('self.pluginChatVisibility(.' + phase + ')', body)

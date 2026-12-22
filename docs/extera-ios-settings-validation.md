@@ -30,3 +30,23 @@ Thumb position and displayed value change together throughout a drag. Release
 keeps the selected value across reopening; cancelling the energy drag restores
 the prior value. Check accessibility adjustments separately. The unauthenticated
 manager recording does not cover these screens.
+
+## Swipe actions in a chat
+
+With several actions enabled, hold the finger within one selection, then scrub
+across a boundary and back. The selected bubble must stay aligned with the row's
+swipe anchor and its fill must follow horizontal progress even when the slot does
+not change. Neighbours should move as a column (37 pt spacing at rest) and change
+selection once per crossing. Check both directions, looped and bounded lists,
+release and cancellation. No duplicate primary bubble, stale selection or visible
+overlay should remain after the 0.3 s dismissal.
+
+## Plugin settings and dialogs
+
+Record an authored plugin with switch, selection, multiline and secret input rows.
+Scroll each offscreen and back. Reused cells must restore the correct value, icon,
+divider and accessibility label; secret content must remain masked. Check light,
+dark and large text, including dismissal with the keyboard visible. A cancelled
+edit must restore its old value. Open and dismiss progress and custom dialogs:
+the content and background should transition together, settle once and leave no
+duplicate actions, orphaned dimming layer or clipped buttons.

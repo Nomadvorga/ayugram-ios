@@ -473,13 +473,8 @@ private func folderTabsPreviewConfiguration(filters: [ChatListFilter], strings: 
 }
 
 private func SGControllerEntries(presentationData: PresentationData, callListSettings: CallListSettings, experimentalUISettings: ExperimentalUISettings, translationSettings: TranslationSettings, nameColors: PeerNameColors, state: SGSettingsControllerState, previewTitle: String, chatListFilters: [ChatListFilter], category: SGSettingsCategory?) -> [SGControllerEntry] {
-    let allEntries = SGControllerAllEntries(presentationData: presentationData, callListSettings: callListSettings, experimentalUISettings: experimentalUISettings, translationSettings: translationSettings, nameColors: nameColors, state: state, previewTitle: previewTitle, chatListFilters: chatListFilters)
-    if let category {
-        return allEntries.filter { entry in
-            return category.sections.contains(where: { $0.rawValue == entry.section })
-        }
-    }
-    if let searchQuery = state.searchQuery, !searchQuery.isEmpty {
+    let allEntries = SGControllerAllEntries(presentationData: presentationData, callListSettings: callListSettings, experimentalUISettings: experimentalUISettings, translationSettings: translationSettings, nameColors: nameColors, state: state, previewTitle: previewTitle, chatListFilters: chatListFilters, includedSections: category?.sections)
+    if category != nil || (state.searchQuery?.isEmpty == false) {
         return allEntries
     }
     let lang = presentationData.strings.baseLanguageCode
@@ -498,15 +493,22 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
     return entries
 }
 
-private func SGControllerAllEntries(presentationData: PresentationData, callListSettings: CallListSettings, experimentalUISettings: ExperimentalUISettings, translationSettings: TranslationSettings, nameColors: PeerNameColors, state: SGSettingsControllerState, previewTitle: String, chatListFilters: [ChatListFilter]) -> [SGControllerEntry] {
+private func SGControllerAllEntries(presentationData: PresentationData, callListSettings: CallListSettings, experimentalUISettings: ExperimentalUISettings, translationSettings: TranslationSettings, nameColors: PeerNameColors, state: SGSettingsControllerState, previewTitle: String, chatListFilters: [ChatListFilter], includedSections: Set<SGControllerSection>?) -> [SGControllerEntry] {
     let lang = presentationData.strings.baseLanguageCode
     let strings = presentationData.strings
     let settings = SGSimpleSettings.shared
     var entries: [SGControllerEntry] = []
     let id = SGItemListCounter()
+    func includes(_ sections: SGControllerSection...) -> Bool {
+        guard let includedSections else { return true }
+        return sections.contains(where: includedSections.contains)
+    }
 
-    entries.append(.searchInput(id: id.count, section: .search, title: NSAttributedString(string: "🔍"), text: state.searchQuery ?? "", placeholder: strings.Common_Search))
+    if includedSections == nil {
+        entries.append(.searchInput(id: id.count, section: .search, title: NSAttributedString(string: "🔍"), text: state.searchQuery ?? "", placeholder: strings.Common_Search))
+    }
 
+    if includes(.translation, .general, .speedBoost, .storage, .profileGeneral, .archive) {
     // Translate Messages: exteraGram's block, backed by Telegram's TranslationSettings.
     entries.append(.header(id: id.count, section: .translation, text: i18n("Extera.TranslateMessages", lang), badge: nil))
     entries.append(.toggle(id: id.count, section: .translation, settingName: .showTranslateButton, value: translationSettings.showTranslate, text: i18n("Extera.ShowTranslateButton", lang), enabled: true))
@@ -554,7 +556,9 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
     }
     entries.append(.toggle(id: id.count, section: .archive, settingName: .disableUnarchiveSwipe, value: ExteraSettings.shared.disableUnarchiveSwipe, text: i18n("Extera.DisableUnarchiveSwipe", lang), enabled: true))
     entries.append(.notice(id: id.count, section: .archive, text: i18n("Extera.DisableUnarchiveSwipeInfo", lang)))
+    }
 
+    if includes(.avatarCorners, .chatList, .tabs, .folders, .accountColors, .application) {
     // Appearance: exteraGram's avatar shape comes before the Chat List section.
     entries.append(.appearancePreview(id: id.count, section: .avatarCorners, kind: .avatar(value: Int32(ExteraSettings.shared.avatarCorners), title: i18n("Extera.AvatarCorners", lang), square: i18n("Extera.AvatarSquare", lang), circle: i18n("Extera.AvatarCircle", lang)), settingName: .avatarCorners))
     entries.append(.toggle(id: id.count, section: .avatarCorners, settingName: .singleCornerRadius, value: ExteraSettings.shared.singleCornerRadius, text: i18n("Extera.SingleCornerRadius", lang), enabled: true))
@@ -620,7 +624,9 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
     entries.append(.disclosure(id: id.count, section: .application, link: .appIcon, text: strings.Appearance_AppIcon))
     entries.append(.disclosure(id: id.count, section: .application, link: .energySettings, text: strings.PowerSavingScreen_Title))
     entries.append(.disclosureSubtitle(id: id.count, section: .application, link: .uiIconPacks, text: i18n("Extera.UIIcons.Title", lang), subtitle: i18n("Extera.UIIcons.Info", lang), iconName: "square.grid.2x2"))
+    }
 
+    if includes(.stickerAppearance, .replies, .chatLinks, .stickers) {
     entries.append(.header(id: id.count, section: .stickerAppearance, text: i18n("Extera.StickersAndEmoji", lang), badge: nil))
     entries.append(.settingsPreview(id: id.count, section: .stickerAppearance, kind: .sticker(SGStickerPreviewConfiguration(size: Int32(ExteraStickerSettings.shared.size), timeMode: ExteraStickerSettings.shared.timeMode.rawValue, shape: ExteraStickerSettings.shared.shape.rawValue, replyColors: ExteraMessageSettings.shared.replyColors, replyEmoji: ExteraMessageSettings.shared.replyEmoji, replyBackground: ExteraMessageSettings.shared.replyBackground, title: i18n("Extera.StickerSize", lang), smallLabel: i18n("Extera.Preview.Small", lang), largeLabel: i18n("Extera.Preview.Large", lang), largeBadge: i18n("Extera.Preview.LargeBadge", lang), timeText: "12:34", replyTitle: i18n("Extera.Preview.Author", lang), replyText: i18n("Extera.Preview.Reply", lang), emoji: "✦", stickerLabel: i18n("Extera.Preview.Sticker", lang))), sliderSetting: .stickerRawSize, selectionSetting: nil))
     entries.append(.oneFromManySelector(id: id.count, section: .stickerAppearance, settingName: .stickerTimeMode, text: i18n("Settings.Stickers.Timestamp", lang), value: i18n("Extera.StickerTimeMode.\(ExteraStickerSettings.shared.timeMode.rawValue)", lang), enabled: true))
@@ -643,7 +649,9 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
         (.hideReactionsInPrivateChats, ExteraMessageSettings.shared.hideReactionsInPrivateChats, i18n("Extera.PrivateChats", lang))
     ], state: state)
     entries.append(.notice(id: id.count, section: .stickers, text: i18n("Extera.HideReactionsInfo", lang)))
+    }
 
+    if includes(.gestures, .chats) {
     entries.append(.header(id: id.count, section: .gestures, text: i18n("Extera.Gestures", lang), badge: nil))
     entries.append(.appearancePreview(id: id.count, section: .gestures, kind: .doubleTap(incomingSymbol: doubleTapActionSymbol(ExteraChatSettings.shared.effectiveDoubleTapAction(incoming: true)), outgoingSymbol: doubleTapActionSymbol(ExteraChatSettings.shared.effectiveDoubleTapAction(incoming: false))), settingName: nil))
     entries.append(.oneFromManySelector(id: id.count, section: .gestures, settingName: .doubleTapIncoming, text: i18n("Extera.DoubleTapIncoming", lang), value: doubleTapActionTitle(ExteraChatSettings.shared.effectiveDoubleTapAction(incoming: true), lang: lang), enabled: true))
@@ -675,7 +683,9 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
     entries.append(.toggle(id: id.count, section: .chats, settingName: .commaAfterMention, value: ExteraChatSettings.shared.addCommaAfterMention, text: i18n("Settings.CommaAfterMention", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .chats, settingName: .hideSendAsPeer, value: settings.disableSendAsButton, text: i18n("Extera.HideSendAsPeer", lang), enabled: true))
     entries.append(.notice(id: id.count, section: .chats, text: i18n("Extera.HideSendAsPeerInfo", lang)))
+    }
 
+    if includes(.messages) {
     entries.append(.header(id: id.count, section: .messages, text: i18n("Extera.Messages", lang), badge: nil))
     entries.append(.settingsPreview(id: id.count, section: .messages, kind: .message(SGMessagePreviewConfiguration(author: i18n("Extera.Preview.Author", lang), text: i18n("Extera.Preview.Message", lang), timeText: "12:34", editedText: strings.Conversation_MessageEditedLabel, removeTail: ExteraMessageSettings.shared.removeMessageTail, editedIcon: ExteraSettings.shared.replaceEditedWithIcon, onlineDot: ExteraMessageSettings.shared.showOnlineStatus, showForwardCount: ExteraMessageSettings.shared.showForwardsCount, forwardCount: 67)), sliderSetting: nil, selectionSetting: nil))
     entries.append(.toggle(id: id.count, section: .messages, settingName: .removeMessageTail, value: ExteraMessageSettings.shared.removeMessageTail, text: i18n("Extera.RemoveMessageTail", lang), enabled: true))
@@ -687,6 +697,9 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
     entries.append(.toggle(id: id.count, section: .messages, settingName: .hideSponsoredMessages, value: settings.hideSponsoredMessages, text: i18n("Settings.HideSponsoredMessages", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .messages, settingName: .recordingButton, value: !settings.hideRecordingButton, text: i18n("Settings.RecordingButton", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .messages, settingName: .snapDeletionEffect, value: !settings.disableSnapDeletionEffect, text: i18n("Settings.SnapDeletionEffect", lang), enabled: true))
+    }
+
+    if includes(.inlineCalculator) {
     entries.append(.header(id: id.count, section: .inlineCalculator, text: i18n("Extera.InlineCalculator", lang), badge: nil))
     entries.append(.toggle(id: id.count, section: .inlineCalculator, settingName: .inlineResults, value: ExteraMathSettings.shared.inlineResults, text: i18n("Extera.InlineResults", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .inlineCalculator, settingName: .inlineMathResult, value: ExteraMathSettings.shared.inlineMathResult, text: i18n("Extera.InlineMathResult", lang), enabled: ExteraMathSettings.shared.inlineResults))
@@ -699,17 +712,23 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
     entries.append(.toggle(id: id.count, section: .inlineCalculator, settingName: .inlineTimeZones, value: ExteraMathSettings.shared.inlineTimeZones, text: i18n("Extera.InlineTimeZones", lang), enabled: ExteraMathSettings.shared.inlineResults))
     entries.append(.toggle(id: id.count, section: .inlineCalculator, settingName: .inlineImperial, value: ExteraMathSettings.shared.inlineImperial, text: i18n("Extera.InlineImperial", lang), enabled: ExteraMathSettings.shared.inlineResults && ExteraMathSettings.shared.inlineUnits))
     entries.append(.oneFromManySelector(id: id.count, section: .inlineCalculator, settingName: .inlineTargetCurrency, text: i18n("Extera.InlineTargetCurrency", lang), value: ExteraMathSettings.shared.inlineTargetCurrency, enabled: ExteraMathSettings.shared.inlineResults && ExteraMathSettings.shared.inlineCurrencies))
+    }
 
+    if includes(.swipeActions) {
     entries.append(.header(id: id.count, section: .swipeActions, text: i18n("Extera.SwipeActions", lang), badge: nil))
     entries.append(.toggle(id: id.count, section: .swipeActions, settingName: .swipeToReplyIncoming, value: ExteraChatSettings.shared.swipeToReplyIncoming, text: i18n("Extera.SwipeToReplyIncoming", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .swipeActions, settingName: .swipeToReplyOutgoing, value: ExteraChatSettings.shared.swipeToReplyOutgoing, text: i18n("Extera.SwipeToReplyOutgoing", lang), enabled: true))
     entries.append(.disclosure(id: id.count, section: .swipeActions, link: .swipeActionsCarousel, text: i18n("Extera.SwipeAction", lang)))
+    }
 
+    if includes(.stickers) {
     entries.append(.header(id: id.count, section: .stickers, text: i18n("Extera.StickersAndEmoji", lang), badge: nil))
     entries.append(.toggle(id: id.count, section: .stickers, settingName: .forceEmojiTab, value: settings.forceEmojiTab, text: i18n("Settings.ForceEmojiTab", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .stickers, settingName: .defaultEmojisFirst, value: settings.defaultEmojisFirst, text: i18n("Settings.DefaultEmojisFirst", lang), enabled: true))
     entries.append(.notice(id: id.count, section: .stickers, text: i18n("Settings.DefaultEmojisFirst.Notice", lang)))
+    }
 
+    if includes(.media, .camera, .speechRecognition) {
     entries.append(.header(id: id.count, section: .media, text: i18n("Extera.CategoryMedia", lang), badge: nil))
     entries.append(.oneFromManySelector(id: id.count, section: .media, settingName: .doubleTapSeekDuration, text: i18n("Extera.DoubleTapSeekDuration", lang), value: i18n("Extera.SeekSeconds", lang, ExteraMediaSettings.shared.doubleTapSeekDuration), enabled: true))
     entries.append(.toggle(id: id.count, section: .media, settingName: .preferOriginalQuality, value: ExteraMediaSettings.shared.preferOriginalQuality, text: i18n("Extera.PreferOriginalQuality", lang), enabled: true))
@@ -745,7 +764,9 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
     entries.append(.disclosure(id: id.count, section: .speechRecognition, link: .speechRecognition, text: i18n("Extera.SpeechLanguagesAndModels", lang)))
     entries.append(.toggle(id: id.count, section: .speechRecognition, settingName: .appleSpeechOnDeviceOnly, value: ExteraTranslationSettings.shared.appleSpeechOnDeviceOnly, text: i18n("Extera.SpeechOnDeviceOnly", lang), enabled: true))
     entries.append(.notice(id: id.count, section: .speechRecognition, text: i18n("Extera.SpeechRecognitionInfo", lang)))
+    }
 
+    if includes(.messageMenu, .sending) {
     entries.append(.header(id: id.count, section: .messageMenu, text: i18n("Extera.MessageMenu", lang), badge: nil))
     appendSettingsGroup(&entries, id: id, section: .messageMenu, setting: .menuGroup, text: i18n("Extera.MessageMenu", lang), children: [
         (.showCopyPhotoButton, ExteraMenuSettings.shared.showCopyPhotoButton, i18n("Extera.MenuCopyPhoto", lang)),
@@ -767,7 +788,9 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
     entries.append(.header(id: id.count, section: .sending, text: i18n("Extera.OutgoingPhotoQuality", lang), badge: nil))
     entries.append(.percentageSlider(id: id.count, section: .sending, settingName: .outgoingPhotoQuality, value: settings.outgoingPhotoQuality))
     entries.append(.toggle(id: id.count, section: .sending, settingName: .sendWithReturnKey, value: settings.sendWithReturnKey, text: i18n("Settings.SendWithReturnKey", lang), enabled: true))
+    }
 
+    if includes(.backup, .browser, .other, .profiles, .stories) {
     entries.append(.header(id: id.count, section: .backup, text: i18n("Extera.SettingsBackup", lang), badge: nil))
     entries.append(.disclosure(id: id.count, section: .backup, link: .settingsBackup, text: i18n("Extera.SettingsBackup", lang)))
 
@@ -798,6 +821,7 @@ private func SGControllerAllEntries(presentationData: PresentationData, callList
     entries.append(.toggle(id: id.count, section: .stories, settingName: .warnOnStoriesOpen, value: settings.warnOnStoriesOpen, text: i18n("Settings.Stories.WarnBeforeView", lang), enabled: true))
     entries.append(.toggle(id: id.count, section: .stories, settingName: .storyStealthMode, value: settings.storyStealthMode, text: strings.Story_StealthMode_Title, enabled: true))
     entries.append(.notice(id: id.count, section: .stories, text: strings.Story_StealthMode_ControlText))
+    }
     return filterSGItemListUIEntrires(entries: entries, by: state.searchQuery)
 }
 

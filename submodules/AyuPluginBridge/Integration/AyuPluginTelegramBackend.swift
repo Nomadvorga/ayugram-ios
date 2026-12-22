@@ -187,6 +187,8 @@ public struct AyuPluginTelegramScreen: Sendable, Equatable {
     /// Present for `chat` and `profile`.
     public var dialogID: Int64?
     public var topicID: Int32?
+    /// A discussion thread is not a forum topic (Android ChatActivity.getTopicId).
+    public var discussionThreadID: Int64? = nil
     /// Android's `ChatActivity.MODE_*`.
     public var chatMode: Int32?
     public init(kind: Kind, dialogID: Int64? = nil, topicID: Int32? = nil, chatMode: Int32? = nil) {

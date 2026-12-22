@@ -9,6 +9,7 @@ PARSER = tree_sitter.Parser(tree_sitter.Language(tree_sitter_swift.language()))
 FILES = [
     "AyuGram/SGSimpleSettings/Sources/ExteraNavigationSettings.swift",
     "AyuGram/SGSettingsUI/Sources/ExteraNavigationSettingsController.swift",
+    "AyuGram/SGSettingsUI/Sources/ExteraAppIconController.swift",
     "submodules/AccountContext/Sources/AccountContext.swift",
     "submodules/AccountContext/Sources/ExteraNavigationBridge.swift",
     "submodules/TelegramUI/Sources/SharedAccountContextExteraNavigation.swift",

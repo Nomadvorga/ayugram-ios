@@ -144,6 +144,8 @@ final class ExteraNavigationSettingsTests: XCTestCase {
             $0.menu = ["savedMessages", "settings", "divider:persist", "profile"]
         }
         XCTAssertEqual(count.value, 1)
+        settings.update { $0.hideLabels = true }
+        XCTAssertEqual(count.value, 1, "No-op configuration updates must not persist or broadcast a reload")
         let reloaded = Settings(defaults: defaults).configuration
         XCTAssertEqual(reloaded, settings.configuration)
         XCTAssertTrue(reloaded.tabs.contains("feed"))

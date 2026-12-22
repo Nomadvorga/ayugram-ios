@@ -50,8 +50,21 @@ final class AyuPluginChatLifecycle: AyuPluginHostProvider, AyuPluginDialogHost, 
         }
         guard !Thread.isMainThread, context.pluginID == pluginID, arguments.count == 2,
               let name = arguments["method"]?.string, let method = Method(rawValue: name),
-              let reference = arguments["callback"], reference == .null || reference["$callback"].string != nil else {
+              let reference = arguments["callback"], reference == .null || (reference.object?.count == 1 && reference["$callback"].string?.isEmpty == false) else {
             throw AyuBridgeFailure("invalid_arguments", "Invalid chat visibility subscription")
+        }
+        // Each Python callback closes over one method; the payload carries no method name.
+        // The host releases by ID, so even rollback of a duplicate must leave the live ID alone.
+        if let id = reference["$callback"].string {
+            self.lock.lock()
+            let existing = self.observers.first { $0.value[pluginID]?.callback.id == id }?.key
+            self.lock.unlock()
+            if let existing {
+                guard existing == method else {
+                    throw AyuBridgeFailure("invalid_arguments", "Chat callback already belongs to another method")
+                }
+                return AyuBridgeProviderResult(.value(.null))
+            }
         }
         let callback = reference == .null ? nil : try context.callback(reference)
         return AyuBridgeProviderResult(.value(.null), rollback: { callback?.release() }, commit: { _ in

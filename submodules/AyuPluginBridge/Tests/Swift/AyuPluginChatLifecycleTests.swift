@@ -124,6 +124,26 @@ final class AyuPluginChatLifecycleTests: XCTestCase {
         XCTAssertEqual(h.released.value, ["alpha/first:old"])
     }
 
+    func testCallbackCannotRouteAnotherMethodOrBeReleasedByDuplicateRollback() async throws {
+        let h = Harness()
+        try await h.subscribe(.onResume, id: "first:resume")
+        h.send()
+        try await h.subscribe(.onResume, id: "first:resume", commit: false)
+        do {
+            try await h.subscribe(.onPause, id: "first:resume")
+            XCTFail("Pause would enter the resume hook")
+        } catch let error as AyuBridgeFailure {
+            XCTAssertEqual(error.code, "INVALID_ARGUMENTS")
+        }
+        XCTAssertTrue(h.released.value.isEmpty)
+        XCTAssertEqual(h.provider.snapshot().methods, [.onResume])
+        h.send()
+        XCTAssertEqual(h.held.value.map(\.id), ["first:resume", "first:resume"])
+        XCTAssertTrue(h.held.value.allSatisfy { $0.isCurrent() })
+        try await h.subscribe(.onResume, id: nil)
+        XCTAssertEqual(h.released.value, ["alpha/first:resume"])
+    }
+
     func testRollbackLeavesTheExistingSubscriptionAndPendingDeliveryLive() async throws {
         let h = Harness()
         try await h.subscribe(.onPause, id: "first:old")

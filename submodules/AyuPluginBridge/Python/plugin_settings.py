@@ -6,6 +6,7 @@ also supported. An explicit plugin ID never grants access to another owner.
 from __future__ import annotations
 
 import math
+import uuid
 
 import _ayu_javalib
 from ayu_bridge import BridgeError, UnsupportedAPI, runtime
@@ -77,8 +78,11 @@ def _bind(args, kwargs, last, last_default=_MISSING):
 
 def get_setting(*args, **kwargs):
     key, default = _bind(args, kwargs, "default", None)
-    _persistent(default)
-    return runtime.call("settings.get", {"key": key, "default": default})
+    # Android returns the caller's actual fallback, including mutable objects
+    # and private sentinels. Keep it local: a stored null is not a missing key.
+    marker = None if default is None else uuid.uuid4().hex
+    value = runtime.call("settings.get", {"key": key, "default": marker})
+    return default if value == marker else value
 
 
 def set_setting(*args, reload_settings=False, **kwargs):

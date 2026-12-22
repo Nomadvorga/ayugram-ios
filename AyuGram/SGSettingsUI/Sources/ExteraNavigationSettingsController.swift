@@ -14,6 +14,14 @@ public func exteraNavigationSettingsController(context: AccountContext) -> ViewC
     return ExteraNavigationSettingsController(context: context)
 }
 
+private final class ExteraNavigationSettingsCell: UITableViewCell {
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: .value1, reuseIdentifier: reuseIdentifier)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
 private final class ExteraNavigationSettingsController: ViewController, UITableViewDataSource, UITableViewDelegate {
     private let context: AccountContext
     private let table = UITableView(frame: .zero, style: .insetGrouped)
@@ -21,8 +29,15 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
     private var observer: NSObjectProtocol?
     private var presentationDisposable: Disposable?
     private var moving = false
+    private var renderedConfiguration: ExteraNavigationSettings.Configuration?
+    private let cellReuseIdentifier = "ExteraNavigationSettingsCell"
     private var configuration: ExteraNavigationSettings.Configuration { return self.settings.configuration }
     private var data: PresentationData { return self.context.sharedContext.currentPresentationData.with { $0 } }
+    private var visibleTabs: [ExteraNavigationSettings.Tab] {
+        return self.configuration.tabs.compactMap(ExteraNavigationSettings.Tab.init(rawValue:)).filter {
+            $0 != .news || newsFeedApiIsAvailable
+        }
+    }
     private var hiddenTabs: [ExteraNavigationSettings.Tab] {
         return ExteraNavigationSettings.Tab.allCases.filter {
             !self.configuration.tabs.contains($0.rawValue) && ($0 != .news || newsFeedApiIsAvailable)
@@ -38,7 +53,9 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
         self.navigationItem.rightBarButtonItem?.accessibilityLabel = self.text("Reset", "Reset", "Сбросить")
         self.observer = NotificationCenter.default.addObserver(forName: ayuSettingsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.moving, self.isNodeLoaded else { return }
-            self.table.reloadData()
+            let configuration = self.configuration
+            guard configuration != self.renderedConfiguration else { return }
+            self.reloadConfiguration()
         }
         self.presentationDisposable = (context.sharedContext.presentationData |> deliverOnMainQueue).start(next: { [weak self] data in
             guard let self else { return }
@@ -70,6 +87,7 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
         self.table.estimatedRowHeight = 52
         self.table.allowsSelectionDuringEditing = true
         self.table.setEditing(true, animated: false)
+        self.table.register(ExteraNavigationSettingsCell.self, forCellReuseIdentifier: self.cellReuseIdentifier)
         self.updateTheme()
     }
 
@@ -79,6 +97,11 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
         self.table.separatorColor = self.data.theme.list.itemBlocksSeparatorColor
         self.table.tintColor = self.data.theme.list.itemAccentColor
         self.table.overrideUserInterfaceStyle = self.data.theme.overallDarkAppearance ? .dark : .light
+        self.reloadConfiguration()
+    }
+
+    private func reloadConfiguration() {
+        self.renderedConfiguration = self.configuration
         self.table.reloadData()
     }
 
@@ -94,7 +117,7 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch section {
         case 0: return 3
-        case 1: return self.configuration.tabs.count
+        case 1: return self.visibleTabs.count
         case 2: return self.hiddenTabs.count
         case 3: return self.configuration.sidebar ? 2 : 1
         case 4: return self.configuration.menu.count + 1
@@ -150,9 +173,16 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = UITableViewCell(style: .value1, reuseIdentifier: nil)
-        cell.backgroundColor = self.data.theme.list.itemBlocksBackgroundColor
+        let cell = tableView.dequeueReusableCell(withIdentifier: self.cellReuseIdentifier, for: indexPath) as! ExteraNavigationSettingsCell
+        cell.accessoryView = nil
+        cell.editingAccessoryView = nil
+        cell.imageView?.image = nil
+        cell.textLabel?.text = nil
+        cell.detailTextLabel?.text = nil
         cell.textLabel?.textColor = self.data.theme.list.itemPrimaryTextColor
+        cell.detailTextLabel?.textColor = self.data.theme.list.itemAccentColor
+        cell.isUserInteractionEnabled = true
+        cell.backgroundColor = self.data.theme.list.itemBlocksBackgroundColor
         cell.textLabel?.numberOfLines = 0
         cell.textLabel?.font = UIFont.preferredFont(forTextStyle: .body)
         cell.textLabel?.adjustsFontForContentSizeCategory = true
@@ -176,10 +206,9 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
                 cell.accessoryView = toggle
             }
         case 1:
-            if let tab = ExteraNavigationSettings.Tab(rawValue: config.tabs[indexPath.row]) {
-                cell.textLabel?.text = self.tabTitle(tab)
-                cell.imageView?.image = UIImage(systemName: tab == .chats || tab == .settings ? "lock" : "minus.circle")
-            }
+            let tab = self.visibleTabs[indexPath.row]
+            cell.textLabel?.text = self.tabTitle(tab)
+            cell.imageView?.image = UIImage(systemName: tab == .chats || tab == .settings ? "lock" : "minus.circle")
         case 2:
             cell.textLabel?.text = self.tabTitle(self.hiddenTabs[indexPath.row])
             cell.imageView?.image = UIImage(systemName: "plus.circle")
@@ -208,7 +237,8 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
     func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle { return .none }
     func tableView(_ tableView: UITableView, shouldIndentWhileEditingRowAt indexPath: IndexPath) -> Bool { return false }
     func tableView(_ tableView: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool {
-        return indexPath.section == 1 || indexPath.section == 5 || (indexPath.section == 4 && indexPath.row < self.configuration.menu.count)
+        return (indexPath.section == 1 && self.visibleTabs.count == self.configuration.tabs.count)
+            || indexPath.section == 5 || (indexPath.section == 4 && indexPath.row < self.configuration.menu.count)
     }
     func tableView(_ tableView: UITableView, targetIndexPathForMoveFromRowAt sourceIndexPath: IndexPath, toProposedIndexPath proposedDestinationIndexPath: IndexPath) -> IndexPath {
         guard proposedDestinationIndexPath.section == sourceIndexPath.section else { return sourceIndexPath }
@@ -223,6 +253,7 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
             default: let id = config.hiddenMenu.remove(at: sourceIndexPath.row); config.hiddenMenu.insert(id, at: destinationIndexPath.row)
             }
         }
+        self.renderedConfiguration = self.configuration
         self.moving = false
     }
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
@@ -231,8 +262,11 @@ private final class ExteraNavigationSettingsController: ViewController, UITableV
         case 0:
             if indexPath.row == 0 { self.select(title: self.text("TabletMode", "Tablet Mode", "Планшетный режим"), labels: [self.text("Auto", "Auto", "Автоматически"), self.text("On", "On", "Вкл."), self.text("Off", "Off", "Выкл.")], selected: self.configuration.tabletMode.rawValue) { value in self.settings.update { $0.tabletMode = ExteraNavigationSettings.TabletMode(rawValue: value) ?? .automatic } } }
             if indexPath.row == 1 { self.select(title: self.text("BottomBar", "Bottom Navigation Bar", "Нижняя панель навигации"), labels: [self.text("Show", "Show", "Показывать"), self.text("Hide", "Hide", "Скрывать"), self.text("Floating", "Floating", "Плавающая")], selected: self.configuration.barMode.rawValue) { value in self.settings.update { $0.barMode = ExteraNavigationSettings.BarMode(rawValue: value) ?? .floating } } }
-        case 1: if let tab = ExteraNavigationSettings.Tab(rawValue: self.configuration.tabs[indexPath.row]) { self.settings.update { $0.setTab(tab, visible: false) } }
-        case 2: let tab = self.hiddenTabs[indexPath.row]; self.settings.update { $0.setTab(tab, visible: true) }
+        case 1, 2:
+            let tabs = indexPath.section == 1 ? self.visibleTabs : self.hiddenTabs
+            guard tabs.indices.contains(indexPath.row) else { return }
+            let tab = tabs[indexPath.row]
+            self.settings.update { $0.setTab(tab, visible: indexPath.section == 2) }
         case 4:
             if indexPath.row == self.configuration.menu.count { self.settings.update { $0.addDivider() } }
             else { let id = self.configuration.menu[indexPath.row]; self.settings.update { $0.toggleMenuItem(id) } }

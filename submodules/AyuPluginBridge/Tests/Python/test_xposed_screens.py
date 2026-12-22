@@ -69,6 +69,43 @@ class ScreenHost(HostCase):
 
 
 class ScreenLifecycleTests(ScreenHost):
+    def test_reflected_instance_registration_and_invocation_use_emitting_account(self):
+        from _ayu_javalib.java_lang import IllegalArgumentException, Modifier, NullPointerException
+        from client_utils import account_scope, get_hook_account
+
+        scope = self.load()
+        seen = []
+
+        def record(param):
+            seen.append((param.method, param.thisObject, get_hook_account()))
+
+        with bridge.runtime.context(scope), account_scope(7):
+            for kind, name in screens.CLASSES.items():
+                cls = bridge.runtime.jclass(name).getClass()
+                declared = {m.getName(): m for m in cls.getDeclaredMethods()}
+                for method in screens.METHODS_BY_KIND[kind]:
+                    with self.subTest(kind=kind, method=method):
+                        reflected = cls.getDeclaredMethod(method)
+                        self.assertEqual(reflected, cls.getMethod(method))
+                        for member in (reflected, declared[method]):
+                            self.assertFalse(member.getModifiers() & Modifier.STATIC)
+                        handle = scope.instance.hook_method(reflected, after=record)
+                        self.send(kind, method)
+                        receiver = seen[-1][1]
+                        self.assertEqual(receiver.getClass(), cls)
+                        with self.assertRaises(NullPointerException):
+                            reflected.invoke(None)
+                        with self.assertRaises(IllegalArgumentException):
+                            reflected.invoke(object())
+                        self.assertIsNone(declared[method].invoke(receiver))
+                        self.assertEqual(seen, [(reflected, receiver, 3)] * 2)
+                        self.assertEqual(get_hook_account(), 7)
+                        handle.unhook()
+                        seen.clear()
+        self.assertFalse(self.routes)
+        self.assertFalse(scope.callbacks)
+        self.assertFalse(any(r["operation"] in ("telegram.screen", "client.call") for r in self.host.requests))
+
     def test_exact_targets_signatures_and_facade_reflection(self):
         generated = screens.targets(xposed.Target, xposed.HookPoint, xposed.Contract)
         self.assertEqual(len(generated), 198)
@@ -467,6 +504,26 @@ class ScreenTransportTests(ScreenHost):
         self.assertEqual(len(scope.callbacks), 198)
         self.assertEqual(sum(r["operation"] == screens.OPERATION for r in self.host.requests), 198)
         self.assertTrue(all(reference.startswith(scope.generation + ":") for reference in self.routes.values()))
+
+    def test_registration_rejects_changed_contract_or_missing_reflection_before_publish(self):
+        from dataclasses import replace
+
+        scope = self.load()
+        target = self.target("contacts", "onPause")
+        with bridge.runtime.context(scope):
+            for altered in (replace(target, contract=replace(target.contract, before=True)),
+                            replace(target, point=xposed.HookPoint("unmapped", screens.OPERATION))):
+                with self.assertRaises(bridge.UnsupportedAPI):
+                    screens.subscribe(altered)
+            clazz = bridge.runtime.jclass(target.class_name)
+            with patch.object(xposed, "method_of", return_value=None), self.assertRaises(bridge.UnsupportedAPI):
+                scope.instance.hook_all_methods(clazz, target.method, after=lambda p: None)
+            self.assertEqual(xposed.hook_count(target), 0)
+            self.assertFalse(scope.callbacks)
+            self.assertFalse(any(r["operation"] == screens.OPERATION for r in self.host.requests))
+            handle = scope.instance.hook_all_methods(clazz, target.method, after=lambda p: None)[0]
+            self.assertEqual(len(self.routes), 1)
+            handle.unhook()
 
     def test_wire_callbacks_dispatch_the_emitting_snapshot_under_its_account(self):
         scope = self.load()

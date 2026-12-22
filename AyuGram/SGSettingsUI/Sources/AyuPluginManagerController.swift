@@ -131,7 +131,11 @@ private final class AyuPluginStickerPlayerView: UIView {
             Queue.mainQueue().async { MainActor.assumeIsolated { started() } }
         }
         self.addSubview(self.node.view)
-        self.node.visibility = true
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        self.node.visibility = self.window != nil
     }
 
     required init?(coder: NSCoder) {
@@ -170,7 +174,9 @@ private struct AyuPluginManagerScreen: UIViewControllerRepresentable {
         let _ = self.theme
         controller.overrideUserInterfaceStyle = self.colorScheme == .dark ? .dark : .light
         controller.engineTheme = self.engineTheme
-        controller.viewIfLoaded?.tintColor = self.context.sharedContext.currentPresentationData.with { $0 }.theme.list.itemAccentColor
+        let list = self.context.sharedContext.currentPresentationData.with { $0 }.theme.list
+        controller.viewIfLoaded?.tintColor = list.itemAccentColor
+        controller.viewIfLoaded?.backgroundColor = list.blocksBackgroundColor
     }
 
     func makeUIViewController(context: Context) -> AyuPluginManagerViewController {
@@ -183,13 +189,13 @@ private struct AyuPluginManagerScreen: UIViewControllerRepresentable {
             loader.load(pack: pack, index: index, completion: completion)
         }
         controller.iconPlayerProvider = { pack, index, started in
-            loader.player(pack: pack, index: index, started: started)
+            UIAccessibility.isReduceMotionEnabled ? nil : loader.player(pack: pack, index: index, started: started)
         }
         controller.placeholderProvider = { pack, emoji, completion in
             loader.load(pack: pack, emoji: emoji, completion: completion)
         }
         controller.placeholderPlayerProvider = { pack, emoji, started in
-            loader.player(pack: pack, emoji: emoji, started: started)
+            UIAccessibility.isReduceMotionEnabled ? nil : loader.player(pack: pack, emoji: emoji, started: started)
         }
         // The Prism engine of code blocks in chats, with the colours the page asks for.
         controller.codeHighlighter = { code, language, palette, completion in

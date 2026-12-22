@@ -297,7 +297,7 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
               let name = arguments["name"]?.string, let args = arguments["args"]?.array,
               let kwargs = arguments["kwargs"]?.object else { throw AyuBridgeFailure("invalid_arguments", "Invalid client helper arguments") }
         if name == "get_chat_list_view" {
-            guard args.count == 1, Set(kwargs.keys) == ["account", "dialog_id", "topic_id", "chat_mode"],
+            guard args.count == 1, Set(kwargs.keys).subtracting(["thread_id"]) == ["account", "dialog_id", "topic_id", "chat_mode"],
                   kwargs.values.allSatisfy({ if case .integer = $0 { return true }; return false }) else { throw Self.invalid() }
             let fragment = try context.snapshot(of: args[0])
             guard fragment.className == Self.fragment else { throw Self.invalid() }
@@ -384,15 +384,21 @@ public final class AyuPluginApplicationBridge: AyuPluginHostProvider, AyuPluginS
     private static func chatDetails(_ screen: AyuPluginScreenSnapshot) -> [String: AyuBridgeValue]? {
         guard let detail = screen.telegram, detail.kind == .chat, let id = screen.dialogID,
               id != 0, id != Int64.min, detail.dialogID == id else { return nil }
-        return ["account": .integer(screen.accountIndex), "dialog_id": .integer(id),
+        var chat: [String: AyuBridgeValue] = ["account": .integer(screen.accountIndex), "dialog_id": .integer(id),
                 "topic_id": .integer(Int64(detail.topicID ?? 0)), "chat_mode": .integer(Int64(detail.chatMode ?? 0))]
+        if let thread = detail.discussionThreadID {
+            guard thread > 0, detail.topicID == nil else { return nil }
+            chat["thread_id"] = .integer(thread)
+        }
+        return chat
     }
 
     private static func validateHistory(_ state: [String: AyuBridgeValue]) throws {
         try Self.validateIdentityState(Self.feedbackScreenState(state), identity: "screenIdentity")
-        guard state.count == 6, let chat = state["chat"]?.object, chat.count == 4,
+        guard state.count == 6, let chat = state["chat"]?.object, chat.count == (chat["thread_id"] == nil ? 4 : 5),
               chat["account"] == state["accountIndex"], case let .integer(id)? = chat["dialog_id"], id != 0, id != Int64.min,
-              case let .integer(topic)? = chat["topic_id"], Int32(exactly: topic) != nil,
+               case let .integer(topic)? = chat["topic_id"], Int32(exactly: topic) != nil,
+              chat["thread_id"] == nil || (topic == 0 && (chat["thread_id"]?.integer ?? 0) > 0),
               case let .integer(mode)? = chat["chat_mode"], Int32(exactly: mode) != nil,
               ["accountIdentity", "historyIdentity", "historyEpoch"].allSatisfy({ UUID(uuidString: state[$0]?.string ?? "") != nil }) else { throw Self.invalid() }
     }

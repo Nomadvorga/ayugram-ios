@@ -8149,6 +8149,19 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
     private lazy var pluginChatIdentity = UUID()
     private var pluginChatPhase = AyuPluginService.ChatVisibility.disappeared
 
+    func pluginChatSnapshot(dialogID: Int64) -> AyuPluginTelegramScreen {
+        var mode: Int32 = 0
+        if case .some(.scheduledMessages) = self.subject { mode = 1 }
+        if case .some(.pinnedMessages) = self.subject { mode = 2 }
+        let topic = self.chatLocation.threadId.flatMap { Int32(exactly: $0) }
+        var snapshot = AyuPluginTelegramScreen(kind: .chat, dialogID: dialogID, topicID: topic, chatMode: mode)
+        if case let .replyThread(thread) = self.chatLocation, thread.isChannelPost, !thread.isForumPost, !thread.isMonoforumPost, thread.threadId > 0 {
+            snapshot.topicID = nil
+            snapshot.discussionThreadID = thread.threadId
+        }
+        return snapshot
+    }
+
     private func pluginChatVisibility(_ phase: AyuPluginService.ChatVisibility) {
         // An interactive pop can be cancelled. Only a chat that actually appeared can
         // leave, and only viewDidDisappear completes that transition.
@@ -8179,11 +8192,7 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
                 permitted = !locked && accounts.primary === self.context
             }).dispose()
             guard permitted else { return nil }
-            var mode: Int32 = 0
-            if case .some(.scheduledMessages) = self.subject { mode = 1 }
-            if case .some(.pinnedMessages) = self.subject { mode = 2 }
-            let topic = self.chatLocation.threadId.flatMap { Int32(exactly: $0) }
-            return (self.pluginChatIdentity, slot, AyuPluginTelegramScreen(kind: .chat, dialogID: dialog, topicID: topic, chatMode: mode))
+            return (self.pluginChatIdentity, slot, self.pluginChatSnapshot(dialogID: dialog))
         }
         if phase == .appeared && accepted { self.pluginChatPhase = .appeared }
     }

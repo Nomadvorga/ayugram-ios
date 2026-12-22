@@ -32,6 +32,7 @@ MAX_OPEN_PAGES = 8
 # Android's default EditText length limit: what the Kotlin host falls back to for a ``max_length`` it cannot read as an int.
 _EDIT_TEXT_MAX_LENGTH = 256
 _CALLBACKS = ("on_click", "on_change", "on_long_click", "create_sub_fragment")
+_OMITTED = object()
 
 
 class _Row:
@@ -50,9 +51,9 @@ class _Row:
 
 @dataclass
 class Switch(_Row):
-    key: str | None = None
-    text: str | None = None
-    default: bool | None = None
+    key: str | None = _OMITTED
+    text: str | None = _OMITTED
+    default: bool | None = _OMITTED
     subtext: str = None
     icon: str = None
     on_change: Callable[[bool], None] | Callable[[Any, bool], None] = field(default=None, compare=False, repr=False)
@@ -63,6 +64,14 @@ class Switch(_Row):
     enabled: InitVar[bool] = field(default=True, kw_only=True)
 
     def __post_init__(self, get_value, enabled):
+        # Only the live-value extension can omit key/default. Explicit None is
+        # still a supplied SDK argument; Android drops incomplete rows later.
+        if self.text is _OMITTED or (get_value is None and (self.key is _OMITTED or self.default is _OMITTED)):
+            raise TypeError("Switch requires text and either key and default or get_value")
+        if self.key is _OMITTED:
+            self.key = None
+        if self.default is _OMITTED:
+            self.default = None
         super().__post_init__()
         if type(enabled) is not bool:
             raise TypeError("enabled must be a boolean")
@@ -347,9 +356,13 @@ def _descriptor(row, *, searching=False):
     elif kind == TYPE_TEXT:
         if text is not None:
             result = {"type": "Text", "text": text, "subtext": _text(get("subtext")),
-                      "accent": _flag(get("accent", False)), "destructive": _flag(get("red", False)),
-                      "on_click": void(get("on_click"))}
-            result["create_sub_fragment"] = get("create_sub_fragment")
+                      "accent": _flag(get("accent", False)), "destructive": _flag(get("red", False))}
+            # PluginSettingsActivity returns immediately after opening a page.
+            opener = get("create_sub_fragment")
+            if opener is not None:
+                result["create_sub_fragment"] = opener
+            else:
+                result["on_click"] = void(get("on_click"))
     elif kind == TYPE_CUSTOM:
         raise UnsupportedAPI("Custom Android settings require a native view adapter")
     if result is None:

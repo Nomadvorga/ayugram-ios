@@ -179,6 +179,17 @@ private func exteraFeedPageController(context: AccountContext, feed: ExteraFeedC
                 formatter.timeStyle = .short
                 let channels = Dictionary(uniqueKeysWithValues: snapshot.channels.map { ($0.id, $0.peer.debugDisplayTitle) })
                 let messages = snapshot.messages
+                // Build album membership once. Filtering the full timeline for every
+                // album made rendering quadratic as the loaded history grew.
+                var albumMessages: [String: [EngineMessage]] = [:]
+                for message in messages {
+                    guard let groupingKey = message.groupingKey else { continue }
+                    let albumId = "\(message.id.peerId.toInt64()).\(groupingKey)"
+                    albumMessages[albumId, default: []].append(message)
+                }
+                for albumId in Array(albumMessages.keys) {
+                    albumMessages[albumId]?.sort { $0.index < $1.index }
+                }
                 var displayedPostCount = 0
                 var displayedAlbums = Set<String>()
                 for message in messages {
@@ -188,7 +199,7 @@ private func exteraFeedPageController(context: AccountContext, feed: ExteraFeedC
                         let albumId = "\(message.id.peerId.toInt64()).\(groupingKey)"
                         guard displayedAlbums.insert(albumId).inserted else { continue }
                         id = "album.\(albumId)"
-                        post = messages.filter { $0.id.peerId == message.id.peerId && $0.groupingKey == groupingKey }.sorted { $0.index < $1.index }
+                        post = albumMessages[albumId] ?? [message]
                     } else {
                         id = "post.\(message.id.peerId.toInt64()).\(message.id.namespace).\(message.id.id)"
                         post = [message]
@@ -448,7 +459,13 @@ private final class ExteraFeedActions {
             self.feed.settings.update { $0.selectedCategoryId = id }
             self.push(.feed)
         case let .switchCategory(id):
-            self.feed.settings.update { $0.selectedCategoryId = id }
+            self.feed.settings.update { state in
+                // Tabs are built from visibleCategories. Reject a stale tap if the
+                // category was hidden/removed while the list was being updated.
+                guard id == nil || state.categories.contains(where: { $0.id == id && !$0.isHidden }) else { return }
+                guard state.selectedCategoryId != id else { return }
+                state.selectedCategoryId = id
+            }
         case .newCategory: self.editCategoryTitle(id: nil)
         case let .renameCategory(id): self.editCategoryTitle(id: id)
         case let .deleteCategory(id):

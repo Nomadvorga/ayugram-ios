@@ -220,6 +220,10 @@ public final class ExteraNavigationSettings: @unchecked Sendable {
         var value = self.configuration
         body(&value)
         value.normalize()
+        guard value != self.cachedConfiguration else {
+            self.lock.unlock()
+            return
+        }
         // Foundation observers may reenter synchronously during defaults.set; they see this value.
         self.cachedConfiguration = value
         if let data = try? JSONEncoder().encode(value), let string = String(data: data, encoding: .utf8) { self.defaults.set(string, forKey: Self.storageKey) }

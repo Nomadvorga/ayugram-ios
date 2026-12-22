@@ -601,6 +601,10 @@ public final class AyuPluginTelegramBridge: @unchecked Sendable {
             break
         }
         if detail.kind == .chat {
+            if let thread = detail.discussionThreadID {
+                guard thread > 0, detail.topicID == nil else { throw AyuBridgeFailure("invalid_state", "Invalid discussion thread") }
+                result["thread_id"] = .integer(thread)
+            }
             if let topicID = detail.topicID, topicID != 0 { result["topic_id"] = .integer(Int64(topicID)) }
             if let chatMode = detail.chatMode { result["chat_mode"] = .integer(Int64(chatMode)) }
         }

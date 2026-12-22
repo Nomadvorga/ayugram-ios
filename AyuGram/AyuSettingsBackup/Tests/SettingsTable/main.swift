@@ -32,12 +32,39 @@ let android = ExteraBackupDocument(fileData: Data("""
 """.utf8))!
 check("android backup recognized", "true", "\(schema.recognizes(android))")
 // titleText 0 and the repeat button off are the defaults here.
-check("android difference", "11", "\(schema.differenceCount(android))")
-check("android applied", "13", "\(schema.apply(android))")
+check("android difference", "12", "\(schema.differenceCount(android))")
+check("android applied", "14", "\(schema.apply(android))")
 check("android swipe list, unknown and repeated ids dropped", "forward copy reactions | 4,3,1 | true false", "\(settings.swipeActions.map { "\($0)" }.joined(separator: " ")) | \(schema.export().configs["exteraconfig"]?["swipeActions"]?.stringValue ?? "nil") | \(settings.swipeActionsLoop) \(settings.swipeActionsReversed)")
-check("android state", "true true false appName 30 back 12 forward 5 reactions edit roundedAsMessage EUR",
+check("android state", "true true false appName 30 back 12 forward 5 save edit roundedAsMessage EUR",
       "\(settings.relativeLastSeen) \(settings.filterZalgo) \(settings.showRepeatButton) \(settings.titleText) \(settings.doubleTapSeekDuration) \(settings.videoMessagesCamera) \(settings.avatarCorners) \(settings.swipeAction) \(settings.doNotUseProxy.rawValue) \(settings.doubleTapAction) \(settings.doubleTapActionOutgoing) \(settings.stickerShape) \(settings.inlineTargetCurrency)")
 check("nothing differs after apply", "0", "\(schema.differenceCount(android))")
+
+// Android incoming actions are menu positions, whose list omits Edit. Outgoing
+// positions include Edit and retain their direct action ids.
+let doubleTapIndices = ExteraBackupDocument(fileData: Data("""
+{"exteraconfig": {"doubleTapAction": 5, "doubleTapActionOutOwner": 5}}
+""".utf8))!
+schema.apply(doubleTapIndices)
+check("incoming index 5 is Save while outgoing index 5 is Edit", "save edit",
+      "\(settings.doubleTapAction) \(settings.doubleTapActionOutgoing)")
+let incomingEditIndex = ExteraBackupDocument(fileData: Data("""
+{"exteraconfig": {"doubleTapAction": 9}}
+""".utf8))!
+check("incoming indices stop before Edit-only menu position", "false", "\(schema.recognizes(incomingEditIndex))")
+
+// New Android sticker and camera choices must round-trip without being folded
+// into the old boolean or the iOS-only last-used camera field.
+let androidStickerCamera = ExteraBackupDocument(fileData: Data("""
+{"exteraconfig": {"stickerSize": 15.5, "stickerTimeMode": 1, "videoMessagesCamera": 2}}
+""".utf8))!
+check("sticker/camera imported", "3", "\(schema.apply(androidStickerCamera))")
+let stickerCameraExport = schema.export()
+check("sticker size rounds to the supported iOS step and Side survives", "16 1 true",
+      "\(ExteraStickerSettings.shared.size) \(ExteraStickerSettings.shared.timeMode.rawValue) \(legacy.stickerTimestamp)")
+check("Ask round-trips without an iOS camera override", "2 nil",
+      "\(stickerCameraExport.configs["exteraconfig"]?["videoMessagesCamera"]?.intValue ?? -1) \(stickerCameraExport.configs["ayugramios"]?["videoMessagesCamera"]?.intValue.map { "\($0)" } ?? "nil")")
+check("sticker size and Side export", "16 1",
+      "\(stickerCameraExport.configs["exteraconfig"]?["stickerSize"]?.intValue ?? -1) \(stickerCameraExport.configs["exteraconfig"]?["stickerTimeMode"]?.intValue ?? -1)")
 
 // Preferences kept in SGSimpleSettings.
 func ints(_ config: [String: ExteraBackupValue], _ keys: [String]) -> String {

@@ -52,6 +52,7 @@ CLASSES.update({
     "notification_category": "org.telegram.ui.NotificationsCustomSettingsActivity",
 })
 LEGACY_KINDS = frozenset(("dialogs", "profile"))
+_KINDS_BY_CLASS = {name: kind for kind, name in CLASSES.items()}
 METHODS_BY_KIND = {kind: METHODS if kind in LEGACY_KINDS else METHODS + ("onFragmentDestroy",) for kind in CLASSES}
 _BASE_READS = ("getClass", "getCurrentAccount", "getUserConfig", "getMessagesController", "getConnectionsManager",
                "getSendMessagesHelper", "getMessagesStorage", "getAccountInstance")
@@ -68,15 +69,18 @@ def targets(Target, HookPoint, Contract):
 
 
 def handles(target):
-    return (target.point.operation == OPERATION and target.parameters == () and target.result == "void"
-            and any(target.class_name == name and target.method in METHODS_BY_KIND[kind] for kind, name in CLASSES.items()))
+    if target.point.operation != OPERATION or target.class_name not in _KINDS_BY_CLASS:
+        return False
+    # Match the complete registered contract, including the permitted phases.
+    from _ayu_xposed import TARGETS
+    return target in TARGETS.get((target.class_name, target.method), ())
 
 
 def _kind(target):
     if not handles(target):
         from ayu_bridge import UnsupportedAPI
         raise UnsupportedAPI("This target has no native screen visibility event")
-    return next(kind for kind, class_name in CLASSES.items() if class_name == target.class_name)
+    return _KINDS_BY_CLASS[target.class_name]
 
 
 def _store(name):
@@ -99,9 +103,10 @@ def subscribe(target):
     # hook_all_methods can register without reflection. Build the SDK's class
     # model during registration, so its cold AST scan is not charged to the
     # first lifecycle callback. Do not cache mutable Method objects here.
-    if not any(route.class_name == target.class_name for route in routes):
-        from _ayu_xposed import method_of
-        method_of(target)
+    from _ayu_xposed import method_of
+    if method_of(target) is None:
+        from ayu_bridge import UnsupportedAPI
+        raise UnsupportedAPI("Screen observer requires a reflected method")
 
     def received(identity, info):
         runtime.require(scope)
@@ -173,4 +178,8 @@ def fire_local(kind, method, receiver):
     overloads = _ayu_xposed.TARGETS.get((CLASSES[kind], method))
     if not overloads or not handles(overloads[0]):
         raise UnsupportedAPI("Native screen visibility hooks are unavailable")
+    if receiver._info is not None:
+        from client_utils import account_scope
+        with account_scope(receiver.getCurrentAccount()):
+            return _ayu_xposed.fire(overloads[0], receiver, [])
     return _ayu_xposed.fire(overloads[0], receiver, [])

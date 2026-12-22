@@ -245,7 +245,8 @@ private final class ExteraAppIconController: ViewController, UIScrollViewDelegat
             self.entries = icons.compactMap { icon in
                 guard names.insert(icon.name).inserted,
                     icon.isDefault || alternateIcons[icon.name] != nil,
-                    let image = UIImage(named: icon.imageName, in: bundle, compatibleWith: nil) else {
+                    let image = UIImage(named: icon.name, in: bundle, compatibleWith: nil)
+                        ?? UIImage(named: icon.imageName, in: bundle, compatibleWith: nil) else {
                     return nil
                 }
                 return ExteraAppIconEntry(icon: icon, image: image)
@@ -436,16 +437,18 @@ private final class ExteraAppIconController: ViewController, UIScrollViewDelegat
     private func rebuildCells() {
         let month = Calendar.current.component(.month, from: Date())
         let winter = month == 12 || month == 1 || month == 2
-        self.visibleEntries = self.entries.filter { entry in
+        let visibleEntries = self.entries.filter { entry in
             guard let item = self.metadata[entry.icon.name] else { return !self.hasBothFamilies }
             return (!self.hasBothFamilies || item.family == self.selectedFamily)
                 && (!item.seasonal || winter || entry.icon.name == self.currentName)
         }
+        guard visibleEntries.map({ $0.icon.name }) != self.visibleEntries.map({ $0.icon.name }) else { return }
+        self.visibleEntries = visibleEntries
         for cell in self.cells { cell.removeFromSuperview() }
         self.cells = self.visibleEntries.enumerated().map { index, entry in
             let cell = ExteraAppIconCell(frame: .zero)
             cell.tag = index
-            cell.imageView.image = UIImage(named: entry.icon.name, in: getAppBundle(), compatibleWith: nil) ?? entry.image
+            cell.imageView.image = entry.image
             cell.addTarget(self, action: #selector(self.selectIcon(_:)), for: .touchUpInside)
             self.panelView.addSubview(cell)
             return cell

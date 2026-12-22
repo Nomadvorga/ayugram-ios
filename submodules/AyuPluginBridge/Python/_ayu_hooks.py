@@ -219,18 +219,31 @@ def _callbacks(plugin):
     def check(account, kind, constructor=None):
         plugin._scope()
         _check_account(account)
-        # Swift selects and rechecks the original constructor. Earlier hooks can
-        # replace the object, so only on_response carries a stable request id.
+        # Recheck the original selection after the asynchronous delivery queue.
         active = _state(plugin).targets.get(kind)
         if not active or (constructor is not None and constructor not in active):
             raise DeliveryExpired("CALLBACK_EXPIRED", "Hook subscription was removed")
 
-    def pre(account, request):
+    def event_name(account, kind, value, original):
+        # Swift supplies the original constructor when a previous hook changed
+        # the object's class. Android passes the same event name down the chain.
+        if original is None:
+            cls = type(value)
+            # Older request hosts did not identify cross-class replacements.
+            check(account, kind, None if kind == "requests" else cls.constructor & 0xffffffff)
+        else:
+            cls = tl.class_for(original) if type(original) is int and 0 <= original < 2 ** 32 else None
+            if cls is None:
+                raise ProtocolError("Host named an unknown hook constructor")
+            check(account, kind, original)
+        return tl.simple_name(cls)
+
+    def pre(account, request, original=None):
         value = tl.from_bridge(request)
         if not _hook_function(type(value)):
             raise ProtocolError("Expected a TL request")
-        check(account, "requests")
-        return _tl_hook_outcome(plugin, "pre_request_hook", account, (tl.simple_name(type(value)), account, value),
+        name = event_name(account, "requests", value, original)
+        return _tl_hook_outcome(plugin, "pre_request_hook", account, (name, account, value),
                                 {"request": (value, tl.TLObject)})
 
     def post(account, constructor, response, error):
@@ -243,20 +256,20 @@ def _callbacks(plugin):
         return _tl_hook_outcome(plugin, "post_request_hook", account, (tl.simple_name(cls), account, value, failure),
                                 {"response": (value, tl.TLObject), "error": (failure, root.TL_error)})
 
-    def update(account, value):
+    def update(account, value, original=None):
         value = tl.from_bridge(value, root.Update)
         if value is None:
             raise ProtocolError("Missing TL update")
-        check(account, "updates")
-        return _tl_hook_outcome(plugin, "on_update_hook", account, (tl.simple_name(type(value)), account, value),
+        name = event_name(account, "updates", value, original)
+        return _tl_hook_outcome(plugin, "on_update_hook", account, (name, account, value),
                                 {"update": (value, root.Update)})
 
-    def updates(account, value):
+    def updates(account, value, original=None):
         value = tl.from_bridge(value, root.Updates)
         if value is None:
             raise ProtocolError("Missing TL container")
-        check(account, "containers")
-        return _tl_hook_outcome(plugin, "on_updates_hook", account, (tl.simple_name(type(value)), account, value),
+        name = event_name(account, "containers", value, original)
+        return _tl_hook_outcome(plugin, "on_updates_hook", account, (name, account, value),
                                 {"updates": (value, root.Updates)})
 
     return {"on_request": pre, "on_response": post, "on_update": update, "on_updates": updates}
@@ -652,8 +665,12 @@ def _register_typed_send(plugin, priority):
         if not replaced:
             return None
         reason = getattr(error, "code", type(error).__name__)
-        _log(f"on_send_message_hook replaced SendMessageParams.{replaced[0]} and the change cannot be sent ({reason}). "
-             "The message is cancelled to keep the original from being sent in its place.")
+        try:
+            _log(f"on_send_message_hook replaced SendMessageParams.{replaced[0]} and the change cannot be sent ({reason}). "
+                 "The message is cancelled to keep the original from being sent in its place.")
+        except Exception:
+            # A failed diagnostic must not turn cancellation into a failed callback (send original).
+            pass
         return {"strategy": 1, "params": None}
 
     callback.__ayu_fallback__ = fallback

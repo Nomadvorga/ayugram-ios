@@ -406,7 +406,8 @@ class ChatActivity(_Navigable):
             raise _unsupported("Chat history needs a visible host chat")
         host = runtime.call("client.call", {"name": "get_chat_list_view", "args": [self._host], "kwargs": {
             "account": self.getCurrentAccount(), "dialog_id": self._dialog(),
-            "topic_id": self.getTopicId(), "chat_mode": self.getChatMode()}})
+            "topic_id": self.getTopicId(), "chat_mode": self.getChatMode(),
+            **({"thread_id": self._info["thread_id"]} if "thread_id" in self._info else {})}})
         if not isinstance(host, RemoteObject) or host._class_name != _CHAT_LIST:
             raise ProtocolError("Host returned an invalid chat history handle")
         result = object.__new__(RecyclerListView)
@@ -475,13 +476,13 @@ class ChatActivity(_Navigable):
         return self._number("topic_id")
 
     def getThreadId(self):
-        return self._number("topic_id")
+        return self._number("thread_id") or self._number("topic_id")
 
     def getChatMode(self):
         return self._number("chat_mode")
 
     def isThreadChat(self):
-        return self._number("topic_id") != 0
+        return self.getThreadId() != 0
 
 
 class ProfileActivity(_Navigable):
@@ -601,12 +602,17 @@ SCREEN_CLASSES = {"dialogs": DialogsActivity, "profile": ProfileActivity, "conta
 
 # Each allowlisted name needs its own receiver type for reflection and typed
 # delivery. The five inherited methods share the same read-only snapshot API.
-from _ayu_xposed_screens import CLASSES as _screen_names
+from _ayu_xposed_screens import CLASSES as _screen_names, METHODS_BY_KIND as _screen_methods
 
 for _kind, _qualified_name in _screen_names.items():
     if _kind not in SCREEN_CLASSES:
         SCREEN_CLASSES[_kind] = type(_qualified_name.rsplit(".", 1)[1], (_ObservedScreen,),
                                      {"_ayu_kind": _kind, "__module__": __name__})
+    # Declared reflection only sees descriptors on the concrete facade. Without
+    # these, hook-only lookup defaults to static and invoke drops the receiver.
+    if issubclass(SCREEN_CLASSES[_kind], _ObservedScreen):
+        for _method in _screen_methods[_kind]:
+            setattr(SCREEN_CLASSES[_kind], _method, vars(_ObservedScreen)[_method])
 
 
 @requires("client.call", "telegram.screen")

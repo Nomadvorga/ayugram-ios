@@ -64,10 +64,8 @@ struct AyuManagerCompatibility {
     }
 }
 
-/// The plugin list follows exteraGram's `PluginsActivity`: one card per plugin, pinned first and
-/// then by name, with a name and compatibility search. The rows above the list (import, batch enable, report) and
-/// the tap that opens a plugin's detail screen are iOS additions; Android's engine switch,
-/// catalog and info screen have no counterpart here.
+/// exteraGram's `PluginsActivity` (b4d852f): engine banner, then spaced cards, pinned first
+/// within each runtime. Import, batch actions and the runtime disclosures are iOS additions.
 @MainActor public final class AyuPluginManagerViewController: UITableViewController, UIDocumentPickerDelegate, UISearchBarDelegate {
     private enum BatchOperation: Equatable { case enable, importDisabled }
     private let service: AyuPluginService
@@ -108,7 +106,7 @@ struct AyuManagerCompatibility {
     /// default, and dark is `darkBlue`, the theme its night mode starts with.
     public var engineTheme: EngineTheme? {
         didSet {
-            guard self.engineTheme != oldValue, self.isViewLoaded, let banner = self.tableView.cellForRow(at: IndexPath(row: 0, section: 0)) else { return }
+            guard self.engineTheme != oldValue, self.isViewLoaded, let banner = self.tableView.cellForRow(at: IndexPath(row: 0, section: 0)) as? AyuPluginBannerCell else { return }
             let colors = self.bannerColors
             banner.backgroundColor = self.engine ? colors.on : colors.off
             (banner.backgroundView as? AyuPluginRippleView)?.set(self.engine ? colors.on : colors.off, from: nil)
@@ -276,10 +274,12 @@ struct AyuManagerCompatibility {
     }
     private func updateSearchBar() {
         self.searchBar.placeholder = self.betterSearch ? "Название, ID, автор или описание" : "Название или совместимость"
-        if !self.filtersEnabled { self.statusFilter = .all }
+        if !self.filtersEnabled || self.service.plugins.isEmpty { self.statusFilter = .all }
         if !self.sorterEnabled { self.pluginOrder = .standard }
         self.searchBar.showsBookmarkButton = self.filtersEnabled && !self.batchRunning && !self.batchSelecting
         let active = self.statusFilter != .all || self.pluginOrder != .standard
+        self.searchBar.searchTextField.accessibilityHint = self.searchBar.showsBookmarkButton
+            ? "Фильтр: \(self.statusFilter.rawValue). Порядок: \(self.pluginOrder.rawValue)." : nil
         self.searchBar.setImage(UIImage(systemName: active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"), for: .bookmark, state: .normal)
         let showsSearch = self.engine && (self.searching || !self.service.plugins.isEmpty)
         if showsSearch != (self.tableView.tableHeaderView != nil) { self.tableView.tableHeaderView = showsSearch ? self.searchBar : nil }
@@ -439,6 +439,9 @@ struct AyuManagerCompatibility {
         cell.detailTextLabel?.text = self.latestBatchLogURL?.lastPathComponent ?? "Отчёт появится после первой серии"
         cell.accessoryType = self.latestBatchLogURL == nil ? .none : .disclosureIndicator
         cell.selectionStyle = self.latestBatchLogURL == nil ? .none : .default
+        cell.textLabel?.textColor = self.latestBatchLogURL == nil ? .secondaryLabel : .label
+        cell.imageView?.tintColor = self.latestBatchLogURL == nil ? .tertiaryLabel : .secondaryLabel
+        cell.accessibilityTraits = self.latestBatchLogURL == nil ? [.staticText, .notEnabled] : .button
     }
     /// The table asks this first on every reload, so the list is arranged once per reload and
     /// every later question of that pass is answered from the same rows.
@@ -548,11 +551,11 @@ struct AyuManagerCompatibility {
         }
     }
     public override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        if !self.engine { return nil }
+        if !self.engine || self.searching { return nil }
         switch section {
-        case 1: return self.nativePlugins.isEmpty ? nil : "Нативные адаптеры"
-        case 2: return self.pythonPlugins.isEmpty ? nil : "Python-плагины"
-        case 3: return self.searching ? nil : self.pluginMenu.title
+        case 1: return self.nativePlugins.isEmpty ? nil : "Нативные адаптеры · \(self.nativePlugins.count)"
+        case 2: return self.pythonPlugins.isEmpty ? nil : "Python-плагины · \(self.pythonPlugins.count)"
+        case 3: return self.pluginMenu.title
         default: return nil
         }
     }
@@ -562,12 +565,24 @@ struct AyuManagerCompatibility {
         case 0:
             if self.actionsHidden { return nil }
             if self.batchSelecting { return "Выберите установленные плагины в нужном порядке, затем подтвердите последовательное включение. Импорт не запускает плагины." }
-            return "Установка не включает плагины автоматически. Выберите несколько установленных плагинов для последовательного включения или откройте последний отчёт."
-        case 1: return self.nativePlugins.isEmpty ? nil : "Функции этих плагинов обслуживают нативные адаптеры iOS. Python-код и Android-хуки не запускаются."
+            return "После импорта плагины остаются выключенными."
+        case 1: return self.searching || self.nativePlugins.isEmpty ? nil : "Функции этих плагинов обслуживают нативные адаптеры iOS. Python-код и Android-хуки не запускаются."
         case 3: return self.searching ? nil : self.pluginMenu.footer
-        case 2: return self.service.startupError ?? (self.pythonPlugins.isEmpty ? nil : "Python-плагины включаются только с вашего согласия и не запускаются автоматически.")
+        case 2: return self.service.startupError ?? (self.searching || self.pythonPlugins.isEmpty ? nil : "Python-плагины включаются только с вашего согласия и не запускаются автоматически.")
         default: return nil
         }
+    }
+    // PluginsActivity.fillItems has a single run of search results with an 8 pt gap.
+    // The cards already contribute 4 pt on each edge. Suppress grouped-table padding
+    // between the two data sections, including when one has no matches.
+    public override func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat {
+        if self.searching { return section == 0 ? 4 : .leastNormalMagnitude }
+        return UITableView.automaticDimension
+    }
+
+    public override func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
+        if self.searching && (section != 2 || self.service.startupError == nil) { return .leastNormalMagnitude }
+        return UITableView.automaticDimension
     }
     private var searchIDs: Bool { self.searching && UserDefaults.standard.bool(forKey: "ayu.plugin.runtime.SearchID") }
 
@@ -579,9 +594,19 @@ struct AyuManagerCompatibility {
                 self?.openIconPack?(reference.pack)
             }
         }
+        let selected = self.batchSelecting ? self.selectedPluginIDs.contains(plugin.id) : nil
         cell.configure(plugin, pinned: self.pins.contains(plugin.id),
-            selected: self.batchSelecting ? self.selectedPluginIDs.contains(plugin.id) : nil, locked: self.batchRunning, compact: self.compact,
+            selected: selected, locked: self.batchRunning, compact: self.compact,
             icon: self.icon(for: plugin), showID: self.searchIDs && AyuPluginListOrder.matchesID(plugin.id, query: self.query))
+        var background = UIBackgroundConfiguration.clear()
+        if selected == true {
+            background.backgroundInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
+            background.cornerRadius = 16
+            background.strokeWidth = 2
+            background.strokeOutset = 2
+            background.strokeColor = .systemBlue
+        }
+        cell.backgroundConfiguration = background
         let id = plugin.id
         cell.onAction = { [weak self, weak cell] action in self?.perform(action, pluginID: id, from: cell) }
     }
@@ -605,7 +630,13 @@ struct AyuManagerCompatibility {
     }
     private func emptyCell(for indexPath: IndexPath) -> UITableViewCell {
         guard let cell = self.tableView.dequeueReusableCell(withIdentifier: AyuPluginEmptyCell.reuseIdentifier, for: indexPath) as? AyuPluginEmptyCell else { return UITableViewCell() }
-        if self.searching || self.statusFilter != .all {
+        if self.statusFilter != .all {
+            cell.configure(emoji: "🔎", picture: self.placeholder(for: "🔎"), player: self.placeholderPlayer(for: "🔎"), title: nil, message: "Плагины не найдены.\nФильтр: \(self.statusFilter.rawValue)", buttonTitle: "Сбросить фильтр")
+            cell.onButton = { [weak self] in
+                self?.statusFilter = .all
+                self?.reloadList()
+            }
+        } else if self.searching {
             cell.configure(emoji: "🔎", picture: self.placeholder(for: "🔎"), player: self.placeholderPlayer(for: "🔎"), title: nil, message: "Плагины не найдены.", buttonTitle: nil)
         } else {
             cell.configure(emoji: "📂", picture: self.placeholder(for: "📂"), player: self.placeholderPlayer(for: "📂"), title: "Плагинов пока нет", message: "Откройте файл .plugin, .elyx или .eaf в чате или импортируйте его здесь.", buttonTitle: "Импортировать плагин")
@@ -624,17 +655,24 @@ struct AyuManagerCompatibility {
         let row = self.actionRow(at: indexPath)
         let cell = row == 5 ? AyuPluginBannerCell(style: .subtitle, reuseIdentifier: nil) : UITableViewCell(style: .subtitle, reuseIdentifier: nil)
         do {
+            let accent = tableView.tintColor ?? UIColor.systemBlue
+            cell.imageView?.tintColor = .secondaryLabel
+            cell.imageView?.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 19, weight: .regular)
             switch row {
             case nil: break
             case 0:
-                cell.textLabel?.text = "Импортировать .plugin, .elyx, .eaf"; cell.imageView?.image = UIImage(systemName: "square.and.arrow.down")
+                cell.textLabel?.text = "Импортировать плагин"
+                cell.detailTextLabel?.text = ".plugin, .elyx, .eaf"
+                cell.imageView?.image = UIImage(systemName: "square.and.arrow.down")
+                cell.imageView?.tintColor = accent
+                cell.textLabel?.textColor = accent
             case 1:
                 if self.batchSelecting {
                     let available = self.visibleBatchCandidates
                     let allSelected = !self.selectedPluginIDs.isEmpty && Set(self.selectedPluginIDs).isSuperset(of: available.map(\.id))
                     cell.textLabel?.text = allSelected ? "Очистить выбор" : "Выбрать все доступные (\(available.count))"
                     cell.imageView?.image = UIImage(systemName: allSelected ? "xmark.circle" : "checkmark.circle")
-                    cell.textLabel?.textColor = .systemBlue
+                    cell.textLabel?.textColor = accent
                 } else {
                     cell.textLabel?.text = "Выбрать плагины для серии…"
                     cell.imageView?.image = UIImage(systemName: "checklist")
@@ -644,13 +682,14 @@ struct AyuManagerCompatibility {
                     let progress = self.batchProgress.map { "\($0.completed) из \($0.total)" } ?? "Подготовка…"
                     let operation = self.batchOperation == .importDisabled ? "Импорт выключенными" : "Включение серии"
                     cell.textLabel?.text = self.batchCancellationRequested ? "Остановка после текущего файла" : operation + " · " + progress
-                    cell.imageView?.image = UIImage(systemName: self.batchCancellationRequested ? "hourglass" : "arrow.trianglehead.2.clockwise.rotate.90")
-                    cell.textLabel?.textColor = self.batchCancellationRequested ? .secondaryLabel : .systemBlue
-                    cell.accessoryType = self.batchCancellationRequested ? .none : .disclosureIndicator
+                    cell.imageView?.image = UIImage(systemName: self.batchCancellationRequested ? "hourglass" : "stop.circle")
+                    cell.imageView?.tintColor = self.batchCancellationRequested ? .secondaryLabel : .systemRed
+                    cell.textLabel?.textColor = self.batchCancellationRequested ? .secondaryLabel : accent
+                    if !self.batchCancellationRequested { cell.accessibilityHint = "Остановить после текущего файла" }
                 } else if self.batchSelecting {
                     cell.textLabel?.text = self.selectedPluginIDs.isEmpty ? "Отменить выбор" : "Включить выбранные (\(self.selectedPluginIDs.count))"
                     cell.imageView?.image = UIImage(systemName: self.selectedPluginIDs.isEmpty ? "xmark.circle" : "power")
-                    cell.textLabel?.textColor = .systemBlue
+                    cell.textLabel?.textColor = accent
                     cell.accessoryType = .disclosureIndicator
                 } else {
                     cell.textLabel?.text = ""
@@ -659,6 +698,8 @@ struct AyuManagerCompatibility {
                 cell.textLabel?.text = "Включить систему плагинов"
                 let colors = self.bannerColors
                 let toggle = AyuPluginRippleSwitch(isOn: self.engine, on: (colors.trackOn, colors.thumbOn), off: (colors.trackOff, colors.thumbOff))
+                toggle.isEnabled = !self.batchSelecting && !self.batchRunning
+                toggle.accessibilityLabel = cell.textLabel?.text
                 toggle.addTarget(self, action: #selector(self.engineChanged(_:)), for: .valueChanged)
                 cell.accessoryView = toggle
                 cell.backgroundColor = self.engine ? colors.on : colors.off
@@ -672,6 +713,8 @@ struct AyuManagerCompatibility {
                 cell.imageView?.image = UIImage(systemName: "rectangle.compress.vertical")
                 let toggle = UISwitch()
                 toggle.isOn = self.compact
+                toggle.onTintColor = accent
+                toggle.accessibilityLabel = cell.textLabel?.text
                 toggle.addTarget(self, action: #selector(self.compactChanged(_:)), for: .valueChanged)
                 cell.accessoryView = toggle
             default:
@@ -680,10 +723,22 @@ struct AyuManagerCompatibility {
                 self.configureBatchLog(cell)
             }
             cell.textLabel?.numberOfLines = 0
-            cell.textLabel?.font = row == 5 ? UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 16, weight: .semibold)) : .preferredFont(forTextStyle: .body)
+            cell.textLabel?.font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: 16, weight: row == 5 ? .semibold : .regular))
+            cell.textLabel?.adjustsFontForContentSizeCategory = true
             cell.detailTextLabel?.font = .preferredFont(forTextStyle: .caption1)
+            cell.detailTextLabel?.adjustsFontForContentSizeCategory = true
             cell.detailTextLabel?.textColor = .secondaryLabel
-            cell.selectionStyle = row == 4 || row == 5 || (row == 3 && self.latestBatchLogURL == nil) ? .none : .default
+            if row == 0 || row == 1 || row == 2 {
+                let disabled = (row == 0 && (self.batchSelecting || self.batchRunning)) || (row == 1 && self.batchRunning) || (row == 2 && self.batchCancellationRequested)
+                cell.accessibilityTraits = disabled ? [.button, .notEnabled] : .button
+                if disabled {
+                    cell.textLabel?.textColor = .secondaryLabel
+                    cell.imageView?.tintColor = .tertiaryLabel
+                    cell.selectionStyle = .none
+                }
+            } else if row == 4 || row == 5 {
+                cell.selectionStyle = .none
+            }
         }
         return cell
     }
@@ -1305,10 +1360,13 @@ extension AyuPluginManagerViewController {
     @objc private func longPressed(_ recognizer: UILongPressGestureRecognizer) {
         guard recognizer.state == .began, !self.loading,
               let indexPath = self.tableView.indexPathForRow(at: recognizer.location(in: self.tableView)), self.visibleIndices.indices.contains(indexPath.row) else { return }
-        let row = self.rows[self.visibleIndices[indexPath.row]]
-        guard row.descriptor["enabled"] != .bool(false), self.service.longPress(row, pluginID: self.plugin.id) else { return }
+        _ = self.longPress(self.rows[self.visibleIndices[indexPath.row]])
+    }
+    private func longPress(_ row: AyuPluginSetting) -> Bool {
+        guard !self.loading, row.descriptor["enabled"] != .bool(false), self.service.longPress(row, pluginID: self.plugin.id) else { return false }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         self.reload()
+        return true
     }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
@@ -1406,27 +1464,22 @@ extension AyuPluginManagerViewController {
     }
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let index = self.visibleIndices[indexPath.row]
-        let row = self.rows[index], cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
-        cell.textLabel?.text = row.text; cell.detailTextLabel?.text = String((row.descriptor["subtext"].string ?? "").prefix(512))
-        cell.textLabel?.numberOfLines = 0; cell.detailTextLabel?.numberOfLines = 0
-        cell.textLabel?.font = .preferredFont(forTextStyle: .body); cell.detailTextLabel?.font = .preferredFont(forTextStyle: .subheadline)
-        cell.textLabel?.adjustsFontForContentSizeCategory = true; cell.detailTextLabel?.adjustsFontForContentSizeCategory = true
-        cell.textLabel?.isEnabled = row.descriptor["enabled"] != .bool(false)
-        if index == self.highlightedRow { cell.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.25) }
-        if row.descriptor["destructive"] == .bool(true) { cell.textLabel?.textColor = .systemRed }
-        else if row.descriptor["accent"] == .bool(true) { cell.textLabel?.textColor = .systemBlue }
-        cell.selectionStyle = ["Header", "Divider", "Switch"].contains(row.type) ? .none : .default
-        if row.type == "Header" { cell.textLabel?.font = .preferredFont(forTextStyle: .headline) }
-        else if row.type == "Switch" {
-            let toggle = UISwitch(); toggle.isOn = row.value == .bool(true); toggle.tag = index
-            toggle.isEnabled = row.descriptor["enabled"] != .bool(false)
-            toggle.addTarget(self, action: #selector(self.switchChanged(_:)), for: .valueChanged); cell.accessoryView = toggle
-        } else if row.type == "Selector", let index = row.value.integer, let items = row.descriptor["items"].array, index >= 0, index < Int64(items.count) { cell.detailTextLabel?.text = items[Int(index)].string; cell.accessoryType = .disclosureIndicator }
-        else if row.type == "Input" { cell.detailTextLabel?.text = row.isSecret ? (row.value.string?.isEmpty == false ? "Сохранено" : "Не задано") : String((row.value.string ?? "").prefix(128)); cell.accessoryType = .disclosureIndicator }
-        else if !["Text", "Divider", "Header"].contains(row.type) { cell.detailTextLabel?.text = "Этот тип настройки не поддерживается"; cell.selectionStyle = .none }
-        return cell
+        let row = self.rows[index]
+        return AyuPluginSettingsRowCell(row: row, highlighted: index == self.highlightedRow, onSwitch: { [weak self] value in
+            guard let self, self.isCurrent(row, at: index) else { return }
+            self.save(index, .bool(value))
+        }, onLongPress: { [weak self] in
+            guard let self, self.isCurrent(row, at: index) else { return false }
+            return self.longPress(row)
+        })
     }
-    @objc private func switchChanged(_ sender: UISwitch) { guard self.rows.indices.contains(sender.tag) else { return }; self.save(sender.tag, .bool(sender.isOn)) }
+    // A cell action can outlive a reload. Dynamic getter switches need not have a key.
+    private func isCurrent(_ row: AyuPluginSetting, at index: Int) -> Bool {
+        guard !self.loading, self.rows.indices.contains(index), self.visibleIndices.contains(index) else { return false }
+        let current = self.rows[index]
+        return current.pythonGeneration == row.pythonGeneration && current.adapterInstance == row.adapterInstance
+            && current.descriptor == row.descriptor && current.value == row.value
+    }
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         guard !self.loading, self.visibleIndices.indices.contains(indexPath.row) else { return }
@@ -1450,7 +1503,7 @@ extension AyuPluginManagerViewController {
         let limit = AyuPluginSettingsTextLimit.limit(row)
         if row.type == "Input", row.descriptor["multiline"] == .bool(true), let navigation = self.navigationController {
             let service = self.service, pluginID = self.plugin.id
-            let editor = AyuPluginSettingsTextEditorViewController(title: row.text, hint: String((row.descriptor["hint"].string ?? "").prefix(256)), text: row.value.string ?? "", limit: limit) { [weak self] text, done in
+            let editor = AyuPluginSettingsTextEditorViewController(title: row.text, hint: String((row.descriptor["hint"].string ?? "").prefix(256)), text: row.value.string ?? "", limit: limit, isSecret: row.isSecret) { [weak self] text, done in
                 Task { @MainActor in
                     do { try await service.set(row, value: .string(text), pluginID: pluginID); done(true) }
                     catch { (self?.navigationController?.topViewController ?? self)?.present(AyuPluginAlerts.error(error), animated: true); done(false) }

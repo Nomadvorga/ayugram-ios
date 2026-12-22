@@ -75,30 +75,35 @@ public extension ExteraSettings {
         entries.append(.int("doNotUseProxy", range: 0 ... 7, get: { self.doNotUseProxy.rawValue }, set: { value in
             self.doNotUseProxy = ProxyDisableConditions(rawValue: value)
         }))
-        entries.append(.int("doubleTapAction", range: 0 ... 9, get: { self.doubleTapAction.rawValue }, accepts: { value in
-            return DoubleTapAction(rawValue: value).map { DoubleTapAction.incomingCases.contains($0) } ?? false
+        // Incoming Android indices omit Edit, so the menu positions after Forward do not
+        // equal the stable action ids used by this app (index 5 is Save, not Edit).
+        let incomingActions: [DoubleTapAction] = [.disable, .reactions, .reply, .copy, .forward, .save, .repeat, .delete, .translate]
+        entries.append(.int("doubleTapAction", range: 0 ... incomingActions.count - 1, get: {
+            return incomingActions.firstIndex(of: self.doubleTapAction)
         }, set: { value in
-            if let action = DoubleTapAction(rawValue: value) {
-                self.doubleTapAction = action
-            }
+            self.doubleTapAction = incomingActions[value]
         }))
         entries.append(.int("doubleTapActionOutOwner", range: 0 ... 9, get: { self.doubleTapActionOutgoing.rawValue }, set: { value in
             if let action = DoubleTapAction(rawValue: value) {
                 self.doubleTapActionOutgoing = action
             }
         }))
-        // Android: 0 front, 1 rear, 2 ask every time (not on iOS). "Last used" exists only on iOS, see below.
-        entries.append(.int("videoMessagesCamera", range: 0 ... 1, get: {
-            switch self.videoMessagesCamera {
-            case .front:
-                return 0
-            case .back:
-                return 1
-            case .lastUsed:
-                return nil
-            }
+        // Android supports Ask; iOS stores that in ExteraMediaSettings. "Last used"
+        // remains an iOS-only choice and is represented by its own field below.
+        entries.append(.int("videoMessagesCamera", range: 0 ... 2, get: {
+            guard !ExteraMediaSettings.shared.rememberLastUsedCamera else { return nil }
+            let value = ExteraMediaSettings.shared.videoMessagesCamera
+            return value == 0 || value == 1 || value == 2 ? value : nil
         }, set: { value in
-            self.videoMessagesCamera = value == 0 ? .front : .back
+            ExteraMediaSettings.shared.rememberLastUsedCamera = false
+            ExteraMediaSettings.shared.videoMessagesCamera = value
+        }))
+        // Android's slider is 4...20 with 12 as its default. Use the native sticker
+        // setting rather than converting the legacy percentage, which would lose precision.
+        entries.append(.float("stickerSize", range: 4.0 ... 20.0, get: {
+            Double(ExteraStickerSettings.shared.size)
+        }, stored: { $0.rounded() }, set: { value in
+            ExteraStickerSettings.shared.size = Int(value.rounded())
         }))
         // Android keeps any radius from 0 to 28; iOS offers steps of 4.
         entries.append(.float("avatarCorners", range: 0.0 ... 28.0, get: { Double(self.avatarCorners) }, stored: { value in
@@ -167,8 +172,14 @@ public extension ExteraSettings {
                 self.inlineTargetCurrency = ""
             }
         }))
-        entries.append(.int("videoMessagesCamera", group: ios, range: 0 ... 2, get: { self.videoMessagesCamera.rawValue }, set: { value in
+        entries.append(.int("videoMessagesCamera", group: ios, range: 0 ... 2, get: {
+            guard ExteraMediaSettings.shared.videoMessagesCamera != 2 else { return nil }
+            return self.videoMessagesCamera.rawValue
+        }, set: { value in
             if let camera = VideoMessagesCamera(rawValue: value) {
+                // Clear Android's Ask mode before applying the iOS-only Last used
+                // choice, which shares the same remembered-camera setting.
+                ExteraMediaSettings.shared.videoMessagesCamera = 0
                 self.videoMessagesCamera = camera
             }
         }))
@@ -309,9 +320,12 @@ public extension ExteraSettings {
         entries.append(.int("bottomButton", range: 0 ... 2, get: { settings.hideChannelBottomButton ? 0 : 1 }, stored: { min($0, 1) }, set: { value in
             settings.hideChannelBottomButton = value == 0
         }))
-        // Android: 0 time inside the sticker, 1 beside it, 2 hidden.
-        entries.append(.int("stickerTimeMode", range: 0 ... 2, get: { settings.stickerTimestamp ? 0 : 2 }, stored: { $0 == 2 ? 2 : 0 }, set: { value in
-            settings.stickerTimestamp = value != 2
+        // Android: 0 time inside the sticker, 1 beside it, 2 hidden. The enum
+        // setter also maintains the old boolean for app-version compatibility.
+        entries.append(.int("stickerTimeMode", range: 0 ... 2, get: { ExteraStickerSettings.shared.timeMode.rawValue }, set: { value in
+            if let mode = ExteraStickerSettings.TimeMode(rawValue: value) {
+                ExteraStickerSettings.shared.timeMode = mode
+            }
         }))
         // Android: 0 shown, 1 hidden, 2 floating.
         entries.append(.int("bottomNavigationBarMode", range: 0 ... 2, get: { settings.hideTabBar ? 1 : 0 }, stored: { $0 == 1 ? 1 : 0 }, set: { value in

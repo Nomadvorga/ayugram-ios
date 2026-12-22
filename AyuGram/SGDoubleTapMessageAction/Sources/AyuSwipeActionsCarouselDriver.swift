@@ -39,6 +39,7 @@ final class AyuSwipeActionsCarouselDriver {
     private var containerNode: ASDisplayNode?
     private var bubbles: [Int: Bubble] = [:]
     private var laidOutSlot: Int = 0
+    private var laidOutScrubbing = false
 
     init(message: EngineRawMessage, canSetupReply: ChatControllerInteractionSwipeAction, makeNode: @escaping (ChatMessageSwipeToReplyNode.Action) -> ChatMessageSwipeToReplyNode) {
         self.actions = ayuAvailableSwipeActions(message: message, canSetupReply: canSetupReply)
@@ -154,6 +155,16 @@ final class AyuSwipeActionsCarouselDriver {
         }
         let slot = carousel.slot
         let step = AyuSwipeActionsCarouselDriver.bubbleStep * CGFloat(carousel.direction < 0 ? -1 : 1)
+        // Within a slot the target set, scales and opacity depend only on scrubbing.
+        // Follow the finger without rebuilding a dictionary on each gesture sample.
+        if !self.bubbles.isEmpty, slot == self.laidOutSlot, carousel.isScrubbing == self.laidOutScrubbing {
+            for (bubbleSlot, bubble) in self.bubbles {
+                bubble.node.position = CGPoint(x: center.x, y: center.y + CGFloat(bubbleSlot - slot) * step)
+                bubble.content.updateProgress(progress)
+            }
+            return
+        }
+        self.laidOutScrubbing = carousel.isScrubbing
         let shift = CGFloat(slot - self.laidOutSlot) * step
         self.laidOutSlot = slot
         let transition: ContainedViewLayoutTransition = .animated(duration: 0.35, curve: .spring)

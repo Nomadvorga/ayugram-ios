@@ -905,15 +905,18 @@ Backs `client_utils.get_last_fragment` and the fragment classes (`BaseFragment`,
 `DialogsActivity`), which wrap the fragment adapter of `client.call get_last_fragment`.
 
 Arguments `{}`. Result `null` when no screen is visible, else `{kind, account:int, dialog_id?:int64, topic_id?:int,
-chat_mode?:int}`: `kind` is `chat`, `profile`, `dialogs` or `other`; `dialog_id` is present for `chat` and `profile`;
-`topic_id` is the forum topic or thread id of a chat (0 or absent for none); `chat_mode` is Android's
+thread_id?:int64, chat_mode?:int}`: `kind` is `chat`, `profile`, `dialogs` or `other`; `dialog_id` is present for `chat` and `profile`;
+Channel post discussions outside forums and monoforums carry a positive `thread_id` with absent or zero
+`topic_id`. On both visible and lifecycle receivers `getThreadId()` returns that ID, `getTopicId()` returns
+zero and `isThreadChat()` is true. For forum topics both ID getters use `topic_id`. `chat_mode` is Android's
 `ChatActivity.MODE_*` (0 default, 1 scheduled, 2 pinned, 3 saved, 5 quick replies). The snapshot and the fragment
 adapter must describe the same screen.
 
 #### Scrolling the visible chat history
 
 `ChatActivity.getChatListView()` and the read-only private `chatListView` field use `client.call` with
-`name="get_chat_list_view"`, `args=[fragment]` and `kwargs={account, dialog_id, topic_id, chat_mode}`.
+`name="get_chat_list_view"`, `args=[fragment]` and `kwargs={account, dialog_id, topic_id, chat_mode}` plus
+the exact `thread_id` for a channel discussion, so a parent chat cannot stand in for its comments.
 The host checks the owned fragment against these `telegram.screen` values (zero for absent topic and mode)
 and the visible history. The result is a nonconstructible `org.telegram.ui.Components.RecyclerListView`
 handle scoped to that history, account, screen and plugin generation. Constructed chats have no list.

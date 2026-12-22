@@ -26,7 +26,7 @@ class HistoryTests(TelegramCase):
             args = request["arguments"]
             if request["operation"] == "client.call" and args["name"] == "get_chat_list_view":
                 self.assertEqual(args["args"], [{"$class": FRAGMENT, "$handle": "fragment"}])
-                self.assertEqual(args["kwargs"], CHAT)
+                self.assertEqual(args["kwargs"], self.expected_history)
                 return self.result
             if request["operation"] == "java.invoke" and args["target"].get("$class") == LIST:
                 self.assertEqual(args["target"]["$handle"], "history")
@@ -38,7 +38,18 @@ class HistoryTests(TelegramCase):
                 return None
             return perform(request)
 
+        self.expected_history = CHAT
         self.host.perform = dispatch
+
+    def test_channel_comment_history_keeps_thread_identity_without_a_topic(self):
+        thread = 2**53 + 19
+        self.host.results["telegram.screen"] = dict(CHAT, kind="chat", thread_id=thread)
+        del self.host.results["telegram.screen"]["topic_id"]
+        self.expected_history = dict(CHAT, topic_id=0, thread_id=thread)
+        with bridge.runtime.context(self.load()):
+            chat = client.get_last_fragment()
+            self.assertEqual((chat.getTopicId(), chat.getThreadId()), (0, thread))
+            self.assertTrue(chat.getChatListView().canScrollVertically(-1))
 
     def test_typed_getter_private_field_signed_steps_and_edges(self):
         with bridge.runtime.context(self.load()):

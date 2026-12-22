@@ -18,7 +18,8 @@ enum AyuPluginSettingsTextLimit {
     static func accepted(_ replacement: String, replacing range: NSRange, in current: String, limit: Int?) -> String {
         guard let limit else { return replacement }
         let text = current as NSString, incoming = replacement as NSString
-        guard range.location >= 0, range.length >= 0, range.location + range.length <= text.length else { return "" }
+        guard range.location >= 0, range.length >= 0, range.location <= text.length,
+              range.length <= text.length - range.location else { return "" }
         var keep = limit - (text.length - range.length)
         if keep <= 0 { return "" }
         if keep >= incoming.length { return replacement }
@@ -74,12 +75,13 @@ enum AyuPluginSettingsTextLimit {
     private let save: (String, @escaping (Bool) -> Void) -> Void
 
     /// `save(text, done)` stores the text and calls `done(stored)` on main.
-    init(title: String, hint: String, text: String, limit: Int?, save: @escaping (String, @escaping (Bool) -> Void) -> Void) {
-        self.limit = limit
+    init(title: String, hint: String, text: String, limit: Int?, isSecret: Bool = false, save: @escaping (String, @escaping (Bool) -> Void) -> Void) {
+        self.limit = limit.flatMap { $0 > 0 ? $0 : nil }
         self.save = save
         super.init(nibName: nil, bundle: nil)
         self.title = title
-        self.textView.text = AyuPluginSettingsTextLimit.stored(text, limit: limit)
+        self.textView.isSecureTextEntry = isSecret
+        self.textView.text = AyuPluginSettingsTextLimit.stored(text, limit: self.limit)
         self.placeholder.text = hint
     }
     required init?(coder: NSCoder) { return nil }
@@ -96,16 +98,19 @@ enum AyuPluginSettingsTextLimit {
         self.textView.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
         self.textView.autocorrectionType = .no
         self.textView.autocapitalizationType = .none
-        self.textView.accessibilityLabel = self.placeholder.text
+        self.textView.accessibilityLabel = self.placeholder.text?.isEmpty == false ? self.placeholder.text : self.title
         self.placeholder.font = self.textView.font
         self.placeholder.adjustsFontForContentSizeCategory = true
         self.placeholder.textColor = .placeholderText
         self.placeholder.numberOfLines = 0
+        self.placeholder.lineBreakMode = .byTruncatingTail
+        self.placeholder.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         self.placeholder.isAccessibilityElement = false
         self.counter.font = .preferredFont(forTextStyle: .footnote)
         self.counter.adjustsFontForContentSizeCategory = true
         self.counter.textColor = .secondaryLabel
-        self.counter.textAlignment = .right
+        self.counter.textAlignment = self.view.effectiveUserInterfaceLayoutDirection == .rightToLeft ? .left : .right
+        self.counter.setContentCompressionResistancePriority(.required, for: .vertical)
         for view in [self.textView, self.placeholder, self.counter] as [UIView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             self.view.addSubview(view)
@@ -122,6 +127,7 @@ enum AyuPluginSettingsTextLimit {
             self.placeholder.topAnchor.constraint(equalTo: self.textView.topAnchor, constant: 12),
             self.placeholder.leadingAnchor.constraint(equalTo: self.textView.leadingAnchor, constant: 13),
             self.placeholder.trailingAnchor.constraint(lessThanOrEqualTo: self.textView.trailingAnchor, constant: -13),
+            self.placeholder.bottomAnchor.constraint(lessThanOrEqualTo: self.textView.bottomAnchor, constant: -12),
         ])
         self.refresh()
     }
@@ -134,7 +140,12 @@ enum AyuPluginSettingsTextLimit {
     private func refresh() {
         self.placeholder.isHidden = !self.textView.text.isEmpty
         self.counter.isHidden = self.limit == nil
-        if let limit = self.limit { self.counter.text = AyuPluginSettingsTextLimit.counter(self.textView.text, limit: limit) }
+        if let limit = self.limit {
+            self.counter.text = AyuPluginSettingsTextLimit.counter(self.textView.text, limit: limit)
+            let remaining = limit - self.textView.text.utf16.count
+            let threshold = limit / min(limit, 4)
+            self.counter.textColor = remaining <= 0 ? .systemRed : (remaining <= threshold ? .systemBlue : .secondaryLabel)
+        }
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -145,6 +156,7 @@ enum AyuPluginSettingsTextLimit {
         guard !accepted.isEmpty, let start = textView.position(from: textView.beginningOfDocument, offset: range.location),
               let end = textView.position(from: start, offset: range.length), let replaced = textView.textRange(from: start, to: end) else { return false }
         textView.replace(replaced, withText: accepted)
+        self.refresh()
         return false
     }
 
@@ -157,6 +169,8 @@ enum AyuPluginSettingsTextLimit {
     }
 
     @objc private func savePressed() {
+        guard self.textView.isEditable else { return }
+        self.textView.unmarkText()
         self.navigationItem.rightBarButtonItem?.isEnabled = false
         self.textView.isEditable = false
         self.save(AyuPluginSettingsTextLimit.stored(self.textView.text, limit: self.limit)) { [weak self] stored in
@@ -166,6 +180,7 @@ enum AyuPluginSettingsTextLimit {
                 self.textView.isEditable = true
                 return
             }
+            guard self.navigationController?.topViewController === self else { return }
             self.navigationController?.popViewController(animated: true)
         }
     }
